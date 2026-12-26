@@ -307,3 +307,19 @@ fn keeps_run_conflict() {
     assert_eq!(error, ExportJobError::Io(IoError::Conflict));
     assert!(ExportJobOperation::is_conflict(&error));
 }
+
+// A finished archive stays when the rules cannot be read, as its checkpoint names it.
+#[test]
+fn unread_rules_keep() {
+    use aruna_ops_identity::auth::enforcement::PolicyEvaluators;
+    use aruna_ops_identity::auth::error::PolicyEnforcementError;
+    let mut run = run(ExportPhase::Publish, Step::Policies(Default::default()));
+    run.checkpoint.artifact = Some(hidden_artifact());
+    let error = PolicyEnforcementError::Unavailable("busy".to_string());
+    let failed = child(Err::<PolicyEvaluators, _>(error));
+    assert!(matches!(
+        run.next(failed),
+        Ok(Next::Done(JobRunOutcome::Failed(_)))
+    ));
+    assert_eq!(run.checkpoint.artifact, Some(hidden_artifact()));
+}

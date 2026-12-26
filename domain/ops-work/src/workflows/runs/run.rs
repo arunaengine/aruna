@@ -40,6 +40,7 @@ use serde_json::{Map, Value};
 use tracing::warn;
 use ulid::Ulid;
 
+use super::cache::VerdictOperation;
 use super::data::{
     DataCall, ReadDataOperation, Target, WriteBody, WriteObjectOperation, delivery_target, resolve,
     upload_target,
@@ -829,6 +830,8 @@ pub struct CallNode {
 #[derive(Debug, PartialEq)]
 enum CallStep {
     Child,
+    /// The verdict on an attempt, which its log entry follows.
+    Judged(Box<RunLogEntry>, u64),
     Logged(u64),
     Select(String),
     Pin,
@@ -863,6 +866,10 @@ impl Operation for AnswerCallOperation {
                     answer.unwrap_or_else(|error| HostRpcResult::Failed(call_failure(error))),
                 )
             }
+            CallStep::Judged(entry, seq) => match result.child::<(), CatalogError>()? {
+                Ok(()) => self.append(*entry, seq),
+                Err(error) => self.answer(HostRpcResult::Failed(call_failure(error))),
+            },
             CallStep::Logged(seq) => {
                 let answer = match result.child::<(), CatalogError>()? {
                     Ok(()) => HostRpcResult::RunLogAck { seq },
@@ -1035,6 +1042,18 @@ impl AnswerCallOperation {
     }
 
     fn log(&mut self, entry: RunLogEntry, seq: u64) -> CallNext {
+        let Some((attempt, accepted)) = verdict_of(&entry) else {
+            return self.append(entry, seq);
+        };
+        self.step = CallStep::Judged(Box::new(entry), seq);
+        let verdict = VerdictOperation::new(&self.run, attempt, accepted);
+        Ok(Next::Call(IoCall::retry(
+            verdict,
+            &self.run.run_id.to_bytes(),
+        )))
+    }
+
+    fn append(&mut self, entry: RunLogEntry, seq: u64) -> CallNext {
         self.step = CallStep::Logged(seq);
         let append = AppendLogOperation::new(self.run.run_id, entry);
         Ok(Next::Call(IoCall::retry(
@@ -1042,6 +1061,19 @@ impl AnswerCallOperation {
             &self.run.run_id.to_bytes(),
         )))
     }
+}
+
+/// The task number and attempt that a log entry judges, and whether the workflow accepted it.
+fn verdict_of(entry: &RunLogEntry) -> Option<((u64, u32), bool)> {
+    let RunLogEntry::Change { change_json, .. } = entry else {
+        return None;
+    };
+    if change_json["change"] != "validated" {
+        return None;
+    }
+    let task = change_json["task"].as_u64()?;
+    let attempt = change_json["attempt"].as_u64()?.try_into().ok()?;
+    Some(((task, attempt), change_json["accepted"].as_bool()?))
 }
 
 /// A failed call as the coordinator reads it; only a fault of the node may pass on a retry.

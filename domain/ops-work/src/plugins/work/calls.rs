@@ -110,10 +110,14 @@ impl AdmitWork {
             return Err(WorkRefusal::Permanent(earlier.to_string()));
         }
         let state = format!("the install is {}", install.state.as_str());
-        // A pause, or an update waiting for approval, holds the work until the install is active.
+        // A pause, a change that is not complete yet, or an update waiting for approval holds the
+        // work until the install is active.
         match install.state {
             InstallState::Active if !install.paused => {}
-            InstallState::Active | InstallState::Paused | InstallState::Blocked => {
+            InstallState::Active
+            | InstallState::Preparing
+            | InstallState::Paused
+            | InstallState::Blocked => {
                 return Err(WorkRefusal::Held(state));
             }
             _ => return Err(WorkRefusal::Permanent(state)),

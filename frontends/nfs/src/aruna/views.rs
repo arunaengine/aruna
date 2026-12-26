@@ -316,7 +316,7 @@ impl ArunaNfsBackend {
         if offset >= end {
             return Ok(ReadReply {
                 data: Bytes::new(),
-                eof: true,
+                eof: offset >= size,
                 source: None,
             });
         }

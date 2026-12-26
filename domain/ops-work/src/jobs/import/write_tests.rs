@@ -62,7 +62,26 @@ fn version_recorded_first() {
     ));
     assert_eq!(write.step, Step::Version);
     let version = write.entry.as_ref().unwrap().version_id;
-    assert_eq!(write.row.unwrap().detail.version_id, Some(version));
+    let row = write.row.as_ref().unwrap();
+    assert_eq!(row.detail.version_id, Some(version));
+    // Until the write is confirmed the report does not say that the file was imported.
+    assert_eq!(
+        (row.code, row.message.is_some()),
+        (ReasonCode::Failed, true)
+    );
+    write.step = Step::Reference;
+    let metadata = SourceMetadata {
+        content_length: 3,
+        content_type: None,
+        etag: None,
+        last_modified: None,
+        source_version: None,
+        digests: Default::default(),
+    };
+    write.next(child(Ok::<_, TransferError>(metadata))).unwrap();
+    let row = write.row.unwrap();
+    assert_eq!((row.code, row.message), (ReasonCode::Imported, None));
+    assert_eq!(row.detail.version_id, Some(version));
 }
 
 // An entry that cannot be opened fails the import.

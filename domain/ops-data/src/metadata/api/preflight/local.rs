@@ -182,8 +182,15 @@ impl Operation for LocalPreflightOperation {
             }
             LocalStage::Readable(walk, page, unchecked) => {
                 let checked = child_results::<(), MetadataApiError>(result)?;
+                if checked.len() != unchecked.len() {
+                    return Err(MetadataApiError::ServiceUnavailable);
+                }
                 for (document_id, allowed) in unchecked.into_iter().zip(checked) {
-                    let allowed = matches!(allowed, Some(Ok(())));
+                    let allowed = match allowed.ok_or(MetadataApiError::ServiceUnavailable)? {
+                        Ok(()) => true,
+                        Err(MetadataApiError::NotFound) => false,
+                        Err(error) => return Err(error),
+                    };
                     self.readable.insert(document_id, allowed);
                 }
                 self.classified(walk, page)

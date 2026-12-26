@@ -15,12 +15,14 @@ use aruna_core::document::{AppliedStep, DocumentEvictedDocument, DocumentTarget}
 use aruna_core::document_apply::ApplyError;
 use aruna_core::document_apply::reconcile::ReconcileTopicsOperation;
 use aruna_core::errors::StorageError;
+use aruna_core::events::Event;
+use aruna_core::handle::Handle;
 use aruna_core::id::NodeId;
 use aruna_core::metadata::protocol::INBOUND_FRAME_BYTES;
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::task::TaskKey;
+use aruna_core::task::{TaskEvent, TaskKey};
 use aruna_core::telemetry::{QUEUE_LAG_INTERVAL, duration_ms, record_elapsed_ms};
 use aruna_ops_data::metadata::deletion_guard::PruneGraphsOperation;
 use aruna_ops_data::replication::catch_up::WakeBootstrapOperation;
@@ -32,6 +34,7 @@ use aruna_ops_identity::onboarding::retire_removed::RetireRemovedOperation;
 use aruna_ops_identity::placement::process_placements::PlacementReconcileOutcome;
 use aruna_ops_identity::placement::process_placements::ReconcilePlacementsOperation;
 use aruna_ops_identity::sync::evicted::ReemitEvictedOperation;
+use aruna_ops_identity::sync::shard_placement::schedule_placement_deadline;
 use aruna_ops_work::node::applied_drain::SettleAppliedOperation;
 use aruna_ops_work::node::peer_metadata::{MetadataNode, metadata_needs};
 use aruna_ops_work::notifications::email::RefreshMailOperation;
@@ -55,6 +58,8 @@ const SYNC_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 const MAINTENANCE_JITTER_SECS: u64 = 15;
 
 const INBOUND_BAO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Joins the checks of realm config changes that arrive shortly after another.
+const PLACEMENT_CHECK_AFTER: Duration = Duration::from_secs(5);
 
 /// Installs the node's peer handler; `disabled` are the features its operator turned off.
 pub fn initialize_net_holder(
@@ -583,6 +588,13 @@ async fn reconcile_inbound_topics(
         .await
         .unwrap_or_else(|_| PlacementReconcileOutcome::storage_failure());
         let (realm_id, node_id) = (*net_handle.realm_id(), net_handle.node_id());
+        // The change can be one of this node's own location or labels, which its copies follow.
+        let check = schedule_placement_deadline(realm_id, node_id, PLACEMENT_CHECK_AFTER);
+        if let Some(tasks) = &context.task_handle
+            && let Event::Task(TaskEvent::Error { message, .. }) = tasks.send_effect(check).await
+        {
+            warn!(%message, "The check of this node's own placement was not planned");
+        }
         let soon =
             aruna_ops_work::federation::publish::PublishSoonOperation::new(realm_id, node_id);
         if let Err(error) = drive(soon, context).await {

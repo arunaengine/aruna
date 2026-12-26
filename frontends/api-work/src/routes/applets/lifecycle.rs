@@ -180,6 +180,14 @@ pub async fn approve(
     let read = AppletAccessOperation::new(&auth, applet, Need::Publish);
     let record = drive(read, &state.get_ctx()).await.map_err(applet_error)?;
     require_feature(&state, record.group_id).await?;
+    if body
+        .expected_revision
+        .is_some_and(|expected| expected != record.revision)
+    {
+        return Err(ServerError::Conflict(
+            "the applet changed meanwhile; read it again".to_string(),
+        ));
+    }
     // Grants make the applet's own account, which only a group admin may create.
     if (record.pending.as_ref()).is_some_and(|pending| !pending.grants.is_empty()) {
         ensure_group_admin(&state, &auth, record.group_id).await?;
@@ -188,7 +196,7 @@ pub async fn approve(
     change(
         &state,
         &auth,
-        (applet, body.expected_revision),
+        (applet, Some(record.revision)),
         AppletChange::Approve { version },
     )
     .await

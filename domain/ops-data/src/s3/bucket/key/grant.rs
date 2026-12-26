@@ -189,7 +189,7 @@ impl GrantHolderOperation {
                 self.grant = Some(existing);
             }
         }
-        let (Some(key), KeyLookup::Keys(keys)) = (self.key, &self.input.lookup) else {
+        let (Some(key), KeyLookup::Keys(keys)) = (self.key, self.input.lookup.answer()) else {
             return self.write(Vec::new());
         };
         let holders: Vec<_> = keys
@@ -251,11 +251,11 @@ impl GrantHolderOperation {
         writes.push(audit_row(&record)?);
         let value = grant.to_bytes()?;
         writes.push((BUCKET_HOLDER_KEYSPACE, grant.key().into(), value.into()));
-        let state = match (&self.input.lookup, copies.is_empty()) {
+        let state = match (self.input.lookup.answer(), copies.is_empty()) {
             (_, false) => HolderState::Ready,
             (KeyLookup::Keys(_), true) => HolderState::Pending,
             (KeyLookup::Missing, true) => HolderState::MissingKey,
-            (KeyLookup::Unavailable, true) => HolderState::Unavailable,
+            (KeyLookup::Unavailable | KeyLookup::Merged(..), true) => HolderState::Unavailable,
         };
         self.output = Some(GrantResult { grant, state });
         self.step = GrantStep::WriteGrant;

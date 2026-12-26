@@ -19,7 +19,7 @@ use aruna_runner::driver::drive;
 use zeroize::Zeroizing;
 
 use super::{ArunaSmbBackend, vfs_failure};
-use crate::backend::{BackendError, Credential, CredentialSecret, TreeGrant};
+use crate::backend::{BackendError, Credential, CredentialSecret, Scope, TreeGrant};
 
 /// The capacity a share reports; group quotas, not the volume, bound what a client may write.
 const SHARE_BYTES: u64 = 1 << 50;
@@ -102,16 +102,13 @@ impl ArunaSmbBackend {
         }
     }
 
-    /// The current incarnation of a local ordinary bucket; a distributed one is refused.
+    /// The pinned incarnation of a local ordinary bucket, or its current one without a pin.
     pub(super) async fn incarnation(
         &self,
-        access_key: &str,
+        scope: &Scope,
         bucket: &str,
     ) -> Result<u128, BackendError> {
-        let known = (self.shares.lock())
-            .get(&(access_key.to_string(), bucket.to_string()))
-            .copied();
-        if let Some(incarnation) = known {
+        if let Some(incarnation) = scope.incarnation {
             return Ok(incarnation);
         }
         self.bucket_scope(bucket).await
@@ -147,12 +144,11 @@ impl ArunaSmbBackend {
             Err(VfsError::ReadOnly | VfsError::VaultLocked) => true,
             Err(error) => return Err(vfs_failure(error)),
         };
-        let share = (credential.access_key.clone(), bucket.to_string());
-        self.shares.lock().insert(share, incarnation);
         Ok(TreeGrant {
             read_only,
             capacity: SHARE_BYTES,
             available: SHARE_BYTES,
+            incarnation: Some(incarnation),
         })
     }
 }

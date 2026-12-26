@@ -14,8 +14,11 @@ use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::share::{ShareEvent, ShareLink, ShareUses, event_key, owner_key};
 use aruna_core::types::{Key, Value};
 use aruna_core::user::id::UserId;
+use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 use ulid::Ulid;
+
+use crate::shares::rules::opens_bucket;
 
 /// Owner index rows read per page while listing.
 const LIST_PAGE: usize = 500;
@@ -75,23 +78,84 @@ impl Operation for LinkedBucketOperation {
     type Error = ShareStoreError;
 
     fn first(&mut self) -> Result<Next<Self::Output>, ShareStoreError> {
-        let key = || Key::from(self.bucket.as_bytes().to_vec());
-        Ok(Next::Call(IoCall::Read(vec![
-            (S3_BUCKET_KEYSPACE, key()),
-            (BUCKET_CREATION_KEYSPACE, key()),
-        ])))
+        Ok(Next::Call(IoCall::Read(bucket_rows(&self.bucket).to_vec())))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ShareStoreError> {
-        let [bucket, creation] = rows::values::<2>(result)?;
-        let Some(bucket) = bucket else {
-            return Ok(Next::Done(None));
+        let rows = rows::values::<2>(result)?;
+        Ok(Next::Done(linked_info(&self.link, &rows)?))
+    }
+}
+
+/// The keys of the two rows [`linked_info`] reads.
+fn bucket_rows(bucket: &str) -> [(&'static str, Key); 2] {
+    let key = || Key::from(bucket.as_bytes().to_vec());
+    [
+        (S3_BUCKET_KEYSPACE, key()),
+        (BUCKET_CREATION_KEYSPACE, key()),
+    ]
+}
+
+/// The bucket of its two stored rows and whether `link` can have been made for it.
+fn linked_info(
+    link: &ShareLink,
+    [bucket, creation]: &[Option<Value>; 2],
+) -> Result<Option<(BucketInfo, bool)>, ConversionError> {
+    let Some(bucket) = bucket else {
+        return Ok(None);
+    };
+    let info = BucketInfo::from_bytes(bucket)?;
+    let creation = creation.as_ref().map(|id| <[u8; 16]>::try_from(&id[..]));
+    let known = link.knows(&info, creation.transpose()?.map(Ulid::from_bytes));
+    Ok(Some((info, known)))
+}
+
+/// Tells for each link, in order, whether its bucket is still the one it was made for, as a visit
+/// decides it. Reads each bucket once; a dataset link names no bucket and stays as it is.
+#[derive(Debug, PartialEq)]
+pub struct LiveLinksOperation {
+    links: Vec<ShareLink>,
+    buckets: Vec<String>,
+}
+
+impl LiveLinksOperation {
+    pub fn new(links: &[ShareLink]) -> Self {
+        let buckets: BTreeSet<_> = links
+            .iter()
+            .filter_map(|link| link.target.bucket())
+            .collect();
+        Self {
+            links: links.to_vec(),
+            buckets: buckets.into_iter().map(str::to_string).collect(),
+        }
+    }
+}
+
+impl Operation for LiveLinksOperation {
+    type Output = Vec<bool>;
+    type Error = ShareStoreError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, ShareStoreError> {
+        let reads = self.buckets.iter().flat_map(|bucket| bucket_rows(bucket));
+        Ok(Next::Call(IoCall::Read(reads.collect())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ShareStoreError> {
+        let values = result.values()?;
+        let (rows, []) = values.as_chunks::<2>() else {
+            return Err(ShareStoreError::UnexpectedEvent);
         };
-        let info = BucketInfo::from_bytes(&bucket)?;
-        let creation = creation.map(|id| <[u8; 16]>::try_from(&id[..]));
-        let creation = creation.transpose().map_err(ConversionError::from)?;
-        let known = self.link.knows(&info, creation.map(Ulid::from_bytes));
-        Ok(Next::Done(Some((info, known))))
+        let found: BTreeMap<_, _> = (self.buckets.iter().map(String::as_str))
+            .zip(rows)
+            .collect();
+        let live = |link: &ShareLink| {
+            let Some(bucket) = link.target.bucket() else {
+                return true;
+            };
+            let info = (found.get(bucket)).and_then(|rows| linked_info(link, rows).ok().flatten());
+            info.is_some_and(|(info, known)| opens_bucket(link, (info.group_id, known)))
+        };
+        Ok(Next::Done(self.links.iter().map(live).collect()))
     }
 }
 

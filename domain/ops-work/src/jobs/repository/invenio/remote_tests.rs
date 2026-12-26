@@ -243,6 +243,21 @@ fn latest_needs_record() {
 }
 
 #[test]
+fn moved_connector_refused() {
+    // The connector got another address before the import made its link: nothing is asked there.
+    let mut stored = held();
+    stored.endpoint = "https://first.example/api/".into();
+    let mut operation = LatestVersionOperation::new(scope(), stored);
+    operation.first().unwrap();
+    let local = child::<Option<Revision>, LinkError>(Err(LinkError::NoRevision));
+    operation.next(local).unwrap();
+    assert!(matches!(
+        operation.next(connected()),
+        Err(TransferError::Permanent(_))
+    ));
+}
+
+#[test]
 fn held_latest_found() {
     let mut operation = after_connect();
     let mut latest = record(true);

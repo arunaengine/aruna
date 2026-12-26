@@ -88,6 +88,7 @@ pub struct RecoveryView {
     /// `met`, `degraded` or `unknown`.
     #[schema(value_type = String)]
     pub state: RecoveryState,
+    /// Vaults that open the key; accounts merged into one person share a vault and count once.
     pub ready_holders: Option<usize>,
     pub ready_with_recovery: Option<usize>,
 }
@@ -906,12 +907,7 @@ pub(crate) async fn change_bucket(
     change: KeyChange,
     (expected_generation, max_unlock_ms): (u64, Option<Option<u64>>),
 ) -> ServerResult<()> {
-    let creator = snapshot.info.as_ref().map(|info| info.created_by);
-    let users = creator
-        .into_iter()
-        .chain(snapshot.admins.iter().copied())
-        .chain(snapshot.grants.iter().map(|grant| grant.user_id))
-        .collect::<Vec<_>>();
+    let users = key_users(snapshot);
     let context = state.get_ctx();
     // A failed lookup counts as unavailable, as a missing answer does.
     let lookups = drive(
@@ -993,7 +989,16 @@ fn change_refusal(error: ChangeError) -> ServerError {
     }
 }
 
-/// Creates key generation 1 sealed to the creator and admins, then installs the new key.
+/// Everybody who gets a copy of a new key: the creator, the admins and each named holder.
+fn key_users(snapshot: &KeySnapshot) -> Vec<UserId> {
+    let creator = snapshot.info.as_ref().map(|info| info.created_by);
+    (creator.into_iter())
+        .chain(snapshot.admins.iter().copied())
+        .chain(snapshot.grants.iter().map(|grant| grant.user_id))
+        .collect()
+}
+
+/// Creates key generation 1 sealed to its holders, then installs the new key.
 /// `caller` must still be a group admin inside the enabling transaction.
 pub async fn enable_bucket(
     context: &DriverContext,
@@ -1004,11 +1009,7 @@ pub async fn enable_bucket(
     request: &EncryptionRequest,
     limits: &RoCrateLimits,
 ) -> Result<(), EnableError> {
-    let creator = snapshot.info.as_ref().map(|info| info.created_by);
-    let users = creator
-        .into_iter()
-        .chain(snapshot.admins.iter().copied())
-        .collect::<Vec<_>>();
+    let users = key_users(snapshot);
     // A failed lookup counts as unavailable, as a missing answer does.
     let lookups = drive(LookupKeysOperation::new(realm_id, node_id, users), context)
         .await
@@ -1212,6 +1213,23 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn named_holders_included() {
+        use aruna_core::structs::storage::encryption::{BucketHolder, GrantState, HolderOrigin};
+        // Grants survive while the encryption is off, so switching it on seals for them too.
+        let mut snapshot = snapshot();
+        snapshot.admins = [user(2)].into();
+        snapshot.grants = vec![BucketHolder {
+            bucket_id: BUCKET_ID,
+            user_id: user(3),
+            origin: HolderOrigin::Explicit,
+            state: GrantState::Ready,
+            granted_by: user(2),
+            granted_at_ms: 1,
+        }];
+        assert_eq!(key_users(&snapshot), [user(2), user(3)]);
     }
 
     #[test]

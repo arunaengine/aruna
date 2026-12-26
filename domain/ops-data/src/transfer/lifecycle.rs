@@ -470,11 +470,13 @@ impl SetWorkOperation {
             let depart = DepartOperation::new(scope, left, self.budget);
             return Ok(Next::Call(IoCall::child(depart)));
         }
-        if scope.snapshot.lifecycle.deletion.is_some() {
+        // A member that was removed before keeps its data as an ordinary bucket, as it was told.
+        let leaves = scope.member.state == MemberState::Leaving;
+        if scope.snapshot.lifecycle.deletion.is_some() && !leaves {
             let delete = SetDeleteOperation::new(scope, self.budget);
             return Ok(Next::Call(IoCall::child(delete)));
         }
-        if scope.member.state == MemberState::Leaving {
+        if leaves {
             self.parts.push_back(Part::Leave);
         }
         let member_id = scope.member.member_id;
@@ -2423,6 +2425,51 @@ mod tests {
             let reclaim = ReclaimOperation::new(scope, budget);
             drive(reclaim, &self.context).await.unwrap().left
         }
+    }
+
+    #[tokio::test]
+    async fn removal_survives_deletion() {
+        // Member 1 was removed while its node was off, then the whole set was deleted. Back
+        // again, the node releases the bucket with its data instead of deleting it.
+        use crate::distribution::test_store::get;
+        use aruna_core::structs::storage::distribution::request::{
+            DistributionRequest as Request, next_snapshot,
+        };
+        let node = Returning::new().await;
+        let step = |head: &DistributionSnapshot, request| {
+            next_snapshot(realm(), Some(head), &request).unwrap()
+        };
+        let member_id = member(1);
+        let left = step(&node.away(), Request::Leave { member_id });
+        let members = (left.config.members.iter())
+            .map(|member| (member.member_id, member.incarnation.unwrap()))
+            .collect();
+        let prepared = step(&left, Request::DeletePrepare { members });
+        let set_id = prepared.set_id();
+        let deletion = prepared.lifecycle.deletion.as_ref().unwrap();
+        let deletion = deletion.identity(set_id);
+        let statement = Statement::lifecycle(
+            realm(),
+            set_id,
+            prepared.member(member(2)).unwrap(),
+            &deletion,
+            StatementKind::DeleteFenced { deletion },
+        );
+        let fenced = Request::Statement(Box::new(statement.sign(&secret(2))));
+        let committed = step(&prepared, fenced);
+        assert!(committed.lifecycle.deletion.as_ref().unwrap().committed);
+
+        node.install(&committed).await;
+        let ids = (realm(), secret(1).public());
+        // The first pass releases the bucket, the next one finds nothing left to do.
+        for left in [Left::Waiting, Left::Settled] {
+            let work = SetWorkOperation::new(ids, set_id, 64, BTreeMap::new());
+            let worked = drive(work, &node.context).await.unwrap();
+            assert_eq!(worked.left, left);
+        }
+        let row = get(&node.handle, S3_BUCKET_KEYSPACE, b"spire".to_vec()).await;
+        let kept = BucketInfo::from_bytes(&row.expect("the bucket stays")).unwrap();
+        assert_eq!(kept.distribution, None);
     }
 
     #[tokio::test]

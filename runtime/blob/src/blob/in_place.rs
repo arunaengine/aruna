@@ -5,7 +5,7 @@
 use super::BlobHandler;
 use super::backend::{build_backend_path, intent_key};
 use super::framed_parts::{Finished, part_level, streams_now};
-use super::io::{backend_version, reader_at};
+use super::io::{PartCheck, backend_version, reader_at};
 use crate::codec::Guard;
 use crate::part_chain::{PartAttempt, PartChain};
 use crate::s3::{NativeMultipart, multipart_etag};
@@ -680,11 +680,12 @@ impl BlobHandler {
             }
         }
 
-        let (mut state, offset, _) = self.chains().get(&upload.upload_id).map_or_else(
+        let (mut state, offset, covered) = self.chains().get(&upload.upload_id).map_or_else(
             || (Hasher::new(), 0, 0),
             |state| state.chain.resume(&listed),
         );
         let mut hashed = offset;
+        let (mut check, mut left) = (PartCheck::default(), &parts[covered..]);
         if offset < total {
             let mut stream = match &location.format.layout {
                 StoredLayout::Frames(layout) => {
@@ -716,6 +717,7 @@ impl BlobHandler {
                 };
                 let bytes = chunk.map_err(|error| BlobError::ReadError(error.to_string()))?;
                 state.update(&bytes);
+                check.update(&mut left, &bytes)?;
                 hashed += bytes.len() as u64;
             }
         }

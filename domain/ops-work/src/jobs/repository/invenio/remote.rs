@@ -450,6 +450,12 @@ impl Operation for LatestVersionOperation {
             }
             LatestStep::Connect(local) => {
                 let session = session_of(result)?;
+                // The address may have changed while the import that made the link still ran.
+                if session.endpoint() != self.link.endpoint {
+                    return Err(TransferError::Permanent(
+                        "the connector has another address than the link".into(),
+                    ));
+                }
                 let call = session.get(session.url(&["records", self.held()?])?);
                 self.step = LatestStep::Record(session, local);
                 Ok(Next::Call(call))

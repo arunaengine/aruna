@@ -334,6 +334,7 @@ async fn job_view_gated() {
     let scope = Scope {
         credential: credential("AKUSER1"),
         share,
+        incarnation: None,
     };
     let lookup = server.lookup(&scope, "input.csv").await;
     assert_eq!(lookup, Err(BackendError::Denied));
@@ -684,6 +685,7 @@ async fn failed_handoff_retains() {
             principal: open.owner.user,
         },
         share: crate::backend::ShareTarget::Bucket(open.bucket.clone()),
+        incarnation: Some(open.incarnation),
     };
     let handle = server.store(Entry::Bucket(Box::new(open.clone())));
     assert!(server.holds_handle(&scope, handle));
@@ -708,6 +710,7 @@ async fn teardown_adopts_orphan() {
             principal: open.owner.user,
         },
         share: crate::backend::ShareTarget::Bucket(open.bucket.clone()),
+        incarnation: Some(open.incarnation),
     };
     let handle = server.store(Entry::Bucket(Box::new(open.clone())));
     // Simulate disconnect teardown: close fails while holding handle, then backend adopts it.
@@ -725,4 +728,384 @@ async fn teardown_adopts_orphan() {
     live.adopt_orphan(scope.clone(), live_handle);
     assert_eq!(live.retry_orphans().await, 0);
     assert!(!live.holds_handle(&scope, live_handle));
+}
+
+async fn seed_bucket(
+    storage: &aruna_storage::storage::handle::StorageHandle,
+    server: &ArunaSmbBackend,
+    bucket: &str,
+    incarnation: u128,
+    restrictions: Option<Vec<aruna_core::structs::identity::auth::PathRestriction>>,
+) -> (UserId, Ulid, Credential) {
+    use aruna_core::credential_encryption::EncryptedS3Secret;
+    use aruna_core::document::DocumentTarget;
+    use aruna_core::keyspaces::{AUTH_KEYSPACE, BUCKET_CREATION_KEYSPACE, GROUP_KEYSPACE};
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
+    use aruna_core::structs::identity::realm::{
+        RealmAuthorizationDocument, RealmConfigDocument, RealmNodeKind,
+    };
+    use aruna_core::structs::storage::blob::never_expiry;
+
+    let user = UserId::new(Ulid::from_parts(1, 5), realm());
+    let group_id = Ulid::from_parts(4, 1);
+    let actor = Actor {
+        node_id: node(),
+        user_id: user,
+        realm_id: realm(),
+    };
+    let mut config = RealmConfigDocument::new(realm(), Vec::new(), 1);
+    config.ensure_node(node(), RealmNodeKind::Management);
+    let target = DocumentTarget::RealmConfig { realm_id: realm() };
+    write_row(
+        storage,
+        target.storage_keyspace(),
+        target.storage_key().as_ref(),
+        config.to_bytes(&actor).expect("config encodes"),
+    )
+    .await;
+    let realm_auth = RealmAuthorizationDocument::default_realm_doc(realm());
+    write_row(
+        storage,
+        AUTH_KEYSPACE,
+        realm().as_bytes(),
+        realm_auth.to_bytes(&actor).expect("realm auth encodes"),
+    )
+    .await;
+    let group = Group {
+        display_name: "team".to_string(),
+        group_id,
+        realm_id: realm(),
+        roles: Default::default(),
+        owner: user,
+    };
+    write_row(
+        storage,
+        GROUP_KEYSPACE,
+        &group_id.to_bytes(),
+        group.to_bytes(&actor).expect("group encodes"),
+    )
+    .await;
+    let group_auth = GroupAuthorizationDocument::default_group_doc(user, realm(), group_id);
+    write_row(
+        storage,
+        AUTH_KEYSPACE,
+        &group_id.to_bytes(),
+        group_auth.to_bytes(&actor).expect("group auth encodes"),
+    )
+    .await;
+    let info = BucketInfo {
+        group_id,
+        created_at: SystemTime::UNIX_EPOCH,
+        created_by: user,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    };
+    write_row(
+        storage,
+        S3_BUCKET_KEYSPACE,
+        bucket.as_bytes(),
+        info.to_bytes().expect("bucket encodes"),
+    )
+    .await;
+    write_row(
+        storage,
+        BUCKET_CREATION_KEYSPACE,
+        bucket.as_bytes(),
+        incarnation.to_be_bytes().to_vec(),
+    )
+    .await;
+    let access_key = Ulid::from_parts(9, 1).to_string();
+    let mut access = UserAccess {
+        access_key: access_key.clone(),
+        user_identity: user,
+        group_id,
+        secret: EncryptedS3Secret::empty(),
+        expiry: never_expiry(),
+        path_restrictions: restrictions,
+        issued_by: *node().as_bytes(),
+        revoked_at: None,
+        session: None,
+    };
+    access
+        .encrypt_secret(&server.credential_key, "secret", [3u8; 24])
+        .expect("secret seals");
+    write_row(
+        storage,
+        USER_ACCESS_KEYSPACE,
+        access_key.as_bytes(),
+        access.to_bytes().expect("access encodes"),
+    )
+    .await;
+    let caller = Credential {
+        access_key,
+        principal: user,
+    };
+    (user, group_id, caller)
+}
+
+#[tokio::test]
+async fn root_touch_writes() {
+    use aruna_core::structs::identity::auth::{PathRestriction, Permission};
+    use aruna_core::structs::storage::blob::bucket_permission_path;
+
+    let storage = MemoryStorage::open();
+    let server = backend(storage.clone());
+    let group_id = Ulid::from_parts(4, 1);
+    let root = bucket_permission_path(realm(), group_id, node(), "study");
+    let restrictions = Some(vec![PathRestriction {
+        pattern: format!("{root}/**"),
+        permission: Permission::READ,
+    }]);
+    let (_, _, caller) = seed_bucket(&storage, &server, "study", 1, restrictions).await;
+    let share = ShareTarget::Bucket("study".into());
+    let grant = server.connect_tree(&caller, &share).await.expect("connect");
+    let scope = Scope {
+        credential: caller,
+        share,
+        incarnation: grant.incarnation,
+    };
+    let open = OpenRequest {
+        path: String::new(),
+        disposition: crate::backend::Disposition::Open,
+        kind: Some(ObjectKind::Directory),
+        granted: crate::access::FILE_READ_ATTRIBUTES,
+        share_access: 7,
+        delete_on_close: false,
+    };
+    let handle = server.open(&scope, open).await.expect("open root").handle;
+    assert!(server.query_info(&scope, handle).await.is_ok());
+    // SET_INFO on the root must require live write admission, not only List.
+    let basic = InfoChange::Basic(BasicChange::default());
+    assert_eq!(
+        server.set_info(&scope, handle, basic).await,
+        Err(BackendError::Denied)
+    );
+    assert_eq!(
+        server
+            .set_info(&scope, handle, InfoChange::Allocation(0))
+            .await,
+        Err(BackendError::Denied)
+    );
+}
+
+#[tokio::test]
+async fn revoked_view_hidden() {
+    use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE, JOB_KEYSPACE};
+    use aruna_core::structs::execution::job::input::{
+        CapturedInput, CollisionPolicy, ComputeResources, ExecutionSpec, InputContent, InputMode,
+        InputSelection, InputSource, JobPayload,
+    };
+    use aruna_core::structs::execution::job::local::{
+        JobRecord, job_record_key, workspace_credential_id,
+    };
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
+
+    let storage = MemoryStorage::open();
+    let server = backend(storage.clone());
+    let (user, group_id, _) = seed_bucket(&storage, &server, "src", 1, None).await;
+    let job_id = JobId::from_bytes([8; 16]);
+    let input = InputSelection {
+        source: InputSource::S3 {
+            bucket: "src".to_string(),
+            key: "data.bin".to_string(),
+            version_id: None,
+        },
+        source_node_id: Some(node()),
+        dest_key: "data.bin".to_string(),
+        mode: InputMode::Mount,
+        container_path: Some("/data.bin".to_string()),
+        name: None,
+        description: None,
+    };
+    let captured = CapturedInput {
+        destination_key: "data.bin".to_string(),
+        source_node_id: node(),
+        version_id: Ulid::from_parts(2, 2),
+        content: InputContent::Blake3([1; 32]),
+        bytes: 16,
+        policies: Vec::new(),
+        source_group_id: group_id,
+        public: false,
+        link: None,
+        source_pin: None,
+        served_by: None,
+        database: None,
+        releases: Vec::new(),
+        releases_complete: false,
+        grant: None,
+    };
+    let spec = ExecutionSpec {
+        group_id,
+        name: None,
+        description: None,
+        tags: Default::default(),
+        image: "img".to_string(),
+        entrypoint: None,
+        command: Vec::new(),
+        workdir: None,
+        env: Default::default(),
+        resources: ComputeResources::default(),
+        executor_constraint: None,
+        inputs: vec![input],
+        file_outputs: Vec::new(),
+        workspace_outputs: Vec::new(),
+        output_prefixes: Vec::new(),
+        collision_policy: CollisionPolicy::default(),
+        backend: None,
+        target_node_id: None,
+        table_job: None,
+    };
+    let mut record = JobRecord::new(
+        job_id,
+        JobPayload::Execution(spec),
+        user,
+        node(),
+        10,
+        10,
+        None,
+    );
+    record.captured_inputs.push(captured);
+    let job_key = job_record_key(job_id);
+    write_row(
+        &storage,
+        JOB_KEYSPACE,
+        job_key.as_ref(),
+        record.to_bytes().expect("job encodes"),
+    )
+    .await;
+
+    let scope = Scope {
+        credential: Credential {
+            access_key: workspace_credential_id(job_id),
+            principal: user,
+        },
+        share: ShareTarget::JobView(job_id.as_ulid()),
+        incarnation: None,
+    };
+    let open = OpenRequest {
+        path: "data.bin".to_string(),
+        disposition: crate::backend::Disposition::Open,
+        kind: Some(ObjectKind::File),
+        granted: crate::access::FILE_READ_DATA,
+        share_access: 7,
+        delete_on_close: false,
+    };
+    let handle = server.open(&scope, open).await.expect("open view").handle;
+    assert_eq!(
+        server.query_info(&scope, handle).await.expect("info").size,
+        16
+    );
+    assert_eq!(
+        server.read(&scope, handle, 16, 4).await.expect("eof read"),
+        Bytes::new()
+    );
+
+    // Revoke the creator's access to `src`: info, EOF read and close reveal nothing.
+    let other = UserId::new(Ulid::from_parts(2, 9), realm());
+    let actor = Actor {
+        node_id: node(),
+        user_id: other,
+        realm_id: realm(),
+    };
+    let group = Group {
+        display_name: "team".to_string(),
+        group_id,
+        realm_id: realm(),
+        roles: Default::default(),
+        owner: other,
+    };
+    write_row(
+        &storage,
+        GROUP_KEYSPACE,
+        &group_id.to_bytes(),
+        group.to_bytes(&actor).expect("group encodes"),
+    )
+    .await;
+    let group_auth = GroupAuthorizationDocument::default_group_doc(other, realm(), group_id);
+    write_row(
+        &storage,
+        AUTH_KEYSPACE,
+        &group_id.to_bytes(),
+        group_auth.to_bytes(&actor).expect("group auth encodes"),
+    )
+    .await;
+    assert_eq!(
+        server.query_info(&scope, handle).await,
+        Err(BackendError::NotFound)
+    );
+    assert_eq!(
+        server.read(&scope, handle, 16, 4).await,
+        Err(BackendError::NotFound)
+    );
+    assert_eq!(
+        server.close(&scope, handle).await,
+        Err(BackendError::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn stale_tree_stays() {
+    use aruna_core::keyspaces::BUCKET_CREATION_KEYSPACE;
+
+    let storage = MemoryStorage::open();
+    let server = backend(storage.clone());
+    let (_, _, caller) = seed_bucket(&storage, &server, "data", 1, None).await;
+    let share = ShareTarget::Bucket("data".into());
+    let first = server.connect_tree(&caller, &share).await.expect("first");
+    assert_eq!(first.incarnation, Some(1));
+    let scope_old = Scope {
+        credential: caller.clone(),
+        share: share.clone(),
+        incarnation: first.incarnation,
+    };
+    let root_req = || OpenRequest {
+        path: String::new(),
+        disposition: crate::backend::Disposition::Open,
+        kind: Some(ObjectKind::Directory),
+        granted: crate::access::FILE_READ_ATTRIBUTES,
+        share_access: 7,
+        delete_on_close: false,
+    };
+    let old_handle = server
+        .open(&scope_old, root_req())
+        .await
+        .expect("open old")
+        .handle;
+
+    // Recreate the bucket with a new incarnation and connect a second tree.
+    write_row(
+        &storage,
+        BUCKET_CREATION_KEYSPACE,
+        b"data",
+        2u128.to_be_bytes().to_vec(),
+    )
+    .await;
+    let second = server.connect_tree(&caller, &share).await.expect("second");
+    assert_eq!(second.incarnation, Some(2));
+    let scope_new = Scope {
+        credential: caller,
+        share,
+        incarnation: second.incarnation,
+    };
+    // The old tree stays pinned to incarnation 1 and fails stale instead of moving to 2.
+    assert_eq!(
+        server.open(&scope_old, root_req()).await,
+        Err(BackendError::NotFound)
+    );
+    assert_eq!(
+        server.query_info(&scope_old, old_handle).await,
+        Err(BackendError::NotFound)
+    );
+    assert_eq!(
+        server.query_info(&scope_new, old_handle).await,
+        Err(BackendError::Invalid)
+    );
+    // The new tree serves incarnation 2.
+    assert!(server.open(&scope_new, root_req()).await.is_ok());
 }

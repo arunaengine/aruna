@@ -62,6 +62,7 @@ use aruna_core::structs::execution::job::local::{
 };
 use aruna_core::structs::execution::workflow_run::{
     CacheScope, RunFile, RunState, WorkflowRunRecord, WorkflowTaskRecord, dir_page_key, task_key,
+    waiting_key,
 };
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::identity::features::Feature;
@@ -72,7 +73,7 @@ use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::types::Key;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_workflow_contract::host::{
-    DirectoryFile, STDOUT_FILE, StartTask, TaskFinished, TaskOutput, WRAPPER_ENDED,
+    DirectoryFile, STDOUT_FILE, SavedResults, StartTask, TaskFinished, TaskOutput, WRAPPER_ENDED,
 };
 use aruna_workflow_contract::{ContractError, HostRpcResult};
 use byteview::ByteView;
@@ -156,6 +157,8 @@ enum TaskStep {
     Control(Box<ChildSummary>),
     Manifest(Box<(WorkflowTaskRecord, TaskFinished)>),
     Pin(Box<(WorkflowTaskRecord, TaskFinished)>),
+    /// The saved result that answers the task waits for its verdict too.
+    Reuse(Box<(WorkflowTaskRecord, TaskFinished)>),
     Finished(Box<TaskFinished>),
 }
 
@@ -257,6 +260,10 @@ impl Operation for RunTaskOperation {
             },
             TaskStep::Copy(copying, file) => self.copied(*copying, file, result),
             TaskStep::Pin(parts) => self.pinned(*parts, result),
+            TaskStep::Reuse(parts) => {
+                result.done()?;
+                self.reused(*parts)
+            }
             TaskStep::Queued => {
                 if !matches!(result, IoResult::Woke) {
                     changed(result)?;
@@ -397,8 +404,18 @@ impl RunTaskOperation {
         self.request.name = name.to_owned();
     }
 
+    /// Asks for a result that may answer the attempt. No verdict on the attempt before means that
+    /// only the way to its result failed; a retry that the workflow orders is a `Replace`.
     fn lookup(&mut self) -> TaskNext {
-        let lookup = LookupCacheOperation::new(&self.run, self.scope, &self.task_key);
+        if self.request.saved_results != SavedResults::Use {
+            return self.queue();
+        }
+        let (run, attempt) = (&self.run, self.request.attempt);
+        let mut lookup = LookupCacheOperation::new(run, self.scope, &self.task_key);
+        if attempt > 1 {
+            let row = waiting_key(run.run_id, run.attempts, self.task_id, attempt - 1);
+            lookup = lookup.waiting(row);
+        }
         self.step = TaskStep::Lookup;
         Ok(Next::Call(IoCall::child(lookup)))
     }
@@ -445,14 +462,9 @@ impl RunTaskOperation {
                 && hit.record.stdout_tail.len() as u64 >= TAIL_BYTES
                 && !hit.record.outputs.iter().any(whole)
         };
-        let Some(mut hit) = hit.filter(|hit| !cut(hit)) else {
+        let Some(hit) = hit.filter(|hit| !cut(hit)) else {
             return self.queue();
         };
-        // One of a task that printed nothing has the log of the container in place of that.
-        let tail = &mut hit.record.stdout_tail;
-        if tail.trim_ascii_end().ends_with(WRAPPER_ENDED.as_bytes()) {
-            tail.clear();
-        }
         if !hit.foreign {
             let outputs = hit.record.outputs.clone();
             return self.reuse(&hit, outputs);
@@ -536,13 +548,20 @@ impl RunTaskOperation {
     /// Answers the attempt with a cached result. The task record and its events name only the
     /// outputs this run reads, never the run, group or user that made them.
     fn reuse(&mut self, hit: &CacheHit, outputs: Vec<RunFile>) -> TaskNext {
+        // One of a task that printed nothing has the log of the container in place of that.
+        let tail = &hit.record.stdout_tail;
+        let stdout_tail = match tail.trim_ascii_end().ends_with(WRAPPER_ENDED.as_bytes()) {
+            true => Vec::new(),
+            false => tail.clone(),
+        };
         let mut task = self.record(RunState::Succeeded);
-        task.cached = true;
+        // A result that still waits for its verdict comes from a job of this start.
+        task.cached = !hit.record.scope_namespace.is_empty();
         task.exit_code = Some(hit.record.exit_code);
         let (prior_start, prior_end) = self.prior_times.unwrap_or((None, None));
         task.started_at_ms = prior_start.or(Some(self.now_ms));
         task.finished_at_ms = prior_end.or(Some(self.now_ms));
-        task.stdout_tail = hit.record.stdout_tail.clone();
+        task.stdout_tail = stdout_tail.clone();
         task.stderr_tail = hit.record.stderr_tail.clone();
         let answered = (outputs.iter())
             .filter_map(|file| {
@@ -561,10 +580,22 @@ impl RunTaskOperation {
         let finished = TaskFinished {
             exit_code: Some(hit.record.exit_code),
             outputs: answered,
-            stdout_tail: hit.record.stdout_tail.clone(),
+            stdout_tail,
             stderr_tail: hit.record.stderr_tail.clone(),
             ..TaskFinished::default()
         };
+        let (run, attempt) = (&self.run, self.request.attempt);
+        let row = waiting_key(run.run_id, run.attempts, self.task_id, attempt);
+        let value = ByteView::from(hit.record.to_bytes()?);
+        self.step = TaskStep::Reuse(Box::new((task, finished)));
+        Ok(Next::Call(IoCall::Write(vec![(
+            RUN_LOG_KEYSPACE,
+            row,
+            value,
+        )])))
+    }
+
+    fn reused(&mut self, (task, finished): (WorkflowTaskRecord, TaskFinished)) -> TaskNext {
         if self.pruned {
             self.step = TaskStep::Finished(Box::new(finished));
             let change = RunChange::ReplaceTask(Box::new(task));
@@ -577,8 +608,8 @@ impl RunTaskOperation {
         self.change(task, TaskStep::Finished(Box::new(finished)))
     }
 
-    /// Keeps the result of a successful attempt in the cache of its scope, with its outputs
-    /// pinned to the versions it wrote.
+    /// Keeps the result of a successful attempt until the workflow accepts or refuses it, with its
+    /// outputs pinned to the versions it wrote.
     fn keep(&mut self, task: WorkflowTaskRecord, finished: TaskFinished) -> TaskNext {
         let entry = CacheEntry {
             task_key: self.task_key.clone(),
@@ -588,7 +619,11 @@ impl RunTaskOperation {
             deterministic: deterministic(&self.request),
             has_secrets: !self.request.secret_placeholders.is_empty(),
         };
-        let store = StoreCacheOperation::new(&self.run, self.scope, entry);
+        let attempt = (self.task_id, self.request.attempt);
+        let mut store = StoreCacheOperation::new(&self.run, attempt, entry);
+        if self.request.saved_results == SavedResults::Ignore {
+            store = store.unsaved();
+        }
         self.step = TaskStep::Pin(Box::new((task, finished)));
         Ok(Next::Call(IoCall::child(store)))
     }

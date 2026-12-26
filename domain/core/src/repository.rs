@@ -65,6 +65,19 @@ pub enum RepositoryPull {
     },
     /// Imports the lineage's new versions into the dataset of this pull link.
     Update { link_id: Ulid },
+    /// Automatic update that runs only while the dataset stays at `expected`.
+    AutoUpdate { link_id: Ulid, expected: Ulid },
+}
+
+impl RepositoryPull {
+    /// The pull link an update job updates, with the revision an automatic update requires.
+    pub fn update_link(&self) -> Option<(Ulid, Option<Ulid>)> {
+        match self {
+            Self::Keep { .. } => None,
+            Self::Update { link_id } => Some((*link_id, None)),
+            Self::AutoUpdate { link_id, expected } => Some((*link_id, Some(*expected))),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

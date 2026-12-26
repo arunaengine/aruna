@@ -186,6 +186,20 @@ async fn member_sees_group() {
 }
 
 #[tokio::test]
+async fn unknown_group_hides() {
+    // The rules of a group can be missing while its job still runs; the others stay visible.
+    let fixture = fixture().await;
+    let mut jobs = node_jobs(&fixture);
+    jobs.push(copy_job(Ulid::generate(), "gone", fixture.admin, 4));
+    let caller = auth(&fixture, fixture.member);
+    let response = visible_jobs(&fixture.state, Some(&caller), jobs)
+        .await
+        .unwrap();
+    assert_eq!(buckets(&response), ["bakta-runs"]);
+    assert_eq!(response.hidden, 3);
+}
+
+#[tokio::test]
 async fn creator_sees_job() {
     let fixture = fixture().await;
     let mut jobs = node_jobs(&fixture);

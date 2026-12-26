@@ -11,13 +11,17 @@ use aruna_core::effects::Effect;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::jobs::{JobEffect, JobEvent, JobReport, JobStops};
-use aruna_core::keyspaces::{BUCKET_CREATION_KEYSPACE, RENAMED_ROW_KEYSPACE, S3_BUCKET_KEYSPACE};
+use aruna_core::keyspaces::{
+    BLOB_VERSIONS_KEYSPACE, BUCKET_CREATION_KEYSPACE, RENAMED_ROW_KEYSPACE, S3_BUCKET_KEYSPACE,
+};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::{JobError, JobProgress, JobResultPayload};
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::structs::storage::blob::{BucketInfo, incarnation, object_permission_path};
+use aruna_core::structs::storage::blob::{
+    BucketInfo, VersionKey, incarnation, object_permission_path,
+};
 use aruna_core::structs::storage::multipart::MultipartUpload;
 use aruna_core::structs::storage::release::MembershipQuery;
 use aruna_core::structs::storage::routing::NodeRouting;
@@ -329,6 +333,37 @@ impl PurgeRun {
         IoCall::child(list.including_in_progress())
     }
 
+    fn rows_call(&self, after: Option<Key>) -> Result<IoCall, PurgeStop> {
+        let prefix = match self.scope() {
+            StoragePurgeScope::File { bucket, key } => VersionKey::object_prefix(bucket, key),
+            StoragePurgeScope::Prefix { bucket, .. } | StoragePurgeScope::Bucket { bucket } => {
+                VersionKey::bucket_prefix(bucket)
+            }
+        }
+        .map_err(|error| retry(format!("purge version key prefix failed: {error}")))?;
+        Ok(IoCall::Page {
+            space: BLOB_VERSIONS_KEYSPACE,
+            prefix: prefix.into(),
+            after,
+            limit: PURGE_BATCH_SIZE,
+        })
+    }
+
+    fn pins_call(&self, queries: Vec<MembershipQuery>) -> Result<IoCall, PurgeStop> {
+        let Some(info) = &self.bucket else {
+            return Err(retry("the purge lost its bucket"));
+        };
+        let spec = &self.spec;
+        let scope = BucketScope {
+            realm_id: spec.auth_context.realm_id,
+            node_id: spec.node_id,
+            bucket: spec.scope.bucket(),
+            info,
+        };
+        let pins = VersionPinsOperation::new(scope, &spec.auth_context, queries);
+        Ok(IoCall::child(pins))
+    }
+
     fn authorize_call(&self, key: &str) -> IoCall {
         let spec = &self.spec;
         let path = object_permission_path(
@@ -358,6 +393,8 @@ pub struct PurgeTurnOperation {
     run: Option<Box<PurgeRun>>,
     now_ms: u64,
     step: TurnStep,
+    /// Where `DeleteRows` goes once its current batch is deleted.
+    after_batch: Option<PurgePhase>,
 }
 
 type TurnNext = Result<Next<TurnEnd>, PurgeStop>;
@@ -398,7 +435,9 @@ impl Operation for PurgeTurnOperation {
                 let list = run.uploads_call(PURGE_BATCH_SIZE, key_marker.clone(), *upload_marker);
                 self.call(TurnStep::Uploads, list)
             }
-            PurgePhase::AbortPage | PurgePhase::DeletePage => self.pause_check(),
+            PurgePhase::AbortPage | PurgePhase::DeletePage | PurgePhase::DeleteRows { .. } => {
+                self.pause_check()
+            }
             PurgePhase::AbortUpload { .. } => self.abort_next(),
             PurgePhase::Guards {
                 key_marker,
@@ -436,6 +475,8 @@ impl Operation for PurgeTurnOperation {
                 version_marker,
             } => self.guards_read(result, truncated, key_marker, version_marker),
             TurnStep::DeleteList => self.delete_listed(result),
+            TurnStep::RowList => self.rows_listed(result),
+            TurnStep::RowPins(entries) => self.row_pins_read(result, entries),
             TurnStep::DeleteAuthorized { keys, entries } => {
                 self.key_authorized(result, keys, entries)
             }
@@ -458,6 +499,7 @@ impl PurgeTurnOperation {
             run: Some(Box::new(run)),
             now_ms,
             step: TurnStep::Start,
+            after_batch: None,
         }
     }
 
@@ -617,10 +659,14 @@ impl PurgeTurnOperation {
 
     fn page_after_pause(&mut self) -> TurnNext {
         let run = self.run()?;
-        match run.phase {
+        match &run.phase {
             PurgePhase::AbortPage => {
                 let list = run.uploads_call(PURGE_BATCH_SIZE, None, None);
                 self.call(TurnStep::AbortList, list)
+            }
+            PurgePhase::DeleteRows { after } => {
+                let list = run.rows_call(after.clone())?;
+                self.call(TurnStep::RowList, list)
             }
             _ => {
                 let list = run.versions_call(PURGE_BATCH_SIZE, None, None);
@@ -706,30 +752,19 @@ impl PurgeTurnOperation {
     /// it was submitted; else keeps the guards of the first check, which every delete keeps.
     fn guard_listed(&mut self, result: IoResult) -> TurnNext {
         let page = version_page(self.run()?.scope(), versions_of(result)?);
-        let run = self.run()?;
-        let Some(info) = &run.bucket else {
-            return Err(retry("the purge lost its bucket"));
-        };
-        let spec = &run.spec;
-        let scope = BucketScope {
-            realm_id: spec.auth_context.realm_id,
-            node_id: spec.node_id,
-            bucket: spec.scope.bucket(),
-            info,
-        };
         let queries: Vec<MembershipQuery> = (page.items.iter())
             .map(|item| MembershipQuery {
                 key: item_key(item).to_string(),
                 version_id: item_version(item),
             })
             .collect();
-        let pins = VersionPinsOperation::new(scope, &spec.auth_context, queries);
+        let pins = self.run()?.pins_call(queries)?;
         let step = TurnStep::GuardPins {
             truncated: page.is_truncated,
             key_marker: page.next_key_marker,
             version_marker: page.next_version_marker,
         };
-        self.call(step, IoCall::child(pins))
+        self.call(step, pins)
     }
 
     fn guards_read(
@@ -762,7 +797,7 @@ impl PurgeTurnOperation {
     fn delete_listed(&mut self, result: IoResult) -> TurnNext {
         let page = version_page(self.run()?.scope(), versions_of(result)?);
         if page.items.is_empty() {
-            self.set_phase(PurgePhase::FinalList)?;
+            self.set_phase(PurgePhase::DeleteRows { after: None })?;
             return self.end(PurgeTurn::Continue);
         }
         let entries: Vec<BulkDeleteEntry> = (page.items.iter())
@@ -772,6 +807,66 @@ impl PurgeTurnOperation {
                 if_match: None,
             })
             .collect();
+        self.authorize_entries(entries)
+    }
+
+    /// Sweeps stored version rows that head-based listing missed, one page per turn.
+    fn rows_listed(&mut self, result: IoResult) -> TurnNext {
+        let (rows, next) = result
+            .page()
+            .map_err(|error| retry(format!("purge version row list failed: {error}")))?;
+        if rows.is_empty() && next.is_some() {
+            return Err(retry("version row inventory truncated without rows"));
+        }
+        let run = self.run()?;
+        let mut entries = Vec::new();
+        for (key, _) in rows {
+            let version = VersionKey::from_bytes(key.as_ref())
+                .map_err(|error| retry(format!("purge version key decode failed: {error}")))?;
+            if run.scope().matches_key(&version.bucket, &version.key) {
+                entries.push(BulkDeleteEntry {
+                    key: version.key,
+                    version_id: Some(version.version_id),
+                    if_match: None,
+                });
+            }
+        }
+        let next_phase = match next {
+            Some(after) => PurgePhase::DeleteRows { after: Some(after) },
+            None => PurgePhase::FinalList,
+        };
+        if entries.is_empty() {
+            self.set_phase(next_phase)?;
+            return self.end(PurgeTurn::Continue);
+        }
+        let queries = (entries.iter())
+            .filter_map(|entry| {
+                Some(MembershipQuery {
+                    key: entry.key.clone(),
+                    version_id: entry.version_id?,
+                })
+            })
+            .collect();
+        let pins = self.run()?.pins_call(queries)?;
+        self.after_batch = Some(next_phase);
+        self.call(TurnStep::RowPins(entries), pins)
+    }
+
+    fn row_pins_read(&mut self, result: IoResult, entries: Vec<BulkDeleteEntry>) -> TurnNext {
+        let (pins, read) = result
+            .child::<(Vec<bool>, ReleaseGuards), PinnedError>()?
+            .map_err(|error| retry(error.to_string()))?;
+        if pins.contains(&true) {
+            let refused = JobError::permanent(PinnedError::Scope.to_string());
+            return Err(PurgeStop::Failed(refused));
+        }
+        if !read.is_empty() {
+            self.run()?.guards = Some(read);
+        }
+        self.authorize_entries(entries)
+    }
+
+    fn authorize_entries(&mut self, entries: Vec<BulkDeleteEntry>) -> TurnNext {
         let keys: BTreeSet<&str> = entries.iter().map(|entry| entry.key.as_str()).collect();
         let keys = keys.into_iter().map(str::to_string).collect();
         self.authorize_next(keys, entries)
@@ -932,6 +1027,9 @@ impl PurgeTurnOperation {
 
     fn batch_written(&mut self, result: IoResult, prove: bool) -> TurnNext {
         checkpoint_written(result)?;
+        if let Some(phase) = self.after_batch.take() {
+            self.set_phase(phase)?;
+        }
         match prove {
             true => self.prove(),
             false => self.end(PurgeTurn::Continue),
@@ -1098,6 +1196,8 @@ enum TurnStep {
         version_marker: Option<Ulid>,
     },
     DeleteList,
+    RowList,
+    RowPins(Vec<BulkDeleteEntry>),
     DeleteAuthorized {
         keys: VecDeque<String>,
         entries: Vec<BulkDeleteEntry>,
@@ -1172,6 +1272,9 @@ enum PurgePhase {
         version_marker: Option<Ulid>,
     },
     DeletePage,
+    DeleteRows {
+        after: Option<Key>,
+    },
     FinalList,
 }
 
