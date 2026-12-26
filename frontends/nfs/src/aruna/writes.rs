@@ -194,8 +194,8 @@ impl ArunaNfsBackend {
         Ok(())
     }
 
-    /// Publishes dirty bytes of an open before it drops write access; a detached or
-    /// delete-pending file has nothing to publish here.
+    /// Publishes dirty bytes of an open before it drops write access; a detached file has no
+    /// name left to publish to.
     async fn flush_open(
         &self,
         binding: &NfsMountBinding,
@@ -205,15 +205,7 @@ impl ArunaNfsBackend {
         let Some(summary) = self.shared_of(binding, object, slot).await? else {
             return Ok(());
         };
-        if summary.dirty
-            && matches!(
-                summary.detached,
-                Some(DetachReason::LostLife | DetachReason::Displaced)
-            )
-        {
-            return Err(NfsStat4::Stale);
-        }
-        if !summary.dirty || summary.detached.is_some() || summary.delete_pending {
+        if !must_flush(&summary)? {
             return Ok(());
         }
         let scope = bucket_scope(binding).map_err(status_of)?;
@@ -1150,6 +1142,9 @@ impl ArunaNfsBackend {
             HandleIdentity::File(FileIdentity::Unpublished { .. }) if target_exists => {
                 let size = instance.as_ref().map(|summary| summary.logical_size);
                 let size = size.or(stage_size).unwrap_or(0);
+                let edit = instance
+                    .as_ref()
+                    .map_or(0, |summary| summary.edit_generation);
                 let read = ReadInput {
                     context: self.access_context(binding),
                     key: from.clone(),
@@ -1161,7 +1156,9 @@ impl ArunaNfsBackend {
                 };
                 let body = image_body(self.context.clone(), read, size);
                 let put = self.put_config(binding, &to, body, (size, true)).await?;
-                rename = rename.with_destination_put(put);
+                rename = rename
+                    .with_destination_put(put)
+                    .with_source_edit(edit, size);
             }
             HandleIdentity::Directory(DirectoryWitness::Marker { .. }) => {
                 rename = rename.with_destination_put(self.marker_put(binding, &to).await?);
@@ -1370,6 +1367,20 @@ pub(super) fn replay_reads(
     }
     reads.push(((source.instance_id, source.version_id), (offset, length)));
     Ok(reads)
+}
+
+/// Whether a downgraded writer must publish its dirty bytes; delete-pending still publishes
+/// because SMB may clear the disposition before closing.
+pub(super) fn must_flush(summary: &InstanceSummary) -> Result<bool, NfsStat4> {
+    if summary.dirty
+        && matches!(
+            summary.detached,
+            Some(DetachReason::LostLife | DetachReason::Displaced)
+        )
+    {
+        return Err(NfsStat4::Stale);
+    }
+    Ok(summary.dirty && summary.detached.is_none())
 }
 
 /// The stage owner of a checkpoint written through `binding`; a job credential writes an

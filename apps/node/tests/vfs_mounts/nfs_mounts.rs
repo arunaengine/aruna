@@ -572,6 +572,7 @@ async fn downgrade_steps(mounts: &Mounts) -> TestResult<()> {
         backend.close(&caller, revoked_file, &owner).await,
         Err(NfsStat4::Io)
     );
-    assert!(mounts.missing("revoked.txt").await);
+    let second = mounts.second_client().await?;
+    assert!(Mounts::missing_for(&second, "revoked.txt").await);
     Ok(())
 }
