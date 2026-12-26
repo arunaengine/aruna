@@ -338,13 +338,15 @@ impl DocumentSyncService {
             move |peer| {
                 let service = service.clone();
                 async move {
-                    let sync = service.net.sync_peer_now(peer, topic_id);
-                    match service.away.exchange(peer, sync).await? {
-                        Ok(()) => Ok(()),
-                        // Irokle schedules the pages left after its budget.
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
-                        Err(error) => Err(NetError::Bootstrap(error.to_string())),
-                    }
+                    let sync = async {
+                        match service.net.sync_peer_now(peer, topic_id).await {
+                            Ok(()) => Ok(()),
+                            // Irokle schedules the pages left after its budget.
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+                            Err(error) => Err(NetError::Bootstrap(error.to_string())),
+                        }
+                    };
+                    service.away.exchange(peer, sync).await
                 }
             },
         )
@@ -420,9 +422,11 @@ impl DocumentSyncService {
     async fn sync_batch_with(&self, peer: PeerId, topic_ids: Vec<::irokle::TopicId>) -> Result<()> {
         let peer_addr = peer_endpoint_addr(peer)?;
         // Irokle bounds each exchange, but not the wait for an outbound slot.
-        let sync = self.net.sync_topics_now(peer_addr, &topic_ids);
-        let results = self.away.exchange(peer, sync).await?;
-        finish_batch_sync(peer, &results)
+        let sync = async {
+            let results = self.net.sync_topics_now(peer_addr, &topic_ids).await;
+            finish_batch_sync(peer, &results)
+        };
+        self.away.exchange(peer, sync).await
     }
 
     pub(in crate::document_sync) async fn bootstrap_from_peers(
