@@ -690,6 +690,11 @@ impl NetHandle {
         self.inner.watch_interest.write().set_realm(realm_id, nodes);
     }
 
+    /// Drops one realm's cached interest and marks it unknown after a failed refresh.
+    pub fn clear_realm_interest(&self, realm_id: RealmId) {
+        self.inner.watch_interest.write().clear_realm(realm_id);
+    }
+
     /// Records a locally-known holder for a freshly created watch so matching
     /// events route to it before its digest replicates back. Retracted by
     /// [`Self::retract_local_interest`].

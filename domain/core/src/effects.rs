@@ -1071,12 +1071,15 @@ pub enum NetEffect {
     RetractInterest(ulid::Ulid),
     /// Replaces this node's whole watch interest cache with a rebuilt table.
     ReplaceInterest(Box<crate::structs::execution::notification_watch::WatchInterestTable>),
-    /// Replaces one realm's node map in this node's watch interest cache.
+    /// Replaces one realm's node map in this node's watch interest cache, or clears and marks
+    /// it unknown when `nodes` is `None`.
     UpdateRealmInterest {
         realm_id: crate::structs::identity::realm::RealmId,
-        nodes: std::collections::HashMap<
-            NodeId,
-            Vec<crate::structs::execution::notification_watch::WatchInterestEntry>,
+        nodes: Option<
+            std::collections::HashMap<
+                NodeId,
+                Vec<crate::structs::execution::notification_watch::WatchInterestEntry>,
+            >,
         >,
     },
 }
