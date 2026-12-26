@@ -69,6 +69,8 @@ impl ShareTarget {
 pub struct Scope {
     pub credential: Credential,
     pub share: ShareTarget,
+    /// The bucket incarnation pinned at TREE_CONNECT; `None` for job views.
+    pub incarnation: Option<u128>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +78,8 @@ pub struct TreeGrant {
     pub read_only: bool,
     pub capacity: u64,
     pub available: u64,
+    /// The bucket incarnation pinned for this tree; `None` for job views.
+    pub incarnation: Option<u128>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

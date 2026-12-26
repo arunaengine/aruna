@@ -295,3 +295,222 @@ fn resume_holds_revision() {
         assert!(matches!(refused, Err(AppletError::Conflict(_))));
     }
 }
+
+#[derive(Debug, PartialEq)]
+struct RacingApprove {
+    inner: ChangeAppletOperation,
+    raced: Option<ChangeAppletOperation>,
+    held: Option<IoResult>,
+}
+
+impl Operation for RacingApprove {
+    type Output = Applet;
+    type Error = AppletError;
+
+    fn first(&mut self) -> Result<Next<Applet>, AppletError> {
+        self.inner.first()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Applet>, AppletError> {
+        if let Some(held) = self.held.take() {
+            result.child::<Applet, AppletError>()??;
+            return self.inner.next(held);
+        }
+        if matches!(self.inner.step, ChangeStep::Feature(_))
+            && let Some(raced) = self.raced.take()
+        {
+            self.held = Some(result);
+            return Ok(Next::Call(IoCall::child(raced)));
+        }
+        self.inner.next(result)
+    }
+}
+
+async fn seed_approval() -> (
+    aruna_runner::driver::DriverContext,
+    AuthContext,
+    Applet,
+    RealmId,
+    Ulid,
+) {
+    use crate::applets::create::{CreateAppletOperation, Hosting, NewApplet};
+    use aruna_core::keyspaces::{AUTH_KEYSPACE, REALM_CONFIG_KEYSPACE};
+    use aruna_core::structs::identity::auth::{Actor, Permission, Role};
+    use aruna_core::structs::identity::features::{Feature, FeatureMode};
+    use aruna_core::structs::identity::group::GroupAuthorizationDocument;
+    use aruna_core::structs::identity::realm::RealmConfigDocument;
+    use aruna_runner::driver::drive;
+    use aruna_runner::testing::{seed_access, write_value};
+    use std::collections::{HashMap, HashSet};
+
+    let context =
+        aruna_runner::testing::test_context(aruna_storage::storage::memory::MemoryStorage::open());
+    let (realm, group) = (RealmId([6; 32]), Ulid::from_bytes([11; 16]));
+    let owner = seed_access(&context, (realm, group, node()), "/none").await;
+    let member_id = UserId::local(Ulid::from_bytes([12; 16]), realm);
+    let actor = Actor {
+        node_id: node(),
+        user_id: owner.user_id,
+        realm_id: realm,
+    };
+    let mut group_doc = GroupAuthorizationDocument::default_group_doc(owner.user_id, realm, group);
+    let role_id = Ulid::from_parts(7, 7);
+    group_doc.roles.insert(
+        role_id,
+        Role {
+            role_id,
+            name: "writer".into(),
+            permissions: HashMap::from([(
+                format!("/{realm}/g/{group}/data/**"),
+                Permission::WRITE,
+            )]),
+            assigned_users: HashSet::from([member_id]),
+        },
+    );
+    write_value(
+        &context.storage_handle,
+        AUTH_KEYSPACE,
+        group.to_bytes().to_vec(),
+        group_doc.to_bytes(&actor).unwrap(),
+    )
+    .await;
+    let mut config = RealmConfigDocument::new(realm, Vec::new(), 1);
+    config.features.insert(
+        Feature::Applets,
+        FeatureMode::Scoped {
+            default: true,
+            groups: Default::default(),
+        },
+    );
+    write_value(
+        &context.storage_handle,
+        REALM_CONFIG_KEYSPACE,
+        realm.as_bytes().to_vec(),
+        config.to_bytes(&actor).unwrap(),
+    )
+    .await;
+    let member = AuthContext::new(member_id, realm);
+    let hosting = Hosting {
+        node: node(),
+        applet_domain: "apps.example.org".into(),
+        visitor_salt: [1; 32],
+    };
+    let created = drive(
+        CreateAppletOperation::new(
+            &member,
+            NewApplet {
+                group_id: group,
+                name: "Bakta".into(),
+                slug: "bakta".into(),
+                repository: None,
+            },
+            hosting,
+        ),
+        &context,
+    )
+    .await
+    .unwrap();
+    let add = ChangeAppletOperation::new(
+        &member,
+        (created.applet_id, None),
+        AppletChange::AddVersion(Box::new(version(1))),
+        node(),
+    );
+    drive(add, &context).await.unwrap();
+    let pending = ChangeAppletOperation::new(
+        &member,
+        (created.applet_id, None),
+        AppletChange::RequestApproval {
+            version: 1,
+            access: Access::Public,
+            grants: Grants::default(),
+            origins: Vec::new(),
+        },
+        node(),
+    );
+    let ready = drive(pending, &context).await.unwrap();
+    (context, member, ready, realm, group)
+}
+
+// Non-admin approval binds the inspected revision so racing grants fail with 409, and
+// approving non-empty pending grants directly is refused with 403.
+#[tokio::test]
+async fn approve_requires_admin() {
+    use crate::applets::reads::LoadAppletOperation;
+    use aruna_runner::driver::drive;
+
+    let (context, member, ready, realm, group) = seed_approval().await;
+    let mut grants = Grants::default();
+    grants
+        .read
+        .push(format!("/{realm}/g/{group}/data/{}/secret/**", node()));
+    let raced_request = ChangeAppletOperation::new(
+        &member,
+        (ready.applet_id, None),
+        AppletChange::RequestApproval {
+            version: 1,
+            access: Access::Public,
+            grants,
+            origins: Vec::new(),
+        },
+        node(),
+    );
+    let approve = ChangeAppletOperation::new(
+        &member,
+        (ready.applet_id, None),
+        AppletChange::Approve { version: 1 },
+        node(),
+    );
+    let raced = RacingApprove {
+        inner: approve,
+        raced: Some(raced_request),
+        held: None,
+    };
+    let conflict = drive(raced, &context).await;
+    assert!(
+        matches!(conflict, Err(AppletError::Conflict(_))),
+        "{conflict:?}"
+    );
+    let stored = drive(LoadAppletOperation::new(ready.applet_id), &context)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.lifecycle, Lifecycle::WaitingForApproval);
+    assert!(stored.grants.is_empty());
+
+    let direct = ChangeAppletOperation::new(
+        &member,
+        (ready.applet_id, None),
+        AppletChange::Approve { version: 1 },
+        node(),
+    );
+    assert_eq!(drive(direct, &context).await, Err(AppletError::Forbidden));
+
+    let stale = ChangeAppletOperation::new(
+        &member,
+        (ready.applet_id, Some(stored.revision + 1)),
+        AppletChange::Approve { version: 1 },
+        node(),
+    );
+    assert!(matches!(
+        drive(stale, &context).await,
+        Err(AppletError::Conflict(_))
+    ));
+}
+
+// A non-admin publisher may still approve a pending version whose grants stay empty.
+#[tokio::test]
+async fn approve_empty_passes() {
+    use aruna_runner::driver::drive;
+
+    let (context, member, ready, _, _) = seed_approval().await;
+    let approve = ChangeAppletOperation::new(
+        &member,
+        (ready.applet_id, None),
+        AppletChange::Approve { version: 1 },
+        node(),
+    );
+    let live = drive(approve, &context).await.unwrap();
+    assert_eq!(live.lifecycle, Lifecycle::Live);
+    assert!(live.grants.is_empty());
+}

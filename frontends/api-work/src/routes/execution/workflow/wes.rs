@@ -6,10 +6,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use aruna_core::structs::execution::workflow_run::{RunState, WorkflowRunRecord};
+use aruna_core::structs::execution::workflow_run::RunState;
 use aruna_ops_work::workflows::runs::admit::StartRunOperation;
 use aruna_ops_work::workflows::runs::events::time_text;
-use aruna_ops_work::workflows::runs::reads::{ListRunsOperation, RunFilter, RunSnapshotOperation};
+use aruna_ops_work::workflows::runs::reads::{
+    ListRunsOperation, RunFilter, RunSnapshot, RunSnapshotOperation,
+};
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::{FromRequest, Multipart, Path, Query, Request, State};
@@ -148,7 +150,8 @@ pub struct WesRunLog {
     state: &'static str,
     run_log: WesLog,
     task_logs_url: String,
-    outputs: BTreeMap<String, RunFileBody>,
+    #[schema(value_type = Object)]
+    outputs: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -409,7 +412,8 @@ pub async fn start_run(
 
 **Behavior**
 - `task_logs_url` lists the run's tasks with `GET /compute/workflow-runs/{run_id}/tasks`.
-- `outputs` names each delivered file by its bucket, key and exact version.
+- `outputs` names each delivered file by its bucket, key and exact version, and holds the other
+  results of an ended run by their value.
 - A run the caller cannot read is not found."#,
     params(("run_id" = String, Path, description = "Run id, as a 26-character ULID")),
     responses(
@@ -441,7 +445,7 @@ pub async fn get_run(
 ) -> WesResult<WesRunLog> {
     let read = RunSnapshotOperation::new(&auth, run_id(&run)?);
     let snapshot = drive(read, &state.get_ctx()).await.map_err(catalog_error)?;
-    Ok(Json(run_log(&snapshot.record)))
+    Ok(Json(run_log(snapshot)))
 }
 
 #[utoipa::path(
@@ -615,7 +619,11 @@ fn workflow_request(form: WesRunRequest) -> Result<WorkflowRunRequest, ServerErr
 }
 
 /// The WES view of a run.
-fn run_log(record: &WorkflowRunRecord) -> WesRunLog {
+fn run_log(snapshot: RunSnapshot) -> WesRunLog {
+    let record = &snapshot.record;
+    let values = snapshot.result_values.unwrap_or_default().into_iter();
+    let files =
+        (record.outputs.iter()).map(|file| (file.name.clone(), json!(RunFileBody::from(file))));
     let mut parameters = json!({"group_id": record.group_id.to_string()});
     if let Some(output) = &record.output {
         parameters["output"] = json!({"bucket": output.bucket, "prefix": output.prefix});
@@ -642,9 +650,8 @@ fn run_log(record: &WorkflowRunRecord) -> WesRunLog {
             system_logs: record.error.iter().cloned().collect(),
         },
         task_logs_url: format!("/compute/workflow-runs/{}/tasks", record.run_id),
-        outputs: (record.outputs.iter())
-            .map(|file| (file.name.clone(), RunFileBody::from(file)))
-            .collect(),
+        // A file wins over a value of the same name.
+        outputs: values.chain(files).collect(),
     }
 }
 

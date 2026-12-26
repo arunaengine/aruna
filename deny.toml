@@ -51,7 +51,7 @@ wildcards = "allow"
 # dependency cannot use its types, so this also covers the code of Irokle and Craqle.
 deny = [
     { crate = "fjall", wrappers = ["commonstorage"], reason = "use the interface of commonstorage" },
-    { crate = "lsm-tree", wrappers = ["fjall"], reason = "use the interface of commonstorage" },
+    { crate = "lsm-tree", wrappers = ["commonstorage", "fjall"], reason = "use the interface of commonstorage" },
     # The doctor answers SQL over a node's rows with SQLite.
     { crate = "rusqlite", wrappers = ["commonstorage", "aruna-doctor"], reason = "use the interface of commonstorage" },
     { crate = "libsqlite3-sys", wrappers = ["rusqlite"], reason = "use the interface of commonstorage" },

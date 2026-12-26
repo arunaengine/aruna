@@ -471,7 +471,9 @@ async fn remote_crate(
             version_id,
             offset: bytes.len() as u64,
         };
-        let question = AskHolderOperation::new(holder, bearer.as_str(), &bucket, ask);
+        // The holder comes from the described data, so only a server of the realm gets the token.
+        let question = AskHolderOperation::new(holder, bearer.as_str(), &bucket, ask)
+            .infrastructure_only(state.get_realm_id());
         let answer = drive(question, &state.get_ctx()).await;
         let chunk = holder_chunk(answer.map_err(|error| match error {
             AskHolderError::Refused(error) => error,

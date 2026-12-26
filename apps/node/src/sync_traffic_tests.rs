@@ -17,7 +17,6 @@ use aruna_core::document_apply::topic_cursor_key;
 use aruna_core::document_apply::waiting::{WaitingEvent, waiting_key};
 use aruna_core::effects::{Effect, NetEffect};
 use aruna_core::events::{Event, NetEvent, StorageEvent};
-use aruna_core::handle::Handle as _;
 use aruna_core::keyspaces::{
     ADMIN_WAITING_KEYSPACE, APPLIED_OPS_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE,
     S3_BUCKET_KEYSPACE,

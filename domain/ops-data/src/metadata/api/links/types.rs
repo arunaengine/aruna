@@ -16,7 +16,7 @@ pub const LINKS_MAX_LIMIT: usize = 100;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LinkPage {
     pub documents: Vec<LinkDocument>,
-    pub next_after: Option<Ulid>,
+    pub next_after: Option<String>,
     /// Every node answered with every posting read and no materialization unsettled.
     pub complete: bool,
     pub hidden: bool,
@@ -139,7 +139,7 @@ pub fn merge_pages(
     }
     page.documents = merged.into_values().take(limit).collect();
     // Hidden documents count as examined, so a page of only hidden ones still moves on.
-    page.next_after = end;
+    page.next_after = end.map(|id| id.to_string());
     page.complete = end.is_none()
         && !cut
         && nodes_failed == 0

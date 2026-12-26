@@ -5,7 +5,7 @@
 
 // Evaluation is pure: it reads an already parsed body, never a streaming body.
 
-use cel_interpreter::{Context, Program, Value};
+use cel::{Context, Program, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -406,7 +406,7 @@ impl CompiledPolicySet {
         });
         context.add_variable_from_value(
             "request",
-            cel_interpreter::to_value(&request_value).unwrap_or(Value::Null),
+            cel::to_value(&request_value).unwrap_or(Value::Null),
         );
         if self.needs_params {
             let _ = context.add_variable("params", &request.params);
@@ -416,7 +416,7 @@ impl CompiledPolicySet {
             let body = request
                 .body
                 .as_ref()
-                .and_then(|value| cel_interpreter::to_value(value).ok())
+                .and_then(|value| cel::to_value(value).ok())
                 .unwrap_or(Value::Null);
             context.add_variable_from_value("body", body);
         }
@@ -1025,6 +1025,39 @@ mod tests {
         let analysis = analyze_policy_source(None, "path.startsWith(");
         assert!(!analysis.valid);
         assert!(!analysis.errors.is_empty());
+    }
+
+    #[test]
+    fn partial_rules_refused() {
+        // Rules are checked while they are typed, so every beginning of one gets an answer.
+        let rules = [
+            "permission == 'write' && !path.matches('^/[^/]+/admin/config$') || size(user) > 3",
+            "path == 'a' ? params['x'] in ['b', \"c\"] : request.session.kind != 'token'",
+            "headers.all(name, name.startsWith('x-')) && {'a': [1, 2u, 3.5]}.a[-1] >= 0",
+            "has(body.items) && body.items.exists(item, item.size % 2 == 0 && !(item.open))",
+        ];
+        for rule in rules {
+            assert_eq!(validate_expression(rule), Ok(()));
+            for end in 0..rule.len() {
+                let _ = validate_expression(&rule[..end]);
+                let _ = validate_expression(&rule[end..]);
+            }
+        }
+        for broken in [
+            "path ==",
+            "path == 'a' &&",
+            "(",
+            "!",
+            "[1,",
+            "{",
+            "a.",
+            "a ? b",
+        ] {
+            assert!(validate_expression(broken).is_err(), "{broken}");
+        }
+        for nested in ["(", "[", "!", "-", "a[", "{1:"] {
+            let _ = validate_expression(&nested.repeat(MAX_EXPRESSION_BYTES / nested.len()));
+        }
     }
 
     #[test]

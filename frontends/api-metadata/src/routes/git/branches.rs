@@ -221,7 +221,7 @@ pub async fn edit(
 
 #[utoipa::path(post, path = "/metadata/{document_id}/branches/{name}/merge", tag = "metadata/versions",
     security(("bearer_auth" = [])), summary = "Merge a branch",
-    description = "Merges a branch into another branch, usually `main`.\n\n**Authentication**: realm bearer token with WRITE on the metadata document.\n\n**Behavior**: a merge into `main` also updates the live metadata document, as a push to main does. When both branches changed the same metadata property to different values, or the same non-metadata file, nothing changes and 409 lists them; edit the branch to the wanted values and merge again. `If-Match` names the expected head of the target branch and `expected_source` the expected head of the source branch; 412 when either moved.",
+    description = "Merges a branch into another branch, usually `main`.\n\n**Authentication**: realm bearer token without path restrictions and with WRITE on the metadata document.\n\n**Behavior**: a merge into `main` also updates the live metadata document, as a push to main does. When both branches changed the same metadata property to different values, or the same non-metadata file, nothing changes and 409 lists them; edit the branch to the wanted values and merge again. `If-Match` names the expected head of the target branch and `expected_source` the expected head of the source branch; 412 when either moved.",
     params(("document_id" = String, Path, description = "Metadata document ID"),
            ("name" = String, Path, description = "URL-encoded source branch name"),
            ("If-Match" = Option<String>, Header, description = "Expected head version of the target branch")),
@@ -234,7 +234,7 @@ pub async fn edit(
               (status = 412, description = "The source or target branch moved")))]
 pub async fn merge(
     State(state): State<Arc<ServerState>>,
-    RealmAuth(auth): RealmAuth,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
     Path((id, name)): Path<(Ulid, String)>,
     headers: HeaderMap,
     JsonBody(request): JsonBody<MergeBranch>,
@@ -339,7 +339,7 @@ pub async fn delete_tag(
 
 #[utoipa::path(post, path = "/metadata/{document_id}/conflicts/{id}/merge", tag = "metadata/versions",
     security(("bearer_auth" = [])), summary = "Merge a kept conflict",
-    description = "Merges a kept conflict into the branch it lost to and removes it.\n\n**Authentication**: realm bearer token with WRITE on the metadata document.\n\n**Behavior**: works like a branch merge, including 409 for conflicting properties or files. A kept tag can only be discarded (400). `If-Match` names the expected head of the branch.",
+    description = "Merges a kept conflict into the branch it lost to and removes it.\n\n**Authentication**: realm bearer token without path restrictions and with WRITE on the metadata document.\n\n**Behavior**: works like a branch merge, including 409 for conflicting properties or files. A kept tag can only be discarded (400). `If-Match` names the expected head of the branch.",
     params(("document_id" = String, Path, description = "Metadata document ID"),
            ("id" = String, Path, description = "Conflict ID"),
            ("If-Match" = Option<String>, Header, description = "Expected head version of the branch")),
@@ -351,7 +351,7 @@ pub async fn delete_tag(
               (status = 412, description = "The branch moved")))]
 pub async fn merge_conflict(
     State(state): State<Arc<ServerState>>,
-    RealmAuth(auth): RealmAuth,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
     Path((id, conflict)): Path<(Ulid, Ulid)>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
@@ -387,4 +387,77 @@ pub async fn discard_conflict(
         Err(error) => Err(error),
     };
     Ok(deleted(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::metadata_state::setup_state;
+    use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission};
+    use axum::Extension;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use tower::ServiceExt;
+    use ulid::Ulid;
+
+    async fn send(
+        state: std::sync::Arc<crate::server::state::ServerState>,
+        auth: AuthContext,
+        uri: String,
+        body: &'static str,
+    ) -> StatusCode {
+        let (router, _) = crate::routes::git::router().split_for_parts();
+        let router = router.layer(Extension(Some(auth))).with_state(state);
+        let request = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        router.oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn refuses_restricted_merge() {
+        // Path-restricted tokens are refused on branch and conflict merges before any write.
+        let test = setup_state().await;
+        let restricted = AuthContext {
+            path_restrictions: Some(vec![PathRestriction {
+                pattern: format!("/{}/g/{}/meta/**", test.state.get_realm_id(), test.group_id),
+                permission: Permission::WRITE,
+            }]),
+            ..test.auth.clone()
+        };
+        let doc = Ulid::generate();
+        let branch = format!("/metadata/{doc}/branches/draft/merge");
+        let conflict = format!("/metadata/{doc}/conflicts/{}/merge", Ulid::generate());
+        let merge_status = send(
+            test.state.clone(),
+            restricted.clone(),
+            branch,
+            r#"{"into":"main"}"#,
+        )
+        .await;
+        assert_eq!(merge_status, StatusCode::FORBIDDEN);
+        let conflict_status = send(test.state.clone(), restricted, conflict, "").await;
+        assert_eq!(conflict_status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn allows_unrestricted_merge() {
+        // Unrestricted tokens pass the auth gate and reach the repository lookup.
+        let test = setup_state().await;
+        let doc = Ulid::generate();
+        let branch = format!("/metadata/{doc}/branches/draft/merge");
+        let conflict = format!("/metadata/{doc}/conflicts/{}/merge", Ulid::generate());
+        let merge_status = send(
+            test.state.clone(),
+            test.auth.clone(),
+            branch,
+            r#"{"into":"main"}"#,
+        )
+        .await;
+        assert_eq!(merge_status, StatusCode::NOT_FOUND);
+        let conflict_status = send(test.state.clone(), test.auth.clone(), conflict, "").await;
+        assert_eq!(conflict_status, StatusCode::NOT_FOUND);
+    }
 }

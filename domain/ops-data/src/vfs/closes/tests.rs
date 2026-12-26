@@ -2087,8 +2087,8 @@ fn head_rows(version: u64) -> IoResult {
 type RetryTurn = Result<Next<RetryCloseOutcome>, VfsError>;
 
 /// Runs a retry of `sealed_record` until its instance, now `found`, is looked up again after the
-/// publication was refused with a conflict.
-fn refused_retry(found: InstanceSummary) -> (RetryCloseOperation, RetryTurn) {
+/// publication was refused with `error`.
+fn retry_refused(found: InstanceSummary, error: VfsError) -> (RetryCloseOperation, RetryTurn) {
     let record = sealed_record();
     let mut op = RetryCloseOperation::new(serving(), NodeRouting::default(), record.clone(), 900);
     op.first().unwrap();
@@ -2104,7 +2104,7 @@ fn refused_retry(found: InstanceSummary) -> (RetryCloseOperation, RetryTurn) {
     op.next(vfs_result(VfsEvent::CheckpointStream(stream)))
         .unwrap();
     op.next(answered(2_u64)).unwrap();
-    let refused = Err::<CloseOutcome, _>(VfsError::Conflict);
+    let refused = Err::<CloseOutcome, _>(error);
     let turn = op.next(IoResult::Child(ChildOutcome::new(refused)));
     let scope = record.scope.clone();
     let permit = VfsEffect::AcquirePermit { scope };
@@ -2114,6 +2114,12 @@ fn refused_retry(found: InstanceSummary) -> (RetryCloseOperation, RetryTurn) {
         .unwrap();
     let turn = op.next(vfs_result(VfsEvent::Instance(Some(found))));
     (op, turn)
+}
+
+/// Runs a retry of `sealed_record` until its instance, now `found`, is looked up again after the
+/// publication was refused with a conflict.
+fn refused_retry(found: InstanceSummary) -> (RetryCloseOperation, RetryTurn) {
+    retry_refused(found, VfsError::Conflict)
 }
 
 /// Ends a retry that gives its permit back before it changes its row.
@@ -2170,4 +2176,37 @@ fn passing_conflict_waits() {
             Ok(Next::Done(RetryCloseOutcome::Pending { .. }))
         ));
     }
+}
+
+#[test]
+fn refused_retry_retains() {
+    // A same-boot permission refusal moves an unchanged sealed close straight to recovery and
+    // keeps waiting if a new writer already joined the instance.
+    let (mut op, turn) = retry_refused(sealed_instance(), VfsError::Denied);
+    let Ok(Next::Call(IoCall::Write(rows))) = turn else {
+        panic!("the refused bytes are kept for recovery");
+    };
+    let kept = NfsStageRecord::from_bytes(rows[0].2.as_ref()).unwrap();
+    assert_eq!((kept.key.as_str(), kept.generation), ("file.txt", 1));
+    assert_eq!(op.next(IoResult::Done), Ok(Next::Call(IoCall::Sync)));
+    let retain = VfsEffect::RetainInstance {
+        scope: sealed_record().scope,
+        instance_id: 9,
+        stage_id: Ulid::from_parts(70, 70),
+        generation: 1,
+        reason: DetachReason::LostLife,
+    };
+    assert_eq!(op.next(IoResult::Done), Ok(Next::Call(vfs_call(retain))));
+    let turn = op.next(vfs_result(VfsEvent::Done));
+    let turn = released_retry(op, turn).next(answered(()));
+    assert_eq!(turn, Ok(Next::Done(RetryCloseOutcome::Ended)));
+
+    let mut joined = sealed_instance();
+    (joined.open_count, joined.writer_count) = (1, 1);
+    let (op, turn) = retry_refused(joined, VfsError::Denied);
+    let turn = released_retry(op, turn).next(answered(3_u64));
+    assert!(matches!(
+        turn,
+        Ok(Next::Done(RetryCloseOutcome::Pending { .. }))
+    ));
 }

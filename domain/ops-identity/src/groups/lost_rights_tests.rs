@@ -525,6 +525,7 @@ async fn late_setting_refused() {
         actor: actor.clone(),
         auth_context: auth_context.clone(),
         compute: Default::default(),
+        expected_revision: None,
     });
     let name = node_name(&actor, first.node_id, NameScope::RealmAdmin);
     let coordinator = HandoffOperation::new(HandoffConfig {

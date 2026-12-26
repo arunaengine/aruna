@@ -38,7 +38,7 @@ pub struct DataLinksParams {
     #[serde(default)]
     pub parts_only: bool,
     /// The `next_after` of the previous page.
-    pub after: Option<Ulid>,
+    pub after: Option<String>,
     /// Documents per page, 1 to 100 (default 25).
     pub limit: Option<usize>,
 }
@@ -55,7 +55,7 @@ pub struct BucketLinksParams {
     #[serde(default)]
     pub parts_only: bool,
     /// The `next_after` of the previous page.
-    pub after: Option<Ulid>,
+    pub after: Option<String>,
     /// Documents per page, 1 to 100 (default 25).
     pub limit: Option<usize>,
 }
@@ -80,7 +80,7 @@ impl From<LinkPage> for DataLinksResponse {
     fn from(page: LinkPage) -> Self {
         Self {
             documents: page.documents.into_iter().map(Into::into).collect(),
-            next_after: page.next_after.map(|id| id.to_string()),
+            next_after: page.next_after,
             complete: page.complete,
             hidden_references_exist: page.hidden,
             nodes_failed: page.nodes_failed,
@@ -157,11 +157,11 @@ pub async fn data_links(
     let request = LinkNodeRequest {
         queries: vec![LinkQuery::Exact(link)],
         parts_only: params.parts_only,
-        after: params.after,
+        after: None,
         limit: page_limit(params.limit),
         confirm: None,
     };
-    run(&state, auth, bearer_token, request).await
+    run(&state, auth, bearer_token, request, params.after).await
 }
 
 #[utoipa::path(
@@ -242,11 +242,11 @@ pub async fn bucket_links(
     let request = LinkNodeRequest {
         queries,
         parts_only: params.parts_only,
-        after: params.after,
+        after: None,
         limit: page_limit(params.limit),
         confirm: None,
     };
-    run(&state, auth, bearer_token, request).await
+    run(&state, auth, bearer_token, request, params.after).await
 }
 
 fn page_limit(limit: Option<usize>) -> usize {
@@ -258,9 +258,11 @@ async fn run(
     auth: AuthContext,
     bearer_token: Option<ValidatedBearer>,
     request: LinkNodeRequest,
+    after: Option<String>,
 ) -> ServerResult<Json<DataLinksResponse>> {
     let node = (state.get_realm_id(), state.get_node_id());
-    let links = links_distributed(node, Some(auth), bearer_token_string(bearer_token), request);
+    let links = links_distributed(node, Some(auth), bearer_token_string(bearer_token), request)
+        .with_after(after);
     let page = drive(links, state.get_ctx().as_ref())
         .await
         .map_err(ServerError::from)?;

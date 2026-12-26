@@ -122,6 +122,15 @@ async fn reference_change_fails() {
     // Each body differs from the HEAD observation in size, total length or ETag.
     let changed = [
         (answer("200 OK", "Content-Length: 6\r\n", "hello!"), None),
+        // Another part of a file that has the length of the whole one.
+        (
+            answer(
+                "206 Partial Content",
+                "Content-Length: 5\r\nContent-Range: bytes 5-9/10\r\n",
+                "world",
+            ),
+            None,
+        ),
         (
             answer("200 OK", "Content-Length: 5\r\nETag: \"v2\"\r\n", "HELLO"),
             None,
@@ -145,6 +154,23 @@ async fn reference_change_fails() {
             "{get}"
         );
     }
+}
+
+// Another range of the file and a body that ends early have fitting headers or none.
+#[tokio::test]
+async fn wrong_body_fails() {
+    let other = answer(
+        "206 Partial Content",
+        "Content-Length: 3\r\nContent-Range: bytes 0-2/5\r\n",
+        "hel",
+    );
+    let origin = Origin::spawn(observed(), other).await;
+    assert!(read(&origin, Some(1..4)).await.is_err());
+
+    let chunked = "Transfer-Encoding: chunked\r\n";
+    let short = answer("200 OK", chunked, "2\r\nhe\r\n0\r\n\r\n");
+    let origin = Origin::spawn(observed(), short).await;
+    assert!(read(&origin, None).await.is_err());
 }
 
 #[tokio::test]

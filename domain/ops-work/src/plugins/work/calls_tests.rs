@@ -7,6 +7,9 @@ use crate::plugins::rows::tests::{child_result, values_result};
 use crate::plugins::work::tests::sample_install;
 use aruna_core::install_work::WorkKind;
 use aruna_core::structs::execution::job::input::PluginWorkAction;
+use aruna_core::structs::identity::auth::Actor;
+use aruna_core::structs::identity::user::User;
+use aruna_core::user::validation::{INSTALL_ATTRIBUTE, SERVICE_GROUP_ATTRIBUTE};
 
 fn spec(install: &PluginInstall) -> PluginWorkSpec {
     PluginWorkSpec {
@@ -49,6 +52,39 @@ fn admission_reads_ordered() {
     // No account row: the check of the install refuses.
     let refused = admit.next(values_result(vec![None])).unwrap_err();
     assert!(matches!(refused, WorkRefusal::Refused(_)));
+}
+
+// Work waits while the grants of its install change, and goes on once the install is active.
+#[test]
+fn preparing_install_waits() {
+    let mut install = sample_install(Ulid::from_parts(1, 1));
+    let account = User {
+        user_id: install.account,
+        name: "copier".to_string(),
+        subject_ids: Vec::new(),
+        alias_user_ids: Default::default(),
+        attributes: [
+            (SERVICE_GROUP_ATTRIBUTE, install.group_id),
+            (INSTALL_ATTRIBUTE, install.install_id),
+        ]
+        .map(|(key, id)| (key.to_string(), id.to_string()))
+        .into(),
+    };
+    let actor = Actor {
+        node_id: install.receiver,
+        user_id: install.account,
+        realm_id: install.account.realm_id,
+    };
+    let row = row_of(&install);
+    let mut decided = |state| {
+        install.state = state;
+        let admit = AdmitWork::new(&spec(&install), install.receiver);
+        let user = values_result(vec![Some(account.to_bytes(&actor).unwrap())]);
+        admit.decide(config_of(&install), row.clone(), user)
+    };
+    let held = decided(InstallState::Preparing).unwrap_err();
+    assert!(matches!(held, WorkRefusal::Held(_)), "{held:?}");
+    assert!(decided(InstallState::Active).is_ok());
 }
 
 #[test]

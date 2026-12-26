@@ -363,6 +363,74 @@ async fn later_bucket_ends() {
     }
 }
 
+// The owner's list and the single read say what a visitor gets once the bucket of a link was made
+// anew or deleted. A link that expired before keeps that reason.
+#[tokio::test]
+async fn gone_bucket_listed() {
+    use aruna_core::effects::StorageEffect;
+    use aruna_core::keyspaces::{
+        BUCKET_CREATION_KEYSPACE, S3_BUCKET_KEYSPACE, SHARE_LINK_KEYSPACE,
+    };
+    let node = node_state().await;
+    put_text(&node, "drop/a.txt", "alpha").await;
+    let whole = create(&node, &node.owner, bucket_request(ShareModeBody::Read)).await;
+    let folder = folder_request("drop/", ShareModeBody::Read);
+    let folder = create(&node, &node.owner, folder).await.unwrap();
+    let late = folder_request("drop/", ShareModeBody::Read);
+    let late = create(&node, &node.owner, late).await.unwrap();
+    let read = GetShareOperation::new(late.share.id.parse().unwrap());
+    let stored = drive(read, &node.state.get_ctx()).await.unwrap().unwrap();
+    let expired = ShareLink {
+        expires_at: Some(1),
+        ..stored
+    };
+    let (key, row) = (expired.id.to_bytes().to_vec(), expired.to_bytes().unwrap());
+    crate::tests::distributed::write(&node.state, SHARE_LINK_KEYSPACE, key, row).await;
+    let (active, ended) = (ShareStatus::Active, ShareStatus::Revoked);
+    assert_eq!(whole.unwrap().share.status, active);
+    let past = ShareStatus::Expired;
+    assert_eq!(statuses(&node).await, [active, active, past]);
+
+    let creation = Ulid::from_parts(Ulid::generate().timestamp_ms() + 5_000, 1);
+    let (key, row) = (BUCKET.as_bytes().to_vec(), creation.to_bytes().to_vec());
+    crate::tests::distributed::write(&node.state, BUCKET_CREATION_KEYSPACE, key.clone(), row).await;
+    let refused = open(&node, &folder.token, None).await.unwrap_err();
+    assert_eq!(code(refused), "share_unavailable");
+    assert_eq!(statuses(&node).await, [ended, ended, past], "made anew");
+
+    for key_space in [BUCKET_CREATION_KEYSPACE, S3_BUCKET_KEYSPACE] {
+        let delete = StorageEffect::Delete {
+            key_space,
+            key: key.clone().into(),
+            txn_id: None,
+        };
+        let context = node.state.get_ctx();
+        context.storage_handle.send_storage_effect(delete).await;
+    }
+    let refused = open(&node, &folder.token, None).await.unwrap_err();
+    assert_eq!(code(refused), "share_unavailable");
+    assert_eq!(statuses(&node).await, [ended, ended, past], "deleted");
+}
+
+/// The status of each link of the owner, checked to be the same in the read of that link.
+async fn statuses(node: &Node) -> Vec<ShareStatus> {
+    let owner = || UnrestrictedAuth(node.owner.clone());
+    let query = axum::extract::Query(Default::default());
+    let Json(mut listed) = list_shares(State(node.state.clone()), owner(), query)
+        .await
+        .unwrap();
+    // Links made in the same millisecond are listed in any order: the expired one goes last.
+    (listed.shares).sort_by_key(|share| share.status == ShareStatus::Expired);
+    for share in &listed.shares {
+        let path = Path(share.id.clone());
+        let Json(read) = get_share(State(node.state.clone()), owner(), path)
+            .await
+            .unwrap();
+        assert_eq!(read.share.status, share.status);
+    }
+    listed.shares.iter().map(|share| share.status).collect()
+}
+
 fn bucket_request(mode: ShareModeBody) -> CreateShareRequest {
     CreateShareRequest {
         target: ShareTargetBody::Bucket {

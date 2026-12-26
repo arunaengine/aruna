@@ -4,6 +4,8 @@
 
 use super::*;
 use aruna_core::metadata::MetadataEffect;
+use aruna_core::structs::identity::realm::RealmNodeKind;
+use aruna_core::user::id::UserId;
 
 fn realm() -> RealmId {
     RealmId::from_bytes([1; 32])
@@ -90,6 +92,25 @@ fn discovery_without_config() {
             failed: true
         }
     );
+}
+
+#[test]
+fn silent_server_counts() {
+    // A server whose presence ran out is not asked, but the answer does not count as complete.
+    let mut config = RealmConfigDocument::default_for_realm(realm(), Vec::new());
+    for seed in [1, 2, 3] {
+        config.ensure_node(node(seed), RealmNodeKind::Server);
+    }
+    let owner = UserId::nil(realm());
+    config.ensure_node(node(4), RealmNodeKind::User { owner });
+    let discovery = DiscoveryOperation::new(realm(), node(1));
+    for (present, failed) in [(vec![2, 3], false), (vec![2], true)] {
+        let expires = present.iter().map(|seed| (node(*seed), 60)).collect();
+        let presence = RealmPresence::new(expires, false);
+        let found = discovery.discovered(&config, Some(presence));
+        assert_eq!(found.failed, failed, "{present:?}");
+        assert_eq!(found.nodes.len(), present.len() + 1);
+    }
 }
 
 #[test]

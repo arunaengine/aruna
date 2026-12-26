@@ -27,6 +27,8 @@ use aruna_core::native_reference::{
 };
 use aruna_core::outbound::{OutboundEvent, RangeListing};
 use aruna_core::repository::credential::CredentialOpen;
+use aruna_core::stream::ByteStream;
+use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::storage::distribution::delegation::{
     BodyTrailer, Delegation, SignedDelegation,
 };
@@ -35,6 +37,7 @@ use aruna_egress::OutboundHandle;
 use aruna_egress::member_read::{MEMBERS, MemberClients, fetch_member};
 use aruna_egress::range_listing::{ListingSigner, list_range};
 use aruna_p2p::NetHandle;
+use aruna_p2p::streams::BiStream;
 use tokio::io::AsyncWriteExt;
 use tokio::time::timeout;
 use tracing::warn;
@@ -380,6 +383,7 @@ async fn granted_read(
         signature: net.sign(&bytes),
         request: read.request,
     };
+    let wanted = (read.range.as_ref()).map(|range| range.start..range.end);
     let request = NativeReferenceRequest {
         authority: NativeAuthority::Granted(Box::new(signed)),
         bucket: read.bucket,
@@ -393,10 +397,10 @@ async fn granted_read(
     let (response, stream) = send_request(net, holder, request).await?;
     match response {
         NativeReferenceResponse::Content(metadata)
-        | NativeReferenceResponse::Described { metadata, .. } => Ok(Box::new(GrantedBody {
-            metadata,
-            blob: body_stream(stream),
-        })),
+        | NativeReferenceResponse::Described { metadata, .. } => {
+            let blob = answered_body(stream, &metadata, (read.head, wanted));
+            Ok(Box::new(GrantedBody { metadata, blob }))
+        }
         NativeReferenceResponse::Rejected(reject) => Err(reject.into()),
     }
 }
@@ -419,6 +423,7 @@ async fn delegated_read(
         signature: net.sign(&bytes),
         delegation,
     };
+    let wanted = (read.range.as_ref()).map(|range| range.start..range.end);
     let request = NativeReferenceRequest {
         authority: NativeAuthority::Delegated(Box::new(signed)),
         bucket,
@@ -435,11 +440,24 @@ async fn delegated_read(
         NativeReferenceResponse::Described { metadata, group_id } => (metadata, Some(group_id)),
         NativeReferenceResponse::Rejected(reject) => return Err(reject.into()),
     };
+    let blob = answered_body(stream, &metadata, (read.head, wanted));
     Ok(Box::new(DelegatedBody {
         metadata,
         group_id,
-        blob: body_stream(stream),
+        blob,
     }))
+}
+
+/// The body of an accepted answer; an answer to a head has none.
+fn answered_body(
+    stream: BiStream,
+    metadata: &SourceMetadata,
+    (head, range): (bool, Option<std::ops::Range<u64>>),
+) -> ByteStream {
+    match head {
+        true => ByteStream::empty(),
+        false => body_stream(stream, metadata, range.as_ref()),
+    }
 }
 
 /// Signs federation bytes with the key installed on this node's net handle; a node without one

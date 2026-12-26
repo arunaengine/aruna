@@ -1472,8 +1472,15 @@ impl ProcessJobOperation {
             return self.finish(Ok(BlobJobOutcome::Failed));
         }
         let denied = failure.is_some_and(ReplicationFailure::is_access_denied);
-        if self.job.reference_advance.is_some() && denied {
-            return self.finish(Ok(BlobJobOutcome::Failed));
+        if self.job.reference_advance.is_some() {
+            if denied {
+                return self.finish(Ok(BlobJobOutcome::Failed));
+            }
+            if failure == Some(ReplicationFailure::OrdinaryNeeded)
+                && let Some(creator) = self.creator.take()
+            {
+                return self.finish(Ok(BlobJobOutcome::Ordinary(creator)));
+            }
         }
         if result.replicated > 0
             && let Some(relationship) = self.relationship.as_mut()
@@ -1923,6 +1930,11 @@ impl DeliverJobOperation {
                 self.done.has_more_due = true;
                 self.finish()
             }
+            Ok(BlobJobOutcome::Ordinary(creator)) => {
+                self.done.has_more_due = true;
+                let settle = SettleRowsOperation::new(vec![ordinary_row(job, creator)?]);
+                self.call(SingleStep::Rescheduled, settle.into_call())
+            }
             Err(error) => self.reschedule(job, error),
         }
     }
@@ -2116,6 +2128,18 @@ pub(super) fn job_source_auth<'a>(
     }
 }
 
+/// The settle that puts an advance back as an ordinary version, still due, which the target
+/// admits by the rights of the relationship's creator.
+fn ordinary_row((key, job): Job, creator: AuthContext) -> Result<SettledRow, ConversionError> {
+    let mut next_job = BlobJobRecord {
+        writer_auth_context: Some(creator.clone()),
+        reference_advance: None,
+        ..job.clone()
+    };
+    next_job.input.auth_context = creator;
+    settled_job(key, &job, Some(&next_job))
+}
+
 /// The settle that puts a failed job back with a backoff, and when it is due.
 pub(super) fn reschedule_row(
     key: Vec<u8>,
@@ -2264,7 +2288,10 @@ mod step_tests {
     use super::*;
     use aruna_core::errors::StorageError;
     use aruna_core::structs::storage::encryption::BucketKeyRef;
-    use aruna_core::structs::storage::replication_queue::{ReplicateScopeInput, ReplicationMode};
+    use aruna_core::structs::storage::replication_queue::{
+        ReferenceAdvance, ReplicateScopeInput, ReplicationMode,
+    };
+    use aruna_core::user::id::UserId;
 
     fn empty_page() -> IoResult {
         IoResult::Page {
@@ -2313,8 +2340,8 @@ mod step_tests {
         assert_eq!(read.first(), Ok(Next::Done(HashMap::new())));
     }
 
-    /// The run of an on-demand version job whose scope ended with `outcome`.
-    fn scoped(outcome: Result<ReplicateScopeResult, ReplicateScopeError>) -> JobResult {
+    /// An on-demand job of one version.
+    fn version_job() -> BlobJobRecord {
         let input = ReplicateScopeInput {
             bucket: "bucket".to_string(),
             target: ReplicateScopeTarget::Version {
@@ -2326,7 +2353,18 @@ mod step_tests {
             replicate_delete_markers: true,
             mode: ReplicationMode::OnDemand,
         };
-        let record = BlobJobRecord::new(input, None, 0, Ulid::from_parts(9, 9));
+        BlobJobRecord::new(input, None, 0, Ulid::from_parts(9, 9))
+    }
+
+    /// The run of an on-demand version job whose scope ended with `outcome`.
+    fn scoped(outcome: Result<ReplicateScopeResult, ReplicateScopeError>) -> JobResult {
+        run_scoped(version_job(), outcome)
+    }
+
+    fn run_scoped(
+        record: BlobJobRecord,
+        outcome: Result<ReplicateScopeResult, ReplicateScopeError>,
+    ) -> JobResult {
         let mut job = ProcessJobOperation::new(record, None, NodeRouting::default(), None);
         job.step = JobStep::Scope;
         let Ok(Next::Done(run)) = job.next(IoResult::Child(ChildOutcome::new(outcome))) else {
@@ -2358,6 +2396,42 @@ mod step_tests {
         assert!(scoped(Ok(failed(ReplicationFailure::Other))).is_err());
         let storage = Err(ReplicateScopeError::StorageError(StorageError::KeyNotFound));
         assert!(scoped(storage).is_err());
+    }
+
+    #[test]
+    fn copied_predecessor_requeued() {
+        // The target kept a copy of the version before, so the same job goes on without its
+        // advance, still due, and the target asks for the rights of the sync's creator.
+        let mut job = version_job().with_reference_advance(ReferenceAdvance {
+            generation: 8,
+            predecessor: Ulid::from_parts(4, 4),
+        });
+        job.writer_auth_context = None;
+        let creator = AuthContext {
+            user_id: UserId::local(Ulid::from_parts(6, 6), RealmId::from_bytes([9; 32])),
+            ..AuthContext::anonymous(RealmId::from_bytes([9; 32]))
+        };
+        let refused = ReplicateScopeResult {
+            failed: 1,
+            failure: Some(ReplicationFailure::OrdinaryNeeded),
+            ..Default::default()
+        };
+        let mut run = ProcessJobOperation::new(job.clone(), None, NodeRouting::default(), None);
+        run.step = JobStep::Scope;
+        run.creator = Some(creator.clone());
+        let outcome: Result<_, ReplicateScopeError> = Ok(refused);
+        let ended = run.next(IoResult::Child(ChildOutcome::new(outcome)));
+        let ordinary = BlobJobOutcome::Ordinary(creator.clone());
+        assert_eq!(ended, Ok(Next::Done(Ok(ordinary))));
+        let key = blob_job_key(&job).unwrap();
+        let row = ordinary_row((key.to_vec(), job.clone()), creator.clone()).unwrap();
+        let (_, stored, value) = row.write.unwrap();
+        assert_eq!(stored, key);
+        let again = BlobJobRecord::from_bytes(&value).unwrap();
+        let mut expected = version_job().with_writer_auth(creator.clone());
+        expected.input.auth_context = creator;
+        assert_eq!(again, expected);
+        assert_eq!(*row.seen, *job.to_bytes().unwrap());
     }
 
     #[test]

@@ -21,7 +21,7 @@ use ulid::Ulid;
 
 use super::TransferError;
 use super::invenio::remote::LatestVersionOperation;
-use super::link_queue::{EnsureHolderOperation, submit_failure};
+use super::link_queue::{EnsureHolderOperation, PushRevisionOperation, Revision, submit_failure};
 use super::link_store::{
     ApplyChangeOperation, EnsureLineageOperation, ReadLinkOperation, link_row, parse_link, time_of,
 };
@@ -105,6 +105,8 @@ pub struct StartPullOperation {
     scope: NodeScope,
     link: RepositoryLink,
     record_id: String,
+    /// Dataset revision an automatic update requires; `None` for a person's pull.
+    expected: Option<Ulid>,
     step: PullStep,
 }
 
@@ -157,6 +159,14 @@ impl Operation for StartPullOperation {
                     .map_err(|error| LinkError::Unexpected(format!("{error:?}")))?
                     .ok_or(LinkError::NotHolder)?;
                 let pull = self.pull()?;
+                let link_id = self.link.link_id;
+                let (update, prefix) = match self.expected {
+                    Some(expected) => (
+                        RepositoryPull::AutoUpdate { link_id, expected },
+                        "repository-pull-auto",
+                    ),
+                    None => (RepositoryPull::Update { link_id }, "repository-pull"),
+                };
                 let spec = ImportRoCrateSpec {
                     auth_context: creator_auth(&self.scope, &self.link),
                     source: ImportRoCrateSource::Repository {
@@ -164,9 +174,7 @@ impl Operation for StartPullOperation {
                         connector_id: self.link.connector_id,
                         record_id: self.record_id.clone(),
                         options: pull.options.clone(),
-                        pull: Some(RepositoryPull::Update {
-                            link_id: self.link.link_id,
-                        }),
+                        pull: Some(update),
                     },
                     target: pull.target.clone(),
                     metadata: ImportMetadataTarget {
@@ -178,7 +186,7 @@ impl Operation for StartPullOperation {
                     document_id: self.link.document_id,
                 };
                 let key = format!(
-                    "repository-pull/{}/{}/{}",
+                    "{prefix}/{}/{}/{}",
                     self.link.link_id, self.record_id, self.link.sequence
                 );
                 self.step = PullStep::Submit;
@@ -214,8 +222,15 @@ impl StartPullOperation {
             scope,
             link,
             record_id: String::new(),
+            expected: None,
             step: PullStep::Holder,
         }
+    }
+
+    /// Requires the dataset to stay at `expected`, as an automatic update does.
+    pub(crate) fn automatic(mut self, expected: Ulid) -> Self {
+        self.expected = Some(expected);
+        self
     }
 
     fn pull(&self) -> Result<&LinkPull, LinkError> {
@@ -300,14 +315,17 @@ impl Operation for CheckDueOperation {
                 let Some(stored) = result.child::<Option<RepositoryLink>, LinkError>()?? else {
                     return Ok(Next::Done(None));
                 };
-                if !stored.auto_pulls() {
+                let Some(expected) = stored
+                    .pull()
+                    .and_then(|pull| pull.revision)
+                    .filter(|_| stored.auto_pulls())
+                else {
                     return Ok(Next::Done(None));
-                }
+                };
                 self.step = DueStep::Pull;
-                Ok(Next::Call(IoCall::child(StartPullOperation::new(
-                    self.scope.clone(),
-                    stored,
-                ))))
+                Ok(Next::Call(IoCall::child(
+                    StartPullOperation::new(self.scope.clone(), stored).automatic(expected),
+                )))
             }
             DueStep::Pull => match result.child::<JobId, LinkError>()? {
                 Ok(_) => Ok(Next::Done(None)),
@@ -410,6 +428,7 @@ pub(crate) struct SettleImportOperation {
 enum SettleStep {
     Create,
     Read,
+    Revision(Box<RepositoryLink>, Ulid),
     Update,
 }
 
@@ -447,7 +466,7 @@ impl Operation for SettleImportOperation {
                     change,
                 ))))
             }
-            RepositoryPull::Update { link_id } => {
+            RepositoryPull::Update { link_id } | RepositoryPull::AutoUpdate { link_id, .. } => {
                 self.step = SettleStep::Read;
                 Ok(Next::Call(IoCall::child(ReadLinkOperation::new(
                     self.spec.document_id,
@@ -458,7 +477,7 @@ impl Operation for SettleImportOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Turn<()> {
-        match self.step {
+        match std::mem::replace(&mut self.step, SettleStep::Update) {
             SettleStep::Create => match result.child::<Option<RepositoryLink>, LinkError>()? {
                 Ok(_) | Err(LinkError::Exists) => Ok(Next::Done(())),
                 Err(error) => Err(error),
@@ -470,12 +489,24 @@ impl Operation for SettleImportOperation {
                 let Some(link) = link else {
                     return Ok(Next::Done(()));
                 };
-                self.step = SettleStep::Update;
-                Ok(Next::Call(IoCall::child(ApplyChangeOperation::new(
-                    self.scope.clone(),
-                    link,
-                    self.update_change(),
-                ))))
+                if self.done_version().is_none()
+                    && let ImportRoCrateSource::Repository {
+                        pull: Some(RepositoryPull::AutoUpdate { expected, .. }),
+                        ..
+                    } = &self.spec.source
+                {
+                    self.step = SettleStep::Revision(Box::new(link), *expected);
+                    return Ok(Next::Call(IoCall::child(PushRevisionOperation::new(
+                        self.spec.document_id,
+                    ))));
+                }
+                self.finish(link, false)
+            }
+            SettleStep::Revision(link, expected) => {
+                let current = result
+                    .child::<Option<Revision>, LinkError>()??
+                    .map(|(event_id, _)| event_id);
+                self.finish(*link, current.is_some_and(|revision| revision != expected))
             }
             SettleStep::Update => match result.child::<Option<RepositoryLink>, LinkError>()? {
                 Ok(_) | Err(LinkError::NotFound) => Ok(Next::Done(())),
@@ -564,12 +595,24 @@ impl SettleImportOperation {
         Some(link)
     }
 
-    fn update_change(&self) -> LinkChange {
+    fn finish(&self, link: RepositoryLink, changed: bool) -> Turn<()> {
+        let change = self.update_change(changed);
+        Ok(Next::Call(IoCall::child(ApplyChangeOperation::new(
+            self.scope.clone(),
+            link,
+            change,
+        ))))
+    }
+
+    fn update_change(&self, local_changed: bool) -> LinkChange {
         match self.done_version() {
             Some((progress, revision)) => LinkChange::Pulled {
                 job_id: self.job_id,
                 record: Box::new(progress.record.clone()),
                 revision,
+            },
+            None if local_changed => LinkChange::LocalChanged {
+                job_id: self.job_id,
             },
             None => LinkChange::Finish {
                 job_id: self.job_id,

@@ -278,6 +278,8 @@ pub async fn get_repository(
   token replaces it.
 - A changed endpoint needs a new token or an explicit removal, so a stored token never follows
   the connector to another host.
+- The endpoint cannot change while repository links or harvest sources on this node use the
+  connector.
 - The id, group, kind, creator and creation time are kept; a different kind answers 400."#,
     params(
         ("group_id" = String, Path, description = "Group that owns the connector, as a 26-character ULID"),
@@ -296,7 +298,7 @@ pub async fn get_repository(
         (status = 400, description = "Malformed body, an invalid id or configuration, or an endpoint change that keeps the token", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's metadata path", body = ErrorResponse),
         (status = 404, description = "No such connector in this group", body = ErrorResponse),
-        (status = 409, description = "The group is being deleted", body = ErrorResponse)
+        (status = 409, description = "The group is being deleted, or repository links or harvest sources still use the connector", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

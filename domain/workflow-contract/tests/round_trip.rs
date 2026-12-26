@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 
 use aruna_workflow_contract::host::{
-    DirectInput, DirectoryFile, ExpectedOutput, ListEntry, SecretPlaceholder, StagedFile,
-    StartTask, StorageEntry, TaskFinished, TaskFolders, TaskOutput, TaskResources, TaskUsage,
-    UploadReceipt,
+    DirectInput, DirectoryFile, ExpectedOutput, ListEntry, SavedResults, SecretPlaceholder,
+    StagedFile, StartTask, StorageEntry, TaskFinished, TaskFolders, TaskOutput, TaskResources,
+    TaskUsage, UploadReceipt,
 };
 use aruna_workflow_contract::message::{
     LogStream, ProgressCounts, RunFinishedPayload, RunStartPayload, TaskChange, TaskState,
@@ -303,6 +303,7 @@ fn start_task() -> StartTask {
             env_name: Some("API_TOKEN".into()),
         }],
         step_settings: Some(settings()),
+        saved_results: SavedResults::Replace,
     }
 }
 

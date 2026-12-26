@@ -210,3 +210,193 @@ fn deleted_document_skipped() {
     >(None)));
     assert_eq!(describe.next(gone), Ok(Next::Done(Described::Skipped)));
 }
+
+fn describe_readable(document_id: Ulid) -> DescribeOperation {
+    let record = MetadataRegistryRecord {
+        realm_id: realm(),
+        group_id: Ulid::from_parts(3, 3),
+        document_id,
+        document_path: "datasets/a".to_string(),
+        graph_iri: MetadataRegistryRecord::graph_iri_for(document_id),
+        public: false,
+        permission_path: String::new(),
+        placement: aruna_core::structs::placement::record::PlacementRef::NIL,
+        holder_node_ids: Vec::new(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        establishing_event_id: Ulid::from_parts(4, 4),
+        last_event_id: Ulid::from_parts(5, 5),
+    };
+    DescribeOperation {
+        realm_id: realm(),
+        auth: None,
+        document_id,
+        postings: Vec::new(),
+        shards: None,
+        stage: DescribeStage::Readable(record),
+    }
+}
+
+#[test]
+fn readable_failure_propagates() {
+    let document = Ulid::from_bytes([9; 16]);
+    let failed = |error| {
+        let mut describe = describe_readable(document);
+        let answer = IoResult::Child(ChildOutcome::new(Err::<(), MetadataApiError>(error)));
+        describe.next(answer)
+    };
+    assert_eq!(
+        failed(MetadataApiError::ServiceUnavailable),
+        Err(MetadataApiError::ServiceUnavailable)
+    );
+    assert_eq!(
+        failed(MetadataApiError::Internal("boom".to_string())),
+        Err(MetadataApiError::Internal("boom".to_string()))
+    );
+
+    let mut page = LinkNodePage::default();
+    let missing = IoResult::Group(GroupEvent::Finished {
+        results: Vec::new(),
+    });
+    assert_eq!(
+        described(vec![document], missing, None, &mut page),
+        Err(MetadataApiError::ServiceUnavailable)
+    );
+}
+
+#[test]
+fn denied_document_hidden() {
+    let mut describe = describe_readable(Ulid::from_bytes([9; 16]));
+    let denied = IoResult::Child(ChildOutcome::new(Err::<(), MetadataApiError>(
+        MetadataApiError::NotFound,
+    )));
+    assert_eq!(describe.next(denied), Ok(Next::Done(Described::Hidden)));
+}
+
+fn posting_row(link: &DataLink, document: Ulid) -> (Key, Value) {
+    (
+        Key::from(posting_key(&link.key(), document)),
+        Value::from(LinkPosting::default().to_bytes().unwrap()),
+    )
+}
+
+fn described_group(items: Vec<Described>) -> IoResult {
+    let results = items
+        .into_iter()
+        .map(|item| {
+            GroupResult::Done(Box::new(Event::Child(ChildOutcome::new(Ok::<
+                _,
+                MetadataApiError,
+            >(
+                item
+            )))))
+        })
+        .collect();
+    IoResult::Group(GroupEvent::Finished { results })
+}
+
+fn empty_status() -> IoResult {
+    let empty = || {
+        GroupResult::Done(Box::new(Event::Storage(StorageEvent::IterResult {
+            values: Vec::new(),
+            next_start_after: None,
+        })))
+    };
+    IoResult::Group(GroupEvent::Finished {
+        results: vec![empty(), empty(), empty()],
+    })
+}
+
+#[test]
+fn skips_hidden_rows() {
+    // Hidden postings are skipped across rounds until a visible match or end of postings.
+    let link = scope().link("raw/");
+    let req = LinkNodeRequest {
+        limit: 1,
+        ..request(vec![LinkQuery::Exact(link.clone())])
+    };
+    let mut links = LinksLocalOperation::new(realm(), None, req);
+    assert!(matches!(links.first(), Ok(Next::Call(IoCall::Effect(_)))));
+    let (h1, h2, v3) = (
+        Ulid::from_bytes([1; 16]),
+        Ulid::from_bytes([2; 16]),
+        Ulid::from_bytes([3; 16]),
+    );
+    let rows = vec![posting_row(&link, h1), posting_row(&link, h2)];
+    assert!(matches!(
+        links.next(page(rows, true)),
+        Ok(Next::Call(IoCall::Group(_)))
+    ));
+    let turn = links.next(described_group(vec![Described::Hidden, Described::Hidden]));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
+    let rows = vec![posting_row(&link, v3)];
+    assert!(matches!(
+        links.next(page(rows, false)),
+        Ok(Next::Call(IoCall::Group(_)))
+    ));
+    let shown = LinkDocument {
+        document_id: v3,
+        group_id: Ulid::from_bytes([2; 16]).to_string(),
+        document_path: "datasets/v3".to_string(),
+        graph_iri: MetadataRegistryRecord::graph_iri_for(v3),
+        title: None,
+        links: Vec::new(),
+    };
+    assert!(matches!(
+        links.next(described_group(vec![Described::Shown(shown.clone())])),
+        Ok(Next::Call(IoCall::Group(_)))
+    ));
+    let Ok(Next::Done(done)) = links.next(empty_status()) else {
+        panic!("expected the completed page");
+    };
+    assert_eq!(done.documents, vec![shown]);
+    assert_eq!(done.next, None);
+    assert!(done.hidden && !done.cut);
+}
+
+#[test]
+fn rows_reach_all() {
+    // The first identifiers leave a row for each one behind them.
+    let queries = ["a/", "b/", "c/"].map(|prefix| LinkQuery::Exact(scope().link(prefix)));
+    let mut links = LinksLocalOperation::new(realm(), None, request(queries.to_vec()));
+    links.budget = LinkBudget { seeks: 10, rows: 4 };
+    let mut turn = links.first();
+    for (index, prefix) in ["a/", "b/", "c/"].into_iter().enumerate() {
+        let link = scope().link(prefix);
+        let limit = [2, 1, 1][index];
+        assert_eq!(turn, Ok(Next::Call(iter_call(link.key(), None, limit))));
+        let id = |low: usize| Ulid::from_bytes([(index * 4 + low) as u8 + 1; 16]);
+        let rows = (0..limit).map(|low| posting_row(&link, id(low))).collect();
+        turn = links.next(page(rows, true));
+    }
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Group(_)))));
+}
+
+#[test]
+fn budget_stops_hidden() {
+    // Exhausting the row budget on hidden rows marks cut and returns the examined boundary.
+    let link = scope().link("raw/");
+    let req = LinkNodeRequest {
+        limit: 1,
+        ..request(vec![LinkQuery::Exact(link.clone())])
+    };
+    let mut links = LinksLocalOperation::new(realm(), None, req);
+    links.budget = LinkBudget { seeks: 10, rows: 2 };
+    links.first().unwrap();
+    let (h1, h2) = (Ulid::from_bytes([1; 16]), Ulid::from_bytes([2; 16]));
+    let rows = vec![posting_row(&link, h1), posting_row(&link, h2)];
+    assert!(matches!(
+        links.next(page(rows, true)),
+        Ok(Next::Call(IoCall::Group(_)))
+    ));
+    assert!(matches!(
+        links.next(described_group(vec![Described::Hidden, Described::Hidden])),
+        Ok(Next::Call(IoCall::Group(_)))
+    ));
+    let Ok(Next::Done(done)) = links.next(empty_status()) else {
+        panic!("expected the cut page");
+    };
+    assert!(done.documents.is_empty());
+    assert_eq!(done.next, Some(h2));
+    assert!(done.hidden && done.cut);
+}

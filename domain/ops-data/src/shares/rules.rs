@@ -121,6 +121,12 @@ pub fn scope_pattern(link: &ShareLink, realm_id: RealmId, nodes: NodeScope) -> O
     }
 }
 
+/// Whether a link to a bucket of `group_id` still opens it: the link's group owns the bucket, and the
+/// link can have been made for it.
+pub fn opens_bucket(link: &ShareLink, (group_id, known): (GroupId, bool)) -> bool {
+    group_id == link.group_id && known
+}
+
 /// Whether a dataset link opens a part at `key` of `bucket`, a bucket of `group_id`, or a file of
 /// `content` there. What others add to the dataset later opens no other bucket, nor does one that
 /// got the name of a noted one after the link was made and so is not `known` to it.

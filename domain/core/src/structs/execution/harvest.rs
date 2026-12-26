@@ -251,7 +251,7 @@ pub fn provenance_decision(
     let id = prov.meta_resource_id;
     let stale = incoming.datestamp_ms <= prov.source_datestamp_ms;
     match prov.state {
-        // Another source may hold an older answer than the one whose create was cut off.
+        // The create may have succeeded without an answer, so an older record changes nothing.
         HarvestRecordState::PendingCreate if incoming.datestamp_ms < prov.source_datestamp_ms => {
             ProvenanceDecision::Skip
         }
@@ -526,20 +526,13 @@ mod tests {
                 meta_resource_id: prov.meta_resource_id
             }
         );
-    }
-
-    // an older answer neither fills nor withdraws a pending create
-    #[test]
-    fn older_pending_skips() {
-        let mut prov = live(9, 5);
-        prov.state = HarvestRecordState::PendingCreate;
         for deleted in [false, true] {
-            let incoming = IncomingRecord {
+            let older = IncomingRecord {
                 datestamp_ms: 4,
                 deleted,
             };
-            let decision = provenance_decision(Some(&prov), &incoming);
-            assert_eq!(decision, ProvenanceDecision::Skip);
+            let decided = provenance_decision(Some(&prov), &older);
+            assert_eq!(decided, ProvenanceDecision::Skip);
         }
     }
 

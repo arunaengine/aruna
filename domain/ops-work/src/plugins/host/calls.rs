@@ -10,8 +10,9 @@ use aruna_core::id::NodeId;
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_installs::PluginInstall;
 use aruna_core::plugin_runs::{CallIntent, StateRefusal, StateRemoval, StateWrite};
+use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::structs::storage::blob::object_permission_path;
+use aruna_core::structs::storage::blob::{BackendLocation, object_permission_path};
 use aruna_plugin_contract::calls::{ErrorKind, HostError, Intent, ObjectInfo, ObjectPage};
 use aruna_plugin_contract::permission::Permission;
 use ulid::Ulid;
@@ -342,6 +343,14 @@ struct HeadFacts {
     version: String,
 }
 
+/// The size of an object with a stored copy, or the one its source gave for a linked object.
+fn object_size(copy: Option<BackendLocation>, source: Option<SourceMetadata>) -> u64 {
+    match copy {
+        Some(copy) => copy.blob_size,
+        None => source.map_or(0, |source| source.content_length),
+    }
+}
+
 /// Size, version and mark of one object the call check admitted.
 #[derive(Debug, PartialEq)]
 pub struct ObjectInfoCall {
@@ -389,7 +398,7 @@ impl Operation for ObjectInfoCall {
                 // A given version is checked as the current one: the same grant, its own mark.
                 Ok(Next::Call(mapped_child(head, |head| {
                     head.map(|head| HeadFacts {
-                        size: head.location.map_or(0, |location| location.blob_size),
+                        size: object_size(head.location, head.source_metadata),
                         version: (head.resolved_version_id.map(|id| id.to_string()))
                             .unwrap_or_default(),
                     })
@@ -634,7 +643,7 @@ impl Operation for ObjectListCall {
                         .map_err(|error| error.to_string())?;
                     let objects = (listed.objects.into_iter())
                         .map(|object| {
-                            let size = object.location.map_or(0, |location| location.blob_size);
+                            let size = object_size(object.location, object.source_metadata);
                             (object.head.key, size, object.version_id.to_string())
                         })
                         .collect();

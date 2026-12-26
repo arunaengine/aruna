@@ -323,8 +323,13 @@ async fn may_read(
         BucketAccessOperation::new(auth, (realm_id, group_id, node_id), bucket),
         &context,
     )
-    .await
-    .map_err(|error| ServerError::InternalError(error.into()))?;
+    .await;
+    let access = match access.map_err(ServerError::from) {
+        Ok(access) => access,
+        // One group whose rules are missing here hides its own jobs, not the whole list.
+        Err(ServerError::Forbidden) => return Ok(false),
+        Err(error) => return Err(error),
+    };
     // A prefix shows only when the caller may read every key the job may touch below it.
     let path = path.as_deref().unwrap_or_default();
     Ok(match exact {

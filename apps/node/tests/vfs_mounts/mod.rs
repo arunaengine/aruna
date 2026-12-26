@@ -395,8 +395,15 @@ impl Mounts {
             principal: self.seed.user_id,
         };
         let share = ShareTarget::Bucket(BUCKET.to_string());
-        backend.connect_tree(&credential, &share).await?;
-        Ok((backend, Scope { credential, share }))
+        let grant = backend.connect_tree(&credential, &share).await?;
+        Ok((
+            backend,
+            Scope {
+                credential,
+                share,
+                incarnation: grant.incarnation,
+            },
+        ))
     }
 
     fn nfs_route(&self, path: &str) -> String {

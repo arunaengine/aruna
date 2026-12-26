@@ -164,6 +164,44 @@ fn recovery_counts_users() {
 }
 
 #[test]
+fn merged_accounts_once() {
+    // Two older accounts were merged into the admin: one vault opens all three copies.
+    let (older, oldest, admin, other) = (user(1), user(2), user(3), user(4));
+    let admins = BTreeSet::from([oldest, admin, other]);
+    let merged = |answer| KeyLookup::Merged(admin, Box::new(answer));
+    let mut lookups = BTreeMap::from([
+        (older, merged(keys(older, true))),
+        (oldest, merged(KeyLookup::Unavailable)),
+        (admin, keys(admin, false)),
+        (other, keys(other, false)),
+    ]);
+    let all = [copy(older), copy(oldest), copy(admin), copy(other)];
+    let report = resolve_holders(older, &admins, &[], &lookups, &all);
+    assert_eq!(report.holders.len(), 4);
+    assert!((report.holders.iter()).all(|holder| holder.state == HolderState::Ready));
+    assert_eq!(report.recovery.ready_holders, 2);
+    assert_eq!(report.recovery.state, RecoveryState::Met);
+
+    // The code of the older vault says nothing about the vault that is left.
+    lookups.insert(oldest, merged(keys(oldest, true)));
+    let report = resolve_holders(older, &admins, &[], &lookups, &all[..3]);
+    let recovery = report.recovery;
+    assert_eq!(
+        (recovery.ready_holders, recovery.ready_with_recovery),
+        (1, 0)
+    );
+    assert_eq!(recovery.state, RecoveryState::Degraded);
+
+    // Before the primary has a copy of its own, the copy of a merged account counts for it.
+    let report = resolve_holders(older, &admins, &[], &lookups, &all[..1]);
+    let recovery = report.recovery;
+    assert_eq!(
+        (recovery.ready_holders, recovery.ready_with_recovery),
+        (1, 1)
+    );
+}
+
+#[test]
 fn recovery_needs_copy() {
     let creator = user(1);
     let KeyLookup::Keys(mut records) = keys(creator, false) else {

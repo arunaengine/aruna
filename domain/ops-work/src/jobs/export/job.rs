@@ -153,6 +153,8 @@ impl Operation for ExportRunOperation {
                 let realm_id = self.run.spec.auth_context.realm_id;
                 match self.aliases.keep_policies(realm_id, &pending, result) {
                     Ok(()) => self.dispatch(),
+                    // The checkpoint still names the finished archive, so the next try needs it.
+                    Err(error @ ExportFailure::Retryable(_)) => ended(failure_outcome(error)),
                     Err(error) => self.fail(error),
                 }
             }

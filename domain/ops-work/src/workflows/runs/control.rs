@@ -14,7 +14,7 @@ use aruna_core::keyspaces::APPLETS_KEYSPACE;
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::workflow_run::{
-    AppletOrigin, CacheScope, WorkflowRunRecord, WorkflowSecretScope,
+    AppletOrigin, CacheScope, WorkflowRunRecord, WorkflowSecretBinding, WorkflowSecretScope,
 };
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::features::Feature;
@@ -322,11 +322,7 @@ impl FollowRunOperation {
             Some(text) => pins_of(&crate::workflows::from_text(text)?)?,
             None => Vec::new(),
         };
-        let has_user_secrets = source
-            .secrets
-            .values()
-            .any(|binding| binding.scope == WorkflowSecretScope::User);
-        if has_user_secrets && source.created_by != self.auth.user_id {
+        if !may_follow(source, &self.auth) {
             return Err(CatalogError::Forbidden);
         }
         let mut output = source.output.clone();
@@ -412,6 +408,13 @@ impl FollowRunOperation {
         }
         Ok(start)
     }
+}
+
+/// Whether `auth` may start a run that follows `source`: a run with personal secrets goes on only
+/// for its creator, as nobody else holds them.
+pub(super) fn may_follow(source: &WorkflowRunRecord, auth: &AuthContext) -> bool {
+    let personal = |binding: &WorkflowSecretBinding| binding.scope == WorkflowSecretScope::User;
+    source.created_by == auth.user_id || !source.secrets.values().any(personal)
 }
 
 /// Names `node` on every `aruna://` or `s3://` file address in `values` that names no node.

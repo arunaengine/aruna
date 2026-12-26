@@ -266,32 +266,38 @@ impl Operation for UnlinkLoginOperation {
         {
             return Err(LinkLoginError::Unauthorized);
         }
+        if caller != config.user_id {
+            let realm_id = config.actor.realm_id;
+            self.phase = UnlinkPhase::Authorize;
+            let check = CheckPermissionsConfig {
+                auth_context: config.auth_context.clone(),
+                path: format!("/{realm_id}/admin/u/{}", config.user_id),
+                required_permission: Permission::WRITE,
+            };
+            self.check = Some(check.clone());
+            let check = CheckPermissionsOperation::new(check);
+            return Ok(Next::Call(IoCall::child(check)));
+        }
+        self.phase = UnlinkPhase::Read;
         Ok(Next::Call(IoCall::Read(vec![user_read(&config.user_id)])))
     }
 
     fn next(&mut self, result: IoResult) -> LinkTurn {
         match self.phase {
-            UnlinkPhase::Read => {
-                self.linked(result)?;
-                if self.config.auth_context.user_id == self.config.user_id {
-                    return self.cutoff();
-                }
-                let realm_id = self.config.actor.realm_id;
-                self.phase = UnlinkPhase::Authorize;
-                let check = CheckPermissionsConfig {
-                    auth_context: self.config.auth_context.clone(),
-                    path: format!("/{realm_id}/admin/u/{}", self.config.user_id),
-                    required_permission: Permission::WRITE,
-                };
-                self.check = Some(check.clone());
-                let check = CheckPermissionsOperation::new(check);
-                Ok(Next::Call(IoCall::child(check)))
-            }
             UnlinkPhase::Authorize => match result.child::<bool, AuthorizationError>()? {
-                Ok(true) => self.cutoff(),
+                Ok(true) => {
+                    self.phase = UnlinkPhase::Read;
+                    Ok(Next::Call(IoCall::Read(vec![user_read(
+                        &self.config.user_id,
+                    )])))
+                }
                 Ok(false) => Err(LinkLoginError::Unauthorized),
                 Err(error) => Err(error.into()),
             },
+            UnlinkPhase::Read => {
+                self.linked(result)?;
+                self.cutoff()
+            }
             UnlinkPhase::Cutoff => {
                 result.child::<RealmConfigDocument, RevokeTokenError>()??;
                 self.update()

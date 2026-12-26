@@ -17,6 +17,7 @@ use aruna_core::errors::StorageError;
 use aruna_core::id::NodeId;
 use aruna_core::metrics::NodeMetrics;
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::storage::encryption::BucketKeyRef;
 use aruna_egress::OutboundHandle;
 use aruna_ops_data::metadata::projection::{DEFAULT_SKEW_MS, store_clock_skew};
 use aruna_ops_data::metadata::provenance::export::ForgetSpoolOperation;
@@ -654,7 +655,7 @@ async fn fill(
     stopped(stop)?;
 
     // Node-managed bucket keys open before content work; vault-locked keys stay locked.
-    open_managed_keys(driver_ctx.as_ref(), config).await?;
+    let opened_keys = open_managed_keys(driver_ctx.as_ref(), config).await?;
     record_restart_locks(driver_ctx.as_ref(), config).await?;
     // Cached realm secrets the config no longer names go before any email job runs.
     let refresh = aruna_ops_work::notifications::email::RefreshMailOperation::new(config.realm_id);
@@ -667,7 +668,8 @@ async fn fill(
     }
     // Recovery that weakened while the node was down, or later through role changes, is told.
     let origin = (config.realm_id, config.node_id);
-    crate::startup::sweeps::spawn_recovery_sweep(driver_ctx.clone(), origin, &acquired.shutdown);
+    let (context, shutdown) = (driver_ctx.clone(), &acquired.shutdown);
+    crate::startup::sweeps::spawn_recovery_sweep(context, origin, opened_keys, shutdown);
     stopped(stop)?;
     // The file servers recover their durable state before any listener binds.
     if driver_ctx.vfs_handle.is_some() {
@@ -819,11 +821,11 @@ fn clock_skew_env() -> u64 {
 }
 
 /// Opens the node-managed bucket keys, then resumes the work that waited for them. A key that
-/// fails stays locked and is reported.
+/// fails stays locked and is reported. Answers the opened active keys with their buckets.
 async fn open_managed_keys(
     driver_ctx: &DriverContext,
     config: &Config,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Vec<(String, BucketKeyRef)>, Box<dyn std::error::Error>> {
     use aruna_clock::unix_timestamp_millis;
     use aruna_ops_data::s3::bucket::key::startup::OpenManagedOperation;
     use aruna_ops_work::jobs::key_wake::WakeUnlockedOperation;
@@ -858,7 +860,7 @@ async fn open_managed_keys(
             );
         }
     }
-    Ok(())
+    Ok(keys.active)
 }
 
 /// Records the restart lock of vault-locked buckets that were unlocked before this start and

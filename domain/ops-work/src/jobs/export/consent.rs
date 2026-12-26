@@ -98,21 +98,24 @@ impl UnheldBucketOperation {
         if self.unheld.is_some() {
             return Ok(Next::Done(self.unheld.take()));
         }
-        let Some(entity) = self.entities.pop_front() else {
-            return Ok(Next::Done(None));
-        };
-        self.copies = (entity.candidates.iter())
-            .filter_map(|candidate| match &candidate.source {
-                CandidateSource::Local {
-                    location, bucket, ..
-                } => Some(LocalCopy {
-                    bucket: bucket.clone(),
-                    keyed: location.format.bucket_key().is_some(),
-                }),
-                _ => None,
-            })
-            .collect();
-        self.next_copy()
+        // A loop, as thousands of files can have no copy here.
+        while let Some(entity) = self.entities.pop_front() {
+            self.copies = (entity.candidates.iter())
+                .filter_map(|candidate| match &candidate.source {
+                    CandidateSource::Local {
+                        location, bucket, ..
+                    } => Some(LocalCopy {
+                        bucket: bucket.clone(),
+                        keyed: location.format.bucket_key().is_some(),
+                    }),
+                    _ => None,
+                })
+                .collect();
+            if !self.copies.is_empty() {
+                return self.next_copy();
+            }
+        }
+        Ok(Next::Done(None))
     }
 
     fn next_copy(&mut self) -> ConsentTurn {

@@ -48,6 +48,7 @@ pub struct MetadataFanoutStats {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RealmNodeDiscovery {
     pub nodes: Vec<NodeId>,
+    /// The nodes cannot answer for the whole realm.
     pub failed: bool,
 }
 

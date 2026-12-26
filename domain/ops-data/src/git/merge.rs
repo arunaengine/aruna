@@ -21,7 +21,7 @@ use super::changes::property_conflicts;
 use super::linked::linked;
 use super::push::{record_made, unlocked};
 use super::versions::{
-    Named, Version, WriteOptions, branch_ref, diff, expect, log, open, parse_conflict, peeled_tags,
+    Named, Version, WriteOptions, branch_ref, diff, expect, find_conflict, log, open, peeled_tags,
     plain, protected, resolve, rocrate, version,
 };
 use super::{GitError, MergeConflict, pending};
@@ -375,14 +375,8 @@ impl Operation for ResolveConflictOperation {
         }
         self.opened = true;
         let (document, projection) = result.child::<Opened, GitError>()??;
-        let conflict = self.conflict;
-        let (name, kept) = (projection.state.refs.iter())
-            .find_map(|(name, target)| {
-                parse_conflict(name, target)
-                    .filter(|parsed| parsed.id == conflict)
-                    .map(|parsed| (name.clone(), parsed))
-            })
-            .ok_or(GitError::NotFound)?;
+        let (name, kept) =
+            find_conflict(&projection.state.refs, self.conflict).ok_or(GitError::NotFound)?;
         let Some(branch) = kept.branch else {
             return Err(GitError::Refused(
                 "a kept tag can only be discarded; tags never move".into(),
@@ -394,7 +388,7 @@ impl Operation for ResolveConflictOperation {
             new: ZERO_OID.into(),
         };
         let options = WriteOptions {
-            message: Some(format!("Merge kept conflict {conflict} into {branch}")),
+            message: Some(format!("Merge kept conflict {} into {branch}", kept.id)),
             expected: self.expected.take(),
         };
         let scope = MergeScope {

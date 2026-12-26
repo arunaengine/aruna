@@ -182,8 +182,8 @@ pub fn copy_targets(
     report
         .holders
         .iter()
-        .filter_map(|holder| match lookups.get(&holder.user_id) {
-            Some(KeyLookup::Keys(keys)) => Some(keys),
+        .filter_map(|holder| match lookups.get(&holder.user_id)?.answer() {
+            KeyLookup::Keys(keys) => Some(keys),
             _ => None,
         })
         .flatten()

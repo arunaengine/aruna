@@ -15,7 +15,7 @@ use aruna_core::structs::execution::offered_directory::fingerprint_complete;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::synced_folder::{
     EntrySide, EntryState, FolderMode, Observed, PendingMark, RemoteHead, SyncAction, SyncBase,
-    SyncedBytes, SyncedFolder, WriteGuard, decide,
+    SyncedBytes, SyncedFolder, WriteGuard, decide, scannable,
 };
 use aruna_core::types::{Key, Value};
 use thiserror::Error;
@@ -334,7 +334,14 @@ impl ReconcileFolderOperation {
             {
                 continue;
             }
-            let action = decide(policy, local.as_ref(), base.as_ref(), remote.as_ref());
+            let action = match remote.as_ref() {
+                // Such a file would never be found on the disk again, which reads as a deletion.
+                Some(head) if !head.deleted && !scannable(relative) => {
+                    let reason = "a folder cannot hold a file of this name".to_string();
+                    SyncAction::Report(EntryState::Error { reason })
+                }
+                remote => decide(policy, local.as_ref(), base.as_ref(), remote),
+            };
             if self.awaits_answer(index, &action) {
                 continue;
             }
@@ -1395,6 +1402,31 @@ pub(super) mod pure_tests {
             );
             let plan = run(ReconcileFolderOperation::new(input), synced);
             assert_eq!(plan.uploads, usize::from(propagate_deletes));
+        }
+    }
+
+    // A scan never answers these names, so they are neither downloaded nor deleted in the realm.
+    #[test]
+    fn unscannable_name_reported() {
+        let version = Ulid::from_bytes([4u8; 16]);
+        for (relative, usable) in [("a/b", true), ("a//b", false), ("a/.aruna/b", false)] {
+            for known in [None, Some(base("5-1-1-1", Some(version)))] {
+                let input = ReconcileInput {
+                    folder: folder(),
+                    local: BTreeMap::new(),
+                    remote: BTreeMap::from([(relative.to_string(), head(version, false))]),
+                    removed: BTreeSet::new(),
+                    now_ms: OBSERVED_AT_MS,
+                };
+                let (uploads, downloads) = match (usable, known.is_some()) {
+                    (true, true) => (1, 0),
+                    (true, false) => (0, 1),
+                    (false, _) => (0, 0),
+                };
+                let plan = run(ReconcileFolderOperation::new(input), known);
+                assert_eq!(plan.uploads, uploads, "{relative}");
+                assert_eq!(plan.downloads.len(), downloads, "{relative}");
+            }
         }
     }
 

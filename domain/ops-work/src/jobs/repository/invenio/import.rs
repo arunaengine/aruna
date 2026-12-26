@@ -70,7 +70,7 @@ impl Operation for AcquireOperation {
             return Err(not_supported("import"));
         }
         validate_id(&request.record_id)?;
-        if let Some(RepositoryPull::Update { link_id }) = request.pull {
+        if let Some((link_id, _)) = request.pull.as_ref().and_then(RepositoryPull::update_link) {
             return Ok(Next::Call(IoCall::child(PullRunningOperation::new(
                 request.job.job_id,
                 request.spec.document_id,
@@ -152,7 +152,7 @@ impl AcquireOperation {
             .ok_or_else(|| invalid("requested record absent from history"))?;
         let endpoint = session.endpoint();
         let (document, records, base) = match &request.pull {
-            Some(RepositoryPull::Update { .. }) => {
+            Some(pull) if pull.update_link().is_some() => {
                 let (jsonld, base) = request
                     .current
                     .as_ref()
@@ -391,6 +391,13 @@ impl HistoryOperation {
         let list = files["entries"]
             .as_array()
             .ok_or_else(|| invalid("missing file entries"))?;
+        // A record names the number of its files, so a shorter list is not all of them. An import
+        // of only the metadata asks for no list.
+        let count = record["files"]["count"].as_u64();
+        let short = count.is_some_and(|count| count != list.len() as u64);
+        if short && self.options.mode != ImportMode::Metadata {
+            return Err(invalid("the file listing is not complete"));
+        }
         self.entries = self
             .entries
             .checked_add(list.len() as u64 + 1)
