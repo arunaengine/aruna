@@ -501,6 +501,92 @@ async fn keeps_shared_bucket() {
     }
 }
 
+#[tokio::test]
+async fn shared_unversioned_copy() {
+    // Without versions a file that another storage record names by its bucket and path stays.
+    let bucket = (GroupBackendKind::S3, Some("data"));
+    let folder = (GroupBackendKind::Fs, None);
+    let name = format!("{VERSION}_a.csv");
+    let same = format!("raw/{name}");
+    let split = format!("data/raw/{name}");
+    let rooted = format!("data/{name}");
+    let whole = (GroupBackendKind::S3, None);
+    for (own, other, root, path, kept) in [
+        (bucket, bucket, "", &same, true),
+        (bucket, bucket, "/raw/", &name, true),
+        // The first folder of a storage without a bucket names the bucket, also above its root.
+        (bucket, whole, "", &split, true),
+        (bucket, whole, "raw", &rooted, true),
+        (bucket, whole, "raw", &split, false),
+        (bucket, whole, "", &same, false),
+        (whole, (GroupBackendKind::S3, Some("raw")), "", &name, true),
+        // The same bytes in another folder or bucket are another file.
+        (bucket, bucket, "mirror", &same, false),
+        (
+            bucket,
+            (GroupBackendKind::S3, Some("mirror")),
+            "",
+            &same,
+            false,
+        ),
+        // One import root of the node may lie in the other.
+        (folder, folder, "", &split, true),
+        (folder, folder, "", &name, true),
+        (folder, folder, "mirror", &name, false),
+    ] {
+        let (_dir, context) = setup();
+        let mut copy = old();
+        copy.backend = BackendRef::Group(Ulid::from_parts(8, 8));
+        (copy.root, copy.backend_path) = (root.to_string(), path.clone());
+        copy.ulid = Ulid::from_parts(8, 9);
+        copy.format = StoredFormat::default();
+        storage(&context, &old().backend, own).await;
+        storage(&context, &copy.backend, other).await;
+        alias_on(&context, copy.backend.clone(), EncodingClass::Raw).await;
+        let key = copy.location_key().unwrap().to_bytes().into();
+        let row = copy.to_bytes().unwrap();
+        put(&context, BLOB_LOCATIONS_KEYSPACE, key, row).await;
+        let purged = ReleaseFile {
+            version: String::new(),
+            purged: true,
+            ..file()
+        };
+        let read = drive(ReferencedOperation::new(&purged), &context).await;
+        assert_eq!(read.unwrap(), kept, "{own:?} {other:?} {copy}");
+    }
+}
+
+async fn storage(
+    context: &DriverContext,
+    backend: &BackendRef,
+    (kind, bucket): (GroupBackendKind, Option<&str>),
+) {
+    let BackendRef::Group(backend_id) = *backend else {
+        panic!("a storage of a group");
+    };
+    let bucket = bucket.map(|bucket| ("bucket".to_string(), bucket.to_string()));
+    let record = GroupStorage {
+        backend_id,
+        group_id: Ulid::from_parts(6, 6),
+        name: "tenant".to_string(),
+        kind,
+        public_config: bucket.into_iter().collect(),
+        created_at: SystemTime::UNIX_EPOCH,
+        updated_at: SystemTime::UNIX_EPOCH,
+        created_by: Default::default(),
+        disabled: false,
+        cleanup: Default::default(),
+    };
+    let row = record.to_bytes().unwrap();
+    put(
+        context,
+        STORAGE_BACKEND_KEYSPACE,
+        backend_key(backend_id),
+        row,
+    )
+    .await;
+}
+
 fn shared_rule(import_id: Ulid) -> BackendImport {
     BackendImport {
         import_id,

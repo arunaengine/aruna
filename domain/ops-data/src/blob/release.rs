@@ -12,7 +12,7 @@ use aruna_core::events::{BlobEvent, Event, StorageEvent};
 use aruna_core::keyspaces::{
     BACKEND_IMPORT_KEYSPACE, BACKEND_VERSION_KEYSPACE, BLOB_LOCATIONS_KEYSPACE,
     BLOB_VERSIONS_KEYSPACE, CLAIM_INDEX_KEYSPACE, DELETE_CLAIM_KEYSPACE, IMPORT_COUNT_KEYSPACE,
-    IMPORTED_OBJECT_KEYSPACE,
+    IMPORTED_OBJECT_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{PrefixPages, read_row, values};
@@ -24,6 +24,7 @@ use aruna_core::structs::storage::blob::{
     ResolvedBackend, VersionKey,
 };
 use aruna_core::structs::storage::cleanup::ReclaimCandidateKey;
+use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage};
 use aruna_core::structs::storage::overflow::count_key;
 use aruna_core::types::{Key, PageRows, Value};
 use tracing::warn;
@@ -36,6 +37,7 @@ use crate::blob::migration::shared::MigrationError;
 use crate::blob::reclaim::{ReclaimBlobError, ReclaimBlobOperation, ReclaimVerdict};
 use crate::s3::usage::LinkDelta;
 use aruna_core::blob_records::{iter_index_effect, owners_scan_effect};
+use aruna_ops_identity::groups::backends::backend_key;
 
 const RULE_PAGE: usize = 128;
 /// Claim index pages one pass reads past claims whose delete was sent.
@@ -789,6 +791,7 @@ enum ReferenceStep {
     ForeignRules(HashIndex),
     ForeignCopies,
     ForeignProvider,
+    ForeignPlace(BackendLocation),
     Owners,
     Rules,
     RuleRow,
@@ -844,6 +847,19 @@ impl Operation for ReferencedOperation {
                 match result.value()?.as_deref() == Some(self.version.as_bytes()) {
                     true => Ok(Next::Done(true)),
                     false => self.next_foreign(),
+                }
+            }
+            ReferenceStep::ForeignPlace(copy) => {
+                let records = (result.values()?.iter())
+                    .map(|value| value.as_deref().map(GroupStorage::from_bytes).transpose())
+                    .collect::<Result<Vec<_>, _>>()?;
+                match records.as_slice() {
+                    [Some(own), Some(other)]
+                        if !same_file((own, &self.location), (other, &copy)) =>
+                    {
+                        self.next_foreign()
+                    }
+                    _ => Ok(Next::Done(true)),
                 }
             }
             ReferenceStep::Owners => {
@@ -929,7 +945,6 @@ impl ReferencedOperation {
         }
         let step = match other.backend == wanted.backend {
             true => ReferenceStep::Location,
-            false if self.version.is_empty() => return self.next_alias(),
             false => ReferenceStep::ForeignLocation(alias),
         };
         let read = read_row(BLOB_LOCATIONS_KEYSPACE, other.to_bytes());
@@ -950,12 +965,25 @@ impl ReferencedOperation {
         self.call(ReferenceStep::Provider, read)
     }
 
-    /// Two storage records may name one provider bucket, whose version ids are unique.
+    /// Two storage records may name one provider bucket, whose version ids are unique. Without
+    /// one only the place of a file tells it.
     fn next_foreign(&mut self) -> Turn<bool> {
-        match self.foreign.pop_front() {
-            Some(copy) => self.call(ReferenceStep::ForeignProvider, version_read(&copy)),
-            None => self.next_alias(),
+        let Some(copy) = self.foreign.pop_front() else {
+            return self.next_alias();
+        };
+        if !self.version.is_empty() {
+            return self.call(ReferenceStep::ForeignProvider, version_read(&copy));
         }
+        let (BackendRef::Group(own), BackendRef::Group(other)) =
+            (&self.location.backend, &copy.backend)
+        else {
+            return self.next_foreign();
+        };
+        let reads = [*own, *other].map(|id| (STORAGE_BACKEND_KEYSPACE, backend_key(id)));
+        self.call(
+            ReferenceStep::ForeignPlace(copy),
+            IoCall::Read(reads.to_vec()),
+        )
     }
 
     /// Another rule on the same storage, such as one sharing the folder, may have a row there.
@@ -1258,6 +1286,34 @@ fn imported_row(value: &Option<Value>) -> Result<Option<ImportedObject>, Migrati
 fn same_path(left: &BackendLocation, right: &BackendLocation) -> bool {
     (&left.root, &left.storage_bucket, &left.backend_path)
         == (&right.root, &right.storage_bucket, &right.backend_path)
+}
+
+/// Whether two storage records name one file by the same path in a bucket of the same name. Their
+/// addresses tell nothing, as a provider may have several.
+fn same_file(
+    left: (&GroupStorage, &BackendLocation),
+    right: (&GroupStorage, &BackendLocation),
+) -> bool {
+    let place = |(record, location): (&GroupStorage, &BackendLocation)| {
+        let names = |part: &str| -> Vec<String> {
+            let names = part.split('/').filter(|name| !name.is_empty());
+            names.map(str::to_string).collect()
+        };
+        let mut path = names(&format!(
+            "{}/{}",
+            location.storage_bucket, location.backend_path
+        ));
+        // On a storage without a bucket the first folder names it, and the root lies below it.
+        let bucket = match record.splits() && !path.is_empty() {
+            true => vec![path.remove(0)],
+            false => names(record.container().unwrap_or_default()),
+        };
+        [bucket, names(&location.root), path].concat()
+    };
+    // An import root of the node may lie in another one, which only the node's settings tell.
+    let folders = [left.0.kind, right.0.kind] == [GroupBackendKind::Fs; 2];
+    let (left, right) = (place(left), place(right));
+    left == right || (folders && (left.ends_with(&right) || right.ends_with(&left)))
 }
 
 fn version_read(location: &BackendLocation) -> IoCall {
