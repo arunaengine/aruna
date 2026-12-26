@@ -283,8 +283,6 @@ impl ReadVaultOperation {
 
 type AllTurn = Result<Next<Vec<VaultRevision>>, ReadVaultError>;
 
-const MAX_PEER_ROUNDS: usize = 64;
-
 /// Collects every vault head across all holders, paging locally and remotely; any holder
 /// failure aborts the read instead of returning a partial view.
 #[derive(Debug, PartialEq)]
@@ -293,7 +291,6 @@ pub struct AllHeadsOperation {
     stage: AllStage,
     pages: PrefixPages,
     pending: Vec<(NodeId, Option<Ulid>)>,
-    rounds: usize,
     started_ms: Option<u64>,
     now_ms: u64,
     heads: Vec<VaultRevision>,
@@ -346,7 +343,6 @@ impl AllHeadsOperation {
             stage: AllStage::Config,
             pages,
             pending: Vec::new(),
-            rounds: 0,
             started_ms: None,
             now_ms: 0,
             heads: Vec::new(),
@@ -426,12 +422,11 @@ impl AllHeadsOperation {
             .config
             .deadline
             .saturating_sub(Duration::from_millis(elapsed));
-        if timeout.is_zero() || self.rounds >= MAX_PEER_ROUNDS {
+        if timeout.is_zero() {
             return Err(ReadVaultError::Unavailable(
                 "vault read timed out".to_string(),
             ));
         }
-        self.rounds += 1;
         let requests = self
             .pending
             .iter()
