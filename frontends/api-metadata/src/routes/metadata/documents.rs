@@ -585,7 +585,11 @@ caller's own token.
 **Limits**
 - A draft that no server has accepted is no change and does not keep a document.
 - Only the server that accepted a save is certain to know it right after. A delete that another
-  server answers may not cover that save, and the document then comes back."#,
+  server answers may not cover that save, and the document then comes back.
+- The 7 days are counted by the clocks of the servers that accepted the save and the delete. If one
+  of them is off by more than that, the document stays deleted and the author of the save is told.
+- Whoever operates a server of the realm can state a false time for its saves and deletes, and so
+  bring a document back or keep a delete from being overruled."#,
     params(("document_id" = String, Path, description = "Metadata document id, a structured document ULID as returned by create or list")),
     responses(
         (status = 204, description = "Delete durably accepted; other holders, listings and query visibility may still be catching up"),
