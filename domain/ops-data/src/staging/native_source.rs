@@ -30,7 +30,9 @@ use crate::replication::mirror_repair::SyncMirrorError;
 use crate::replication::mirror_repair::kick::KickRepairOperation;
 use crate::replication::mirror_repair::status::StoreStatusOperation;
 use crate::replication::sync_relationship::get::GetRelationshipOperation;
-use crate::replication::sync_relationship::{SyncRelationshipDirection, SyncRelationshipError};
+use crate::replication::sync_relationship::{
+    ACCOUNT_DEACTIVATED, SyncRelationshipDirection, SyncRelationshipError,
+};
 use crate::s3::object::get::{GetObjectError, GetObjectInput, GetObjectOperation, GetObjectResult};
 use crate::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
@@ -46,6 +48,7 @@ use aruna_ops_identity::auth::error::{ArunaBearerError, AuthorizeError, PolicyEn
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::realm::peer_trust::is_sync_eligible;
+use aruna_ops_identity::users::install_account::{read_user_call, read_user_result};
 
 /// This node and its realm.
 type Ids = (NodeId, RealmId);
@@ -78,6 +81,7 @@ enum PrepareStep {
     Relationship,
     RelationshipConfig,
     OwnerStatus,
+    CreatorStatus,
     RelationshipRead,
     Denied,
     Config,
@@ -145,13 +149,15 @@ impl Operation for PrepareReferenceOperation {
                 Ok(true) => Err(Reject::AccessDenied),
                 Err(_) => Err(Reject::Unavailable("owner status unavailable".to_string())),
             },
+            PrepareStep::CreatorStatus => match read_user_result(result) {
+                Ok(Some(user)) if user.stops_work() => self.denied(ACCOUNT_DEACTIVATED),
+                Ok(_) => self.relationship_read(),
+                Err(_) => Err(Reject::Unavailable(
+                    "creator status unavailable".to_string(),
+                )),
+            },
             PrepareStep::RelationshipRead => match result.child::<PreparedReference, Reject>()? {
-                Err(Reject::AccessDenied) => {
-                    let relationship = self.relationship.take().ok_or(IoError::Unfinished)?;
-                    self.step = PrepareStep::Denied;
-                    let mark = MarkDeniedOperation::new(relationship);
-                    Ok(Next::Call(IoCall::child(mark)))
-                }
+                Err(Reject::AccessDenied) => self.denied("access_denied"),
                 read => Ok(Next::Done(read?)),
             },
             PrepareStep::Denied => {
@@ -219,13 +225,15 @@ impl PrepareReferenceOperation {
     fn peer_checked(&mut self, config: Result<RealmConfigDocument, GetConfigError>) -> PrepareTurn {
         let config =
             config.map_err(|_| Reject::Unavailable("realm config unavailable".to_string()))?;
-        let creator = self
-            .relationship
-            .as_ref()
-            .ok_or(IoError::Unfinished)?
-            .created_by;
+        let relationship = self.relationship.as_ref().ok_or(IoError::Unfinished)?;
+        let creator = relationship.created_by;
         let Some(owner) = config.node_kind(&self.peer).and_then(RealmNodeKind::owner) else {
-            return self.relationship_read();
+            // The stub of a deleted sync copies nothing new and only keeps old data readable.
+            if relationship.state == SyncState::Detached {
+                return self.relationship_read();
+            }
+            self.step = PrepareStep::CreatorStatus;
+            return Ok(Next::Call(read_user_call(creator)));
         };
         if owner != creator {
             return Err(Reject::AccessDenied);
@@ -233,6 +241,14 @@ impl PrepareReferenceOperation {
         self.step = PrepareStep::OwnerStatus;
         let status = AccountDeactivatedOperation::new(&owner);
         Ok(Next::Call(IoCall::child(status)))
+    }
+
+    /// Fails the relationship for `reason`, then answers the peer that it is denied.
+    fn denied(&mut self, reason: &'static str) -> PrepareTurn {
+        let relationship = self.relationship.take().ok_or(IoError::Unfinished)?;
+        self.step = PrepareStep::Denied;
+        let mark = MarkDeniedOperation::new(relationship, reason);
+        Ok(Next::Call(IoCall::child(mark)))
     }
 
     fn relationship_read(&mut self) -> PrepareTurn {
@@ -274,11 +290,12 @@ impl PrepareReferenceOperation {
     }
 }
 
-/// Fails a relationship whose creator lost read access. A detached stub has no visible status
-/// entry, and marking it failed would stop retained reads, so only the request reports denial.
+/// Fails a relationship for `reason`. A detached stub has no visible status entry, and marking it
+/// failed would stop retained reads, so only the request reports denial.
 #[derive(Debug, PartialEq)]
 pub struct MarkDeniedOperation {
     relationship: SyncRelationship,
+    reason: &'static str,
     kicking: bool,
 }
 
@@ -292,9 +309,9 @@ impl Operation for MarkDeniedOperation {
             return Ok(Next::Done(()));
         }
         relationship.state = SyncState::Failed {
-            reason: "access_denied".to_string(),
+            reason: self.reason.to_string(),
         };
-        relationship.status.last_error = Some("access_denied".to_string());
+        relationship.status.last_error = Some(self.reason.to_string());
         let counters = &mut relationship.status.counters;
         counters.failures = counters.failures.saturating_add(1);
         counters.consecutive_failures = counters.consecutive_failures.saturating_add(1);
@@ -322,9 +339,10 @@ impl Operation for MarkDeniedOperation {
 }
 
 impl MarkDeniedOperation {
-    fn new(relationship: SyncRelationship) -> Self {
+    fn new(relationship: SyncRelationship, reason: &'static str) -> Self {
         Self {
             relationship,
+            reason,
             kicking: false,
         }
     }
@@ -777,9 +795,12 @@ fn result_metadata(
 mod tests {
     use super::*;
     use aruna_core::calls::ChildOutcome;
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::user::User;
     use aruna_core::structs::storage::replication::ArunaArn;
     use aruna_core::structs::sync_relationship::{ReferenceHandling, SyncMode, SyncStatusSnapshot};
     use aruna_core::user::id::UserId;
+    use aruna_core::user::validation::{DEACTIVATED_ATTRIBUTE, MERGED_INTO_ATTRIBUTE};
     use aruna_runner::driver::{DriverContext, drive};
     use aruna_storage::storage::memory::MemoryStorage;
 
@@ -903,16 +924,36 @@ mod tests {
         assert_eq!(read, Ok(Next::Call(creator_read(owner))));
     }
 
-    // An infrastructure peer reads as the relationship's creator without an owner check.
+    // An infrastructure peer reads as the relationship's creator, whose account must not be
+    // switched off. An account this node lacks or cannot read proves nothing.
     #[test]
     fn server_reads_creator() {
         let server = iroh::SecretKey::from_bytes(&[8; 32]).public();
         let creator = user(7);
-        let mut config = RealmConfigDocument::default_for_realm(ids().1, Vec::new());
-        config.ensure_node(server, RealmNodeKind::Server);
-        let mut prepare = relationship_checked(server, creator);
-        let read = prepare.next(child(Ok::<_, GetConfigError>(config)));
-        assert_eq!(read, Ok(Next::Call(creator_read(creator))));
+        let status = |row: Option<Vec<u8>>| {
+            let mut config = RealmConfigDocument::default_for_realm(ids().1, Vec::new());
+            config.ensure_node(server, RealmNodeKind::Server);
+            let mut prepare = relationship_checked(server, creator);
+            let asked = prepare.next(child(Ok::<_, GetConfigError>(config)));
+            assert_eq!(asked, Ok(Next::Call(read_user_call(creator))));
+            let relationship = prepare.relationship.clone().unwrap();
+            let row = row.map(|row| row.into());
+            (relationship, prepare.next(IoResult::Values(vec![row])))
+        };
+        let (off, merged) = (DEACTIVATED_ATTRIBUTE, MERGED_INTO_ATTRIBUTE);
+        for row in [
+            None,
+            Some(account(creator, &[])),
+            Some(account(creator, &[off, merged])),
+        ] {
+            let read = Ok(Next::Call(creator_read(creator)));
+            assert_eq!(status(row).1, read);
+        }
+        let (relationship, refused) = status(Some(account(creator, &[off])));
+        let mark = MarkDeniedOperation::new(relationship, ACCOUNT_DEACTIVATED);
+        assert_eq!(refused, Ok(Next::Call(IoCall::child(mark))));
+        let unread = status(Some(b"x".to_vec())).1;
+        assert!(matches!(unread, Err(Reject::Unavailable(_))), "{unread:?}");
         let mut unknown = relationship_checked(server, creator);
         let missing = unknown.next(child(Err::<RealmConfigDocument, _>(
             GetConfigError::DocumentNotFound,
@@ -920,8 +961,37 @@ mod tests {
         assert!(matches!(missing, Err(Reject::Unavailable(_))));
     }
 
+    // The stub of a deleted sync keeps old data readable for others, whatever its creator is.
+    #[test]
+    fn detached_stub_serves() {
+        let server = iroh::SecretKey::from_bytes(&[8; 32]).public();
+        let config = RealmConfigDocument::default_for_realm(ids().1, Vec::new());
+        let mut prepare = relationship_checked(server, user(7));
+        prepare.relationship.as_mut().unwrap().state = SyncState::Detached;
+        let read = prepare.next(child(Ok::<_, GetConfigError>(config)));
+        assert_eq!(read, Ok(Next::Call(creator_read(user(7)))));
+    }
+
     fn user(seed: u8) -> UserId {
         UserId::local(Ulid::from_bytes([seed; 16]), ids().1)
+    }
+
+    /// The stored row of an account with `marks`, each naming another account.
+    fn account(user_id: UserId, marks: &[&str]) -> Vec<u8> {
+        let mark = |key: &&str| (key.to_string(), user(9).to_string());
+        let account = User {
+            user_id,
+            name: "member".to_string(),
+            subject_ids: Vec::new(),
+            alias_user_ids: Default::default(),
+            attributes: marks.iter().map(mark).collect(),
+        };
+        let actor = Actor {
+            node_id: ids().0,
+            user_id,
+            realm_id: ids().1,
+        };
+        account.to_bytes(&actor).unwrap()
     }
 
     /// A read `peer` asks under a relationship of `creator`, past its relationship lookup.
@@ -1068,9 +1138,8 @@ mod tests {
         };
         storage.send_storage_effect(write).await;
 
-        drive(MarkDeniedOperation::new(relationship.clone()), &context)
-            .await
-            .unwrap();
+        let mark = MarkDeniedOperation::new(relationship.clone(), "access_denied");
+        drive(mark, &context).await.unwrap();
 
         let pending = aruna_core::plugin_runs::PENDING_ROW;
         let rows = crate::tests::journal_events(&context, pending, 10).await;

@@ -27,6 +27,8 @@ use thiserror::Error;
 use ulid::Ulid;
 
 const RELATIONSHIP_PAGE_SIZE: usize = 128;
+/// Why a sync failed whose creator's account was switched off.
+pub(crate) const ACCOUNT_DEACTIVATED: &str = "account_deactivated";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SyncRelationshipDirection {
