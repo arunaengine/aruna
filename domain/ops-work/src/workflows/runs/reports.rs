@@ -10,7 +10,7 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::WORKFLOW_TASK_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::workflow_run::{
-    WorkflowRunRecord, WorkflowTaskRecord, task_key,
+    RunState, WorkflowRunRecord, WorkflowTaskRecord, task_key,
 };
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::BucketInfo;
@@ -559,7 +559,7 @@ impl Operation for RunTimeOperation {
                 // uwe takes a run without a logged end, such as a stopped coordinator leaves, for
                 // one that goes on.
                 let goes_on = !record.state.is_terminal();
-                if log_pages.is_empty() || !(goes_on || logged_end(&log_pages)) {
+                if log_pages.is_empty() || !(goes_on || logged_end(&log_pages).is_some()) {
                     return self.tasks(record);
                 }
                 let kind = PreflightKind::ComputeTime {
@@ -592,12 +592,15 @@ impl Operation for RunTimeOperation {
     }
 }
 
-/// Whether the last run in the pages has its end.
-fn logged_end(pages: &[RunLogPage]) -> bool {
+/// Whether the last run in the pages ended as a success; `None` without its end.
+fn logged_end(pages: &[RunLogPage]) -> Option<bool> {
     let entries = pages.iter().flat_map(|page| &page.entries);
-    entries.fold(false, |ended, entry| match entry {
-        RunLogEntry::Begin { .. } => false,
-        RunLogEntry::Change { change_json, .. } => ended || change_json["change"] == "ended",
+    entries.fold(None, |ended, entry| match entry {
+        RunLogEntry::Begin { .. } => None,
+        RunLogEntry::Change { change_json, .. } if change_json["change"] == "ended" => {
+            Some(change_json["error"].is_null() && change_json["stopped"] != true)
+        }
+        RunLogEntry::Change { .. } => ended,
     })
 }
 
@@ -943,7 +946,10 @@ impl Operation for RunReportOperation {
             }
             ReportStep::Log(record) => {
                 let log_pages = pages_answer(result)?;
-                if log_pages.is_empty() {
+                // The log ends before the results are stored, so it cannot tell that this failed.
+                let refused =
+                    record.state != RunState::Succeeded && logged_end(&log_pages) == Some(true);
+                if log_pages.is_empty() || refused {
                     return self.tasks(record);
                 }
                 let kind = PreflightKind::BuildReport {
@@ -982,6 +988,10 @@ pub fn report_html(record: &WorkflowRunRecord, tasks: &[WorkflowTaskRecord]) -> 
             if task.cached { "reused" } else { "" },
         ));
     }
+    let (began, began_ms) = match record.started_at_ms {
+        Some(started) => ("Started", started),
+        None => ("Created", record.created_at_ms),
+    };
     let finished = record
         .finished_at_ms
         .and_then(time_text)
@@ -990,11 +1000,11 @@ pub fn report_html(record: &WorkflowRunRecord, tasks: &[WorkflowTaskRecord]) -> 
         .map(|error| format!("<p>Error: {}</p>\n", escape(error)))
         .unwrap_or_default();
     format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Run {run}</title></head>\n<body>\n<h1>Run {run} of {name}</h1>\n<p>State: {state}. Started {started}. Ended {finished}.</p>\n{error}<table>\n<tr><th>Task</th><th>Step</th><th>State</th><th>Result</th></tr>\n{rows}</table>\n</body>\n</html>\n",
+        "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Run {run}</title></head>\n<body>\n<h1>Run {run} of {name}</h1>\n<p>State: {state}. {began} {at}. Ended {finished}.</p>\n{error}<table>\n<tr><th>Task</th><th>Step</th><th>State</th><th>Result</th></tr>\n{rows}</table>\n</body>\n</html>\n",
         run = record.run_id,
         name = escape(&record.workflow_name),
         state = record.state.as_str(),
-        started = time_text(record.created_at_ms).unwrap_or_default(),
+        at = time_text(began_ms).unwrap_or_default(),
     )
 }
 

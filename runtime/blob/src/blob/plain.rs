@@ -794,7 +794,7 @@ impl BlobHandler {
         &self,
         backend: BackendRef,
         path: String,
-        version_id: ulid::Ulid,
+        (version_id, older): (ulid::Ulid, bool),
     ) -> BlobEvent {
         let plain = PlainPath {
             path,
@@ -809,7 +809,11 @@ impl BlobHandler {
                 return Ok(());
             };
             let path = self.object_path(&location)?;
-            native.unreserve(&path, &version_id.to_string()).await
+            let version = version_id.to_string();
+            match older {
+                true => native.unreserve_older(&path, &version).await,
+                false => native.unreserve(&path, &version).await,
+            }
         };
         match dropped.await {
             Ok(()) => BlobEvent::DeleteFinished,

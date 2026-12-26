@@ -19,8 +19,8 @@ use aruna_core::structs::identity::group_delete::check_group_write;
 use aruna_core::structs::storage::backend_import::BackendImport;
 use aruna_core::structs::storage::blob::{BackendRef, BucketInfo};
 use aruna_core::structs::storage::group_backend::{
-    BUCKET_BYTES, BUCKET_OBJECTS, BUCKET_STATE, BUCKET_TEMPLATE, DEFAULT_BUCKET, GroupBackendKind,
-    GroupStorage, LAYOUT_BUCKET, template_bucket, valid_bucket,
+    BUCKET_BYTES, BUCKET_DELETING, BUCKET_OBJECTS, BUCKET_STATE, BUCKET_TEMPLATE, DEFAULT_BUCKET,
+    GroupBackendKind, GroupStorage, LAYOUT_BUCKET, template_bucket, valid_bucket,
 };
 use aruna_core::structs::storage::overflow::{BucketLimits, LimitError};
 use aruna_core::structs::storage::routing::{
@@ -337,6 +337,13 @@ impl DefaultWrite {
         let record = owned(self.group_id, self.backend_id, record)?;
         if !record.splits() && self.checked.is_some() {
             return Err(PutGroupError::Unexpected("Verify"));
+        }
+        if let Some((bucket, _)) = self.checked.as_ref()
+            && record.bucket_state(bucket) == Some(BUCKET_DELETING)
+        {
+            return Err(PutGroupError::Conflict(format!(
+                "Bucket `{bucket}` is still being removed. Try again in a minute."
+            )));
         }
         let own_only = record.splits() && self.checked.is_none();
         self.verified = Some(record);
@@ -707,6 +714,22 @@ mod tests {
             write.next(page(rows)),
             Err(PutGroupError::Conflict(_))
         ));
+    }
+
+    #[test]
+    fn refuses_leaving_bucket() {
+        // The pending removal would delete the empty default bucket.
+        let leaving = ("bucket:lab-raw", BUCKET_DELETING);
+        let record = storage(&[("endpoint", "https://s3.lab"), leaving]);
+        let (mut operation, _) = read(Some("lab-raw"), record.clone(), Vec::new());
+        operation
+            .next(event(Event::blob(BlobEvent::BucketReady {
+                created: false,
+                used: false,
+            })))
+            .unwrap();
+        let (_, turn) = verified(&operation, &record);
+        assert!(matches!(turn, Err(PutGroupError::Conflict(_))));
     }
 
     #[test]

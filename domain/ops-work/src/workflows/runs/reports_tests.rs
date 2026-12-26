@@ -339,6 +339,24 @@ async fn reports_time_changes() {
     assert_eq!(drive(hidden, context).await, Err(CatalogError::NotFound));
 }
 
+// The run log ends before the results are stored. When that failed, the records tell the end.
+#[tokio::test]
+async fn failed_storing_told() {
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let mut run = ended(&runs, json!({"message": "Hola"}), true).await;
+    (run.state, run.error) = (RunState::Failed, Some("the bucket is full".to_string()));
+    run.started_at_ms = Some(run.created_at_ms + 60_000);
+    let (row, value) = (run_key(run.run_id).to_vec(), run.to_bytes().unwrap());
+    write(context, WORKFLOW_RUN_KEYSPACE, row, value).await;
+    let report = RunReportOperation::new(&runs.fixture.alice, run.run_id);
+    let html = drive(report, context).await.unwrap();
+    let started = run.started_at_ms.and_then(time_text).unwrap();
+    for told in ["State: failed", "the bucket is full", started.as_str()] {
+        assert!(html.contains(told), "{told}: {html}");
+    }
+}
+
 // A replica copy's pinned input held on this node is checked locally under this node's rights.
 #[tokio::test]
 async fn checks_here_pin() {
@@ -420,9 +438,9 @@ fn own_end_counts() {
     };
     let page = |entries| RunLogPage { entries };
     let earlier = page(vec![begin(), change("ended")]);
-    assert!(logged_end(std::slice::from_ref(&earlier)));
+    assert_eq!(logged_end(std::slice::from_ref(&earlier)), Some(true));
     let cut = page(vec![begin(), change("started")]);
-    assert!(!logged_end(&[earlier, cut]));
+    assert_eq!(logged_end(&[earlier, cut]), None);
 }
 
 fn by_id<'a>(document: &'a Value, id: &str) -> &'a Value {

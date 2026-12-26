@@ -30,7 +30,7 @@ use crate::metadata::visibility_index::{
 };
 
 /// Pages the search for the first public document may follow through hidden candidates.
-const EARLIEST_PAGES: usize = 64;
+pub(crate) const EARLIEST_PAGES: usize = 64;
 
 type NodeTurn = Result<Next<PublicNodePage>, VisibilityError>;
 
@@ -227,12 +227,14 @@ impl Operation for PublicListOperation {
     }
 }
 
-/// The datestamp of the oldest document anyone may read. It follows continuations, so hidden
-/// first candidates do not report an empty repository, and fails once its pages are spent.
+/// The datestamp of the oldest document anyone may read. It follows continuations past hidden first
+/// candidates. A walk whose pages are spent fails without a document; behind one it answers a day
+/// that is surely not too late.
 #[derive(Debug, PartialEq)]
 pub struct EarliestPublicOperation {
     node: (RealmId, Option<NodeId>),
     pages: usize,
+    earliest: Option<u64>,
 }
 
 impl EarliestPublicOperation {
@@ -240,15 +242,21 @@ impl EarliestPublicOperation {
         Self {
             node: (realm_id, local_node),
             pages: 0,
+            earliest: None,
         }
     }
 
     fn page(&mut self, after: Option<Key>) -> Result<Next<Option<u64>>, MetadataApiError> {
         if self.pages == EARLIEST_PAGES {
-            return Err(MetadataApiError::ServiceUnavailable);
+            let earliest = (self.earliest).ok_or(MetadataApiError::ServiceUnavailable)?;
+            // No document shows a date before its own place in the index.
+            let place = after.as_ref().and_then(cursor_position);
+            let unread = place.map_or(earliest, |(changed_ms, _)| changed_ms);
+            return Ok(Next::Done(Some(earliest.min(unread))));
         }
         self.pages += 1;
-        let page = PublicListOperation::new(self.node, (0, u64::MAX), after, 1);
+        let until = (self.earliest).map_or(u64::MAX, |earliest| earliest.saturating_sub(1));
+        let page = PublicListOperation::new(self.node, (0, until), after, 1);
         Ok(Next::Call(IoCall::child(page)))
     }
 }
@@ -264,11 +272,13 @@ impl Operation for EarliestPublicOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<Option<u64>>, MetadataApiError> {
         let page = result.child::<VisiblePage, MetadataApiError>()??;
         if let Some((_, record)) = page.entries.first() {
-            return Ok(Next::Done(Some(record.updated_at_ms)));
+            // The index follows the last change. One that opened late shows its opening, which can
+            // lie behind the date of a later row, so the rows before that date are read as well.
+            self.earliest = Some(record.updated_at_ms);
         }
         match page.next_after.filter(|_| page.more) {
             Some(after) => self.page(Some(after)),
-            None => Ok(Next::Done(None)),
+            None => Ok(Next::Done(self.earliest)),
         }
     }
 }

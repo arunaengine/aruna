@@ -220,6 +220,11 @@ impl Operation for VisiblePageOperation {
     type Output = VisiblePage;
     type Error = VisibilityError;
 
+    /// A rebuild that replaces the index meanwhile would look like the end of the list.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
+
     fn first(&mut self) -> PageTurn {
         Ok(Next::Call(state_read()))
     }

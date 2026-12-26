@@ -521,18 +521,11 @@ impl BlobHandler {
                 Err(error) => return Err(error),
             }
         }
-        match (operator, storage_path) {
-            (Some(operator), Some(path)) => {
-                let deleted = self.delete_path(operator, path).await;
-                // Nothing else ends its uploads, also when the object has to stay for now.
-                let aborted = match location {
-                    Some(location) if abandoned => {
-                        Box::pin(self.abort_uploads(location, path)).await
-                    }
-                    _ => Ok(()),
-                };
-                deleted.and(aborted)
+        match (operator, storage_path, location) {
+            (Some(operator), Some(path), Some(location)) if abandoned => {
+                self.drop_unfinished(operator, location, path).await
             }
+            (Some(operator), Some(path), _) => self.delete_path(operator, path).await,
             _ => Ok(()),
         }
     }
@@ -671,8 +664,8 @@ impl BlobHandler {
                 let operator = self.operator_from_location(&location)?;
                 let storage_path = self.object_path(&location)?;
                 let _claim = self.claim_archive(&location)?;
-                self.delete_path(&operator, &storage_path).await?;
-                Box::pin(self.abort_uploads(&location, &storage_path)).await?;
+                self.drop_unfinished(&operator, &location, &storage_path)
+                    .await?;
                 self.release_reservation(&location).await?;
                 return Ok(true);
             }
@@ -1954,6 +1947,12 @@ impl BlobHandler {
         match timeout(self.io_timeout(), operator.stat(&storage_path)).await {
             Ok(Ok(_)) => {}
             Ok(Err(error)) if error.kind() == ErrorKind::NotFound => {
+                // A write that failed before its hash was known may have left parts without a file.
+                if location.get_blake3().is_none()
+                    && let Err(error) = Box::pin(self.abort_uploads(&location, &storage_path)).await
+                {
+                    return BlobEvent::Error(error);
+                }
                 if let Err(error) = self.release_reservation(&location).await {
                     return BlobEvent::Error(error);
                 }

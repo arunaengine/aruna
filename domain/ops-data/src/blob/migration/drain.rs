@@ -1627,6 +1627,7 @@ impl AbandonOperation {
                     backend: self.intent.backend.clone(),
                     path: self.path.clone(),
                     version_id: self.intent.version_id,
+                    older: false,
                 });
                 self.step = AbandonStep::Dropped;
                 return Ok(Next::Call(drop.into()));

@@ -117,16 +117,36 @@ impl BlobHandler {
     }
 
     /// Removes an in-place target, every provider upload under its path and its reservation.
-    /// A tenant path may hold other files and uploads, so only its row goes.
+    /// A tenant path may hold other files and uploads, so only its own empty reservation and its
+    /// row go.
     pub(super) async fn discard_target(&self, location: &BackendLocation) -> Result<(), BlobError> {
         if location.is_external() {
+            // Tried once more; the row goes in any case, or it would hold up the storage's removal.
+            if let (Ok(path), Ok(Some(native))) =
+                (self.object_path(location), self.native_for(location))
+                && let Err(error) = native.unreserve(&path, &location.ulid.to_string()).await
+            {
+                tracing::warn!(%error, "The reservation of an unfinished upload stays");
+            }
             return self.release_reservation(location).await;
         }
         let path = self.object_path(location)?;
         let operator = self.operator_from_location(location)?;
-        self.delete_path(&operator, &path).await?;
-        Box::pin(self.abort_uploads(location, &path)).await?;
+        self.drop_unfinished(&operator, location, &path).await?;
         self.release_reservation(location).await
+    }
+
+    /// Deletes the object of an unfinished write at Aruna's own `path` and aborts its provider
+    /// uploads; each is tried also when the provider refuses the other.
+    pub(super) async fn drop_unfinished(
+        &self,
+        operator: &opendal::Operator,
+        location: &BackendLocation,
+        path: &str,
+    ) -> Result<(), BlobError> {
+        let deleted = self.delete_path(operator, path).await;
+        let aborted = Box::pin(self.abort_uploads(location, path)).await;
+        deleted.and(aborted)
     }
 
     /// Aborts the provider uploads under an in-place target and keeps any object there.
@@ -200,8 +220,13 @@ impl BlobHandler {
             }
             Err(error) => return BlobEvent::Error(error),
         }
+        // Until the target row replaces the reservation, a cleanup would take it for a leftover.
+        let held = self.hold_reservation(ulid);
         let reserved = match plain {
             Some(_) => Ok(template),
+            None if held.is_none() => Err(BlobError::WriteError(
+                "too many active blob reservations".to_string(),
+            )),
             None => self.reserve_bucket(&resolved.backend, &template).await,
         };
         let location = match reserved {
@@ -784,16 +809,24 @@ impl BlobHandler {
                 .map_err(|_| BlobError::DeleteError("timed out aborting the upload".into()))??;
             // A tenant path keeps what it holds but this upload's own reservation where the storage
             // keeps versions; only Aruna's own target is deleted.
-            match upload.location.is_external() {
-                true => (native.unreserve(&path, &upload.location.ulid.to_string())).await?,
-                false => {
-                    let operator = self.operator_from_location(&upload.location)?;
-                    self.delete_path(&operator, &path).await?;
+            let cleaned = async {
+                match upload.location.is_external() {
+                    true => (native.unreserve(&path, &upload.location.ulid.to_string())).await?,
+                    false => {
+                        let operator = self.operator_from_location(&upload.location)?;
+                        self.delete_path(&operator, &path).await?;
+                    }
+                }
+                self.release_reservation(&upload.location).await
+            };
+            // The provider ended the upload, so it never opens again. What fails here stays in the
+            // queue: the row of the target until its release, then the work queued behind it.
+            for left in [cleaned.await, self.queue_discard(&upload).await] {
+                if let Err(error) = left {
+                    tracing::warn!(%error, "The target of an aborted upload is cleaned up later");
                 }
             }
-            self.release_reservation(&upload.location).await?;
-            // After the release, which removes the reservation row, so this work stays queued.
-            self.queue_discard(&upload).await
+            Ok::<(), BlobError>(())
         }
         .await;
         let mut uploads = self.chains();
