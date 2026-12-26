@@ -580,8 +580,12 @@ fn record_rows_trusted() {
         (folder.source_path.as_str(), folder.target.as_str()),
         ("", "g/")
     );
+    let old = Some("1969-12-31T23:59:59Z".to_string());
+    let mut empty = row("g/empty", "", "0", "");
+    empty[3] = old.clone();
+    assert_eq!(imported(mapper.map(&empty, None)).source_path, "");
     let mut early = row("g/b", "all/g/b", "3", "");
-    early[3] = Some("1969-12-31T23:59:59Z".to_string());
+    early[3] = old;
     for bad in [
         early,
         row("g/b", "all/g/b", "", ""),

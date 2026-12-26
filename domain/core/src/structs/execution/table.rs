@@ -461,6 +461,10 @@ impl RowMapper {
         if source_path.is_empty() && size != Some(0) {
             return RowOutcome::Failed("a record without a source must be empty".to_string());
         }
+        // A stored version holds no earlier time; an empty record is written without its time.
+        if !source_path.is_empty() && modified.is_some_and(|time| time < SystemTime::UNIX_EPOCH) {
+            return RowOutcome::Failed("the modified time is before 1970".to_string());
+        }
         RowOutcome::Import(TableEntry {
             source_path,
             target,
@@ -509,10 +513,6 @@ impl RowMapper {
         let modified = match self.modified.and_then(value) {
             None => None,
             Some(time) => match chrono::DateTime::parse_from_rfc3339(time) {
-                // A stored version holds no earlier time.
-                Ok(early) if early.timestamp() < 0 => {
-                    return Err(format!("modified `{time}` is before 1970"));
-                }
                 Ok(time) => Some(SystemTime::from(time)),
                 Err(_) if chrono::NaiveDate::parse_from_str(time, "%Y-%m-%d").is_ok() => None,
                 Err(_) => return Err(format!("modified `{time}` is no RFC 3339 time or date")),
