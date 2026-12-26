@@ -1102,3 +1102,18 @@ fn handover_wakes_outbox() {
     let (_, next) = kicked(late, 1_000);
     assert_eq!(called(next), IoCall::child(step));
 }
+
+// A second new node waits behind the first; the record of the first is gone after its grace.
+#[test]
+fn released_predecessor_expands() {
+    let mut config = config(&[node(1)], RealmNodeKind::Management);
+    config.ensure_node(node(2), RealmNodeKind::Server);
+    config.candidate_maps.push(config.freeze_map(2));
+    config.placement_activations[0].activation_epoch = 2;
+    config.placement_activations[0].candidate_map_epoch = 2;
+    config.ensure_node(node(3), RealmNodeKind::Server);
+    config.candidate_maps.push(config.freeze_map(3));
+    assert!(config.placement_transitions.is_empty());
+    let mut operation = ExpansionsOperation::new(realm(), node(1), Arc::new(config));
+    assert!(runs_child(operation.first()));
+}

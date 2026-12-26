@@ -94,6 +94,10 @@ impl Operation for AssembleManifestOperation {
             return Ok(Next::Call(shard_call(ShardNetEffect::TopicFacts(topic))));
         };
         match shard_answer(result)? {
+            // A clock that could not be read is empty bytes, and no holder could ever match it.
+            ShardNetEvent::Facts { cursor, .. } if cursor.is_empty() => Err(ManifestError(
+                "the clock of the shard was not read".to_string(),
+            )),
             ShardNetEvent::Facts {
                 holder,
                 digest,
@@ -326,5 +330,21 @@ mod tests {
             operation.next(IoResult::Event(Box::new(event))),
             Err(ManifestError(_))
         ));
+    }
+
+    // Empty bytes are a clock that was not read; an empty clock still has its length.
+    #[test]
+    fn missing_clock_fails() {
+        let mut operation =
+            AssembleManifestOperation::new(RealmId::from_bytes([5; 32]), placement(1));
+        operation.entries = Some(Vec::new());
+        let facts = ShardNetEvent::Facts {
+            holder: iroh::SecretKey::from_bytes(&[1; 32]).public(),
+            digest: [1; 32],
+            cursor: Vec::new(),
+        };
+        let event = Event::Net(aruna_core::events::NetEvent::Shard(Box::new(facts)));
+        let answer = operation.next(IoResult::Event(Box::new(event)));
+        assert!(matches!(answer, Err(ManifestError(_))));
     }
 }

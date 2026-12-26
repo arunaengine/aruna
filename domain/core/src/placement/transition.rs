@@ -69,6 +69,7 @@ pub fn transition_health(config: &RealmConfigDocument, now_ms: u64) -> Transitio
         let mut stalled: Vec<u32> = transition
             .stalls
             .iter()
+            .filter(|report| transition.completion(report.bucket).is_none())
             .map(|report| report.bucket)
             .collect();
         stalled.sort_unstable();
@@ -182,7 +183,7 @@ pub fn expansion_buckets(
         preview_transition(config, strategy_id, &[], target_map_epoch)?
             .into_iter()
             .filter(|preview| {
-                preview.new_holders != preview.old_holders
+                preview.new_holders.len() > preview.old_holders.len()
                     && preview
                         .old_holders
                         .iter()
@@ -376,11 +377,46 @@ mod pure_tests {
             1
         );
 
+        // A bucket that went on after its report is no longer stalled.
+        let done = crate::structs::placement::transition::BucketCompletion {
+            bucket: 0,
+            completed_at_ms: 11,
+        };
+        config.placement_transitions[0].completed.push(done);
+        assert_eq!(transition_health(&config, 12).stalled_buckets, 0);
+
         // A terminal record is history, not health.
         config.placement_transitions[0].status = TransitionStatus::Aborted;
         assert_eq!(
             transition_health(&config, u64::MAX),
             TransitionHealth::default()
         );
+    }
+
+    // Another order of the same holders moves nothing.
+    #[test]
+    fn reordered_holders_stay() {
+        use crate::placement::shard_subject_bytes;
+        use crate::structs::placement::record::PlacementOverride;
+
+        let (mut config, strategy_id, _) = seeded();
+        let placement = PlacementRef {
+            strategy_id,
+            shard: 0,
+        };
+        let strategy = config.strategy(&strategy_id).unwrap();
+        let mut pinned = activation_holders(&config, strategy, &placement).unwrap();
+        pinned.reverse();
+        let mut map = config.candidate_map(1).unwrap().clone();
+        map.epoch = 3;
+        map.shard_overrides.push(PlacementOverride {
+            subject: shard_subject_bytes(&placement),
+            pinned,
+            excluded: Vec::new(),
+            strategy_id: None,
+        });
+        config.candidate_maps.push(map);
+        let buckets = expansion_buckets(&config, strategy_id, 3).unwrap();
+        assert!(buckets.is_empty(), "{buckets:?}");
     }
 }
