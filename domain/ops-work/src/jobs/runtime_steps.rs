@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::SCHEDULE_INDEX_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::identity::{
@@ -24,7 +25,7 @@ use ulid::Ulid;
 use super::DRAIN_BATCH_SIZE;
 use super::store::job_calls::{
     ReleaseOutcome, RequeueOutcome, cancel_running_job, complete_job, defer_job, exhaust_job,
-    fail_job, release_job, requeue_job, requeue_progressed,
+    expire_local_claim, fail_job, release_job, requeue_job, requeue_progressed,
 };
 use super::store::mutation_error::JobMutationError;
 use super::store::park_wake::AwaitOutcome;
@@ -456,15 +457,17 @@ pub enum Recovery {
 enum RecoverStep {
     Read,
     Release,
+    Expire,
     Requeue,
 }
 
-/// At startup every holder of a lease is dead, and a clean stop hands leases back, so the process
-/// ended hard. The attempt counts, or a job that ends the process would do so on every start. An
-/// external attempt goes to the reconciler, since a blind requeue would run it twice.
+/// At startup every holder of a lease on this node is dead, and a clean stop hands leases back,
+/// so the process ended hard. The attempt counts for in-process jobs; a submitted external
+/// attempt expires only this node's claim and goes to the reconciler without running twice.
 #[derive(Debug, PartialEq)]
 pub struct RecoverJobOperation {
     job_id: JobId,
+    holder: Option<NodeId>,
     now_ms: u64,
     step: RecoverStep,
 }
@@ -473,9 +476,15 @@ impl RecoverJobOperation {
     pub fn new(job_id: JobId, now_ms: u64) -> Self {
         Self {
             job_id,
+            holder: None,
             now_ms,
             step: RecoverStep::Read,
         }
+    }
+
+    pub fn for_holder(mut self, holder: NodeId) -> Self {
+        self.holder = Some(holder);
+        self
     }
 }
 
@@ -494,6 +503,12 @@ impl Operation for RecoverJobOperation {
                 let Some(record) = result.child::<Option<JobRecord>, JobMutationError>()?? else {
                     return Ok(Next::Done(Recovery::Untouched));
                 };
+                if let (Some(local), Some(claim)) = (self.holder, record.claim.as_ref())
+                    && claim.holder_node_id != local
+                    && claim.lease_expires_ms > now_ms
+                {
+                    return Ok(Next::Done(Recovery::Untouched));
+                }
                 let (token, reason) = match record.execution_class {
                     JobExecutionClass::InProcess => {
                         let Some(claim) = record.claim.as_ref() else {
@@ -508,6 +523,13 @@ impl Operation for RecoverJobOperation {
                         (Some(claim.claim_token), PROCESS_ENDED)
                     }
                     JobExecutionClass::ExternalAttempt => {
+                        if let Some(local) = self.holder
+                            && record.attempt_intent.is_some()
+                        {
+                            self.step = RecoverStep::Expire;
+                            let expire = expire_local_claim(job_id, local, now_ms);
+                            return Ok(Next::Call(IoCall::child(expire)));
+                        }
                         (None, "node restarted while job was in flight")
                     }
                 };
@@ -522,6 +544,11 @@ impl Operation for RecoverJobOperation {
                 | Err(JobMutationError::NotFound | JobMutationError::TokenMismatch) => {
                     Ok(Next::Done(Recovery::Untouched))
                 }
+                Err(error) => Err(error),
+            },
+            RecoverStep::Expire => match result.child::<Option<JobRecord>, JobMutationError>()? {
+                Ok(Some(record)) => Ok(Next::Done(Recovery::Reconcile(Box::new(record)))),
+                Ok(None) | Err(JobMutationError::NotFound) => Ok(Next::Done(Recovery::Untouched)),
                 Err(error) => Err(error),
             },
             RecoverStep::Requeue => match result.child::<RequeueOutcome, JobMutationError>()? {

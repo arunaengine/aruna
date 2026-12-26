@@ -22,6 +22,8 @@ use crate::transport::{AttemptGuard, ContainerTransport, CoordinatorTransport, L
 /// An open run or report session: each half of its channel locks on its own, so a send never
 /// waits for a pending receive. The guard ends the attempt with the last handle.
 struct Session {
+    /// The run that this session starts; `None` for a report.
+    run: Option<String>,
     reader: tokio::sync::Mutex<FrameReader>,
     writer: tokio::sync::Mutex<FrameWriter>,
     guard: Mutex<Option<Box<dyn AttemptGuard>>>,
@@ -128,7 +130,9 @@ impl WorkflowRuntime {
                 seconds: self.timeout.as_secs(),
             })??;
         let (reader, writer, guard) = connection.into_parts();
+        let run = (mode == CoordinatorMode::Run).then_some(run_id);
         let open = Arc::new(Session {
+            run: run.clone(),
             reader: tokio::sync::Mutex::new(reader),
             writer: tokio::sync::Mutex::new(writer),
             guard: Mutex::new(Some(guard)),
@@ -137,15 +141,24 @@ impl WorkflowRuntime {
             let mut sessions = self.sessions();
             match self.closed.load(Ordering::SeqCst) {
                 true => None,
-                false => Some(sessions.insert(session.clone(), open.clone())),
+                false => {
+                    // A run has one coordinator: a new start ends what is left of earlier ones.
+                    let older = |name: &String, old: &mut Arc<Session>| {
+                        *name == session || (run.is_some() && old.run == run)
+                    };
+                    let replaced: Vec<_> = sessions.extract_if(older).collect();
+                    sessions.insert(session.clone(), open.clone());
+                    Some(replaced)
+                }
             }
         };
         let Some(replaced) = replaced else {
             open.end().await;
             return Err(WorkflowError::Unavailable);
         };
-        if replaced.is_some() {
-            tracing::warn!(%session, "a coordinator session was opened again; the old one ends");
+        for (old, ended) in replaced {
+            tracing::warn!(%session, %old, "a coordinator session was replaced; the old one ends");
+            tokio::spawn(async move { ended.end().await });
         }
         Ok(())
     }

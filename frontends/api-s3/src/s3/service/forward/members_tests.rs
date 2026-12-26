@@ -140,6 +140,29 @@ async fn head_through_holder() {
     assert_eq!(output.version_id.as_deref(), Some(version.as_str()));
 }
 
+// The attributes of a key this member keeps no records of are not answered as missing.
+#[tokio::test]
+async fn attributes_name_holder() {
+    let members = members(3, &["h", "p"], 0).await;
+    put(&members, 1, "k/held", b"held").await;
+    for (on, held) in [(1, true), (0, false)] {
+        let node = &members.nodes[on];
+        let input = s3s::dto::GetObjectAttributesInput {
+            bucket: BUCKET.to_string(),
+            key: "k/held".to_string(),
+            object_attributes: vec![s3s::dto::ObjectAttributes::from_static(
+                s3s::dto::ObjectAttributes::OBJECT_SIZE,
+            )],
+            ..Default::default()
+        };
+        let asked = request(input, Method::GET, members.user_on(on), node.bucket().await);
+        match node.service.get_object_attributes(asked).await {
+            Ok(answer) => assert_eq!((held, answer.output.object_size), (true, Some(4))),
+            Err(error) => assert_eq!((held, error.code().as_str()), (false, "RangeNotHeld")),
+        }
+    }
+}
+
 // The AWS command line asks for the tags of a file before it copies it in parts: a version a
 // HEAD describes has none, here and through the member that holds it.
 #[tokio::test]

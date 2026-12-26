@@ -321,3 +321,42 @@ fn recovery_store_failures() {
     let reply = child(Err::<RequeueOutcome, _>(error()));
     assert_eq!(failed.next(reply), Err(error()));
 }
+
+// Startup recovery with a local node id expires that node's submitted external attempt directly.
+#[test]
+fn recovery_expires_local() {
+    let mut attempt = record(JobExecutionClass::ExternalAttempt, true);
+    let local = attempt.claim.as_ref().unwrap().holder_node_id;
+    attempt.claim.as_mut().unwrap().lease_expires_ms = NOW_MS + 60_000;
+    attempt.attempt_intent = Some(aruna_core::structs::execution::job::local::AttemptIntent {
+        attempt_no: 1,
+        external_name: "attempt".to_string(),
+        executor_kind: "docker".to_string(),
+        pinned_image: "alpine@sha256:digest".to_string(),
+        attempt_epoch: 1,
+        backend: "docker".to_string(),
+        config_generation: 0,
+        home_digest: aruna_core::compute::identity::home_digest("docker", None),
+    });
+    let mut run = RecoverJobOperation::new(job(), NOW_MS).for_holder(local);
+    assert!(is_child(&run.first()));
+    let next = run.next(child(Ok::<_, JobMutationError>(Some(attempt.clone()))));
+    assert!(is_child(&next));
+    let reply = child(Ok::<_, JobMutationError>(Some(attempt.clone())));
+    assert_eq!(
+        run.next(reply),
+        Ok(Next::Done(Recovery::Reconcile(Box::new(attempt))))
+    );
+}
+
+// Startup recovery spares a live lease held by another node.
+#[test]
+fn recovery_spares_other() {
+    let mut attempt = record(JobExecutionClass::ExternalAttempt, true);
+    attempt.claim.as_mut().unwrap().lease_expires_ms = NOW_MS + 60_000;
+    let other = iroh::SecretKey::from_bytes(&[9; 32]).public();
+    let mut run = RecoverJobOperation::new(job(), NOW_MS).for_holder(other);
+    assert!(is_child(&run.first()));
+    let next = run.next(child(Ok::<_, JobMutationError>(Some(attempt))));
+    assert_eq!(next, Ok(Next::Done(Recovery::Untouched)));
+}

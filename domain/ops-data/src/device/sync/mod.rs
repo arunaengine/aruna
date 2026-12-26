@@ -350,7 +350,8 @@ impl FolderPassOperation {
             now_ms: self.now_ms,
         };
         self.step = PassStep::Decide;
-        let decide = ReconcileFolderOperation::new(input);
+        let node = self.ids.map(|(realm_id, node_id)| (node_id, realm_id));
+        let decide = ReconcileFolderOperation::new(input).on_node(node);
         Ok(Next::Call(IoCall::child(decide)))
     }
 

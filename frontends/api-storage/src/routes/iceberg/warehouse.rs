@@ -9,7 +9,9 @@ use aruna_core::query::{GrantOwner, IcebergInput};
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::backend_import::TokenGrant;
-use aruna_core::structs::storage::blob::{BlobHeadKey, BucketInfo, object_permission_path};
+use aruna_core::structs::storage::blob::{
+    BlobHeadKey, BucketInfo, bucket_permission_path, object_permission_path,
+};
 use aruna_core::structs::storage::encryption::EncryptionMode;
 use aruna_core::structs::storage::table_bucket::{
     TABLES_PREFIX, TableBucket, TableClass, TablePointer, TableWrite, namespace_key, pointer_key,
@@ -73,7 +75,8 @@ pub(crate) struct Warehouse<'a> {
 }
 
 impl<'a> Warehouse<'a> {
-    /// The table bucket `bucket`; an ordinary bucket names no warehouse.
+    /// The table bucket `bucket`; an ordinary bucket names no warehouse. Names are checked before
+    /// and rights right after, so every caller without them gets one answer for both.
     pub(super) async fn open(
         state: &'a ServerState,
         auth: &'a AuthContext,
@@ -83,6 +86,10 @@ impl<'a> Warehouse<'a> {
         let context = state.get_ctx();
         let registration = drive(ReadTableOperation::new(bucket), context.as_ref()).await;
         let Some(registration) = registration.map_err(internal)? else {
+            // The bucket's kind stays hidden from a caller who may not read the bucket.
+            let (realm, node) = (state.get_realm_id(), state.get_node_id());
+            let path = bucket_permission_path(realm, info.group_id, node, bucket);
+            ensure_permission(state, auth, path, Permission::READ).await?;
             return Err(IcebergError::bad(format!("{bucket} is no table bucket")));
         };
         Ok(Self {
@@ -329,7 +336,6 @@ pub(crate) async fn sql_input(
     bucket: &str,
     (name, snapshot_id, release): (&str, Option<i64>, Option<&str>),
 ) -> Result<(IcebergInput, String), ServerError> {
-    let warehouse = Warehouse::open(state, auth, bucket).await?;
     let Some((namespace, table)) = name.split_once('.') else {
         return Err(IcebergError::bad("an Iceberg table is named `<namespace>.<table>`").into());
     };
@@ -337,6 +343,7 @@ pub(crate) async fn sql_input(
     if !(valid_name(namespace) && valid_name(table)) {
         return Err(IcebergError::bad("the table name is not valid").into());
     }
+    let warehouse = Warehouse::open(state, auth, bucket).await?;
     warehouse.allow(&path, Permission::READ).await?;
     if release.is_some() && snapshot_id.is_some() {
         let message = "a release pins its own snapshot; name a release or a snapshot";
@@ -389,10 +396,10 @@ pub(crate) async fn job_target(
     auth: &AuthContext,
     (bucket, namespace, table): (&str, &str, &str),
 ) -> Result<JobTarget, ServerError> {
-    let warehouse = Warehouse::open(state, auth, bucket).await?;
     if !(valid_name(namespace) && valid_name(table)) {
         return Err(IcebergError::bad("the table name is not valid").into());
     }
+    let warehouse = Warehouse::open(state, auth, bucket).await?;
     warehouse
         .allow(&table_path(namespace, table), Permission::WRITE)
         .await?;

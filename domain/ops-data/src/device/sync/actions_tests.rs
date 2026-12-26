@@ -7,7 +7,7 @@ use byteview::ByteView;
 
 use super::super::reconcile::pure_tests::folder;
 use super::*;
-use aruna_core::structs::synced_folder::SyncedBytes;
+use aruna_core::structs::synced_folder::{EntrySide, PendingMark, SyncedBytes};
 
 fn input(kind: ActionKind) -> ApplyActionInput {
     ApplyActionInput {
@@ -33,8 +33,13 @@ fn base(entry: EntryState) -> SyncBase {
     }
 }
 
-fn entry(realm_id: Option<RealmId>, input: ApplyActionInput) -> EntryActionOperation {
-    EntryActionOperation::new(realm_id, folder(), input, "a.txt".to_string())
+fn entry(node: Option<(NodeId, RealmId)>, input: ApplyActionInput) -> EntryActionOperation {
+    EntryActionOperation::new(node, folder(), input, "a.txt".to_string())
+}
+
+fn node() -> Option<(NodeId, RealmId)> {
+    let node_id = iroh::SecretKey::from_bytes(&[6; 32]).public();
+    Some((node_id, RealmId::from_bytes([7; 32])))
 }
 
 fn row(base: &SyncBase) -> IoResult {
@@ -59,7 +64,7 @@ fn expected() -> ExpectedEntry {
 
 fn action(input: ApplyActionInput) -> ApplyActionOperation {
     ApplyActionOperation {
-        realm_id: None,
+        node: None,
         input,
         step: ActionStep::Folder,
         folder: None,
@@ -104,7 +109,10 @@ fn replace_needs_expected() {
 fn keep_arms_uploads() {
     let mut keep = entry(None, input(ActionKind::KeepLocal));
     keep.first().unwrap();
-    keep.next(row(&base(EntryState::LocalChanged))).unwrap();
+    let deleted = EntryState::RemoteDeleted {
+        remote_version: Ulid::from_bytes([4; 16]),
+    };
+    keep.next(row(&base(deleted))).unwrap();
     assert_eq!(keep.step, EntryStep::Kept);
     assert!(matches!(
         keep.next(IoResult::Done),
@@ -113,6 +121,62 @@ fn keep_arms_uploads() {
     assert_eq!(keep.step, EntryStep::Armed);
     let failed = child(Err::<(), _>(IoError::Unfinished));
     assert!(matches!(keep.next(failed), Ok(Next::Done(_))));
+}
+
+// The kept bytes go out as a new version: the realm answers one it took before with the receipt
+// of that time, and a deletion since would stay.
+#[test]
+fn keep_renews_version() {
+    let local = EntrySide {
+        size: 4,
+        modified_at_ms: None,
+        fingerprint: Some("4-1".to_string()),
+        blake3: Some([7; 32]),
+        version_id: Some(Ulid::from_bytes([3; 16])),
+    };
+    let marker = Some(Ulid::from_bytes([5; 16]));
+    let deleted = SyncBase {
+        local: Some(local),
+        pending_at: Some(PendingMark {
+            fingerprint: Some("4-1".to_string()),
+            remote_version: marker,
+        }),
+        ..base(EntryState::RemoteDeleted {
+            remote_version: Ulid::from_bytes([4; 16]),
+        })
+    };
+    let mut keep = entry(node(), input(ActionKind::KeepLocal));
+    keep.first().unwrap();
+    assert!(matches!(
+        keep.next(row(&deleted)),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert_eq!(keep.step, EntryStep::Renewed);
+    let version = Ulid::from_bytes([9; 16]);
+    let written = keep.next(child(Ok::<_, OfferedDirectoryError>(version)));
+    assert!(written.is_ok() && keep.step == EntryStep::Kept);
+    let mut renewed = deleted;
+    renewed.local.as_mut().unwrap().version_id = Some(version);
+    // Only over the deletion that the owner saw, never over a newer file of another person.
+    let mut upload = queued_upload(folder().folder_id, "a.txt", &renewed, 0).unwrap();
+    upload.remote_version = marker;
+    let published = upload_entry(&upload).unwrap();
+    assert!(format!("{written:?}").contains(&format!("{:?}", published.2)));
+
+    // Asked once more before the next pass, as after a lost answer, that upload stays as it is.
+    let kept = SyncBase {
+        entry: EntryState::LocalChanged,
+        pending_at: None,
+        ..renewed
+    };
+    let mut again = entry(node(), input(ActionKind::KeepLocal));
+    again.first().unwrap();
+    again.next(row(&kept)).unwrap();
+    assert_eq!(again.step, EntryStep::Settled);
+    let Ok(Next::Done(record)) = again.next(IoResult::Done) else {
+        panic!("the action ends with its audit row");
+    };
+    assert_eq!(record.outcome, ActionOutcome::Stale);
 }
 
 // A conflict the owner saw may be settled since. Without a named version there is nothing to
@@ -132,7 +196,7 @@ fn settled_conflict_stale() {
         (shown.blake3, EntryState::InSync),
         ([9; 32], EntryState::LocalChanged),
     ] {
-        let mut replace = entry(Some(RealmId::from_bytes([7; 32])), given.clone());
+        let mut replace = entry(node(), given.clone());
         replace.first().unwrap();
         let settled = SyncBase {
             synced: Some(SyncedBytes {
@@ -159,7 +223,7 @@ fn refused_write_stale() {
         expected: Some(expected()),
         ..input(ActionKind::Replace)
     };
-    let mut replace = entry(Some(RealmId::from_bytes([7; 32])), given);
+    let mut replace = entry(node(), given);
     replace.first().unwrap();
     replace.next(row(&base(EntryState::InSync))).unwrap();
     let blob: Blob = aruna_core::stream::BackendStream(Box::pin(futures_util::stream::empty()));

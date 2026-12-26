@@ -725,8 +725,17 @@ impl KubernetesBackend {
             let terminated = terminated.filter(|ended| !completed || ended.exit_code == 0);
             if let Some(terminated) = terminated {
                 if !deadline {
-                    status.phase = AttemptPhase::Exited {
-                        code: terminated.exit_code,
+                    // An OOM kill never counts as a success, also when the container exited 0.
+                    status.phase = if terminated.reason.as_deref() == Some("OOMKilled")
+                        && terminated.exit_code == 0
+                    {
+                        AttemptPhase::Failed {
+                            reason: "oom-killed".to_string(),
+                        }
+                    } else {
+                        AttemptPhase::Exited {
+                            code: terminated.exit_code,
+                        }
                     };
                 }
                 status.detail = termination_detail(terminated);

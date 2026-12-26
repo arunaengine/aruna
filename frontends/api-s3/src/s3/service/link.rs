@@ -22,11 +22,12 @@ use aruna_runner::driver::drive;
 use aruna_runner::position::seal_cursor;
 use s3s::dto::{ETag, ETagCondition, GetObjectOutput, StreamingBlob};
 use s3s::{S3Response, S3Result, s3_error};
+use std::collections::HashMap;
 
 use super::ArunaS3Service;
 use super::object::object_range_request;
 use super::reads::ReadConditions;
-use super::response::ObjectResponseFields;
+use super::response::{ApplyKept, ObjectResponseFields};
 use crate::s3::error::IntoS3Error;
 
 pub(in crate::s3::service) fn link_error(error: LinkError) -> s3s::S3Error {
@@ -159,7 +160,7 @@ impl ArunaS3Service {
             Some(resolved) => resolved.content_length,
             None => i64::try_from(recorded.content_length).unwrap_or(i64::MAX),
         };
-        let output = GetObjectOutput {
+        let mut output = GetObjectOutput {
             body: Some(StreamingBlob::wrap(blob)),
             accept_ranges: Some("bytes".to_string()),
             content_length: Some(length),
@@ -173,6 +174,7 @@ impl ArunaS3Service {
             metadata: fields.metadata,
             ..Default::default()
         };
+        output.apply_kept(fields.kept);
         Ok(match resolved.is_some() {
             true => S3Response::with_status(output, http::StatusCode::PARTIAL_CONTENT),
             false => S3Response::new(output),
@@ -189,7 +191,7 @@ impl ArunaS3Service {
         access: &UserAccess,
         dest: Option<&aruna_core::structs::storage::blob::BucketInfo>,
         (bucket, key, version): (String, String, Option<ulid::Ulid>),
-        condition: WritePrecondition,
+        (condition, metadata): (WritePrecondition, Option<HashMap<String, String>>),
     ) -> S3Result<S3Response<s3s::dto::CopyObjectOutput>> {
         let dest =
             dest.ok_or_else(|| s3_error!(NoSuchBucket, "The specified bucket does not exist."))?;
@@ -223,7 +225,8 @@ impl ArunaS3Service {
             dest.group_id,
         );
         let create = CreateLinkOperation::new(&caller, destination, self.link_node(), source)
-            .with_condition(condition);
+            .with_condition(condition)
+            .with_metadata(metadata);
         let version = drive(create, &self.state).await.map_err(link_error)?;
         Ok(S3Response::new(s3s::dto::CopyObjectOutput {
             copy_object_result: Some(s3s::dto::CopyObjectResult {

@@ -17,7 +17,7 @@ use run_database::{
 };
 use workflow_graph::ExecutionGraph;
 
-use crate::changes::{LoggedChange, LoggedStart, Relocation, replay_pages, timed};
+use crate::changes::{LoggedChange, LoggedStart, Relocation, end_runs, replay_pages, timed};
 use crate::protocol::RpcClient;
 
 /// Forwards each write to the host before it applies it to its own database, so that the
@@ -70,7 +70,13 @@ impl CoordinatorRunStore {
         pages: &[RunLogPage],
         relocation: &Relocation,
     ) -> Result<(), ContractError> {
-        replay_pages(&self.inner, pages, Some(relocation))
+        replay_pages(&self.inner, pages, Some(relocation))?;
+        end_runs(&self.inner)
+    }
+
+    /// Goes on with the log of a run that started before: its changes follow number `last`.
+    pub fn follow_changes(&self, last: u64) {
+        *self.sequence.lock().unwrap_or_else(PoisonError::into_inner) = last;
     }
 
     fn forward(&self, request: HostRpcRequest) -> Result<(), DatabaseError> {
@@ -101,11 +107,10 @@ fn host_error(message: String) -> DatabaseError {
 
 impl RunStore for CoordinatorRunStore {
     fn begin(&self, run: &RunStart) -> Result<(), DatabaseError> {
-        let mut sequence = self.sequence.lock().unwrap_or_else(PoisonError::into_inner);
+        let _sending = self.sequence.lock().unwrap_or_else(PoisonError::into_inner);
         let time = now();
         let run_start_json = timed(serde_json::to_value(LoggedStart::from(run))?, time);
         self.forward(HostRpcRequest::RunLogBegin { run_start_json })?;
-        *sequence = 0;
         self.inner.begin_at(run, time)
     }
 

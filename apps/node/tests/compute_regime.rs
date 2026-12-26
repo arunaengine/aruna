@@ -6,6 +6,8 @@
 mod compute_execution;
 #[path = "operations/copy_jobs.rs"]
 mod copy_jobs;
+#[path = "operations/interrupted_run.rs"]
+mod interrupted_run;
 #[path = "job_api.rs"]
 mod job_api;
 #[path = "operations/lane_jobs.rs"]

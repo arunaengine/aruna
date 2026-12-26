@@ -53,7 +53,7 @@ use bytes::Bytes;
 use ulid::Ulid;
 
 use super::remote::{self, RemoteReadOperation};
-use super::{RunChange, change_call, changed, creator_auth};
+use super::{RunChange, changed, creator_auth, start_call};
 use crate::jobs::copy::source_length;
 use crate::workflows::CatalogError;
 
@@ -1011,11 +1011,20 @@ impl ReadDataOperation {
     }
 }
 
-/// What a write stores: bytes the coordinator uploaded, or a copy of an object of the run.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What a write stores: bytes or a stream the coordinator uploaded, or a copy of an object.
+#[derive(Debug, PartialEq)]
 pub enum WriteBody {
     Bytes(Vec<u8>),
+    Stream {
+        body: BackendStream<Result<Bytes, aruna_core::stream::StreamError>>,
+        size: Option<u64>,
+    },
     Copy(Target),
+}
+
+/// Converts a raw chunk buffer into `Bytes` for streaming into [`WriteBody::Stream`].
+pub fn bytes_of(chunk: Vec<u8>) -> Bytes {
+    Bytes::from(chunk)
 }
 
 /// Where an upload goes, resolved and checked before its chunks arrive.
@@ -1241,6 +1250,18 @@ impl Operation for WriteObjectOperation {
                 let config = result.child::<RealmConfigDocument, GetConfigError>()?;
                 let config = config.map_err(|error| CatalogError::Storage(error.to_string()))?;
                 let ceiling = config.quota.effective_group_ceiling(&info.group_id);
+                if let (
+                    Some(limit),
+                    Some(WriteBody::Stream {
+                        size: Some(size), ..
+                    }),
+                ) = (ceiling, &self.body)
+                    && *size > limit
+                {
+                    return Self::failed(ContractError::unsupported(format!(
+                        "upload of {size} bytes exceeds the group quota of {limit} bytes"
+                    )));
+                }
                 let rules = BucketRules::Named(self.target.bucket.clone());
                 let routing = SnapshotOperation::new(&self.routing, info.group_id, rules);
                 self.step = WriteStep::Routing(info, ceiling);
@@ -1323,6 +1344,12 @@ impl Operation for WriteObjectOperation {
                 let put = result.child::<PutObjectResult, PutObjectError>()?;
                 match put {
                     Ok(put) => self.written(put),
+                    Err(error @ PutObjectError::QuotaExceeded { .. }) => {
+                        Self::failed(ContractError::unsupported(error.to_string()))
+                    }
+                    Err(PutObjectError::IncompleteBody) => Self::failed(ContractError::invalid(
+                        "upload size did not match declared length",
+                    )),
                     Err(error) => Self::failed(ContractError::internal(error.to_string())),
                 }
             }
@@ -1451,9 +1478,13 @@ impl WriteObjectOperation {
         let (body, length) = match self.body.take().ok_or(IoError::Unfinished)? {
             WriteBody::Bytes(bytes) => {
                 let length = bytes.len() as u64;
-                (BackendStream::once(Bytes::from(bytes)), length)
+                (BackendStream::once(Bytes::from(bytes)), Some(length))
             }
-            WriteBody::Copy(_) => self.stream.take().ok_or(IoError::Unfinished)?,
+            WriteBody::Stream { body, size } => (body, size),
+            WriteBody::Copy(_) => {
+                let (stream, length) = self.stream.take().ok_or(IoError::Unfinished)?;
+                (stream, Some(length))
+            }
         };
         let version = self.ids.mint(self.now_ms);
         let mut put = PutObjectOperation::new(PutObjectConfig {
@@ -1464,7 +1495,7 @@ impl WriteObjectOperation {
             request: PutObjectInput {
                 bucket: self.target.bucket.clone(),
                 key: self.target.key.clone(),
-                content_length: Some(length),
+                content_length: length,
                 body: Some(body),
             },
             expected_checksums: Vec::new(),
@@ -1525,7 +1556,11 @@ impl WriteObjectOperation {
             origin: Some(origin),
         };
         self.step = WriteStep::Record(Box::new(receipt));
-        Ok(Next::Call(change_call(self.run.run_id, vec![change])))
+        Ok(Next::Call(start_call(
+            self.run.run_id,
+            Some(self.run.attempts),
+            vec![change],
+        )))
     }
 }
 

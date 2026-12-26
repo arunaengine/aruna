@@ -31,9 +31,9 @@ pub(crate) async fn collect(
     (bucket, namespace, table): (&str, &str, &str),
     (grace_ms, expire_before_ms): (u64, Option<u64>),
 ) -> Result<TableCollected, ServerError> {
-    let warehouse = Warehouse::open(state, auth, bucket).await?;
     let namespace = namespace.to_string();
     let (namespace, table) = names(&namespace, table)?;
+    let warehouse = Warehouse::open(state, auth, bucket).await?;
     warehouse
         .allow(&table_path(namespace, table), Permission::WRITE)
         .await?;

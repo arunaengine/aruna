@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{DeviceDraft, get_draft, list_drafts, preview_draft};
+use super::{DeviceDraft, QueueDraftRequest, get_draft, list_drafts, preview_draft, queue_draft};
 use crate::auth::OwnerAuth;
 use crate::error::{JsonBody, ServerError};
 use crate::metadata::model::ProfilePreviewRequest;
@@ -19,8 +19,8 @@ use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::jobs::runtime::JobsRuntime;
 use aruna_scheduler::TaskHandle;
 use aruna_storage::storage::memory::MemoryStorage;
-use axum::Json;
 use axum::extract::{Path, State};
+use axum::{Extension, Json};
 use std::sync::Arc;
 use ulid::Ulid;
 
@@ -140,6 +140,56 @@ async fn preview_marks_unchecked() {
         serde_json::to_value(preview).unwrap()["restricted_files_complete"],
         false
     );
+}
+
+// A value that the realm would drop is refused before the draft waits, and the preview names it.
+#[tokio::test]
+async fn invalid_values_refused() {
+    let (_dir, state, auth) = user_node().await;
+    for (language, valid) in [("en", true), ("not a tag", false)] {
+        let rocrate = serde_json::json!({
+            "@context": "https://w3id.org/ro/crate/1.2/context",
+            "@graph": [
+                {"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+                 "about": {"@id": "./"}, "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"}},
+                {"@id": "./", "@type": "Dataset", "description": "Draft",
+                 "name": "Draft", "keywords": {"@value": "Draft", "@language": language},
+                 "license": {"@id": "https://creativecommons.org/publicdomain/zero/1.0/"},
+                 "datePublished": "2026-09-08"}
+            ]
+        });
+        let asked = ProfilePreviewRequest {
+            rocrate: rocrate.clone(),
+            group_id: None,
+            public: false,
+        };
+        let owner = OwnerAuth(auth.clone());
+        let preview = preview_draft(State(state.clone()), owner, JsonBody(asked)).await;
+        let (_, Json(preview)) = preview.unwrap();
+        let mut codes = preview.structural_violations.iter().map(|v| &v.code);
+        let named = codes.any(|code| code == "invalid_language");
+        assert_eq!((preview.accepted, named), (valid, !valid));
+        let draft = QueueDraftRequest {
+            group_id: Ulid::generate().to_string(),
+            path: "/notes".to_string(),
+            public: false,
+            rocrate,
+        };
+        let owner = OwnerAuth(auth.clone());
+        let queued = queue_draft(
+            State(state.clone()),
+            owner,
+            Extension(None),
+            JsonBody(draft),
+        );
+        match queued.await {
+            Ok(_) => assert!(valid),
+            Err(ServerError::MetadataValidation(_)) => assert!(!valid),
+            Err(error) => panic!("{error}"),
+        }
+    }
+    let listed = list_drafts(State(state), OwnerAuth(auth)).await.unwrap();
+    assert_eq!(listed.0.drafts.len(), 1);
 }
 
 fn entry() -> PublishEntry {

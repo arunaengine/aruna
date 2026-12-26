@@ -746,6 +746,36 @@ pub fn record_stop_tombstone(
     )
 }
 
+/// Expires this node's own live claim on a submitted external attempt at startup, when the
+/// earlier process of this node is known to be dead. Leaves other holders untouched.
+pub fn expire_local_claim(
+    job_id: JobId,
+    holder: NodeId,
+    now_ms: u64,
+) -> StoreCall<Option<JobRecord>> {
+    let mutate = move |record: &mut JobRecord| {
+        if record.is_settled() || !needs_reconcile(record) {
+            return Ok(JobMutation::Skip);
+        }
+        let Some(claim) = record.claim.as_mut() else {
+            return Ok(JobMutation::Skip);
+        };
+        if claim.holder_node_id != holder || claim.lease_expires_ms <= now_ms {
+            return Ok(JobMutation::Skip);
+        }
+        claim.lease_expires_ms = now_ms;
+        record.updated_at_ms = now_ms;
+        Ok(JobMutation::Persist)
+    };
+    change_mapped(job_id, mutate, move |record, persisted| {
+        if record.is_settled() || !needs_reconcile(&record) {
+            return None;
+        }
+        let expired = (record.claim.as_ref()).is_none_or(|claim| claim.lease_expires_ms <= now_ms);
+        (persisted || expired).then_some(record)
+    })
+}
+
 #[derive(Debug, PartialEq)]
 pub enum AdoptOutcome {
     Adopted(JobRecord, AttemptControl),

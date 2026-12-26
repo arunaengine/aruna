@@ -6,7 +6,10 @@ use crate::shared;
 
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::{ByteStream, DateTime};
-use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, MetadataDirective};
+use aws_sdk_s3::types::{
+    CompletedMultipartUpload, CompletedPart, MetadataDirective, ObjectLockLegalHoldStatus,
+    ObjectLockMode,
+};
 use shared::{SeedNode, TestResult, run_step, s3_group, spawn_complete_seed};
 
 fn service_error_code<T, E>(result: &Result<T, aws_sdk_s3::error::SdkError<E>>) -> Option<String>
@@ -28,6 +31,8 @@ async fn shared_node_scenario() -> TestResult<()> {
         run_step("same_bucket_etag", same_bucket_etag(&seed)).await?;
         run_step("version_copy_old", version_copy_old(&seed)).await?;
         run_step("metadata_roundtrip", metadata_roundtrip(&seed)).await?;
+        run_step("upload_headers_kept", upload_headers_kept(&seed)).await?;
+        run_step("locks_are_refused", locks_are_refused(&seed)).await?;
         run_step("link_copy_metadata", link_copy_metadata(&seed)).await?;
         run_step("matching_etag_rejected", matching_etag_rejected(&seed)).await?;
         run_step("range_copy_assembles", range_copy_assembles(&seed)).await?;
@@ -304,6 +309,138 @@ async fn metadata_roundtrip(seed: &SeedNode) -> TestResult<()> {
         Ok(())
     }
     .await
+}
+
+// The headers of an upload come back with HEAD and GET, also from a copy and an upload in parts. A
+// copy that replaces the metadata has its own, and a signed link may ask for others.
+async fn upload_headers_kept(seed: &SeedNode) -> TestResult<()> {
+    let bucket = "s3-copy-upload-headers";
+    let client = s3_group(seed, bucket).await?;
+    client.create_bucket().bucket(bucket).send().await?;
+    client
+        .put_object()
+        .bucket(bucket)
+        .key("page")
+        .content_encoding("gzip")
+        .cache_control("max-age=60")
+        .content_disposition("attachment")
+        .content_language("de")
+        .body(ByteStream::from_static(b"not really gzip"))
+        .send()
+        .await?;
+    let copy = |key: &str| {
+        let copy = client.copy_object().bucket(bucket).key(key);
+        copy.copy_source(format!("{bucket}/page"))
+    };
+    copy("copy").send().await?;
+    copy("replaced")
+        .metadata_directive(MetadataDirective::Replace)
+        .cache_control("no-store")
+        .send()
+        .await?;
+    let parts = client.create_multipart_upload().bucket(bucket).key("parts");
+    let created = parts.content_encoding("gzip").cache_control("max-age=60");
+    let created = created.send().await?;
+    let upload_id = created.upload_id().unwrap_or_default();
+    let part = client.upload_part().bucket(bucket).key("parts");
+    let part = part.upload_id(upload_id).part_number(1);
+    let part = part.body(ByteStream::from_static(b"not really gzip"));
+    let part = part.send().await?;
+    let part = CompletedPart::builder()
+        .part_number(1)
+        .set_e_tag(part.e_tag);
+    let upload = CompletedMultipartUpload::builder().parts(part.build());
+    let complete = client.complete_multipart_upload().bucket(bucket);
+    let complete = complete.key("parts").upload_id(upload_id);
+    complete.multipart_upload(upload.build()).send().await?;
+
+    for (key, encoding, cache, disposition) in [
+        ("page", Some("gzip"), "max-age=60", Some("attachment")),
+        ("copy", Some("gzip"), "max-age=60", Some("attachment")),
+        ("replaced", None, "no-store", None),
+        ("parts", Some("gzip"), "max-age=60", None),
+    ] {
+        let head = client.head_object().bucket(bucket).key(key).send().await?;
+        let get = client.get_object().bucket(bucket).key(key).send().await?;
+        assert_eq!(head.content_encoding(), encoding, "{key}");
+        assert_eq!(get.content_encoding(), encoding, "{key}");
+        assert_eq!(head.cache_control(), Some(cache), "{key}");
+        assert_eq!(get.cache_control(), Some(cache), "{key}");
+        assert_eq!(head.content_disposition(), disposition, "{key}");
+        assert_eq!(get.content_disposition(), disposition, "{key}");
+        assert!(head.metadata().is_none_or(|metadata| metadata.is_empty()));
+        let bytes = get.body.collect().await?.into_bytes();
+        assert_eq!(bytes.as_ref(), b"not really gzip", "{key}");
+    }
+    let asked = client.get_object().bucket(bucket).key("page");
+    let asked = asked.response_content_disposition("inline").send().await?;
+    assert_eq!(asked.content_disposition(), Some("inline"));
+    let asked = client.head_object().bucket(bucket).key("page");
+    let asked = asked.response_content_disposition("inline").send().await?;
+    assert_eq!(asked.content_disposition(), Some("inline"));
+    assert_eq!(asked.cache_control(), Some("max-age=60"));
+
+    // A link that replaces the metadata brings headers of its own.
+    let link = copy("link").metadata_directive(MetadataDirective::Replace);
+    let link = link.content_disposition("inline").metadata("lab", "spire");
+    let link = link.customize().mutate_request(|request| {
+        request.headers_mut().insert("x-aruna-copy-mode", "link");
+    });
+    link.send().await?;
+    let head = client.head_object().bucket(bucket).key("link");
+    let head = head.send().await?;
+    let get = client
+        .get_object()
+        .bucket(bucket)
+        .key("link")
+        .send()
+        .await?;
+    for (disposition, metadata) in [
+        (head.content_disposition(), head.metadata()),
+        (get.content_disposition(), get.metadata()),
+    ] {
+        assert_eq!(disposition, Some("inline"));
+        let lab = metadata.and_then(|metadata| metadata.get("lab"));
+        assert_eq!(lab.map(String::as_str), Some("spire"));
+    }
+    Ok(())
+}
+
+// Nothing here keeps a file from deletion, so every request for a lock is refused, not ignored.
+async fn locks_are_refused(seed: &SeedNode) -> TestResult<()> {
+    let bucket = "s3-copy-locks";
+    let client = s3_group(seed, bucket).await?;
+    let locked = client.create_bucket().bucket(bucket);
+    let locked = locked.object_lock_enabled_for_bucket(true).send().await;
+    let refused = Some("NotImplemented");
+    assert_eq!(service_error_code(&locked).as_deref(), refused);
+    client.create_bucket().bucket(bucket).send().await?;
+    let put = |key: &str| {
+        let put = client.put_object().bucket(bucket).key(key);
+        put.body(ByteStream::from_static(b"kept"))
+    };
+    let until = DateTime::from_secs(4_102_444_800);
+    let retained = put("kept")
+        .object_lock_mode(ObjectLockMode::Compliance)
+        .object_lock_retain_until_date(until);
+    let retained = retained.send().await;
+    assert_eq!(service_error_code(&retained).as_deref(), refused);
+    let held = put("kept").object_lock_legal_hold_status(ObjectLockLegalHoldStatus::On);
+    let held = held.send().await;
+    assert_eq!(service_error_code(&held).as_deref(), refused);
+    put("free").send().await?;
+    let copy = client.copy_object().bucket(bucket).key("kept");
+    let copy = copy.copy_source(format!("{bucket}/free"));
+    let copy = copy.object_lock_legal_hold_status(ObjectLockLegalHoldStatus::On);
+    let copy = copy.send().await;
+    assert_eq!(service_error_code(&copy).as_deref(), refused);
+    let parts = client.create_multipart_upload().bucket(bucket).key("kept");
+    let parts = parts.object_lock_legal_hold_status(ObjectLockLegalHoldStatus::On);
+    let parts = parts.send().await;
+    assert_eq!(service_error_code(&parts).as_deref(), refused);
+    let kept = client.head_object().bucket(bucket).key("kept").send().await;
+    assert!(kept.is_err());
+    Ok(())
 }
 
 // A copy of a link to a file with new metadata answers a GET with it, as it does a HEAD.

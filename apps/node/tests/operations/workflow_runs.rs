@@ -285,7 +285,9 @@ async fn drives_workflow_lifecycle() -> TestResult<()> {
         &ctx,
     )
     .await?;
-    assert!(matches!(prepared, Prepared::Ready(_)));
+    let Prepared::Ready(started) = prepared else {
+        panic!("the run starts: {prepared:?}");
+    };
 
     // Build a real secret-bearing child spec and release its vault secret against the stored run.
     let task_req = StartTask {
@@ -356,7 +358,7 @@ async fn drives_workflow_lifecycle() -> TestResult<()> {
     };
     let delivery = drive(
         AnswerCallOperation::new(
-            admitted.record.clone(),
+            (*started).clone(),
             call_node,
             1,
             HostRpcRequest::DeliverOutput {
@@ -401,7 +403,7 @@ async fn drives_workflow_lifecycle() -> TestResult<()> {
     });
     drive(ApplyEventOperation::new(run_id, &task_done), &ctx).await?;
     let ended = drive(
-        FinishRunOperation::new(run_id, RunState::Succeeded, None),
+        FinishRunOperation::new(&after_deliver.record, RunState::Succeeded, None),
         &ctx,
     )
     .await?;
@@ -514,7 +516,7 @@ async fn protects_encrypted_workflow() -> TestResult<()> {
         .record;
     assert!(run.protected);
     drive(
-        FinishRunOperation::new(run.run_id, RunState::Succeeded, None),
+        FinishRunOperation::new(&run, RunState::Succeeded, None),
         &ctx,
     )
     .await?;

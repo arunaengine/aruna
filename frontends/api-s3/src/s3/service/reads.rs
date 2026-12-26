@@ -8,7 +8,7 @@ use super::attributes::{
 };
 use super::object::object_range_request;
 use super::response::{
-    attach_reference_refresh, full_object_checksums, reference_metadata_refresh,
+    ApplyKept, attach_reference_refresh, full_object_checksums, reference_metadata_refresh,
 };
 use super::view::InputView;
 use super::{ArunaS3Service, forward};
@@ -278,6 +278,7 @@ pub(super) async fn get_object(
         version_id: version_id.map(|version_id| version_id.to_string()),
         ..Default::default()
     };
+    output.apply_kept(response_fields.kept);
     if checksum_mode_enabled(&req.headers) {
         full_object_checksums(&mut output, &result.info);
     }
@@ -330,11 +331,15 @@ pub(super) async fn get_object_attributes(
     let version_id = parse_version_id(req.input.version_id)?;
     let bucket = req.input.bucket.clone();
     let key = req.input.key.clone();
-    let group_id = req
-        .extensions
-        .get::<BucketInfo>()
+    let bucket_info = req.extensions.get::<BucketInfo>().cloned();
+    let group_id = bucket_info
+        .as_ref()
         .map(|info| info.group_id)
         .unwrap_or(user_access.group_id);
+    // Only the records of this node answer here, so a range kept elsewhere is no missing key.
+    let catching_up = adapter
+        .read_scope(bucket_info.as_ref(), &key, false)
+        .await?;
 
     let result = drive(
         GetAttributesOperation::new(GetAttributesInput {
@@ -346,7 +351,9 @@ pub(super) async fn get_object_attributes(
         &adapter.state,
     )
     .await
-    .map_err(IntoS3Error::into_s3_error)?;
+    .map_err(|error| {
+        forward::catch_up_miss(error.into_s3_error(), catching_up, bucket_info.as_ref())
+    })?;
 
     // A link answers from its recorded target only to a caller who may read the target.
     if let Some(binding) = result.source_binding.as_ref() {
@@ -603,6 +610,7 @@ pub(super) async fn head_object(
         ..Default::default()
     };
 
+    output.apply_kept(response_fields.kept);
     // As on GET, a partial answer carries no full-object checksum.
     let checksums = slice.is_none() && checksum_mode_enabled(&req.headers);
     if checksums && let Some(info) = remote_info.as_ref() {

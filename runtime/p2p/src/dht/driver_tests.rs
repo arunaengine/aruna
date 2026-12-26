@@ -168,6 +168,31 @@ async fn close_driver(driver: DhtDriver, pool: ConnectionPool) {
     let _ = pool.shutdown().await;
 }
 
+// Storage work that runs at a stop keeps the store open, so the driver ends only after it, also
+// when nobody reads its answers anymore.
+#[tokio::test]
+async fn stop_awaits_storage() {
+    let (driver, pool, _directory) = make_driver(207).await;
+    let (tasks, answers) = (driver.storage_tasks.clone(), driver.io_tx.clone());
+    let (release, released) = oneshot::channel::<()>();
+    tasks.spawn(async move {
+        let _ = released.await;
+        for _ in 0..=IO_EVENT_CAPACITY {
+            let inbound_id = 1;
+            let _ = answers.send(DhtIo::InboundDropped { inbound_id }).await;
+        }
+    });
+    driver.shutdown.cancel();
+    let mut stopped = tokio::spawn(driver.run());
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut stopped).await;
+    assert!(early.is_err(), "the driver left its storage work behind");
+    release.send(()).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(20), stopped).await;
+    ended.expect("the driver ends").expect("the driver runs");
+    assert!(tasks.is_empty());
+    let _ = pool.shutdown().await;
+}
+
 fn spawn_revision_worker(
     storage: &StorageHandle,
 ) -> (

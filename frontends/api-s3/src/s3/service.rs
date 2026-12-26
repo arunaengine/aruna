@@ -494,7 +494,10 @@ impl S3 for ArunaS3Service {
         &self,
         req: S3Request<HeadObjectInput>,
     ) -> S3Result<S3Response<HeadObjectOutput>> {
-        reads::head_object(self, req).await
+        let asked = req.input.clone();
+        let mut head = reads::head_object(self, req).await?;
+        response::apply_asked(&mut head.output, asked);
+        Ok(head)
     }
 
     async fn list_parts(

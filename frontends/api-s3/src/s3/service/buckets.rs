@@ -8,6 +8,7 @@ use super::bucket::bound_refusal;
 use super::view::InputView;
 use crate::s3::cors::{map_bucket_cors, parse_bucket_cors};
 use crate::s3::error::{IntoS3Error, guard_error, internal_error};
+use crate::s3::util::reject_lock;
 use aruna_core::bucket_read::GetBucketOperation;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
@@ -52,6 +53,10 @@ pub(super) async fn create_bucket(
         error!(error = "Missing user context");
         s3_error!(UnexpectedContent, "Missing user context")
     })?;
+    reject_lock(
+        (req.input.object_lock_enabled_for_bucket).unwrap_or_default(),
+        None,
+    )?;
 
     let operation = CreateBucketOperation::new(
         req.input.bucket.clone(),

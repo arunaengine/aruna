@@ -15,7 +15,7 @@ use aruna_core::structs::execution::job::local::JobRecord;
 use aruna_core::structs::identity::features::Feature;
 use tokio::sync::{RwLock, watch};
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::executor::RangeTurns;
 use super::{EXTERNAL_CONCURRENCY_CAP, JOB_CONCURRENCY_CAP};
@@ -203,6 +203,7 @@ impl JobsRuntime {
                 progress: None,
                 cancel: CancellationToken::new(),
                 completion,
+                ended: None,
                 claim_token: ulid::Ulid::generate(),
             },
         );
@@ -241,6 +242,7 @@ impl JobsRuntime {
             .then(|| ProgressReporter::from_progress(&record.progress));
         let nonce = self.next_nonce.fetch_add(1, Ordering::Relaxed);
         let cancel = CancellationToken::new();
+        let ended = CancellationToken::new();
         let (completion, _) = watch::channel(false);
         let mut state = self.state();
         if state.draining {
@@ -248,7 +250,7 @@ impl JobsRuntime {
             state.pending_releases.push(release);
             return Admission::Draining;
         }
-        state.running.insert(
+        let replaced = state.running.insert(
             record.job_id,
             RunningJob {
                 nonce,
@@ -258,6 +260,7 @@ impl JobsRuntime {
                 cancel: cancel.clone(),
                 completion,
                 claim_token,
+                ended: Some(ended.clone()),
             },
         );
         Admission::Run(RunSlot {
@@ -265,6 +268,8 @@ impl JobsRuntime {
             claim_token,
             cancel,
             progress,
+            ended: ended.drop_guard(),
+            earlier: replaced.and_then(|job| job.ended),
         })
     }
 
@@ -308,6 +313,7 @@ impl JobsRuntime {
                 cancel: cancel.clone(),
                 completion,
                 claim_token,
+                ended: None,
             },
         );
         RecoveredAdmission::Run { nonce, cancel }
@@ -387,6 +393,11 @@ pub struct RunSlot {
     pub claim_token: ulid::Ulid,
     pub cancel: CancellationToken,
     pub progress: Option<ProgressReporter>,
+    /// Held by the task of this run until it is over.
+    pub ended: DropGuard,
+    /// Cancelled once an earlier run of the same job is over, which lost its claim but may still
+    /// go on here for a moment.
+    pub earlier: Option<CancellationToken>,
 }
 
 /// What the registry did with a claimed job.
@@ -421,6 +432,8 @@ struct RunningJob {
     cancel: CancellationToken,
     completion: watch::Sender<bool>,
     claim_token: ulid::Ulid,
+    /// Cancelled when the task of the run is over; `None` for an adopted supervisor.
+    ended: Option<CancellationToken>,
 }
 
 #[derive(Default)]

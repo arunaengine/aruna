@@ -156,12 +156,8 @@ impl CoordinatorBackend {
         name: &AttemptName,
     ) -> Result<StartTask, ExecutorError> {
         let spec = job.spec;
-        let canonical = spec
-            .canonical()
-            .map_err(|error| ExecutorError::Unsupported(error.to_string()))?;
-        let task_key_seed = String::from_utf8(canonical)
-            .map_err(|_| ExecutorError::Unsupported("the task specification is no text".into()))?;
         let (clean, secret_placeholders) = extract_secrets(&self.secrets, spec)?;
+        let task_key_seed = task_key_seed(spec, &clean, &secret_placeholders)?;
         let spec_json = serde_json::to_value(&clean)
             .map_err(|error| ExecutorError::Unsupported(error.to_string()))?;
         let folders = Folders {
@@ -517,6 +513,32 @@ impl DynBackend for CoordinatorBackend {
     }
 }
 
+/// Builds the canonical task key seed, replacing per-run secret placeholders with stable markers.
+fn task_key_seed(
+    spec: &task_model::TaskSpec,
+    clean: &task_model::TaskSpec,
+    secrets: &[SecretPlaceholder],
+) -> Result<String, ExecutorError> {
+    let canonical = match secrets.is_empty() {
+        true => spec.canonical(),
+        false => {
+            let mut keyed = clean.clone();
+            for secret in secrets {
+                let env_name = secret.env_name.as_deref().unwrap_or(&secret.name);
+                // No variable holds a NUL, so no task without the secret has this key.
+                let marker = format!("\0secret:{}", secret.name);
+                keyed
+                    .environment
+                    .insert(env_name.to_owned(), EnvironmentValue::Literal(marker));
+            }
+            keyed.canonical()
+        }
+    }
+    .map_err(|error| ExecutorError::Unsupported(error.to_string()))?;
+    String::from_utf8(canonical)
+        .map_err(|_| ExecutorError::Unsupported("the task specification is no text".into()))
+}
+
 /// Moves secret placeholders out of the task environment so the wrapper never overwrites
 /// container `vault_env`, and refuses placeholders pasted into commands or partial strings.
 fn extract_secrets(
@@ -561,26 +583,113 @@ fn extract_secrets(
     Ok((clean, found))
 }
 
-/// Puts a copy in the place of each output that is a link to a file, as a node takes no links.
-/// Of an output outside the work folder the wrapper took a copy already.
-/// The task fails when that is not possible, else its result would lack the file unseen.
-const FOLLOW: &str = r#"follow() {
-    if [ -d "$1" ] && [ ! -L "$1" ]; then
-        for entry in "$1"/* "$1"/.*; do
-            case $entry in */. | */..) ;; *) follow "$entry" ;; esac
-        done
+/// Puts a copy in the place of each linked output file or folder, as a node takes no links.
+/// Folder links that leave the work folder or lead back above themselves stay, with a message.
+/// The task fails when a copy cannot be made, else its result would lack files unseen.
+const FOLLOW: &str = r#"work_real=$(CDPATH= cd -- "$work" 2> /dev/null && pwd -P)
+# Whether the folder $1 that $2 links to may be copied below $into: it lies in the work folder and
+# holds neither $into nor itself, as the chain $3 of copied folders shows.
+may_copy() {
+    case $1/ in
+        "$work_real"/*) ;;
+        *)
+            echo "skipping linked output $2: target leaves the task folder" >&2
+            return 1
+            ;;
+    esac
+    case $into/ in
+        "$1"/*) ;;
+        *) case $3 in *"|$1|"*) ;; *) return 0 ;; esac ;;
+    esac
+    echo "skipping linked output $2: link forms a cycle" >&2
+    return 1
+}
+copy_tree() {
+    local src="$1" dst="$2" seen="$3" label="$4" entry name target real
+    # A folder that cannot be listed would look empty.
+    [ -r "$src" ] || return 1
+    if [ -n "${BASH_VERSION:-}" ]; then
+        set -- "$src"/*
+    else
+        set -- "$src"/* "$src"/.[!.]* "$src"/..?*
     fi
-    [ -L "$1" ] && [ -f "$1" ] || return 0
-    copy=$1.uwe
-    while [ -e "$copy" ] || [ -L "$copy" ]; do copy=$copy~; done
-    cp -L -- "$1" "$copy" && mv -f -- "$copy" "$1" && return 0
-    rm -f -- "$copy"
-    echo "no copy of the linked output $1 could take its place" >&2
+    for entry do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        name=${entry##*/}
+        target=$dst/$name
+        if [ -d "$entry" ]; then
+            real=$(CDPATH= cd -- "$entry" 2> /dev/null && pwd -P) || return 1
+            [ ! -L "$entry" ] || may_copy "$real" "$label/$name" "$seen" || continue
+            mkdir -- "$target" || return 1
+            copy_tree "$entry" "$target" "$seen$real|" "$label/$name" || return 1
+        elif [ -f "$entry" ]; then
+            cp -L -- "$entry" "$target" || return 1
+        fi
+    done
+    return 0
+}
+follow_dir() {
+    local path="$1" real copy
+    case $path in */*) into=${path%/*} ;; *) into=. ;; esac
+    if into=$(CDPATH= cd -- "$into" 2> /dev/null && pwd -P) \
+        && real=$(CDPATH= cd -- "$path" 2> /dev/null && pwd -P); then
+        may_copy "$real" "$path" "" || return 0
+        copy=$path.uwe
+        while [ -e "$copy" ] || [ -L "$copy" ]; do copy=$copy~; done
+        mkdir -- "$copy" && copy_tree "$path" "$copy" "|$real|" "$path" \
+            && rm -f -- "$path" && mv -- "$copy" "$path" && return 0
+        rm -rf -- "$copy"
+    fi
+    echo "no copy of the linked output $path could take its place" >&2
     lost=1
+}
+follow() {
+    local path="$1" entry copy
+    if [ -d "$path" ] && [ ! -L "$path" ]; then
+        if [ -n "${BASH_VERSION:-}" ]; then
+            set -- "$path"/*
+        else
+            set -- "$path"/* "$path"/.[!.]* "$path"/..?*
+        fi
+        for entry do
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
+            follow "$entry"
+        done
+        return 0
+    fi
+    if [ -L "$path" ] && [ -d "$path" ]; then
+        follow_dir "$path"
+        return 0
+    fi
+    [ -L "$path" ] && [ -f "$path" ] || return 0
+    copy=$path.uwe
+    while [ -e "$copy" ] || [ -L "$copy" ]; do copy=$copy~; done
+    cp -L -- "$path" "$copy" && mv -f -- "$copy" "$path" && return 0
+    rm -f -- "$copy"
+    echo "no copy of the linked output $path could take its place" >&2
+    lost=1
+}
+# Puts copies in the place of linked folders above $1. Fails when one stays, as its content is
+# not the task's to change.
+follow_above() {
+    local rest="$1" path=
+    case /$rest/ in */../*) return 1 ;; esac
+    while :; do
+        case $rest in */*) ;; *) return 0 ;; esac
+        path=$path${rest%%/*}
+        rest=${rest#*/}
+        if [ -L "$path" ]; then
+            [ ! -d "$path" ] || follow_dir "$path"
+            [ ! -L "$path" ] || return 1
+        fi
+        path=$path/
+    done
 }
 lost=
 while IFS= read -r line; do
-    case ${line#* } in /*) ;; *) follow "${line#* }" ;; esac
+    line=${line#* }
+    case $line in /*) continue ;; esac
+    if follow_above "$line"; then follow "$line"; fi
 done < "$control/manifest" 2>> "$control/stderr" || lost=1
 [ -z "$lost" ] || echo 1 > "$control/exit" || exit 1
 "#;
@@ -896,6 +1005,39 @@ mod tests {
         assert!(extract_secrets(&secrets, &partial).is_err());
     }
 
+    #[test]
+    fn keys_secret_tasks() {
+        let mut plain = plain_spec();
+        plain.format = task_model::FORMAT;
+        let plain_bytes = plain.canonical().expect("canonical");
+        let (clean, extracted) = extract_secrets(&[], &plain).expect("extracts");
+        let seed = task_key_seed(&plain, &clean, &extracted).expect("seed");
+        assert_eq!(seed.as_bytes(), plain_bytes.as_slice());
+
+        let with_secret = |name: &str, placeholder: &str, env_name: &str| {
+            let secret = SecretPlaceholder {
+                name: name.into(),
+                placeholder: placeholder.into(),
+                env_name: None,
+            };
+            let mut spec = plain.clone();
+            spec.environment.insert(
+                env_name.into(),
+                EnvironmentValue::Literal(placeholder.into()),
+            );
+            let (clean, extracted) = extract_secrets(&[secret], &spec).expect("extracts");
+            task_key_seed(&spec, &clean, &extracted).expect("seed")
+        };
+        let first = with_secret("TOKEN", "__ARUNA_SECRET_aaa_TOKEN__", "TOKEN");
+        let second = with_secret("TOKEN", "__ARUNA_SECRET_bbb_TOKEN__", "TOKEN");
+        let other_name = with_secret("OTHER", "__ARUNA_SECRET_ccc_OTHER__", "TOKEN");
+        let other_env = with_secret("TOKEN", "__ARUNA_SECRET_ddd_TOKEN__", "ALT");
+        assert_eq!(first, second);
+        assert_ne!(first, other_name);
+        assert_ne!(first, other_env);
+        assert!(!first.contains("aaa"));
+    }
+
     // A node takes no links, so an output that is one, or lies in an output folder as one, is a
     // file of its own once the task ended; other links stay.
     #[test]
@@ -929,6 +1071,142 @@ mod tests {
     const LINKING: &str = "ln -s inputs/x.bam 'a b.bam' && ln -s inputs/x.bam kept.bam && \
                            ln -s inputs/x.bam ./-d.bam && printf mine > 'a b.bam.uwe' && \
                            mkdir -p out/deep && ln -s ../../inputs/x.bam out/deep/.y.bam";
+
+    // A linked output folder, or one inside an output folder, becomes a real folder with its files,
+    // including names with spaces, a leading hyphen and leading double dots.
+    #[test]
+    fn follows_folder_links() {
+        let tool = "mkdir -p 'real dir/sub dir' 'real dir/.hidden' 'real dir/-dash' 'real dir/..dots' && \
+                    printf data > 'real dir/sub dir/a b.txt' && \
+                    printf dot > 'real dir/.hidden/b.txt' && \
+                    printf dash > 'real dir/-dash/-file.txt' && \
+                    printf dots > 'real dir/..dots/..a' && \
+                    ln -s ../../inputs/x.bam 'real dir/sub dir/in file.bam' && \
+                    ln -s 'real dir' 'out dir' && ln -s 'real dir' ./-out && \
+                    ln -s 'real dir' ..out && mkdir -p out && \
+                    ln -s '../real dir' 'out/linked dir' && \
+                    ln -s '../real dir' out/-linked && ln -s '../real dir' out/..linked";
+        let root = run_script(tool, &["out dir", "-out", "..out", "out"]);
+        for dir in [
+            "out dir",
+            "-out",
+            "..out",
+            "out/linked dir",
+            "out/-linked",
+            "out/..linked",
+        ] {
+            let path = root.path().join("work").join(dir);
+            let meta = std::fs::symlink_metadata(&path).expect("folder exists");
+            assert!(
+                meta.file_type().is_dir(),
+                "{dir} should be a real directory"
+            );
+            for (rel, want) in [
+                ("sub dir/a b.txt", "data"),
+                (".hidden/b.txt", "dot"),
+                ("-dash/-file.txt", "dash"),
+                ("..dots/..a", "dots"),
+                ("sub dir/in file.bam", "reads"),
+            ] {
+                let file = path.join(rel);
+                assert!(
+                    std::fs::symlink_metadata(&file)
+                        .expect(rel)
+                        .file_type()
+                        .is_file(),
+                    "{dir}/{rel} should be a real file"
+                );
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), want);
+            }
+        }
+        let control = |name: &str| std::fs::read_to_string(root.path().join("control").join(name));
+        assert_eq!(control("exit").expect("a code"), "0\n");
+        assert_eq!(control("stderr").expect("a text"), "");
+    }
+
+    // Folder links leaving the task work directory or forming cycles are left out with a message.
+    #[test]
+    fn skips_unsafe_links() {
+        let outside = tempfile::tempdir().expect("outside dir");
+        std::fs::write(outside.path().join("secret.txt"), "nope").expect("writes");
+        let tool = format!(
+            "mkdir -p out/a && printf ok > out/ok.txt && \
+             ln -s '{}' out/escape && ln -s .. out/a/back && ln -s . out/self",
+            outside.path().display()
+        );
+        let root = run_script(&tool, &["out"]);
+        let work = root.path().join("work");
+        assert!(
+            std::fs::symlink_metadata(work.join("out/escape"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::symlink_metadata(work.join("out/a/back"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::symlink_metadata(work.join("out/self"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("out/ok.txt")).unwrap(),
+            "ok"
+        );
+        let control = |name: &str| std::fs::read_to_string(root.path().join("control").join(name));
+        assert_eq!(control("exit").expect("a code"), "0\n");
+        let stderr = control("stderr").expect("stderr");
+        assert!(stderr.contains("leaves the task folder"), "{stderr}");
+        assert!(stderr.contains("forms a cycle"), "{stderr}");
+    }
+
+    // An output below a linked folder is delivered too. A link that leads back to a folder above
+    // itself or out of the work folder stays, and nothing outside the work folder is changed.
+    #[test]
+    fn follows_links_above() {
+        let outside = tempfile::tempdir().expect("outside dir");
+        std::fs::write(outside.path().join("own.txt"), "own").expect("writes");
+        let beyond = outside.path().join("link.txt");
+        std::os::unix::fs::symlink("own.txt", &beyond).expect("links");
+        let tool = format!(
+            "mkdir real loop pair && printf a > real/x.txt && printf b > loop/y.txt && \
+             ln -s real out && ln -s . loop/self && ln -s ../real pair/one && \
+             ln -s ../pair real/back && ln -s '{}' ext",
+            outside.path().display()
+        );
+        let root = run_script(
+            &tool,
+            &["out/*.txt", "loop/self", "pair/one", "ext/link.txt"],
+        );
+        let work = root.path().join("work");
+        let linked = |path: &std::path::Path| {
+            let meta = std::fs::symlink_metadata(path).expect("still there");
+            meta.file_type().is_symlink()
+        };
+        assert!(!linked(&work.join("out")) && !linked(&work.join("pair/one")));
+        for file in ["out/x.txt", "pair/one/x.txt"] {
+            assert_eq!(std::fs::read_to_string(work.join(file)).expect(file), "a");
+        }
+        assert!(linked(&work.join("loop/self")) && linked(&work.join("ext")) && linked(&beyond));
+        assert_eq!(
+            std::fs::read_dir(work.join("loop")).expect("lists").count(),
+            2
+        );
+        assert_eq!(std::fs::read_dir(outside.path()).expect("lists").count(), 2);
+        let control = |name: &str| std::fs::read_to_string(root.path().join("control").join(name));
+        assert_eq!(control("exit").expect("a code"), "0\n");
+        let stderr = control("stderr").expect("stderr");
+        assert!(stderr.contains("loop/self: link forms a cycle"), "{stderr}");
+        assert!(
+            stderr.contains("ext: target leaves the task folder"),
+            "{stderr}"
+        );
+    }
 
     // The wrapper took a copy of an output outside the work folder, where nobody may write.
     #[test]

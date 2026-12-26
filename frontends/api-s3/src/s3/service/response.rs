@@ -11,7 +11,7 @@ use crate::s3::util::{checksum_response_hashes, map_checksum_type, sse_header, s
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::checksum::HASH_MD5;
 use aruna_core::structs::identity::auth::AuthContext;
-use aruna_core::structs::storage::blob::CONTENT_TYPE_KEY;
+use aruna_core::structs::storage::blob::{CONTENT_TYPE_KEY, KEPT_HEADERS, kept_headers};
 use aruna_core::structs::storage::object_read::ObjectInfo;
 use aruna_core::user::validation::RESERVED_PREFIX;
 use aruna_ops_data::s3::multipart::complete::CompleteUploadResult;
@@ -23,7 +23,8 @@ use aruna_ops_data::s3::object::put::PutObjectResult;
 use aruna_runner::driver::{DriverContext, drive};
 use s3s::dto::{
     CompleteMultipartUploadOutput, DeleteObjectOutput, DeleteObjectsOutput, DeletedObject, ETag,
-    Error as S3DeleteError, GetObjectOutput, LastModified, PutObjectOutput,
+    Error as S3DeleteError, GetObjectOutput, HeadObjectInput, HeadObjectOutput, LastModified,
+    PutObjectOutput, TimestampFormat,
 };
 use s3s::{S3ErrorCode, S3Response, S3Result, s3_error};
 use std::str::FromStr;
@@ -39,17 +40,92 @@ pub(super) struct ObjectResponseFields {
     pub(super) e_tag: Option<ETag>,
     pub(super) last_modified: Option<LastModified>,
     pub(super) metadata: Option<std::collections::HashMap<String, String>>,
+    pub(super) kept: KeptHeaders,
 }
 
+/// The headers of the upload that a read answers with, see [`KEPT_HEADERS`].
+#[derive(Debug, Default)]
+pub(super) struct KeptHeaders {
+    cache_control: Option<String>,
+    content_disposition: Option<String>,
+    content_encoding: Option<String>,
+    content_language: Option<String>,
+    expires: Option<String>,
+}
+
+impl KeptHeaders {
+    pub(super) fn of(header: impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            cache_control: header("cache-control"),
+            content_disposition: header("content-disposition"),
+            content_encoding: header("content-encoding"),
+            content_language: header("content-language"),
+            expires: header("expires"),
+        }
+    }
+}
+
+pub(super) trait ApplyKept {
+    fn apply_kept(&mut self, kept: KeptHeaders);
+}
+
+macro_rules! apply_kept {
+    ($($output:ty),*) => {$(
+        impl ApplyKept for $output {
+            fn apply_kept(&mut self, kept: KeptHeaders) {
+                self.cache_control = kept.cache_control;
+                self.content_disposition = kept.content_disposition;
+                self.content_encoding = kept.content_encoding;
+                self.content_language = kept.content_language;
+                self.expires = kept.expires;
+            }
+        }
+    )*};
+}
+
+apply_kept!(GetObjectOutput, HeadObjectOutput);
+
+/// Sets the headers that a HEAD asked for, as `response-content-disposition`: the S3 library does
+/// this for a GET only.
+pub(super) fn apply_asked(output: &mut HeadObjectOutput, asked: HeadObjectInput) {
+    let expires = asked.response_expires.and_then(|expires| {
+        let mut text = Vec::new();
+        expires.format(TimestampFormat::HttpDate, &mut text).ok()?;
+        String::from_utf8(text).ok()
+    });
+    for (field, value) in [
+        (&mut output.cache_control, asked.response_cache_control),
+        (
+            &mut output.content_disposition,
+            asked.response_content_disposition,
+        ),
+        (
+            &mut output.content_encoding,
+            asked.response_content_encoding,
+        ),
+        (
+            &mut output.content_language,
+            asked.response_content_language,
+        ),
+        (&mut output.content_type, asked.response_content_type),
+        (&mut output.expires, expires),
+    ] {
+        *field = value.or(field.take());
+    }
+}
+
+/// What an object keeps of its upload: the metadata of the user and the headers for its readers.
 pub(super) fn object_metadata(
     mut metadata: std::collections::HashMap<String, String>,
     content_type: Option<&str>,
+    headers: &http::HeaderMap,
 ) -> std::collections::HashMap<String, String> {
     // Keys under the reserved prefix, such as release tags, are set by the server only.
     metadata.retain(|key, _| !key.starts_with(RESERVED_PREFIX));
     if let Some(content_type) = content_type {
         metadata.insert(CONTENT_TYPE_KEY.to_string(), content_type.to_string());
     }
+    metadata.extend(kept_headers(|name| headers.get(name)?.to_str().ok()));
     metadata
 }
 
@@ -333,6 +409,10 @@ impl ArunaS3Service {
         version_created_at: Option<SystemTime>,
     ) -> ObjectResponseFields {
         let mut response_metadata = metadata.cloned().unwrap_or_default();
+        let kept = KeptHeaders::of(|name| {
+            let (_, key) = KEPT_HEADERS.iter().find(|(header, _)| *header == name)?;
+            response_metadata.get(*key).cloned()
+        });
         // Server tags such as release labels name `/`, which no S3 header may carry.
         response_metadata.retain(|key, _| !key.starts_with(RESERVED_PREFIX));
         let content_type = response_metadata.remove(CONTENT_TYPE_KEY);
@@ -382,6 +462,7 @@ impl ArunaS3Service {
                     .or_else(|| last_refresh.map(Into::into))
             },
             metadata: (!response_metadata.is_empty()).then_some(response_metadata),
+            kept,
         }
     }
 }

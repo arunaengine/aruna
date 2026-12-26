@@ -26,7 +26,7 @@ use ulid::Ulid;
 
 use super::admit::ReconcileRunOperation;
 use super::cancel::CancelRunOperation;
-use super::reads::{ListRunsOperation, RunFilter};
+use super::reads::{ListRunsOperation, RunFilter, RunSnapshotOperation};
 use super::recover::UnattachedRunsOperation;
 use super::run::{
     FinishRunOperation, PrepareRunOperation, claim_digest, ended_outcome, prepared_outcome,
@@ -105,7 +105,10 @@ async fn claim(runs: &Runs, now_ms: u64) -> Vec<JobRecord> {
 /// Records the success of a claimed job's run and settles the job, as its session does.
 async fn finish(runs: &Runs, job: &JobRecord) -> Result<(), String> {
     let (spec, context) = (run_spec(job), &runs.fixture.context);
-    let finish = FinishRunOperation::new(spec.run_id, RunState::Succeeded, None);
+    let read = RunSnapshotOperation::new(&runs.fixture.alice, spec.run_id);
+    let run = drive(read, context).await;
+    let run = run.map_err(|error| error.to_string())?.record;
+    let finish = FinishRunOperation::new(&run, RunState::Succeeded, None);
     let ended = drive(finish, context).await;
     let ended = ended.map_err(|error| error.to_string())?;
     settle(runs, job, ended_outcome(spec.run_id, ended.state, None)).await

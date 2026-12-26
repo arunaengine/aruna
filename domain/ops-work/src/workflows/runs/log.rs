@@ -30,8 +30,9 @@ enum AppendStep {
     Write,
 }
 
-/// Appends one entry to a run's log. A repeated `Begin`, or a change at or below the newest
-/// stored sequence, is stored once: a resumed coordinator may send them again.
+/// Appends one entry to a run's log. A `Begin` right after another one, or a change at or below
+/// the newest stored sequence, is stored once. Each attempt of a run begins the log again and
+/// goes on with its sequence.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppendLogOperation {
     run_id: Ulid,
@@ -54,7 +55,7 @@ impl AppendLogOperation {
 
     fn seen(&self, head: &LogHead) -> bool {
         match &self.entry {
-            RunLogEntry::Begin { .. } => head.begun,
+            RunLogEntry::Begin { .. } => false,
             RunLogEntry::Change { seq, .. } => head.last_seq.is_some_and(|last| last >= *seq),
         }
     }
@@ -133,6 +134,10 @@ impl Operation for AppendLogOperation {
             AppendStep::Page(head) => {
                 let value = result.value()?.ok_or(IoError::Unfinished)?;
                 let page = decode_page(&value)?;
+                let begins = |entry: &RunLogEntry| matches!(entry, RunLogEntry::Begin { .. });
+                if begins(&self.entry) && page.entries.last().is_some_and(begins) {
+                    return Ok(Next::Done(()));
+                }
                 self.write(head, Some((page, value.len())))
             }
             AppendStep::Write => {

@@ -25,7 +25,7 @@ use uwe::run::{
 };
 
 use crate::backend::{CoordinatorBackend, FetchedFiles, STAGING_SCHEME};
-use crate::changes::Relocation;
+use crate::changes::{Relocation, lineage_pages, logged_starts};
 use crate::composed;
 use crate::protocol::RpcClient;
 use crate::run_store::CoordinatorRunStore;
@@ -41,15 +41,16 @@ pub async fn run_workflow(
     secrets_file: Option<&Path>,
 ) -> RunFinishedPayload {
     let cancel = rpc.cancel_token();
+    let continued = logged_starts(&run_id, &payload.prior_log_pages).0 > 0;
     let ended = prepare_and_run(&rpc, run_id.clone(), payload, secrets_file).await;
     let stopped = cancel.is_cancelled();
     // A stopped run whose tasks the host could not all stop stays cancelling until a repeat.
     let mut stop_failed = false;
-    if stopped {
+    if stopped || continued {
         let request = aruna_workflow_contract::HostRpcRequest::StopOrphans { run_id };
         if let Err(error) = rpc.call(request).await {
             tracing::warn!(%error, "the host did not stop the tasks of the run");
-            stop_failed = true;
+            stop_failed = stopped;
         }
     }
     match ended {
@@ -93,7 +94,12 @@ async fn prepare_and_run(
     let relocation = Relocation {
         root: workspace.path().to_owned(),
     };
-    store.replay_log_pages(&payload.prior_log_pages, &relocation)?;
+    // uwe refuses a run id that it knows, so it hears nothing of earlier starts of this run: the
+    // node answers their finished tasks by content and goes on with the running ones.
+    let earlier_runs = lineage_pages(&run_id, &payload.prior_log_pages);
+    store.replay_log_pages(earlier_runs, &relocation)?;
+    store.follow_changes(logged_starts(&run_id, &payload.prior_log_pages).1);
+    let resumed = payload.resume_lineage.filter(|run| *run != run_id);
     let steps = composed::step_matches(&workspace.entry, &step_settings, &payload.step_names)
         .map_err(ContractError::workflow)?;
     let allowed_steps = composed::allowed_network_steps(&steps).map_err(ContractError::workflow)?;
@@ -125,7 +131,7 @@ async fn prepare_and_run(
     settings.journal_store = Some(Arc::new(MemoryJournal::new()));
     settings.pinned_images = payload.pinned_images.into_iter().collect();
     settings.cache_namespace = payload.cache_namespace;
-    settings.resume = payload.resume_lineage.map(uwe::Resume::Run);
+    settings.resume = resumed.map(uwe::Resume::Run);
     settings.max_pending = payload.max_pending.map(|pending| pending as usize);
     if payload.network_isolated {
         settings.network = Some(NetworkRule {
@@ -684,8 +690,10 @@ async fn deliver_outputs(
                 Some(remote) => remote,
                 None => {
                     let staging = format!("{STAGING_SCHEME}deliveries/{index}");
-                    let receipt = storage::upload_file(rpc, &item.local, &staging).await?;
-                    receipt.address
+                    match storage::upload_file(rpc, &item.local, &staging).await {
+                        Err(ContractError::Cancelled { .. }) => return Ok(()),
+                        receipt => receipt?.address,
+                    }
                 }
             },
         };

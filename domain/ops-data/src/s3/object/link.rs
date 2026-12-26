@@ -6,6 +6,7 @@
 use aruna_core::id_mint::IdMint;
 use aruna_core::stream::ByteStream;
 use aruna_core::structs::storage::backend_import::WritePrecondition;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -373,6 +374,7 @@ pub struct CreateLinkOperation {
     now_ms: u64,
     step: CreateLinkStep,
     condition: WritePrecondition,
+    metadata: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -500,11 +502,18 @@ impl CreateLinkOperation {
             ids: IdMint::default(),
             step: CreateLinkStep::Access,
             condition: WritePrecondition::default(),
+            metadata: None,
         }
     }
 
     pub fn with_condition(mut self, condition: WritePrecondition) -> Self {
         self.condition = condition;
+        self
+    }
+
+    /// Sets metadata of the link itself, which a read shows beside that of its target.
+    pub fn with_metadata(mut self, metadata: Option<HashMap<String, String>>) -> Self {
+        self.metadata = metadata;
         self
     }
 
@@ -548,8 +557,11 @@ impl CreateLinkOperation {
         };
         let now = UNIX_EPOCH + Duration::from_millis(self.now_ms);
         self.step = CreateLinkStep::Write;
-        let write = WriteReferenceOperation::new(write, now, self.fresh)
+        let mut write = WriteReferenceOperation::new(write, now, self.fresh)
             .with_condition(self.condition.clone());
+        if let Some(metadata) = self.metadata.take() {
+            write = write.with_metadata(metadata);
+        }
         Ok(Next::Call(IoCall::child(write)))
     }
 }

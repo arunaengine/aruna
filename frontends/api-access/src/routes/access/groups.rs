@@ -1577,8 +1577,8 @@ administrative path.
   false when a request could not be opened; the role is created anyway.
 
 **Limits**
-- The name is trimmed, must not be empty, and must not be `admin` or `user`, which are reserved for
-  the built-in roles.
+- The name is trimmed, must not be empty, and must not be `admin`, which is reserved for the
+  built-in role. `user` is free only in a group whose built-in role of that name was deleted.
 - Every permission path must lie inside the group's own path, so a group administrator cannot mint
   authority over anything else.
 - A public role applies to every principal including anonymous callers, so it may only carry `READ`
@@ -1644,7 +1644,7 @@ pub async fn create_group_role(
     .await?;
 
     let name = request.name.trim().to_string();
-    if name.is_empty() || matches!(name.as_str(), "admin" | "user") {
+    if name.is_empty() || name == "admin" {
         return Err(ServerError::BadRequest);
     }
 

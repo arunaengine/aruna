@@ -216,6 +216,8 @@ pub struct MockNode {
     pub listed: Vec<String>,
     /// The answer to every output delivery, in place of a delivered location.
     pub fail_delivery: Option<ContractError>,
+    /// Fails `StopOrphans` to check that a continued run still finishes cleanly.
+    pub fail_stop: bool,
     pub omit_sha256: bool,
     pub events: Vec<LiveWorkflowEvent>,
     pub event_seqs: Vec<u64>,
@@ -239,6 +241,7 @@ impl MockNode {
             downloads: Vec::new(),
             listed: Vec::new(),
             fail_delivery: None,
+            fail_stop: false,
             omit_sha256: false,
             events: Vec::new(),
             event_seqs: Vec::new(),
@@ -278,6 +281,9 @@ impl MockNode {
             }
             HostRpcRequest::StopOrphans { run_id } => {
                 self.stopped_runs.push(run_id);
+                if self.fail_stop {
+                    return Some(HostRpcResult::Failed(ContractError::internal("stop down")));
+                }
                 HostRpcResult::StopOrphans {
                     stopped: self.cancelled.clone(),
                 }

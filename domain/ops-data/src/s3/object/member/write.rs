@@ -10,7 +10,7 @@ use aruna_core::id::NodeId;
 use aruna_core::member_read::{MemberBody, MemberMethod};
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::structs::storage::blob::CONTENT_TYPE_KEY;
+use aruna_core::structs::storage::blob::{CONTENT_TYPE_KEY, KEPT_HEADERS, kept_headers};
 use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::delegation::{COPY_CONTEXT_HEADER, CopyContext};
 use aruna_core::structs::storage::distribution::route::{ReadRoute, RouteError, WriteRoute};
@@ -380,6 +380,7 @@ pub fn answered_metadata(body: &MemberBody) -> HashMap<String, String> {
     if let Some(content_type) = body.header("content-type") {
         metadata.insert(CONTENT_TYPE_KEY.to_string(), content_type.to_string());
     }
+    metadata.extend(kept_headers(|name| body.header(name)));
     metadata
 }
 
@@ -395,6 +396,10 @@ pub fn answered_context(body: &MemberBody) -> Option<CopyContext> {
 pub fn copy_headers(metadata: &HashMap<String, String>, length: u64) -> Vec<Header> {
     let mut headers = vec![("content-length".to_string(), length.to_string())];
     for (name, value) in metadata {
+        if let Some((header, _)) = KEPT_HEADERS.iter().find(|(_, key)| key == name) {
+            headers.push((header.to_string(), value.clone()));
+            continue;
+        }
         match name.as_str() {
             CONTENT_TYPE_KEY => headers.push(("content-type".to_string(), value.clone())),
             // Internal tags of the source stay with the source.
@@ -545,12 +550,14 @@ mod tests {
             (CONTENT_TYPE_KEY.to_string(), "text/csv".to_string()),
             ("owner".to_string(), "lab".to_string()),
             ("aruna.sync.version".to_string(), "x".to_string()),
+            (KEPT_HEADERS[2].1.to_string(), "gzip".to_string()),
         ]);
         let mut headers = copy_headers(&metadata, 12);
         headers.sort();
         assert_eq!(
             headers,
             vec![
+                ("content-encoding".to_string(), "gzip".to_string()),
                 ("content-length".to_string(), "12".to_string()),
                 ("content-type".to_string(), "text/csv".to_string()),
                 ("x-amz-meta-owner".to_string(), "lab".to_string()),

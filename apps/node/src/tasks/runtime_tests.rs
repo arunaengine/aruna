@@ -1060,6 +1060,109 @@ async fn recovery_spares_attempts() {
     }
 }
 
+// At startup, this node's own live external-attempt leases belong to the dead process and are
+// expired so adoption runs immediately, while another node's live lease stays untouched.
+#[tokio::test]
+async fn recover_adopts_local() {
+    let (_dir, storage) = temp_storage();
+    let net = aruna_p2p::NetHandle::new(aruna_runner::testing::local_net(), storage.clone())
+        .await
+        .unwrap();
+    let local = net.node_id();
+    let mut context = aruna_runner::testing::test_context(storage.clone());
+    context.net_handle = Some(net.clone());
+    let runtime = JobsRuntime::new();
+    let now_ms = unix_timestamp_millis();
+
+    let seed = |job_id: JobId, holder: NodeId| {
+        let token = Ulid::generate();
+        let mut record = probe_record(job_id, 3, 0, None);
+        record.execution_class = JobExecutionClass::ExternalAttempt;
+        record.state = JobState::Running;
+        record.claim = Some(JobClaim {
+            holder_node_id: holder,
+            claim_token: token,
+            lease_expires_ms: now_ms + 60_000,
+        });
+        (record, token)
+    };
+    let intent = || AttemptIntent {
+        attempt_no: 1,
+        external_name: "attempt".to_string(),
+        executor_kind: "docker".to_string(),
+        pinned_image: "alpine@sha256:digest".to_string(),
+        attempt_epoch: 0,
+        backend: "docker".to_string(),
+        config_generation: 0,
+        home_digest: aruna_core::compute::identity::home_digest("docker", None),
+    };
+
+    let local_id = JobId::from_bytes([0xE1; 16]);
+    let other_id = JobId::from_bytes([0xE2; 16]);
+    let cancel_id = JobId::from_bytes([0xE3; 16]);
+    let (local_rec, local_tok) = seed(local_id, local);
+    let (other_rec, other_tok) = seed(other_id, node_id(99));
+    let (cancel_rec, cancel_tok) = seed(cancel_id, local);
+    for (rec, tok) in [
+        (&local_rec, local_tok),
+        (&other_rec, other_tok),
+        (&cancel_rec, cancel_tok),
+    ] {
+        insert_job(&context, rec).await.unwrap();
+        record_attempt_intent(&context, rec.job_id, tok, intent(), None, None, now_ms)
+            .await
+            .unwrap();
+    }
+    set_cancel_requested(&context, cancel_id, now_ms)
+        .await
+        .unwrap();
+
+    assert_eq!(recover_stale_jobs(&runtime, &context).await.unwrap(), 0);
+
+    // Local dead holder's lease is expired and adopted right away, once only.
+    let adopt_now = unix_timestamp_millis();
+    let AdoptOutcome::Adopted(adopted, _) =
+        adopt_external_attempt(&context, local_id, local, adopt_now)
+            .await
+            .unwrap()
+    else {
+        panic!("local dead holder must be adopted immediately after startup recovery");
+    };
+    assert_eq!(adopted.attempts, 0);
+    assert_ne!(adopted.claim.unwrap().claim_token, local_tok);
+    let second = adopt_external_attempt(&context, local_id, local, adopt_now)
+        .await
+        .unwrap();
+    assert!(
+        matches!(second, AdoptOutcome::Skipped),
+        "adopted job must not be taken over a second time"
+    );
+
+    // Another node's live lease stays untouched.
+    let other = read_job_record(&context, other_id, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(other.claim.as_ref().unwrap().claim_token, other_tok);
+    assert!(other.claim.as_ref().unwrap().lease_expires_ms > adopt_now);
+    let other_adopt = adopt_external_attempt(&context, other_id, local, adopt_now)
+        .await
+        .unwrap();
+    assert!(matches!(other_adopt, AdoptOutcome::Skipped));
+
+    // A cancel requested before the hard stop survives recovery and adoption.
+    let AdoptOutcome::Adopted(cancelled, _) =
+        adopt_external_attempt(&context, cancel_id, local, adopt_now)
+            .await
+            .unwrap()
+    else {
+        panic!("cancelled local external attempt must be adopted immediately");
+    };
+    assert!(cancelled.cancel_requested);
+
+    net.shutdown().await;
+}
+
 async fn expire_lease(context: &DriverContext, job_id: JobId) {
     mutate_job(context, job_id, |record| {
         if let Some(claim) = record.claim.as_mut() {

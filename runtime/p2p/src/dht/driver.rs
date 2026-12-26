@@ -21,6 +21,7 @@ use iroh::endpoint::{RecvStream, SendStream};
 use tokio::sync::oneshot;
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tracing::{Instrument, Span, debug, debug_span, field, info_span, trace, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
@@ -71,6 +72,8 @@ pub struct DhtDriver {
     connection_pool: ConnectionPool,
     storage: Arc<dyn StoragePort>,
     storage_locks: Arc<StorageLocks>,
+    /// Running storage work; each task keeps the store open.
+    storage_tasks: TaskTracker,
     cmd_rx: DriverCmdReceiver,
     inbound_rx: InboundReceiver,
     io_tx: IoSender,
@@ -120,6 +123,7 @@ impl DhtDriver {
             connection_pool,
             storage,
             storage_locks: Arc::new(StorageLocks::default()),
+            storage_tasks: TaskTracker::new(),
             cmd_rx,
             inbound_rx,
             io_tx,
@@ -216,6 +220,10 @@ impl DhtDriver {
             reject_driver_cmd(cmd, terminal_error.clone());
         }
         self.inbound_contexts.clear();
+        // Nothing reads the answers of the last storage work, and the store closes after this.
+        drop(self.io_rx);
+        self.storage_tasks.close();
+        self.storage_tasks.wait().await;
     }
 
     #[tracing::instrument(
@@ -956,7 +964,7 @@ impl DhtDriver {
     ) {
         let storage = self.storage.clone();
         let io_tx = self.io_tx.clone();
-        tokio::spawn(
+        self.storage_tasks.spawn(
             async move {
                 let effect = Effect::Storage(StorageEffect::Read {
                     key_space: DHT_KEYSPACE,
@@ -1077,7 +1085,7 @@ impl DhtDriver {
         let io_tx = self.io_tx.clone();
         let clock = self.clock.clone();
         let locks = self.storage_locks.clone();
-        tokio::spawn(
+        self.storage_tasks.spawn(
             async move {
                 let mutation = StorageMutation::Merge { entries };
                 match run_storage_io(
@@ -1130,7 +1138,7 @@ impl DhtDriver {
         let io_tx = self.io_tx.clone();
         let clock = self.clock.clone();
         let locks = self.storage_locks.clone();
-        tokio::spawn(
+        self.storage_tasks.spawn(
             async move {
                 let mutation = StorageMutation::Prune {
                     index,
@@ -1181,7 +1189,7 @@ impl DhtDriver {
     ) {
         let storage = self.storage.clone();
         let io_tx = self.io_tx.clone();
-        tokio::spawn(
+        self.storage_tasks.spawn(
             async move {
                 match iter_deadlines(&storage, op_id, stage, index, limit, None).await {
                     Ok(entries) => {
