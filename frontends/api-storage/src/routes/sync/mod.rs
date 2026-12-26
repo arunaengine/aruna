@@ -42,7 +42,7 @@ use aruna_ops_data::replication::sync_relationship::list::ListRelationshipsOpera
 use aruna_ops_data::replication::sync_relationship::remove::RemoveOutgoingOperation;
 use aruna_ops_data::replication::sync_relationship::store::StoreRelationshipOperation;
 use aruna_ops_data::replication::sync_relationship::{
-    SyncRelationshipDirection, SyncRelationshipError,
+    SyncRelationshipDirection, SyncRelationshipError, blocks_create,
 };
 use aruna_runner::driver::{drive, drive_retry};
 use axum::extract::{Path, Query, State};
@@ -291,6 +291,9 @@ node checks WRITE on the target bucket before it accepts its half of the relatio
 
 **Limits**
 - Source and target must differ.
+- A second relationship with the same source, target and mode is refused with 409. One that failed
+  because its creator lost the access does not count for anybody else: the files it linked keep
+  their names and versions and are linked again through the new relationship.
 - Bucket names must be non-empty and free of `/`, and workspace buckets are refused.
 - A bucket stored on several nodes is refused as source and as target. A distributed bucket with
   one member node is refused as target only.
@@ -361,7 +364,7 @@ node checks WRITE on the target bucket before it accepts its half of the relatio
             )
         ),
         (status = 404, description = "The source bucket is unknown to this node, or the target node does not know the target bucket", body = ErrorResponse),
-        (status = 409, description = "An enabled relationship with the same source, target and mode already exists, or the source or target bucket is stored on several nodes", body = ErrorResponse),
+        (status = 409, description = "A relationship with the same source, target and mode already exists, or the source or target bucket is stored on several nodes", body = ErrorResponse),
         (status = 502, description = "The target node could not be reached to store its mirror; nothing was created, a partial mirror is repaired in the background, and the caller may retry", body = ErrorResponse),
         (status = 503, description = "This node has no readable record of the members of the source bucket yet; the caller may retry", body = ErrorResponse)
     ),
@@ -436,17 +439,6 @@ pub async fn create_sync(
         Some(request.source.bucket.clone()),
     )
     .await?;
-    if existing.iter().any(|relationship| {
-        relationship.state != SyncState::Detached
-            && relationship.source == source
-            && relationship.target == target
-            && relationship.mode == mode
-    }) {
-        return Err(ServerError::Conflict(
-            "sync relationship already exists".to_string(),
-        ));
-    }
-
     let relationship = SyncRelationship {
         id: Ulid::generate(),
         source,
@@ -460,6 +452,10 @@ pub async fn create_sync(
         state: SyncState::Enabled,
         status: SyncStatusSnapshot::default(),
     };
+    let mut existing = existing.iter();
+    if existing.any(|existing| blocks_create(existing, &relationship)) {
+        return Err(SyncRelationshipError::Duplicate.into());
+    }
     let context = state.get_ctx();
     drive(
         MirrorRecordOperation::stage(relationship.clone(), SyncMirrorIntent::Reconcile),

@@ -55,7 +55,7 @@ use super::version_replication::{
 use crate::replication::mirror_repair::SyncMirrorError;
 use crate::replication::mirror_repair::kick::KickRepairOperation;
 use crate::replication::mirror_repair::status::StoreStatusOperation;
-use crate::replication::sync_relationship::ACCOUNT_DEACTIVATED;
+use crate::replication::sync_relationship::{ACCESS_DENIED, ACCOUNT_DEACTIVATED};
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::structs::storage::replication_queue::MemberTarget;
 use aruna_core::structs::storage::replication_queue::ReplicateScopeTarget;
@@ -1290,7 +1290,7 @@ impl ProcessJobOperation {
                     return self.finish(Ok(BlobJobOutcome::Failed));
                 }
                 self.watch_group = group_id;
-                return self.denied("access_denied");
+                return self.denied(ACCESS_DENIED);
             }
             Err((SourceAuthorizationError::Unavailable(error), group_id)) => {
                 self.watch_group = group_id;
@@ -1540,7 +1540,7 @@ impl ProcessJobOperation {
             None => counts,
         };
         if denied && self.relationship.is_some() {
-            return self.denied("access_denied");
+            return self.denied(ACCESS_DENIED);
         }
         self.failure(failure, error)
     }

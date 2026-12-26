@@ -19,7 +19,7 @@ use aruna_core::keyspaces::{
 use aruna_core::operation::Operation;
 use aruna_core::rows::PrefixPages;
 use aruna_core::structs::sync_relationship::{
-    SyncRelationship, sync_relationship_key, sync_relationship_prefix,
+    SyncRelationship, SyncState, sync_relationship_key, sync_relationship_prefix,
 };
 use aruna_core::types::{Key, Value};
 use byteview::ByteView;
@@ -29,6 +29,8 @@ use ulid::Ulid;
 const RELATIONSHIP_PAGE_SIZE: usize = 128;
 /// Why a sync failed whose creator's account was switched off.
 pub(crate) const ACCOUNT_DEACTIVATED: &str = "account_deactivated";
+/// Why a relationship failed whose creator may no longer read the source.
+pub(crate) const ACCESS_DENIED: &str = "access_denied";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SyncRelationshipDirection {
@@ -138,8 +140,19 @@ fn record_step(
     Ok(Next::Done(()))
 }
 
-fn same_create_identity(left: &SyncRelationship, right: &SyncRelationship) -> bool {
-    left.source == right.source && left.target == right.target && left.mode == right.mode
+/// Whether `existing` keeps `wanted` from being made. A detached stub does not, and neither does one
+/// that failed because its creator lost the access, unless that person asks: they resume it.
+pub fn blocks_create(existing: &SyncRelationship, wanted: &SyncRelationship) -> bool {
+    let abandoned = match &existing.state {
+        SyncState::Detached => return false,
+        SyncState::Failed { reason } => {
+            [ACCESS_DENIED, ACCOUNT_DEACTIVATED].contains(&reason.as_str())
+        }
+        _ => false,
+    };
+    let same = (&existing.source, &existing.target, existing.mode)
+        == (&wanted.source, &wanted.target, wanted.mode);
+    same && !(abandoned && existing.created_by != wanted.created_by)
 }
 
 fn storage_key(

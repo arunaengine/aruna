@@ -31,7 +31,7 @@ use crate::replication::mirror_repair::kick::KickRepairOperation;
 use crate::replication::mirror_repair::status::StoreStatusOperation;
 use crate::replication::sync_relationship::get::GetRelationshipOperation;
 use crate::replication::sync_relationship::{
-    ACCOUNT_DEACTIVATED, SyncRelationshipDirection, SyncRelationshipError,
+    ACCESS_DENIED, ACCOUNT_DEACTIVATED, SyncRelationshipDirection, SyncRelationshipError,
 };
 use crate::s3::object::get::{GetObjectError, GetObjectInput, GetObjectOperation, GetObjectResult};
 use crate::s3::object::head::{
@@ -157,7 +157,7 @@ impl Operation for PrepareReferenceOperation {
                 )),
             },
             PrepareStep::RelationshipRead => match result.child::<PreparedReference, Reject>()? {
-                Err(Reject::AccessDenied) => self.denied("access_denied"),
+                Err(Reject::AccessDenied) => self.denied(ACCESS_DENIED),
                 read => Ok(Next::Done(read?)),
             },
             PrepareStep::Denied => {
