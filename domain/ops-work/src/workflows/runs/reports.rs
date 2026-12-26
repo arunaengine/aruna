@@ -324,7 +324,7 @@ pub fn why_json(task: &WorkflowTaskRecord, why: Option<&Value>) -> Value {
                 .collect();
             format!("The task ran again: {}", lines.join("; "))
         }
-        _ => "The task ran; no earlier run of its lineage had this task.".to_owned(),
+        _ => "The task ran. No comparison with an earlier run is available.".to_owned(),
     };
     let earlier = why.map(|why| json!({ "run_id": why["run"], "task_id": why["task"] }));
     json!({
