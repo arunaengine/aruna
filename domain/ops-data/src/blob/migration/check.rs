@@ -106,10 +106,9 @@ impl CheckVersionOperation {
     /// Writes or clears the broken row, then ends with `outcome`.
     fn record(&mut self, outcome: CheckOutcome) -> Step {
         let key = Key::from(self.version_key.to_bytes()?);
-        let mut change = HeldChange {
-            held: vec![(BLOB_VERSIONS_KEYSPACE, key.clone(), self.seen.clone())],
-            ..HeldChange::default()
-        };
+        let mut change = HeldChange::default();
+        let seen = (BLOB_VERSIONS_KEYSPACE, key.clone(), self.seen.clone());
+        change.held.push(seen);
         match (outcome, self.version.clone()) {
             (CheckOutcome::Broken(reason), Some(version)) => {
                 let row = BrokenVersion {
