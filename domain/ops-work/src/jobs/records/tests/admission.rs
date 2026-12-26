@@ -697,3 +697,51 @@ fn old_family_moves() {
     };
     assert_eq!(judge(1, Some(&pruned)), Admission::Pruned);
 }
+
+// Once a new incarnation holds its spec, an old spec from the pruned incarnation stays refused
+// so its cancel cannot enter; a sibling spec of the new one still enters.
+#[test]
+fn pruned_spec_blocked() {
+    use aruna_core::structs::execution::job::identity::JobId;
+
+    let family = Family::new([73u8; 32]);
+    let view = family.view();
+    let pruned = tombstone(1_000, true);
+    let old_spec = family.spec();
+    let old_cancel = family.sign(
+        &family.holder,
+        JobFamilyRecord::Cancel(family.cancel(&old_spec)),
+    );
+    let old_envelope = family.sign(
+        &family.holder,
+        JobFamilyRecord::Spec(Box::new(old_spec.clone())),
+    );
+    let mut fresh_spec = family.spec_for(JobId::from_bytes([10u8; 16]), family.holder.public());
+    fresh_spec.created_at_ms = 1_000 + CLOCK_MARGIN_MS + 1;
+    let fresh_spec = fresh_spec.store_digest().expect("spec digest stored");
+    let held = stored(&[family.sign(&family.holder, JobFamilyRecord::Spec(Box::new(fresh_spec)))]);
+    let active = FamilyState {
+        tombstone: Some(&pruned),
+        ..state(Some(&view), &held)
+    };
+
+    assert_eq!(
+        plan_append(&active, &[], old_envelope.clone(), Some(node(2))),
+        (Admission::Pruned, AppendPlan::default())
+    );
+    let (cancel_outcome, cancel_plan) = plan_append(&active, &[], old_cancel, Some(node(2)));
+    assert_eq!(
+        cancel_outcome,
+        Admission::Pending(PendingNeed::Evidence(JobRecordKind::Spec))
+    );
+    assert!(cancel_plan.admitted.is_empty());
+
+    let mut sibling = family.spec_for(JobId::from_bytes([11u8; 16]), secret(2).public());
+    sibling.created_at_ms = 1_000 + CLOCK_MARGIN_MS + 2;
+    let sibling = sibling.store_digest().expect("spec digest stored");
+    let sibling = family.sign(&secret(2), JobFamilyRecord::Spec(Box::new(sibling)));
+    assert_eq!(
+        plan_append(&active, &[], sibling, Some(node(2))).0,
+        Admission::Authentic
+    );
+}
