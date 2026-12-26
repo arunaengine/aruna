@@ -537,7 +537,7 @@ async fn downgrade_steps(mounts: &Mounts) -> TestResult<()> {
         .await
         .map_err(failed)?;
 
-    // Downgrade after key revocation refuses both the downgrade and the following close.
+    // Without the right to write, the downgrade and the following close are refused.
     let created = backend
         .create_file(
             &caller,
@@ -567,9 +567,10 @@ async fn downgrade_steps(mounts: &Mounts) -> TestResult<()> {
         backend.open(&caller, revoked_file, &read_only).await,
         Err(NfsStat4::Access)
     );
+    // The close keeps the bytes for recovery and says that the name did not get them.
     assert_eq!(
         backend.close(&caller, revoked_file, &owner).await,
-        Err(NfsStat4::Access)
+        Err(NfsStat4::Io)
     );
     assert!(mounts.missing("revoked.txt").await);
     Ok(())
