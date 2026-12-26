@@ -399,11 +399,20 @@ impl RunTaskOperation {
         self.request.name = name.to_owned();
     }
 
+    /// Asks for a result that may answer the attempt. No verdict on the attempt before means that
+    /// only the way to its result failed, so its job need not run again.
     fn lookup(&mut self) -> TaskNext {
-        if self.request.saved_results != SavedResults::Use {
+        let (saved, attempt) = (self.request.saved_results, self.request.attempt);
+        let replaces = saved == SavedResults::Replace;
+        if saved == SavedResults::Ignore || (replaces && attempt <= 1) {
             return self.queue();
         }
-        let lookup = LookupCacheOperation::new(&self.run, self.scope, &self.task_key);
+        let run = &self.run;
+        let mut lookup = LookupCacheOperation::new(run, self.scope, &self.task_key);
+        if attempt > 1 {
+            let row = waiting_key(run.run_id, run.attempts, self.task_id, attempt - 1);
+            lookup = lookup.waiting(row, replaces);
+        }
         self.step = TaskStep::Lookup;
         Ok(Next::Call(IoCall::child(lookup)))
     }
@@ -543,7 +552,8 @@ impl RunTaskOperation {
             false => tail.clone(),
         };
         let mut task = self.record(RunState::Succeeded);
-        task.cached = true;
+        // A result that still waits for its verdict comes from a job of this start.
+        task.cached = !hit.record.scope_namespace.is_empty();
         task.exit_code = Some(hit.record.exit_code);
         let (prior_start, prior_end) = self.prior_times.unwrap_or((None, None));
         task.started_at_ms = prior_start.or(Some(self.now_ms));

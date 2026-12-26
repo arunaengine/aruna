@@ -25,7 +25,7 @@ use aruna_core::structs::execution::job::input::{
 use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::execution::workflow_run::{
     AppletOrigin, CacheScope, RunOutput, RunState, WorkflowRunRecord, WorkflowTaskRecord, run_key,
-    run_prefix, task_key,
+    run_prefix, task_key, waiting_key,
 };
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
@@ -1851,7 +1851,8 @@ fn retry_drops_child() {
     request.attempt = 2;
     let key = task_key_of(&request.task_key_seed);
     let scope = super::cache::task_scope(&run, &request);
-    let lookup = super::cache::LookupCacheOperation::new(&run, scope, &key);
+    let lookup = super::cache::LookupCacheOperation::new(&run, scope, &key)
+        .waiting(waiting_key(run.run_id, run.attempts, 7, 1), false);
     let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(request));
     assert!(matches!(task.first(), Ok(Next::Call(IoCall::Read(_)))));
     let value = stored.to_bytes().unwrap();

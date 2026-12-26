@@ -85,7 +85,8 @@ enum LookupStep {
 pub struct LookupCacheOperation {
     run: WorkflowRunRecord,
     task_key: String,
-    pending: Vec<String>,
+    /// The rows to ask, the last one first.
+    pending: Vec<(KeySpace, Key)>,
     candidate: Option<WorkflowCacheRecord>,
     checks: Vec<RunFile>,
     /// Results on other nodes count as not found, since one of these did not answer before.
@@ -97,12 +98,13 @@ type LookupNext = Result<Next<Option<CacheHit>>, CatalogError>;
 
 impl LookupCacheOperation {
     pub fn new(run: &WorkflowRunRecord, scope: CacheScope, task_key: &str) -> Self {
-        let mut pending = namespaces(run, scope);
-        pending.reverse();
+        let rows = namespaces(run, scope).into_iter().rev();
         Self {
             run: run.clone(),
             task_key: task_key.to_owned(),
-            pending,
+            pending: rows
+                .map(|name| (WORKFLOW_CACHE_KEYSPACE, cache_row(&name, task_key)))
+                .collect(),
             candidate: None,
             checks: Vec::new(),
             nearby: false,
@@ -110,17 +112,23 @@ impl LookupCacheOperation {
         }
     }
 
+    /// Asks first for the result of an earlier attempt that still waits for its verdict at `row`,
+    /// and with `alone` for no other one.
+    pub fn waiting(mut self, row: Key, alone: bool) -> Self {
+        if alone {
+            self.pending.clear();
+        }
+        self.pending.push((RUN_LOG_KEYSPACE, row));
+        self
+    }
+
     fn next_namespace(&mut self) -> LookupNext {
         self.candidate = None;
-        let Some(namespace) = self.pending.pop() else {
+        let Some(row) = self.pending.pop() else {
             return Ok(Next::Done(None));
         };
         self.step = LookupStep::Row;
-        let row = cache_row(&namespace, &self.task_key);
-        Ok(Next::Call(IoCall::Read(vec![(
-            WORKFLOW_CACHE_KEYSPACE,
-            row,
-        )])))
+        Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
     fn next_check(&mut self) -> LookupNext {
@@ -184,10 +192,12 @@ impl Operation for LookupCacheOperation {
                         return self.next_namespace();
                     }
                 };
-                let non_run = !record.scope_namespace.starts_with("run:");
+                // A result that waits for its verdict names no place, and is one of this run too.
+                let place = &record.scope_namespace;
+                let shared = !place.is_empty() && !place.starts_with("run:");
                 if record.exit_code != 0
                     || record.task_key != self.task_key
-                    || (non_run && (record.has_secrets || !record.deterministic))
+                    || (shared && (record.has_secrets || !record.deterministic))
                 {
                     return self.next_namespace();
                 }

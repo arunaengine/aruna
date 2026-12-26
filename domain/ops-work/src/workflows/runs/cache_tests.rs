@@ -19,7 +19,7 @@ use aruna_ops_data::s3::object::put::{PutObjectError, PutObjectOperation, PutObj
 use aruna_ops_data::testing_objects::put_config;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::read_value;
-use aruna_workflow_contract::host::{SavedResults, SecretPlaceholder, StartTask};
+use aruna_workflow_contract::host::{SavedResults, SecretPlaceholder, StartTask, TaskFinished};
 use aruna_workflow_contract::message::HostToCoordinator;
 use aruna_workflow_contract::preflight::RunLogEntry;
 use aruna_workflow_contract::{HostRpcRequest, HostRpcResult};
@@ -162,6 +162,12 @@ async fn end_job(runs: &Runs, run: &WorkflowRunRecord, request: &StartTask) {
 
 /// Answers the call for a task whose job ended or that a saved result answers.
 async fn run_task(runs: &Runs, run: &WorkflowRunRecord, request: &StartTask) {
+    let finished = answer_task(runs, run, request).await;
+    assert_eq!(finished.exit_code, Some(0), "{finished:?}");
+}
+
+/// Answers the call for a task. This node runs no jobs, so one that needs a job gets an error.
+async fn answer_task(runs: &Runs, run: &WorkflowRunRecord, request: &StartTask) -> TaskFinished {
     let ingress = runs.call_node().ingress;
     let task = RunTaskOperation::new(run.clone(), ingress, Box::new(request.clone()));
     let task = drive(task, &runs.fixture.context);
@@ -170,7 +176,16 @@ async fn run_task(runs: &Runs, run: &WorkflowRunRecord, request: &StartTask) {
     let HostRpcResult::TaskFinished(finished) = answered else {
         panic!("a finished task: {answered:?}");
     };
-    assert_eq!(finished.exit_code, Some(0), "{finished:?}");
+    *finished
+}
+
+/// The next attempt of the task as the engine asks for it.
+fn second_try(request: &StartTask) -> StartTask {
+    StartTask {
+        attempt: 2,
+        name: "run-7-2".into(),
+        ..request.clone()
+    }
 }
 
 /// Sends the verdict of the workflow on an attempt as the coordinator does.
@@ -435,6 +450,80 @@ async fn waits_per_start() {
     let shared = producer(&runs, &first, &request).await;
     assert_eq!(shared, Some(first.run_id));
     assert!(waits(&first).await && !waits(&second).await);
+}
+
+// A second attempt gets the result of the first when the workflow judged that one never, as when
+// the coordinator could not fetch its files. It counts as run, and is shared after its verdict.
+#[tokio::test]
+async fn answers_unjudged_retry() {
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let mut open = pinned_task();
+    open.network_allowed = true;
+    let mut secret = pinned_task();
+    secret.secret_placeholders.push(SecretPlaceholder {
+        name: "TOKEN".into(),
+        placeholder: "@@TOKEN@@".into(),
+        env_name: None,
+    });
+    let mut replace = pinned_task();
+    replace.saved_results = SavedResults::Replace;
+    let cases = [
+        (pinned_task(), true),
+        (replace, true),
+        (open, false),
+        (secret, false),
+    ];
+    for (number, (mut request, shares)) in cases.into_iter().enumerate() {
+        request.task_key_seed = number.to_string();
+        let run = local_run(&runs).await;
+        end_job(&runs, &run, &request).await;
+        run_task(&runs, &run, &request).await;
+        run_task(&runs, &run, &second_try(&request)).await;
+        let read = GetTaskOperation::new(&runs.fixture.alice, run.run_id, 7);
+        let task = drive(read, context).await.unwrap();
+        assert_eq!((task.attempt, task.cached), (2, false));
+        assert_eq!(producer(&runs, &run, &request).await, None);
+
+        judge(&runs, &run, 1, (7, 2), true).await;
+        let shared = producer(&runs, &run, &request).await;
+        assert_eq!(shared, shares.then_some(run.run_id), "case {number}");
+        let scope = if shares {
+            CacheScope::Group
+        } else {
+            CacheScope::Run
+        };
+        let key = task_key_of(&request.task_key_seed);
+        assert!(lookup(context, &run, scope, &key).await.is_some());
+    }
+}
+
+// Only an unjudged result of the same start answers a second attempt. After a refused one, for a
+// task that leaves no result and in another start the task needs a job.
+#[tokio::test]
+async fn reruns_judged_retry() {
+    let runs = runs().await;
+    let mut ignore = pinned_task();
+    ignore.saved_results = SavedResults::Ignore;
+    let mut answered = Vec::new();
+    for (request, refused, start) in [
+        (pinned_task(), false, 1),
+        (pinned_task(), true, 1),
+        (ignore, false, 1),
+        (pinned_task(), false, 2),
+    ] {
+        let mut run = local_run(&runs).await;
+        end_job(&runs, &run, &request).await;
+        run_task(&runs, &run, &request).await;
+        if refused {
+            judge(&runs, &run, 1, (7, 1), false).await;
+        }
+        run.attempts = start;
+        let finished = answer_task(&runs, &run, &second_try(&request)).await;
+        assert_eq!(finished.exit_code.is_none(), finished.error.is_some());
+        answered.push(finished.exit_code == Some(0));
+    }
+    assert_eq!(answered, [true, false, false, false]);
 }
 
 // An accepted result with network, secrets or an unpinned image stays with its run, and so does
