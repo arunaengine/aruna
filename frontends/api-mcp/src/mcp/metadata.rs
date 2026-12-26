@@ -973,7 +973,15 @@ async fn forwarded_probe(
             };
             let (group_id, path) = (replica.group_id, &replica.document_path);
             let realm_id = server.state.get_realm_id();
-            MetadataRegistryRecord::permission_path_for(&realm_id, group_id, path, document_id)
+            let path =
+                MetadataRegistryRecord::permission_path_for(&realm_id, group_id, path, document_id);
+            // It may not have the rights of the group yet; then the holder decides alone.
+            let write = Permission::WRITE;
+            let known = crate::auth::permission_granted(&server.state, auth, path.clone(), write);
+            if !known.await.map_err(update_error)? {
+                return metadata_probe(server, auth, "", extras).await;
+            }
+            path
         }
         Err(error) => return Err(update_error(error)),
     };
