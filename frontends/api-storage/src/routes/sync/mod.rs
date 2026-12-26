@@ -1416,8 +1416,6 @@ fn filter_relationships(
         .collect()
 }
 
-/// Applies a requested state and reports whether anything changed. Resuming a
-/// stalled relationship clears its failure, exactly as a run does.
 /// Refuses to switch `relationship` on again while another one does the same, as after somebody
 /// else made the sync again while its creator had no access.
 async fn refuse_double(state: &ServerState, relationship: &SyncRelationship) -> ServerResult<()> {
@@ -1430,6 +1428,8 @@ async fn refuse_double(state: &ServerState, relationship: &SyncRelationship) -> 
     }
 }
 
+/// Applies a requested state and reports whether anything changed. Resuming a
+/// stalled relationship clears its failure, exactly as a run does.
 fn apply_state(relationship: &mut SyncRelationship, requested: SyncState) -> bool {
     if relationship.state == requested {
         return false;
