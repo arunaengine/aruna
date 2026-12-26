@@ -122,6 +122,15 @@ async fn reference_change_fails() {
     // Each body differs from the HEAD observation in size, total length or ETag.
     let changed = [
         (answer("200 OK", "Content-Length: 6\r\n", "hello!"), None),
+        // Another part of a file that has the length of the whole one.
+        (
+            answer(
+                "206 Partial Content",
+                "Content-Length: 5\r\nContent-Range: bytes 5-9/10\r\n",
+                "world",
+            ),
+            None,
+        ),
         (
             answer("200 OK", "Content-Length: 5\r\nETag: \"v2\"\r\n", "HELLO"),
             None,

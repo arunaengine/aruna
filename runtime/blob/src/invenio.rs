@@ -308,11 +308,10 @@ fn matches_observation(
     };
     let expected = range.map_or(metadata.content_length, |range| range.end - range.start);
     let total = metadata.content_length;
-    // Another range of the same file would have the right length and total.
-    let served = range.is_none_or(|range| {
-        let wanted = format!("bytes {}-{}/{total}", range.start, range.end - 1);
-        header("content-range") == Some(wanted.as_str())
-    });
+    // Another range of the same file would have the right length and total, and a whole file
+    // comes without a range.
+    let wanted = range.map(|range| format!("bytes {}-{}/{total}", range.start, range.end - 1));
+    let served = header("content-range") == wanted.as_deref();
     response
         .content_length()
         .is_none_or(|length| length == expected)
