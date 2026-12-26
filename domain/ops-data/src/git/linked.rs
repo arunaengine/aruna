@@ -41,26 +41,29 @@ const LOOKUPS: usize = 8;
 /// Candidates tried per source; a few are enough to find a readable one.
 const MAX_CANDIDATES: usize = 4;
 
-/// The first File entity naming an exact object `auth` cannot read. The ARC later links objects
+/// The first File entity naming an Aruna object `auth` cannot read. The ARC later links objects
 /// as the metadata event's author, so a restricted writer must only name objects it may read.
 pub fn unreadable_file(
-    node: Option<NodeId>,
+    ids: NodeRealm,
+    realm_id: RealmId,
     auth: &AuthContext,
     entities: &[serde_json::Value],
 ) -> UnreadableFileOperation {
     UnreadableFileOperation {
-        node,
+        ids,
+        realm_id,
         auth: auth.clone(),
-        files: exact_files(entities.iter(), auth.realm_id).into(),
+        files: aruna_files(entities.iter()).into(),
         asked: None,
     }
 }
 
 #[derive(Debug, PartialEq)]
 pub struct UnreadableFileOperation {
-    node: Option<NodeId>,
+    ids: NodeRealm,
+    realm_id: RealmId,
     auth: AuthContext,
-    files: VecDeque<(String, VersionedObjectArn)>,
+    files: VecDeque<(String, DataIdentity)>,
     asked: Option<String>,
 }
 
@@ -82,11 +85,11 @@ impl Operation for UnreadableFileOperation {
 
 impl UnreadableFileOperation {
     fn next_file(&mut self) -> Result<Next<Option<String>>, GitError> {
-        let Some((entity, exact)) = self.files.pop_front() else {
+        let Some((entity, identity)) = self.files.pop_front() else {
             return Ok(Next::Done(None));
         };
         self.asked = Some(entity);
-        let read = resolve_exact(self.node, &exact, &self.auth);
+        let read = lookup(self.ids, self.realm_id, &self.auth, &identity);
         Ok(Next::Call(IoCall::child(read)))
     }
 }
@@ -173,7 +176,7 @@ impl Operation for LinkedOperation {
         }
         let members = (self.files.iter())
             .map(|file| {
-                let find = lookup(self.ids, &self.document, &self.auth, &file.identity);
+                let find = lookup(self.ids, self.document.realm_id, &self.auth, &file.identity);
                 child_member(find)
             })
             .collect();
@@ -230,13 +233,13 @@ impl LinkedOperation {
 /// The readable exact object a file entity names, tried in the order it was located.
 fn lookup(
     ids: NodeRealm,
-    document: &Document,
+    realm_id: RealmId,
     auth: &AuthContext,
     identity: &DataIdentity,
 ) -> LookupOperation {
     LookupOperation {
         ids,
-        locate: Some(located(ids, document, identity)),
+        locate: Some(located(ids, realm_id, identity)),
         auth: auth.clone(),
         located: false,
         candidates: VecDeque::new(),
@@ -292,10 +295,10 @@ impl LookupOperation {
 
 /// The exact version a data entity names: its versioned ARN, the current version at its
 /// `s3://` location on this node when that holds its content, or a copy of its content.
-fn located(ids: NodeRealm, document: &Document, identity: &DataIdentity) -> LocatedOperation {
+fn located(ids: NodeRealm, realm_id: RealmId, identity: &DataIdentity) -> LocatedOperation {
     LocatedOperation {
         ids,
-        realm_id: document.realm_id,
+        realm_id,
         identity: identity.clone(),
         step: LocateStep::Version,
         found: Vec::new(),
@@ -616,46 +619,18 @@ impl ResolveExactOperation {
     }
 }
 
-/// File entities of `entities` that name an exact object version of this realm.
-fn exact_files<'a>(
+/// File entities of `entities` that name an Aruna object in any supported form.
+fn aruna_files<'a>(
     entities: impl Iterator<Item = &'a serde_json::Value>,
-    realm_id: RealmId,
-) -> Vec<(String, VersionedObjectArn)> {
-    let mut files = Vec::new();
-    for entity in entities {
-        let listed = |value: &serde_json::Value| -> Vec<String> {
-            let values = value
-                .as_array()
-                .cloned()
-                .unwrap_or_else(|| vec![value.clone()]);
-            values
-                .iter()
-                .filter_map(|item| item.as_str().or_else(|| item["@id"].as_str()))
-                .map(str::to_owned)
-                .collect()
-        };
-        let Some(id) = entity["@id"].as_str() else {
-            continue;
-        };
-        // RO-Crate `File` is an alias of schema.org MediaObject, which exports may spell out.
-        let file = |kind: &String| {
-            let local = kind
-                .trim_start_matches("http://schema.org/")
-                .trim_start_matches("https://schema.org/");
-            matches!(local, "File" | "MediaObject")
-        };
-        if !listed(&entity["@type"]).iter().any(file) {
-            continue;
-        }
-        let urls = listed(&entity["contentUrl"]);
-        let Some(exact) = DataIdentity::read(id, &urls).exact else {
-            continue;
-        };
-        if exact.realm_id == realm_id {
-            files.push((id.to_string(), exact));
-        }
-    }
-    files
+) -> Vec<(String, DataIdentity)> {
+    entities
+        .filter(|entity| is_file(entity))
+        .filter_map(|entity| {
+            let id = entity["@id"].as_str()?;
+            let identity = DataIdentity::read(id, &text_values(entity.get("contentUrl")));
+            identity.is_aruna().then(|| (id.to_string(), identity))
+        })
+        .collect()
 }
 
 #[cfg(test)]

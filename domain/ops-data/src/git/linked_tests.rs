@@ -87,20 +87,20 @@ fn exact_identity_direct() {
         exact: Some(arn(node(2))),
         ..DataIdentity::default()
     };
-    let mut find = located(ids(), &dataset(), &identity);
+    let mut find = located(ids(), realm(), &identity);
     assert_eq!(find.first(), Ok(Next::Done(vec![arn(node(2))])));
 }
 
 #[test]
 fn empty_identity_nothing() {
-    let mut find = located(ids(), &dataset(), &DataIdentity::default());
+    let mut find = located(ids(), realm(), &DataIdentity::default());
     assert_eq!(find.first(), Ok(Next::Done(Vec::new())));
 }
 
 // A global id this node keeps becomes a local exact version.
 #[test]
 fn global_found_here() {
-    let mut find = located(ids(), &dataset(), &global());
+    let mut find = located(ids(), realm(), &global());
     assert!(asks_child(&find.first()));
     let local = Some(("bucket".to_string(), "key".to_string()));
     let answer = find.next(child(Ok::<_, LocalVersionError>(local)));
@@ -110,7 +110,7 @@ fn global_found_here() {
 // A global id this node cannot look up goes to the resolver under its budget.
 #[test]
 fn global_asks_resolver() {
-    let mut find = located(ids(), &dataset(), &global());
+    let mut find = located(ids(), realm(), &global());
     find.first().unwrap();
     let failed = LocalVersionError::Failed("no index".to_string());
     let answer = find.next(child(Err::<Option<(String, String)>, _>(failed)));
@@ -120,7 +120,7 @@ fn global_asks_resolver() {
 // Candidates are tried in order and the last failure is reported.
 #[test]
 fn lookup_tries_candidates() {
-    let mut find = lookup(ids(), &dataset(), &auth(), &DataIdentity::default());
+    let mut find = lookup(ids(), realm(), &auth(), &DataIdentity::default());
     assert!(asks_child(&find.first()));
     let found = vec![arn(node(1)), arn(node(2))];
     assert!(asks_child(&find.next(child(Ok::<_, GitError>(found)))));
@@ -132,7 +132,7 @@ fn lookup_tries_candidates() {
 
 #[test]
 fn lookup_without_candidates() {
-    let mut find = lookup(ids(), &dataset(), &auth(), &DataIdentity::default());
+    let mut find = lookup(ids(), realm(), &auth(), &DataIdentity::default());
     find.first().unwrap();
     let none = child(Ok::<_, GitError>(Vec::<VersionedObjectArn>::new()));
     assert_eq!(find.next(none), Err(GitError::NotFound));
@@ -190,25 +190,74 @@ fn keeps_every_file() {
     let links = linked(ids(), &dataset(), &graph.to_string(), &auth());
     assert_eq!(links.files.len(), 10_001);
     // Every file that may be linked is checked for a restricted writer as well.
-    let check = unreadable_file(Some(node(1)), &auth(), &entities);
+    let check = unreadable_file(ids(), realm(), &auth(), &entities);
     assert_eq!(check.files.len(), 10_001);
 }
 
 #[test]
 fn readable_entities_pass() {
-    let mut check = unreadable_file(Some(node(1)), &auth(), &[]);
+    let mut check = unreadable_file(ids(), realm(), &auth(), &[]);
     assert_eq!(check.first(), Ok(Next::Done(None)));
 }
 
 // The first object that cannot be read names its entity.
 #[test]
 fn unreadable_entity_named() {
-    let mut check = unreadable_file(Some(node(1)), &auth(), &[]);
-    check.files.push_back(("entity".to_string(), arn(node(2))));
+    let mut check = unreadable_file(ids(), realm(), &auth(), &[]);
+    let identity = DataIdentity {
+        exact: Some(arn(node(2))),
+        ..DataIdentity::default()
+    };
+    check.files.push_back(("entity".to_string(), identity));
     assert!(asks_child(&check.first()));
     let refused = child(Err::<StoredObject, _>(GitError::NotFound));
     assert_eq!(
         check.next(refused),
         Ok(Next::Done(Some("entity".to_string())))
+    );
+}
+
+// Every Aruna file form is checked through lookup, while plain external URLs are skipped.
+#[test]
+fn checks_every_form() {
+    use aruna_core::structs::storage::data::identity::content_id;
+    let version = GlobalId::Version {
+        realm_id: realm(),
+        version_id: Ulid::from(3),
+    }
+    .to_url();
+    let entities = vec![
+        serde_json::json!({"@id": "s3://private-bucket/secret.csv", "@type": "File"}),
+        serde_json::json!({"@id": version, "@type": "MediaObject"}),
+        serde_json::json!({"@id": content_id([9; 32]), "@type": "File"}),
+        serde_json::json!({"@id": "https://example.org/plain.csv", "@type": "File"}),
+    ];
+    let mut check = unreadable_file(ids(), realm(), &auth(), &entities);
+    assert_eq!(check.files.len(), 3);
+    assert!(asks_child(&check.first()));
+    let refused = child(Err::<StoredObject, _>(GitError::NotFound));
+    assert_eq!(
+        check.next(refused),
+        Ok(Next::Done(Some(
+            "s3://private-bucket/secret.csv".to_string()
+        )))
+    );
+}
+
+#[test]
+fn readable_forms_pass() {
+    use aruna_core::structs::storage::data::identity::content_id;
+    let entities = vec![
+        serde_json::json!({"@id": "s3://open/data.csv", "@type": "File"}),
+        serde_json::json!({"@id": content_id([9; 32]), "@type": "File"}),
+    ];
+    let mut check = unreadable_file(ids(), realm(), &auth(), &entities);
+    assert!(asks_child(&check.first()));
+    assert!(asks_child(
+        &check.next(child(Ok::<_, GitError>(object(node(1)))))
+    ));
+    assert_eq!(
+        check.next(child(Ok::<_, GitError>(object(node(1))))),
+        Ok(Next::Done(None))
     );
 }
