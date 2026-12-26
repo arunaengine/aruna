@@ -822,6 +822,7 @@ impl DhtDriver {
             "Dispatching outbound DHT RPC"
         );
         let connection_pool = self.connection_pool.clone();
+        let patience = self.deadlines.patience(op_id, TokioInstant::now());
         let current_parent = Span::current();
         let span = info_span!(
             "dht.rpc.request",
@@ -854,16 +855,20 @@ impl DhtDriver {
         tokio::spawn(
             async move {
                 let outbound_trace_context = current_trace_context().or(trace_context);
-                match rpc_request(
+                let sent = rpc_request(
                     connection_pool,
                     op_id,
                     phase,
                     peer,
                     request,
                     outbound_trace_context,
-                )
-                .await
-                {
+                );
+                let answered = match patience {
+                    Some(patience) => (tokio::time::timeout(patience, sent).await)
+                        .unwrap_or(Err(DhtIoError::Timeout)),
+                    None => sent.await,
+                };
+                match answered {
                     Ok(response) => {
                         Span::current().record("otel.status_code", "OK");
                         let _ = io_tx
@@ -1377,6 +1382,12 @@ impl OpDeadlines {
 
     fn contains(&self, op_id: OpId) -> bool {
         self.by_op.contains_key(&op_id)
+    }
+
+    /// How long one node may take: half of the time left, so that a silent one does not use up
+    /// the lookup that the others have answered.
+    fn patience(&self, op_id: OpId, now: TokioInstant) -> Option<Duration> {
+        (self.by_op.get(&op_id)).map(|at| at.saturating_duration_since(now) / 2)
     }
 
     fn len(&self) -> usize {
