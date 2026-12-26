@@ -491,10 +491,10 @@ pub async fn grant_holder(
     .await
     .unwrap_or_default();
     let lookup = lookups.remove(&user_id).unwrap_or(KeyLookup::Unavailable);
-    let has_recovery = match &lookup {
+    let has_recovery = match lookup.answer() {
         KeyLookup::Keys(keys) => Some(keys.iter().any(|key| key.has_recovery)),
         KeyLookup::Missing => Some(false),
-        KeyLookup::Unavailable => None,
+        KeyLookup::Unavailable | KeyLookup::Merged(..) => None,
     };
     let input = GrantInput {
         bucket,

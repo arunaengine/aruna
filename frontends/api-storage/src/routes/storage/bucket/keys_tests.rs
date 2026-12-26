@@ -553,3 +553,62 @@ async fn merged_accounts_count() {
         }
     }
 }
+
+#[tokio::test]
+async fn merged_vault_once() {
+    // The creator was merged into the group admin, so one vault opens both of their copies. The
+    // granted user is the only other vault, and its removal must ask before it breaks the rule.
+    let fixture = fixture().await;
+    let (admin, older) = (fixture.owner.user_id, fixture.grantee);
+    let other = UserId::local(Ulid::generate(), admin.realm_id);
+    locked_bucket(&fixture, older, older).await;
+    store_user(&fixture, admin, vec![lists(older)]).await;
+    let back = (MERGED_INTO_ATTRIBUTE.to_string(), admin);
+    store_user(&fixture, older, vec![back]).await;
+    let grant = BucketHolder {
+        bucket_id: BUCKET_ID,
+        user_id: other,
+        origin: HolderOrigin::Explicit,
+        state: GrantState::Ready,
+        granted_by: admin,
+        granted_at_ms: 1,
+    };
+    let row = grant.to_bytes().unwrap();
+    write_row(&fixture.state, BUCKET_HOLDER_KEYSPACE, grant.key(), row).await;
+    for sealed in [copy(admin, 2), copy(other, 3)] {
+        let row = sealed.to_bytes().unwrap();
+        write_row(&fixture.state, KEY_COPY_KEYSPACE, sealed.key(), row).await;
+    }
+    let Json(before) = list_holders(
+        State(fixture.state.clone()),
+        UnrestrictedAuth(fixture.owner.clone()),
+        Path(BUCKET.to_string()),
+    )
+    .await
+    .unwrap();
+    let removed = remove_holder(
+        State(fixture.state.clone()),
+        UnrestrictedAuth(fixture.owner.clone()),
+        Path((BUCKET.to_string(), other.to_string())),
+        Query(RemovalQuery {
+            revision: before.revision,
+            confirm_recovery: false,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(
+            removed,
+            Err(ServerError::Refused(
+                StatusCode::CONFLICT,
+                "recovery_confirmation_required",
+                _
+            ))
+        ),
+        "{removed:?} with {:?}",
+        before.recovery
+    );
+    // Every account stays listed as a holder; only the count joins the two.
+    assert_eq!(before.holders.len(), 3);
+    assert_eq!(before.recovery.ready_holders, Some(2));
+}
