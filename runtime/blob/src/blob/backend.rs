@@ -791,16 +791,20 @@ impl BlobHandler {
     }
 
     async fn clear_free_index(&self, backend: &BackendRef) -> Result<(), BlobError> {
+        let mut start = None;
         loop {
             let page = StorageEffect::Iter {
                 key_space: BUCKET_FREE_INDEX,
                 prefix: Some(stats_prefix(backend, None).into()),
-                start: None,
+                start: start.take().map(IterStart::After),
                 limit: BACKFILL_PAGE,
                 txn_id: None,
             };
-            let rows = match self.storage.send_effect(Effect::Storage(page)).await {
-                Event::Storage(StorageEvent::IterResult { values, .. }) => values,
+            let (rows, next) = match self.storage.send_effect(Effect::Storage(page)).await {
+                Event::Storage(StorageEvent::IterResult {
+                    values,
+                    next_start_after,
+                }) => (values, next_start_after),
                 _ => {
                     let reason = "failed to read the bucket free index".to_string();
                     return Err(BlobError::ReadError(reason));
@@ -821,6 +825,10 @@ impl BlobHandler {
             ) {
                 let reason = "failed to clear the bucket free index".to_string();
                 return Err(BlobError::WriteError(reason));
+            }
+            match next {
+                Some(key) => start = Some(key),
+                None => return Ok(()),
             }
         }
     }
