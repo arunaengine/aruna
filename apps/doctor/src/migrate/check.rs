@@ -557,7 +557,7 @@ impl Check {
                 let head = decode_short(value, 1, self.node.is_untouched())?;
                 return self.add_head(key, &head);
             }
-            _ if REGISTER_SPACES.contains(&name) && self.node.release() == Release::Alpha232 => {
+            _ if REGISTER_SPACES.contains(&name) => {
                 let (node, realm_id) = (self.node.clone(), self.config.realm_id);
                 let write = RegisterWrite::read(realm_id, (name, value), |key| {
                     let row = node.get(names::SYNC_REVISION_KEYSPACE, key)?;

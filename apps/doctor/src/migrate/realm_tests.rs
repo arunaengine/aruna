@@ -16,10 +16,11 @@ use super::tests::OldFolder;
 use crate::bundle::tests::insert;
 use crate::copy::tests::node_rows;
 use crate::tests::fixtures::{named_kind, open_database};
-use aruna_core::keyspaces::{PLUGIN_WAITING_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
+use aruna_core::keyspaces::{NODE_STATE_KEYSPACE, PLUGIN_WAITING_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
 use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
 use aruna_core::plugin_runs::WAITING_EXPIRY_MS;
 use aruna_core::structs::execution::workflow_run::{RunState, WorkflowRunRecord};
+use aruna_core::structs::identity::node_layout::SOURCE_ROW;
 use aruna_ops_work::plugins::decide::WaitingRow;
 use aruna_ops_work::plugins::waiting::RecheckWaiting;
 use aruna_runner::driver::{DriverContext, drive};
@@ -82,6 +83,13 @@ async fn later_realm_arrives() {
         assert_eq!(differences(&[before, after.clone()]), Vec::<String>::new());
         taken.push(after);
     }
+    assert_eq!(differences(&taken), Vec::<String>::new());
+    // A server that joins afterwards holds the same, without the note of a release.
+    let main = open_database(&nodes[2].0.to);
+    let state = main.keyspace(NODE_STATE_KEYSPACE, Default::default());
+    state.unwrap().remove(SOURCE_ROW).unwrap();
+    drop(main);
+    taken[2] = check_folder(&nodes[2].0.to);
     assert_eq!(differences(&taken), Vec::<String>::new());
 }
 
