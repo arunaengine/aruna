@@ -2121,11 +2121,12 @@ pub(super) fn job_source_auth<'a>(
 /// The settle that puts an advance back as an ordinary version, still due, which the target
 /// admits by the rights of the relationship's creator.
 fn ordinary_row((key, job): Job, creator: AuthContext) -> Result<SettledRow, ConversionError> {
-    let next_job = BlobJobRecord {
-        writer_auth_context: Some(creator),
+    let mut next_job = BlobJobRecord {
+        writer_auth_context: Some(creator.clone()),
         reference_advance: None,
         ..job.clone()
     };
+    next_job.input.auth_context = creator;
     settled_job(key, &job, Some(&next_job))
 }
 
@@ -2417,7 +2418,9 @@ mod step_tests {
         let (_, stored, value) = row.write.unwrap();
         assert_eq!(stored, key);
         let again = BlobJobRecord::from_bytes(&value).unwrap();
-        assert_eq!(again, version_job().with_writer_auth(creator));
+        let mut expected = version_job().with_writer_auth(creator.clone());
+        expected.input.auth_context = creator;
+        assert_eq!(again, expected);
         assert_eq!(*row.seen, *job.to_bytes().unwrap());
     }
 
