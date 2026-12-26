@@ -217,7 +217,6 @@ impl RowPlan for DocumentLifecyclePlan {
                 delete.tombstone.group_id,
                 delete.tombstone.document_id,
                 delete,
-                writes.is_some(),
             )?,
             None => Vec::new(),
         };
@@ -332,7 +331,7 @@ impl RowPlan for DeleteRegistryPlan {
 
     fn plan(&self, rows: &mut PlanRows) -> Step<Planned<()>> {
         if let Some(delete) = delete_record(rows, self.document_id)? {
-            let deletes = registry_cleanup(rows, self.group_id, self.document_id, &delete, false)?;
+            let deletes = registry_cleanup(rows, self.group_id, self.document_id, &delete)?;
             return Ok(Planned::changes((), deletes, Vec::new()));
         }
         let current = self.change.current;
@@ -614,14 +613,11 @@ pub fn record_fenced(rows: &mut PlanRows, record: &MetadataRegistryRecord) -> St
     Ok(graph_record(rows, &record.graph_iri)?.is_some_and(|record| record.is_deleted()))
 }
 
-/// The rows of a deleted document. A delete that was `accepted` just now won over every edit up to
-/// its time, also over one that its node did not know; a replay leaves such an edit alone.
 fn registry_cleanup(
     rows: &mut PlanRows,
     group_id: Ulid,
     document_id: Ulid,
     delete: &MetadataDeleteRecord,
-    accepted: bool,
 ) -> Step<Vec<(KeySpace, Key)>> {
     if !delete.deletes_document(group_id, document_id) {
         return Ok(Vec::new());
@@ -636,7 +632,7 @@ fn registry_cleanup(
     };
     let record: MetadataRegistryRecord = postcard::from_bytes(&value).map_err(invalid)?;
     if record.updated_at_ms > delete.tombstone.updated_at_ms
-        || (!accepted && record.last_event_id > delete.deleted_after_id)
+        || record.last_event_id > delete.deleted_after_id
     {
         return Ok(Vec::new());
     }
