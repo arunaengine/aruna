@@ -1083,7 +1083,12 @@ Two storages can still end up with the same folder when their servers could not 
 they do, a storage that every server confirmed stays, otherwise the older one. The other one is
 switched off and says why. Storages without any answers yet, as after an upgrade or a restore, always
 stay on: of two that share a folder, the younger one only never deletes files for good at the provider
-until one of the two is removed. The same holds for each bucket of a storage without a fixed bucket.
+until one of the two is removed.
+
+On a storage without a fixed bucket each bucket is checked on its own when a link or the default rule
+first uses it, and a bucket that another storage uses is refused. Such a storage always stays on. A
+few minutes after the last link to a bucket is gone, others can connect it. A bucket that ever held
+the default rule stays with its storage, as Aruna's own files are in it.
 
 A default rule (`PUT /data/groups/{group_id}/storage/routing`) sends new uploads for all buckets in
 the group into one external S3 bucket under Aruna's own object layout, without scanning existing

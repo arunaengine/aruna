@@ -192,7 +192,7 @@ async fn plans_until_ended() {
         group_id: group(),
         name: "tenant".to_string(),
         kind: aruna_core::structs::storage::group_backend::GroupBackendKind::S3,
-        public_config: Default::default(),
+        public_config: [("bucket:raw".to_string(), "found".to_string())].into(),
         created_at: SystemTime::UNIX_EPOCH,
         updated_at: SystemTime::UNIX_EPOCH,
         created_by: Default::default(),
