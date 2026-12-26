@@ -9,7 +9,7 @@ use aruna_core::keyspaces::{
     REALM_CONFIG_KEYSPACE, RUN_LOG_KEYSPACE, TABLE_BUCKET_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
 };
 use aruna_core::structs::execution::workflow_run::{
-    LogHead, RunState, encode_page, head_key, page_key, run_key,
+    LogHead, RunFile, RunState, encode_page, head_key, page_key, run_key,
 };
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
@@ -1276,4 +1276,77 @@ async fn serves_result_values() {
     let (status, body) = send(&node, &owner, ("GET", &path), &[], None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(json_of(&body)["result_values"], json!({"code": 7}));
+}
+
+#[tokio::test]
+async fn serves_wes_values() {
+    let node = node(Some(Arc::new(Scripted))).await;
+    let workflow_id = workflow(&node).await;
+    let owner = node.owner.clone();
+    let (status, text) = send(
+        &node,
+        &owner,
+        ("POST", "/compute/workflow-runs"),
+        &[],
+        Some(run_body(&node, &workflow_id, "Hola")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{text}");
+    let run_id = json_of(&text)["run_id"].as_str().unwrap().to_owned();
+    let run_ulid = Ulid::from_string(&run_id).unwrap();
+    let ctx = node.state.get_ctx();
+
+    let page = RunLogPage {
+        entries: vec![
+            RunLogEntry::Begin {
+                run_start_json: json!({"id": run_id}),
+            },
+            RunLogEntry::Change {
+                seq: 1,
+                change_json: json!({
+                    "change": "results",
+                    "values": {"code": 1, "label": "ok", "said.txt": 999}
+                }),
+            },
+        ],
+    };
+    write_log(&node, run_ulid, &[page]).await;
+
+    let mut record = drive(RunSnapshotOperation::new(&owner, run_ulid), &ctx)
+        .await
+        .unwrap()
+        .record;
+    record.state = RunState::Succeeded;
+    record.outputs.push(RunFile {
+        name: "said.txt".to_owned(),
+        bucket: Some("results".to_owned()),
+        key: Some("hello/said.txt".to_owned()),
+        version_id: Some("01K8W2C0000000000000000000".to_owned()),
+        node_id: None,
+        size: Some(5),
+        digest: None,
+    });
+    write_doc(
+        &ctx,
+        WORKFLOW_RUN_KEYSPACE,
+        run_key(run_ulid),
+        record.to_bytes().unwrap().into(),
+    )
+    .await;
+
+    let path = format!("/ga4gh/wes/v1/runs/{run_id}");
+    let (status, body) = send(&node, &owner, ("GET", &path), &[], None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let outputs = &json_of(&body)["outputs"];
+    assert_eq!(outputs["code"], json!(1), "{body}");
+    assert_eq!(outputs["label"], json!("ok"), "{body}");
+    assert_eq!(outputs["said.txt"]["bucket"], json!("results"), "{body}");
+    assert_eq!(
+        outputs["said.txt"]["key"],
+        json!("hello/said.txt"),
+        "{body}"
+    );
+
+    let (status, _) = send(&node, &node.stranger, ("GET", &path), &[], None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
