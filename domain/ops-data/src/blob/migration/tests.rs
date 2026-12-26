@@ -2231,7 +2231,11 @@ mod moving {
 
     #[test]
     fn skips_deleted_version() {
-        // A copy at the new name whose backend version a release deleted is not adopted.
+        // A copy at the new name that a release deletes is not adopted, with a version or without.
+        [Some("p9"), None].map(refuses_claimed);
+    }
+
+    fn refuses_claimed(provider: Option<&str>) {
         let (version, mut old) = prefixed();
         old.hashes.insert(HASH_MD5.to_string(), vec![7; 16]);
         let (mut operation, plain) = renaming(&version, &old, (Some(b"v1"), Some("e1")));
@@ -2244,7 +2248,7 @@ mod moving {
         operation
             .next(blob_event(BlobEvent::ExternalStat {
                 location: Some(found),
-                version: Some("p9".to_string()),
+                version: provider.map(str::to_string),
                 etag: Some(hex::encode([7; 16])),
             }))
             .unwrap();
