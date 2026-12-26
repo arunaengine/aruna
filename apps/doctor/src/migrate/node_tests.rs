@@ -130,7 +130,7 @@ pub(in crate::migrate) fn admit(
     };
     let context = node.context.as_ref();
     let factor = config.metadata_replication.default_replication_factor;
-    node.runtime.block_on(async {
+    let (epoch, plan, started) = node.runtime.block_on(async {
         let ensure = EnsureConfigParams {
             actor: actor.clone(),
             target_node_id: joining,
@@ -158,13 +158,17 @@ pub(in crate::migrate) fn admit(
                 mutation,
             };
             let mutation = PlacementMutationOperation::new(config, None, None);
-            drive(mutation, context).await.unwrap()
+            drive(mutation, context).await
         };
-        mutate(RealmPlacementMutation::UpsertNode(entry)).await;
-        config = mutate(RealmPlacementMutation::UpsertStrategy(strategy)).await;
+        mutate(RealmPlacementMutation::UpsertNode(entry))
+            .await
+            .unwrap();
+        let updated = mutate(RealmPlacementMutation::UpsertStrategy(strategy)).await;
+        config = updated.unwrap();
         let epoch = config.snapshot_candidate_map();
         let map = config.candidate_map(epoch).unwrap().clone();
-        config = mutate(RealmPlacementMutation::PublishCandidateMap(map)).await;
+        let published = mutate(RealmPlacementMutation::PublishCandidateMap(map)).await;
+        config = published.unwrap();
         let request = TransitionRequest {
             transition_id: Ulid::from_parts(1, 1),
             strategy_id,
@@ -178,10 +182,22 @@ pub(in crate::migrate) fn admit(
             created_at_ms: 1,
         };
         let plan = plan_transition(&config, request).unwrap();
-        let shards = plan.buckets.iter().map(|plan| plan.bucket).collect();
-        mutate(RealmPlacementMutation::StartTransition(plan)).await;
-        (strategy_id, epoch, shards)
-    })
+        let started = mutate(RealmPlacementMutation::StartTransition(plan.clone())).await;
+        (epoch, plan, started)
+    });
+    let plan = match started {
+        Ok(_) => plan,
+        // The node plans the change itself once it sees the new map, and may be faster.
+        Err(error) => {
+            let config = stored_config(&node.rows(), realm);
+            let mut plans = config.placement_transitions.into_iter().map(|own| own.plan);
+            let own =
+                plans.find(|own| own.strategy_id == strategy_id && own.target_map_epoch == epoch);
+            own.unwrap_or_else(|| panic!("{error}"))
+        }
+    };
+    let shards = plan.buckets.iter().map(|plan| plan.bucket).collect();
+    (strategy_id, epoch, shards)
 }
 
 /// Runs rounds of the placement work of every node until each one has all moving `shards` on the map
