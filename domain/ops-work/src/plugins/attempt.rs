@@ -60,6 +60,22 @@ pub struct ClaimRuns {
     phase: ClaimPhase,
 }
 
+impl Operation for ClaimRuns {
+    type Output = ClaimedRuns;
+    type Error = RunError;
+
+    fn first(&mut self) -> Result<Next<ClaimedRuns>, RunError> {
+        Ok(Next::Call(IoCall::child(unfinished())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<ClaimedRuns>, RunError> {
+        Ok(match self.step(result) {
+            Ok(next) => next,
+            Err(error) => self.end(Some(error)),
+        })
+    }
+}
+
 impl ClaimRuns {
     pub fn new(
         config: Arc<RealmConfigDocument>,
@@ -172,22 +188,6 @@ impl ClaimRuns {
                 Ok(self.advance())
             }
         }
-    }
-}
-
-impl Operation for ClaimRuns {
-    type Output = ClaimedRuns;
-    type Error = RunError;
-
-    fn first(&mut self) -> Result<Next<ClaimedRuns>, RunError> {
-        Ok(Next::Call(IoCall::child(unfinished())))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<ClaimedRuns>, RunError> {
-        Ok(match self.step(result) {
-            Ok(next) => next,
-            Err(error) => self.end(Some(error)),
-        })
     }
 }
 
