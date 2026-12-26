@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use aruna_workflow_contract::host::SavedResults;
 use aruna_workflow_contract::message::{RunStartPayload, TaskState};
 use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage, WorkflowLanguage};
 use aruna_workflow_contract::{
@@ -585,6 +586,9 @@ async fn reports_missing_output() {
         matches!(&seeds[..], [first, second] if first == second),
         "both tries have one key"
     );
+    let saved = node.tasks.iter().map(|task| task.saved_results);
+    let saved: Vec<_> = saved.collect();
+    assert_eq!(saved, [SavedResults::Use, SavedResults::Replace]);
     let number = node.tasks[0].task_id;
     assert!(number.is_some());
     assert_eq!(verdicts(&node), [(number, 1, false), (number, 2, true)]);
@@ -636,6 +640,72 @@ async fn judges_started_attempts() {
         expected.sort_unstable();
         assert_eq!(accepted, expected, "{}", fixture.name);
     }
+}
+
+const UNCACHED: &str = r#"process KEEP {
+    container 'debian:stable-slim'
+
+    output:
+    path 'kept.txt'
+
+    script:
+    'touch kept.txt'
+}
+
+process STAMP {
+    container 'debian:stable-slim'
+    cache false
+
+    output:
+    path 'stamp.txt'
+
+    script:
+    'date > stamp.txt'
+}
+
+workflow {
+    KEEP()
+    STAMP()
+}
+"#;
+
+const UNREUSED: &str = r#"cwlVersion: v1.2
+class: CommandLineTool
+baseCommand: [date]
+hints:
+  DockerRequirement:
+    dockerPull: debian:stable-slim
+  WorkReuse:
+    enableReuse: false
+inputs: []
+outputs: []
+"#;
+
+// Nextflow's `cache false` and CWL's `enableReuse: false` reach the node, which then answers with
+// no saved result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sends_cache_directive() {
+    let mut start = snakemake_start();
+    start.source = source(&[("main.nf", UNCACHED)]);
+    start.entrypoint = "main.nf".into();
+    start.language = Some(WorkflowLanguage::Nextflow);
+    let node = MockNode::new(TaskMode::Succeed);
+    let node = finished_run("run-uncached", start, node).await;
+    let mut saved: Vec<_> = (node.tasks.iter())
+        .map(|task| (task.step_id.as_str(), task.saved_results))
+        .collect();
+    saved.sort_by_key(|(step, _)| *step);
+    let expected = [("KEEP", SavedResults::Use), ("STAMP", SavedResults::Ignore)];
+    assert_eq!(saved, expected);
+
+    let mut start = snakemake_start();
+    start.source = source(&[("tool.cwl", UNREUSED)]);
+    start.entrypoint = "tool.cwl".into();
+    start.language = Some(WorkflowLanguage::Cwl);
+    let node = MockNode::new(TaskMode::Succeed);
+    let node = finished_run("run-unreused", start, node).await;
+    let saved: Vec<_> = node.tasks.iter().map(|task| task.saved_results).collect();
+    assert_eq!(saved, [SavedResults::Replace]);
 }
 
 const PRINTING: &str = r#"process SAY {
