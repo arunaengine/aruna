@@ -1,0 +1,463 @@
+//! Tests moving inbox notices after a join: idempotency, offline holders, read marks, deletes.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use super::*;
+use crate::node::peer_metadata::MetadataNode;
+use crate::notifications::deliver::{DeliverBatchOperation, DeliverError, DeliverInput};
+use crate::notifications::holder::{HolderAnswer, HolderRead, HolderReadOperation};
+use crate::notifications::inbox::UpsertInboxOperation;
+use crate::notifications::mark_read::{MarkReadInput, MarkReadOperation};
+use crate::notifications::placement::resolve_inbox_holder;
+use crate::tests::locations::node_id;
+use crate::tests::notifications::{context, record, seed, user};
+use crate::triggers::{
+    PeerInput, PeerOperation, PeerRequest, TimerInput, TimerOperation, peer_operation,
+    timer_operation,
+};
+use aruna_core::alpn::Alpn;
+use aruna_core::effects::{IterStart, StorageEffect};
+use aruna_core::events::StorageEvent;
+use aruna_core::keyspaces::{JOB_KEYSPACE, PRUNE_INDEX_KEYSPACE};
+use aruna_core::operation::SubOperation;
+use aruna_core::structs::execution::notification::{
+    DIRECT_TTL_MS, NotificationClass, NotificationKind, TRANSIENT_USER_CAP,
+};
+use aruna_core::structs::execution::notification_watch::{
+    WatchAuthorizationBinding, watch_resource_path,
+};
+use aruna_core::structs::identity::auth::Actor;
+use aruna_core::structs::identity::realm::RealmNodeKind;
+use aruna_core::task::TaskKey;
+use aruna_core::user::id::UserId;
+use aruna_runner::driver::drive;
+use aruna_runner::testing::{scan_prefix, write_value};
+use aruna_storage::storage::handle::StorageHandle;
+use aruna_storage::storage::memory::MemoryStorage;
+use ulid::Ulid;
+
+const NOW_MS: u64 = 1_700_000_000_000;
+
+#[derive(Clone, Copy)]
+enum RouteMode {
+    Live,
+    DropAnswer,
+    Offline,
+}
+
+#[derive(Debug, PartialEq)]
+struct LocalDeliver(DeliverBatchOperation);
+
+impl Operation for LocalDeliver {
+    type Output = NotificationTransportMessage;
+    type Error = DeliverError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, Self::Error> {
+        let turn = self.0.first();
+        self.skip_wakes(turn)
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, Self::Error> {
+        let turn = self.0.next(result);
+        self.skip_wakes(turn)
+    }
+}
+
+impl LocalDeliver {
+    fn skip_wakes(
+        &mut self,
+        mut turn: Result<Next<NotificationTransportMessage>, DeliverError>,
+    ) -> Result<Next<NotificationTransportMessage>, DeliverError> {
+        while let Ok(Next::Call(IoCall::Effect(ref effect))) = turn {
+            if matches!(effect.as_ref(), Effect::Net(NetEffect::WakeInbox(_))) {
+                let woken = IoResult::Event(Box::new(Event::Net(NetEvent::InboxWoken)));
+                turn = self.0.next(woken);
+            } else {
+                break;
+            }
+        }
+        turn
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct RunChild(Option<Box<dyn SubOperation>>);
+
+impl Operation for RunChild {
+    type Output = IoResult;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<IoResult>, IoError> {
+        let child = self.0.take().ok_or(IoError::Unfinished)?;
+        Ok(Next::Call(IoCall::Child(child)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<IoResult>, IoError> {
+        Ok(Next::Done(result))
+    }
+}
+
+fn realm_config(realm_id: RealmId, nodes: &[(NodeId, RealmNodeKind)]) -> RealmConfigDocument {
+    let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+    config.seed_default_placement();
+    for (node, kind) in nodes {
+        config.ensure_node(*node, kind.clone());
+    }
+    if let Some((first, _)) = nodes.first() {
+        config.seed_job_control(*first, 0);
+    }
+    config
+}
+
+async fn store_config(storage: &StorageHandle, config: &RealmConfigDocument, signer: NodeId) {
+    let actor = Actor {
+        node_id: signer,
+        user_id: UserId::nil(config.realm_id),
+        realm_id: config.realm_id,
+    };
+    let bytes = config.to_bytes(&actor).expect("config encodes");
+    let key = config.realm_id.as_bytes().to_vec();
+    write_value(storage, REALM_CONFIG_KEYSPACE, key, bytes).await;
+}
+
+fn pick_user(realm_id: RealmId, config: &RealmConfigDocument, holder: NodeId) -> UserId {
+    for seed in 1..=255u8 {
+        let candidate = UserId::new(Ulid::from_bytes([seed; 16]), realm_id);
+        if resolve_inbox_holder(&candidate, config).unwrap() == Some(holder) {
+            return candidate;
+        }
+    }
+    panic!("no user maps to holder");
+}
+
+async fn read_inbox(storage: &StorageHandle) -> Vec<NotificationRecord> {
+    scan_prefix(storage, NOTIFICATION_INBOX_KEYSPACE, &[])
+        .await
+        .into_iter()
+        .map(|(_, value)| NotificationRecord::from_bytes(&value).expect("record decodes"))
+        .collect()
+}
+
+async fn unread_of(storage: &StorageHandle, recipient: UserId) -> u32 {
+    let read = HolderReadOperation::new(recipient, HolderRead::Unread);
+    let Ok(HolderAnswer::Unread { count, .. }) = drive(read, &context(storage)).await else {
+        panic!("expected unread count");
+    };
+    count
+}
+
+async fn run_move(
+    old_storage: &StorageHandle,
+    old_node: NodeId,
+    new_storage: &StorageHandle,
+    new_node: NodeId,
+    realm_id: RealmId,
+    now_ms: u64,
+    mode: RouteMode,
+) -> Duration {
+    let mut op = MoveInboxOperation::new(Some(old_node), now_ms);
+    let old_ctx = context(old_storage);
+    let new_ctx = context(new_storage);
+    let mut turn = op.first().expect("first step");
+    loop {
+        match turn {
+            Next::Done(after) => return after,
+            Next::Call(IoCall::Page {
+                space,
+                prefix,
+                after,
+                limit,
+            }) => {
+                let iter = StorageEffect::Iter {
+                    key_space: space,
+                    prefix: (!prefix.is_empty()).then_some(prefix),
+                    start: after.map(IterStart::After),
+                    limit,
+                    txn_id: None,
+                };
+                let Event::Storage(StorageEvent::IterResult {
+                    values,
+                    next_start_after,
+                }) = old_storage.send_storage_effect(iter).await
+                else {
+                    panic!("expected iter result");
+                };
+                let page = IoResult::Page {
+                    rows: values,
+                    next: next_start_after,
+                };
+                turn = op.next(page).expect("page step");
+            }
+            Next::Call(IoCall::Read(reads)) => {
+                let read = StorageEffect::BatchRead {
+                    reads,
+                    txn_id: None,
+                };
+                let Event::Storage(StorageEvent::BatchReadResult { values }) =
+                    old_storage.send_storage_effect(read).await
+                else {
+                    panic!("expected read result");
+                };
+                let values = values.into_iter().map(|(_, value)| value).collect();
+                turn = op.next(IoResult::Values(values)).expect("read step");
+            }
+            Next::Call(IoCall::Child(child)) => {
+                let outcome = drive(RunChild(Some(child)), &old_ctx)
+                    .await
+                    .expect("child runs");
+                turn = op.next(outcome).expect("child step");
+            }
+            Next::Call(IoCall::Effect(effect)) => {
+                let Effect::Net(NetEffect::Notification(request)) = *effect else {
+                    panic!("unexpected effect: {effect:?}");
+                };
+                assert_eq!(request.node, new_node);
+                let answer = match mode {
+                    RouteMode::Offline => Err("peer unreachable".to_string()),
+                    RouteMode::Live | RouteMode::DropAnswer => {
+                        let NotificationTransportMessage::MoveInbox { records } = request.message
+                        else {
+                            panic!("expected MoveInbox");
+                        };
+                        let input = DeliverInput {
+                            peer: old_node,
+                            local: new_node,
+                            local_realm: realm_id,
+                            now_ms,
+                        };
+                        let deliver = DeliverBatchOperation::moved(input, records);
+                        let reply = drive(LocalDeliver(deliver), &new_ctx)
+                            .await
+                            .expect("receiver runs");
+                        match mode {
+                            RouteMode::Live => Ok(Box::new(reply)),
+                            RouteMode::DropAnswer => Err("answer lost".to_string()),
+                            RouteMode::Offline => unreachable!(),
+                        }
+                    }
+                };
+                let event = Event::Net(NetEvent::Notification(answer));
+                turn = op.next(IoResult::Event(Box::new(event))).expect("net step");
+            }
+            other => panic!("unexpected turn: {other:?}"),
+        }
+    }
+}
+
+fn share_notice(recipient: UserId, bucket: &str, created_at_ms: u64) -> NotificationRecord {
+    NotificationRecord::new(
+        Ulid::generate(),
+        recipient,
+        NotificationClass::Direct,
+        NotificationKind::ShareUpload {
+            share_id: Ulid::from_parts(1, 1),
+            node_id: node_id(9),
+            group_id: Ulid::from_parts(2, 2),
+            bucket: bucket.to_string(),
+            key: "file.bin".to_string(),
+            size_bytes: 12,
+        },
+        created_at_ms,
+    )
+}
+
+fn watch_notice(recipient: UserId, created_at_ms: u64) -> NotificationRecord {
+    let group_id = Ulid::from_parts(3, 3);
+    let origin = node_id(9);
+    let path = watch_resource_path(group_id, origin, "lab", "run.csv");
+    let mut binding = WatchAuthorizationBinding::default();
+    binding.watch_path_prefix = format!("s3/{group_id}/{origin}/lab/");
+    let mut notice = NotificationRecord::new(
+        Ulid::generate(),
+        recipient,
+        NotificationClass::Transient,
+        NotificationKind::DataUploaded {
+            path,
+            group_id,
+            node_id: origin,
+            bucket: "lab".to_string(),
+            key: "run.csv".to_string(),
+            size_bytes: 5,
+            actor_user_id: user(9, 4),
+        },
+        created_at_ms,
+    );
+    notice.watch_authorization = Some(binding);
+    notice
+}
+
+#[tokio::test]
+async fn moves_after_join() {
+    let realm_id = RealmId([1; 32]);
+    let (old_node, new_node) = (node_id(1), node_id(2));
+    let (old_storage, new_storage) = (MemoryStorage::open(), MemoryStorage::open());
+
+    let joined = realm_config(
+        realm_id,
+        &[
+            (new_node, RealmNodeKind::Server),
+            (old_node, RealmNodeKind::Server),
+        ],
+    );
+    let moved_user = pick_user(realm_id, &joined, new_node);
+    let kept_user = pick_user(realm_id, &joined, old_node);
+
+    let upload = share_notice(moved_user, "raw", NOW_MS - 2_000);
+    let watch = watch_notice(moved_user, NOW_MS - 1_000);
+    let stayed = record(kept_user, NotificationClass::Direct, NOW_MS - 500);
+    // One that the new holder would refuse keeps nothing else from moving.
+    let odd = share_notice(moved_user, "", NOW_MS - 1_500);
+    let stored = [&upload, &watch, &stayed, &odd].map(Clone::clone);
+    seed(&old_storage, &stored).await;
+
+    store_config(&old_storage, &joined, old_node).await;
+    store_config(&new_storage, &joined, new_node).await;
+
+    let after = run_move(
+        &old_storage,
+        old_node,
+        &new_storage,
+        new_node,
+        realm_id,
+        NOW_MS,
+        RouteMode::Live,
+    )
+    .await;
+    assert_eq!(after, MOVE_POLL_AFTER);
+
+    let on_new = read_inbox(&new_storage).await;
+    assert_eq!(on_new.len(), 2);
+    assert!(on_new.contains(&upload));
+    assert!(on_new.contains(&watch));
+    let on_old = read_inbox(&old_storage).await;
+    assert_eq!(on_old.len(), 2);
+    assert!(on_old.contains(&stayed) && on_old.contains(&odd));
+    assert_eq!(
+        scan_prefix(&old_storage, PRUNE_INDEX_KEYSPACE, &[])
+            .await
+            .len(),
+        2
+    );
+    assert_eq!(
+        scan_prefix(&new_storage, PRUNE_INDEX_KEYSPACE, &[])
+            .await
+            .len(),
+        2
+    );
+    // Moved notices must not queue webhooks or email delivery jobs again.
+    assert!(
+        scan_prefix(&new_storage, JOB_KEYSPACE, &[])
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn lost_answer_idempotent() {
+    let realm_id = RealmId([2; 32]);
+    let (old_node, new_node) = (node_id(1), node_id(2));
+    let (old_storage, new_storage) = (MemoryStorage::open(), MemoryStorage::open());
+    let config = realm_config(
+        realm_id,
+        &[
+            (new_node, RealmNodeKind::Server),
+            (old_node, RealmNodeKind::Server),
+        ],
+    );
+    store_config(&old_storage, &config, old_node).await;
+    store_config(&new_storage, &config, new_node).await;
+
+    let recipient = pick_user(realm_id, &config, new_node);
+    let notice = record(recipient, NotificationClass::Direct, NOW_MS - 1_000);
+    seed(&old_storage, std::slice::from_ref(&notice)).await;
+
+    let retry = run_move(
+        &old_storage,
+        old_node,
+        &new_storage,
+        new_node,
+        realm_id,
+        NOW_MS,
+        RouteMode::DropAnswer,
+    )
+    .await;
+    assert_eq!(retry, MOVE_RETRY_AFTER);
+    assert_eq!(read_inbox(&old_storage).await, vec![notice.clone()]);
+    assert_eq!(read_inbox(&new_storage).await, vec![notice.clone()]);
+
+    // The recipient marks the notice read at the new holder before the retry arrives.
+    let mark = MarkReadOperation::new(MarkReadInput {
+        recipient,
+        ids: vec![notice.notification_id],
+        up_to_ms: None,
+        now_ms: NOW_MS + 50,
+    });
+    assert_eq!(drive(mark, &context(&new_storage)).await.unwrap().marked, 1);
+
+    let done = run_move(
+        &old_storage,
+        old_node,
+        &new_storage,
+        new_node,
+        realm_id,
+        NOW_MS + 100,
+        RouteMode::Live,
+    )
+    .await;
+    assert_eq!(done, MOVE_POLL_AFTER);
+    assert!(read_inbox(&old_storage).await.is_empty());
+    let stored = read_inbox(&new_storage).await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].notification_id, notice.notification_id);
+    assert_eq!(stored[0].read_at_ms, Some(NOW_MS + 50));
+    assert_eq!(unread_of(&new_storage, recipient).await, 0);
+}
+
+#[tokio::test]
+async fn offline_holder_keeps() {
+    let realm_id = RealmId([3; 32]);
+    let (old_node, new_node) = (node_id(1), node_id(2));
+    let (old_storage, new_storage) = (MemoryStorage::open(), MemoryStorage::open());
+    let config = realm_config(
+        realm_id,
+        &[
+            (new_node, RealmNodeKind::Server),
+            (old_node, RealmNodeKind::Server),
+        ],
+    );
+    store_config(&old_storage, &config, old_node).await;
+    store_config(&new_storage, &config, new_node).await;
+
+    let recipient = pick_user(realm_id, &config, new_node);
+    let notice = record(recipient, NotificationClass::Direct, NOW_MS - 1_000);
+    seed(&old_storage, std::slice::from_ref(&notice)).await;
+
+    let retry = run_move(
+        &old_storage,
+        old_node,
+        &new_storage,
+        new_node,
+        realm_id,
+        NOW_MS,
+        RouteMode::Offline,
+    )
+    .await;
+    assert_eq!(retry, MOVE_RETRY_AFTER);
+    assert_eq!(read_inbox(&old_storage).await, vec![notice.clone()]);
+    assert!(read_inbox(&new_storage).await.is_empty());
+
+    let done = run_move(
+        &old_storage,
+        old_node,
+        &new_storage,
+        new_node,
+        realm_id,
+        NOW_MS,
+        RouteMode::Live,
+    )
+    .await;
+    assert_eq!(done, MOVE_POLL_AFTER);
+    assert!(read_inbox(&old_storage).await.is_empty());
+    assert_eq!(read_inbox(&new_storage).await, vec![notice]);
+}
+
