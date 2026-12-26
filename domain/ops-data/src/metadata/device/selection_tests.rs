@@ -22,12 +22,7 @@ fn replica(selected: bool) -> ReplicaRecord {
 }
 
 fn select() -> SelectDocumentOperation {
-    SelectDocumentOperation {
-        ids: None,
-        document_id: id(),
-        step: SelectStep::Read,
-        failure: None,
-    }
+    select_document(None, id())
 }
 
 fn child<T>(value: T) -> IoResult
@@ -44,15 +39,33 @@ fn asks_child<T, E>(next: Result<Next<T>, E>) -> bool {
 // A held but unselected copy is marked, refreshed and read back.
 #[test]
 fn selects_held_copy() {
+    let held = |selected| ReplicaRecord {
+        record: Some(Box::new(record())),
+        ..replica(selected)
+    };
     let mut select = select();
     assert!(asks_child(select.first()));
-    assert!(asks_child(select.next(child(Some(replica(false))))));
+    assert!(asks_child(select.next(child(Some(held(false))))));
     assert_eq!(select.step, SelectStep::Reserve);
     assert!(asks_child(select.next(child(false))));
+    assert!(asks_child(select.next(child(Some(held(true))))));
     assert_eq!(select.step, SelectStep::Refreshed);
     assert!(asks_child(select.next(child(RefreshOutcome::Unreachable))));
-    let done = select.next(child(Some(replica(true))));
-    assert_eq!(done, Ok(Next::Done(replica(true))));
+    let done = select.next(child(Some(held(true))));
+    assert_eq!(done, Ok(Next::Done(held(true))));
+}
+
+// A stop can leave the empty row of an online read, which is no copy to select.
+#[tokio::test]
+async fn unfinished_read_undone() {
+    use aruna_runner::driver::drive;
+
+    let (_dir, context) = crate::tests::device::context().await;
+    let pending = keep_read(None, &record()).provisional();
+    assert_eq!(drive(reserve_replica(&pending), &context).await, Ok(true));
+    let selected = drive(select_document(None, id()), &context).await;
+    assert_eq!(selected, Err(SelectionError::Unavailable));
+    assert_eq!(drive(read_replica(id()), &context).await, Ok(None));
 }
 
 // A first selection that brings nothing leaves no half-selected document.
@@ -80,7 +93,7 @@ fn undoes_failed_selection() {
 #[test]
 fn empty_selection_filled() {
     let mut select = select();
-    let reserved = select.provisional();
+    let reserved = select.reserved.clone();
     select.first().unwrap();
     assert!(asks_child(select.next(child(Some(reserved)))));
     let refused = RefreshOutcome::Refused(SyncRefusal::Forbidden);

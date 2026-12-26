@@ -51,15 +51,19 @@ pub struct SelectDocumentOperation {
     ids: NodeRealm,
     document_id: Ulid,
     step: SelectStep,
+    /// The empty row that the realm fills, or that goes again.
+    reserved: ReplicaRecord,
     failure: Option<SelectionError>,
 }
 
 /// The selection of one document; see [`SelectDocumentOperation`].
 pub fn select_document(ids: NodeRealm, document_id: Ulid) -> SelectDocumentOperation {
+    let (group_id, path) = (GroupId::nil(), String::new());
     SelectDocumentOperation {
         ids,
         document_id,
         step: SelectStep::Read,
+        reserved: ReplicaRecord::new(document_id, group_id, path, ReplicaOrigin::Realm),
         failure: None,
     }
 }
@@ -77,20 +81,11 @@ impl SelectDocumentOperation {
         Ok(Next::Call(IoCall::child(read_replica(self.document_id))))
     }
 
-    fn provisional(&self) -> ReplicaRecord {
-        ReplicaRecord::new(
-            self.document_id,
-            GroupId::nil(),
-            String::new(),
-            ReplicaOrigin::Realm,
-        )
-    }
-
     /// The row goes in first because the refresh fills it from the holder's answer; a refresh
     /// that brings nothing leaves no half-selected document.
     fn reserve(&mut self) -> Selecting {
         self.step = SelectStep::Reserve;
-        let reserve = reserve_replica(&self.provisional());
+        let reserve = reserve_replica(&self.reserved);
         Ok(Next::Call(IoCall::child(reserve)))
     }
 
@@ -103,7 +98,7 @@ impl SelectDocumentOperation {
         };
         self.failure = Some(failure);
         self.step = SelectStep::Undo;
-        let release = release_replica(&self.provisional());
+        let release = release_replica(&self.reserved);
         Ok(Next::Call(IoCall::child(release)))
     }
 }
@@ -125,6 +120,7 @@ impl Operation for SelectDocumentOperation {
                         && replica.origin == ReplicaOrigin::Realm
                         && replica.record.is_none() =>
                 {
+                    self.reserved = replica;
                     self.refresh(SelectStep::Filled)
                 }
                 Some(replica) if replica.selected => self.refresh(SelectStep::Refreshed),
@@ -136,7 +132,11 @@ impl Operation for SelectDocumentOperation {
             }
             SelectStep::Reserve => match result.child::<bool, IoError>()? {
                 Ok(true) => self.refresh(SelectStep::Filled),
-                Ok(false) => self.refresh(SelectStep::Refreshed),
+                // The row there may be an empty one that an online read has left.
+                Ok(false) => {
+                    self.step = SelectStep::Read;
+                    self.first()
+                }
                 Err(_) => Err(SelectionError::Unavailable),
             },
             SelectStep::Filled => self.filled(result.child::<RefreshOutcome, IoError>()??),
