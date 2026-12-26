@@ -178,27 +178,6 @@ pub fn mapping_revision(
     }
 }
 
-/// Deletion transition shared with the document delete. It is composed into the
-/// transaction that removes the registry row; an absent mapping stays absent.
-pub fn tombstone_transition(
-    existing: Option<&PersistentIdMapping>,
-    route: &Option<MappingRoute>,
-    document_id: Ulid,
-    deleted_at_ms: u64,
-    (event_id, outbox_id): (Ulid, Ulid),
-) -> Result<Option<(PersistentIdMapping, Vec<TransitionEntry>)>, PersistentIdError> {
-    let Some(mapping) = existing else {
-        return Ok(None);
-    };
-    debug_assert_eq!(mapping.target, document_id);
-    let mut mapping = mapping.clone();
-    if !mapping.mark_tombstoned(mapping_revision(route, event_id, deleted_at_ms)) {
-        return Ok(None);
-    }
-    let writes = transition_entries(route, &mapping, Some(outbox_id))?;
-    Ok(Some((mapping, writes)))
-}
-
 pub type TransitionEntry = (&'static str, ByteView, ByteView);
 
 /// Row, identifier index, revision in the shard manifest and outbox publish under

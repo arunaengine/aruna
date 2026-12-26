@@ -1,48 +1,49 @@
-//! Deletes a metadata document by writing tombstones, audit rows and a graph prune job.
+//! Deletes a metadata document: hides it and tells the holders what this node had seen of it.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
-use aruna_core::effects::Effect;
+use aruna_core::document_apply::registry::hide_entries;
 use aruna_core::errors::{ConversionError, StorageError};
-use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::{ID_MAPPING_KEYSPACE, METADATA_INDEX_KEYSPACE, REALM_CONFIG_KEYSPACE};
+use aruna_core::keyspaces::{
+    DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE, METADATA_INDEX_KEYSPACE, REALM_CONFIG_KEYSPACE,
+};
+use aruna_core::metadata::deletion::{SeenChanges, SeenDelete};
 use aruna_core::metadata::{
-    GraphLifecycleRecord, GraphPruneRecord, MetadataDeleteRecord, MetadataEffect, MetadataError,
-    MetadataEvent, MetadataLifecycleRecord,
+    GraphLifecycleRecord, MetadataDeleteRecord, MetadataEffect, MetadataError, MetadataEventRecord,
+    MetadataLifecycleRecord,
 };
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::{outside_answer, outside_call};
+use aruna_core::rows::{decode, values};
 use aruna_core::storage_entries::{
-    graph_lifecycle_entry, graph_prune_entry, graph_revision_change, lifecycle_revision_change,
-    metadata_registry_key, registry_delete_entries,
+    document_lifecycle_key, event_log_prefix, lifecycle_revision_change, metadata_registry_key,
 };
 use aruna_core::structs::identity::auth::Actor;
+use aruna_core::structs::identity::group_delete::{GroupWriteError, check_group_write};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
-use aruna_core::structs::persistent_id::{
-    PersistentIdMapping, persistent_id_key, secondary_index_deletes,
-};
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::{
     MetadataAuditOperation, MetadataAuditRecord, MetadataRegistryRecord,
 };
-use aruna_core::types::{Key, KeySpace};
+use aruna_core::types::{Key, KeySpace, Value};
 use byteview::ByteView;
 use thiserror::Error;
-use tracing::warn;
 use ulid::Ulid;
 
 use crate::metadata::deletion_guard::metadata_call;
-use crate::metadata::id_mapping::{MappingRoute, mapping_route_for, tombstone_transition};
-use crate::metadata::repository::{audit_entry, lifecycle_revision_entries, schedule_prune_drain};
+use crate::metadata::repository::{audit_entry, lifecycle_revision_entries};
 use aruna_core::placement::fence::WriteFence;
 use aruna_core::placement::resolve_shard_holders;
+use aruna_ops_identity::groups::fence::group_fence_key;
 use aruna_ops_identity::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
 };
+
+/// How many events of the log are read at once.
+const LOG_PAGE_SIZE: usize = 128;
 
 #[derive(Debug, Error, PartialEq)]
 pub enum DeleteDocumentError {
@@ -72,24 +73,25 @@ impl From<IoError> for DeleteDocumentError {
     }
 }
 
-/// Deletes one document in a single write transaction: the local graph, the registry row and its
-/// indexes go, tombstones, a prune job, an audit row and the outbox records come. After the commit
-/// the prune queue and the sync drain run as best-effort calls.
+/// Deletes one document in a single write transaction: it is hidden with all it has, and what this
+/// node had accepted of it goes to the holders. Its registry row lies aside until a change comes
+/// that no deletion had seen. After the commit the sync drain runs as a best-effort call.
 #[derive(Debug, PartialEq)]
 pub struct DeleteDocumentOperation {
     actor: Actor,
     group_id: Ulid,
     document_id: Ulid,
     record: Option<MetadataRegistryRecord>,
-    /// Whether the transaction deletes the local graph too.
-    graph_staged: bool,
+    /// The deletions that this one joins, which a later change had outlived.
+    earlier: Option<SeenDelete>,
+    /// The changes in the log of this node, built or not, and the time of the newest one.
+    seen: SeenChanges,
+    last_ms: u64,
     document_placement_ref: PlacementRef,
     holder_peers: Vec<NodeId>,
-    mapping_route: Option<MappingRoute>,
-    mapping: Option<PersistentIdMapping>,
-    /// Buckets the tombstones publish onto, read inside the write transaction.
+    /// The bucket the deletion publishes onto, read inside the write transaction.
     fence: WriteFence,
-    /// Registry and persistent id rows deleted once the writes are sent.
+    /// Registry rows deleted once the writes are sent.
     deletes: Vec<(KeySpace, Key)>,
     /// The runner's time of the current step.
     now_ms: u64,
@@ -100,19 +102,17 @@ pub struct DeleteDocumentOperation {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum DeleteStage {
-    /// Reading the registry row ahead of the transaction, for the graph it names.
-    Find,
-    /// Staging the deletion of the local graph, which begins the transaction.
-    Graph,
-    /// Reading the registry row in the transaction.
+    /// Reading the registry row, which begins the transaction.
     Record,
-    /// Reading the realm config and the persistent id mapping.
+    /// Reading the realm config, the earlier deletions and the fence of the group.
     Config,
-    /// Reading the bucket fences.
+    /// Reading the bucket fence.
     Fence,
-    /// Writing the tombstones, the prune job, the audit row and the outbox records.
+    /// Reading the accepted events, a page at a time.
+    Log,
+    /// Writing the deletion, the record aside, the audit row and the outbox record.
     Write,
-    /// Deleting the registry rows and the persistent id index.
+    /// Deleting the registry rows.
     Delete,
 }
 
@@ -135,16 +135,17 @@ impl Operation for DeleteDocumentOperation {
     }
 
     fn first(&mut self) -> DeleteTurn {
-        Ok(Next::Call(outside_call(self.read_record())))
+        let key = metadata_registry_key(self.group_id, self.document_id);
+        let read = vec![(METADATA_INDEX_KEYSPACE, key)];
+        Ok(Next::Call(IoCall::Read(read)))
     }
 
     fn next(&mut self, result: IoResult) -> DeleteTurn {
         match self.stage {
-            DeleteStage::Find => self.stage_graph(outside_answer(result)?),
-            DeleteStage::Graph => self.graph_staged(result),
             DeleteStage::Record => self.record_read(result),
             DeleteStage::Config => self.config_read(result),
             DeleteStage::Fence => self.fence_read(result),
+            DeleteStage::Log => self.log_read(result),
             DeleteStage::Write => {
                 result.done()?;
                 self.stage = DeleteStage::Delete;
@@ -167,16 +168,16 @@ impl DeleteDocumentOperation {
             group_id,
             document_id,
             record: None,
-            graph_staged: false,
+            earlier: None,
+            seen: SeenChanges::default(),
+            last_ms: 0,
             document_placement_ref: PlacementRef::NIL,
             holder_peers: Vec::new(),
-            mapping_route: None,
-            mapping: None,
             fence: WriteFence::default(),
             deletes: Vec::new(),
             now_ms: 0,
             ids: IdMint::new(0),
-            stage: DeleteStage::Find,
+            stage: DeleteStage::Record,
         }
     }
 
@@ -200,69 +201,21 @@ impl DeleteDocumentOperation {
         }
     }
 
-    fn read_record(&self) -> IoCall {
-        let key = metadata_registry_key(self.group_id, self.document_id);
-        IoCall::Read(vec![(METADATA_INDEX_KEYSPACE, key)])
-    }
-
-    fn decode_record(result: IoResult) -> Result<MetadataRegistryRecord, DeleteDocumentError> {
+    fn record_read(&mut self, result: IoResult) -> DeleteTurn {
         let bytes = result
             .value()?
             .ok_or(DeleteDocumentError::DocumentNotFound)?;
-        Ok(postcard::from_bytes(&bytes).map_err(ConversionError::from)?)
-    }
-
-    fn stage_graph(&mut self, result: IoResult) -> DeleteTurn {
-        let record = Self::decode_record(result)?;
-        let graph_iri = record.graph_iri.clone();
-        self.record = Some(record);
-        self.stage = DeleteStage::Graph;
-        let stage = MetadataEffect::StageGraphs {
-            changes: vec![MetadataEffect::DeleteGraph { graph_iri }],
-            records: Vec::new(),
-        };
-        Ok(Next::Call(IoCall::from(Effect::Metadata(stage))))
-    }
-
-    /// A graph that could not be staged, as on a node without a graph store, does not keep the
-    /// document: the prune after the commit deletes it.
-    fn graph_staged(&mut self, result: IoResult) -> DeleteTurn {
-        let refused = match result.event()? {
-            Event::Metadata(MetadataEvent::GraphsStaged { answers, .. }) => {
-                answers.into_iter().find_map(failure)
-            }
-            Event::Metadata(event) => failure(event),
-            other => {
-                return Err(DeleteDocumentError::Io(IoError::Unexpected {
-                    expected: "MetadataEvent::GraphsStaged",
-                    got: other.label(),
-                }));
-            }
-        };
-        self.graph_staged = refused.is_none();
-        if let Some(error) = refused.filter(|error| *error != MetadataError::HandleMissing) {
-            let document_id = self.document_id;
-            warn!(%document_id, %error, "The graph of a deleted document waits for its prune");
-        }
-        self.stage = DeleteStage::Record;
-        Ok(Next::Call(self.read_record()))
-    }
-
-    fn record_read(&mut self, result: IoResult) -> DeleteTurn {
-        let record = Self::decode_record(result)?;
-        // The transaction deletes the graph the row named before.
-        if self.record()?.graph_iri != record.graph_iri {
-            return Err(IoError::Conflict.into());
-        }
+        let record: MetadataRegistryRecord = decode(&bytes)?;
         let reads = vec![
             (
                 REALM_CONFIG_KEYSPACE,
                 ByteView::from(*record.realm_id.as_bytes()),
             ),
             (
-                ID_MAPPING_KEYSPACE,
-                ByteView::from(persistent_id_key(self.document_id)),
+                DOCUMENT_LIFECYCLE_KEYSPACE,
+                document_lifecycle_key(self.document_id),
             ),
+            group_fence_key(record.group_id),
         ];
         self.record = Some(record);
         self.stage = DeleteStage::Config;
@@ -270,24 +223,24 @@ impl DeleteDocumentOperation {
     }
 
     fn config_read(&mut self, result: IoResult) -> DeleteTurn {
-        let [config, mapping] =
-            <[_; 2]>::try_from(result.values()?).map_err(|_| IoError::Unexpected {
-                expected: "the realm config and the mapping",
-                got: "another count of values",
-            })?;
-        self.mapping = mapping
-            .map(|bytes| PersistentIdMapping::from_bytes(&bytes))
-            .transpose()
-            .map_err(|error| {
-                DeleteDocumentError::SyncDelete(format!(
-                    "persistent id mapping read failed: {error}"
-                ))
-            })?;
+        let [config, earlier, group_fence] = values::<3>(result)?;
+        match check_group_write(group_fence.as_deref()) {
+            Ok(()) => {}
+            Err(GroupWriteError::Deleted) => return Err(DeleteDocumentError::DocumentNotFound),
+            Err(error) => return Err(DeleteDocumentError::SyncDelete(error.to_string())),
+        }
+        self.earlier = match earlier.map(|bytes: Value| decode(&bytes)).transpose()? {
+            Some(MetadataLifecycleRecord::DeleteSeen { delete }) => Some(*delete),
+            Some(MetadataLifecycleRecord::Delete { .. }) => {
+                return Err(DeleteDocumentError::DocumentNotFound);
+            }
+            _ => None,
+        };
         if let Some(bytes) = config {
             self.place(&RealmConfigDocument::from_bytes(&bytes)?)?;
         }
         if self.fence.is_empty() {
-            return self.write_all();
+            return self.read_log(None);
         }
         // The fence joins this transaction's read set, so a departing holder's close
         // conflicts an uncommitted delete.
@@ -295,26 +248,13 @@ impl DeleteDocumentOperation {
         Ok(Next::Call(IoCall::Read(self.fence.reads())))
     }
 
-    /// Resolves the buckets and holders every tombstone publishes to.
+    /// Resolves the bucket and the holders the deletion publishes to.
     fn place(&mut self, config: &RealmConfigDocument) -> Result<(), DeleteDocumentError> {
         let record = self.record()?.clone();
-        // Every record rides the bucket its create stamped, so a tombstone lands on the
-        // document's own topic.
+        // The deletion rides the bucket its create stamped, so it lands on the document's own topic.
         self.holder_peers = resolve_shard_holders(config, &record.placement);
         self.document_placement_ref = record.placement;
-        // The PID tombstone keeps the structured id's placement after deletion.
-        self.mapping_route = mapping_route_for(
-            config,
-            record.realm_id,
-            self.document_id,
-            self.actor.node_id,
-        );
-        let mapping_placement = self.mapping_route.as_ref().map(|route| route.placement);
-        self.fence.add(
-            record.realm_id,
-            config,
-            [record.placement].into_iter().chain(mapping_placement),
-        );
+        (self.fence).add(record.realm_id, config, [record.placement]);
         Ok(())
     }
 
@@ -324,16 +264,42 @@ impl DeleteDocumentOperation {
         if !self.fence.admits(&rows) {
             return Err(DeleteDocumentError::PlacementFenced);
         }
-        self.write_all()
+        self.read_log(None)
+    }
+
+    fn read_log(&mut self, after: Option<Key>) -> DeleteTurn {
+        self.stage = DeleteStage::Log;
+        Ok(Next::Call(IoCall::Page {
+            space: EVENT_LOG_KEYSPACE,
+            prefix: event_log_prefix(self.document_id),
+            after,
+            limit: LOG_PAGE_SIZE,
+        }))
+    }
+
+    fn log_read(&mut self, result: IoResult) -> DeleteTurn {
+        let (rows, next) = result.page()?;
+        for (_, event) in rows {
+            let event: MetadataEventRecord = decode(&event)?;
+            self.last_ms = self.last_ms.max(event.record.updated_at_ms);
+            self.seen.take(&event);
+        }
+        match next {
+            Some(after) => self.read_log(Some(after)),
+            None => self.write_all(),
+        }
     }
 
     /// Every row the delete writes, with the deletes kept for the next call.
     fn write_all(&mut self) -> DeleteTurn {
         let record = self.record()?.clone();
-        // The tombstone, the prune job, the audit row and the persistent id share one time. Only on
-        // a clock behind the last change the tombstone and its event come right after that.
-        let deleted_at_ms = self.now_ms;
-        let tombstone_ms = deleted_at_ms.max(record.updated_at_ms.saturating_add(1));
+        // On a clock behind the last change or deletion this one comes right after it. So the
+        // manifest never moves back, and the deletion goes out under an id of its own.
+        let earlier = self.earlier.take();
+        let last_ms =
+            (earlier.as_ref()).map_or(0, |earlier| earlier.newest.tombstone.updated_at_ms);
+        let last_ms = last_ms.max(self.last_ms).max(record.updated_at_ms);
+        let tombstone_ms = self.now_ms.max(last_ms.saturating_add(1));
         let event_id = self.ids.mint(tombstone_ms);
         let tombstone = GraphLifecycleRecord::deleted(
             record.graph_iri.clone(),
@@ -342,18 +308,22 @@ impl DeleteDocumentOperation {
             record.document_id,
             tombstone_ms,
         );
-        let lifecycle = MetadataLifecycleRecord::Delete {
-            event: MetadataDeleteRecord {
+        let mut delete = SeenDelete {
+            newest: MetadataDeleteRecord {
                 event_id,
-                tombstone: tombstone.clone(),
+                tombstone: tombstone.hidden(),
                 deleted_after_id: record.last_event_id,
             },
+            seen: std::mem::take(&mut self.seen),
         };
-        let prune_job = GraphPruneRecord::new(tombstone.graph_iri.clone(), deleted_at_ms);
-        let mut writes = vec![
-            graph_lifecycle_entry(&tombstone)?,
-            graph_prune_entry(&prune_job)?,
-        ];
+        if let Some(earlier) = &earlier {
+            delete.merge(earlier);
+        }
+        let hidden = hide_entries(&delete, Some(&record))?;
+        self.deletes = hidden.deletes;
+        let mut writes = hidden.writes;
+        let delete = Box::new(delete);
+        let lifecycle = MetadataLifecycleRecord::DeleteSeen { delete };
         writes.extend(lifecycle_revision_entries(
             &lifecycle,
             self.actor.node_id,
@@ -365,38 +335,8 @@ impl DeleteDocumentOperation {
             &self.audit_record(&record, occurred_at_ms),
             audit_id,
         )?);
-        let outbox_id = self.ids.mint(self.now_ms);
-        for outbox in [
-            self.lifecycle_outbox(&record, &lifecycle)?,
-            self.graph_outbox(&record, &tombstone, outbox_id)?,
-        ] {
-            writes.push(outbox_write_entry(&outbox).map_err(ConversionError::from)?);
-        }
-        self.deletes = registry_delete_entries(&record);
-        // Commit the PID tombstone with the registry row so a crash never leaves it active.
-        let ids = (self.ids.mint(self.now_ms), self.ids.mint(self.now_ms));
-        let transition = match self.mapping.as_ref() {
-            None => Ok(None),
-            Some(mapping) => tombstone_transition(
-                Some(mapping),
-                &self.mapping_route,
-                self.document_id,
-                self.now_ms,
-                ids,
-            ),
-        };
-        match transition {
-            Ok(Some((mapping, pid_writes))) => {
-                writes.extend(pid_writes);
-                self.deletes.extend(secondary_index_deletes(&mapping));
-            }
-            Ok(None) => {}
-            Err(error) => {
-                return Err(DeleteDocumentError::SyncDelete(format!(
-                    "persistent id tombstone encode failed: {error}"
-                )));
-            }
-        }
+        let outbox = self.lifecycle_outbox(&record, &lifecycle)?;
+        writes.push(outbox_write_entry(&outbox).map_err(ConversionError::from)?);
         self.stage = DeleteStage::Write;
         Ok(Next::Call(IoCall::Write(writes)))
     }
@@ -427,7 +367,6 @@ impl DeleteDocumentOperation {
         let bytes = postcard::to_allocvec(lifecycle).map_err(ConversionError::from)?;
         let change =
             lifecycle_revision_change(lifecycle, self.actor.node_id, self.document_placement_ref);
-        // A delete mints the graph-lifecycle topic genesis before publishing its tombstone.
         Ok(new_identified_record(
             lifecycle.event_id(),
             self.actor.node_id,
@@ -445,55 +384,15 @@ impl DeleteDocumentOperation {
         ))
     }
 
-    fn graph_outbox(
-        &self,
-        record: &MetadataRegistryRecord,
-        tombstone: &GraphLifecycleRecord,
-        outbox_id: Ulid,
-    ) -> Result<DocumentOutboxRecord, DeleteDocumentError> {
-        let bytes = postcard::to_allocvec(tombstone).map_err(ConversionError::from)?;
-        let change = graph_revision_change(
-            tombstone,
-            outbox_id,
-            self.actor.node_id,
-            self.document_placement_ref,
-        );
-        // First (and only) write to the per-graph lifecycle topic, so the deleting holder
-        // originates and may mint its genesis.
-        Ok(new_identified_record(
-            outbox_id,
-            self.actor.node_id,
-            DocumentTarget::MetadataGraphLifecycle {
-                graph_iri: tombstone.graph_iri.clone(),
-            },
-            self.peers(record),
-            DocumentOutboxEvent::Upsert { bytes, change },
-            self.document_placement_ref,
-            true,
-        )
-        .fenced_at(
-            self.fence
-                .generation(&record.realm_id, &self.document_placement_ref),
-        ))
-    }
-
-    /// After the commit: wake the prune queue and drain the outbox, and prune a local graph the
-    /// transaction left. The durable prune job and outbox rows cover any of them that fails.
+    /// After the commit and before the answer: no kept query result shows the document any more.
+    /// The durable row covers a drain that is not woken.
     fn committed(&self) -> DeleteTurn {
-        let mut calls = vec![IoCall::Effect(Box::new(schedule_prune_drain()))];
-        if !self.graph_staged {
-            let graph_iri = self.record()?.graph_iri.clone();
-            calls.push(metadata_call(MetadataEffect::DeleteGraph { graph_iri }));
-        }
-        calls.push(IoCall::Effect(Box::new(schedule_drain_effect())));
+        let document_id = self.document_id;
+        let calls = vec![
+            metadata_call(MetadataEffect::UncacheRecord { document_id }),
+            IoCall::Effect(Box::new(schedule_drain_effect())),
+        ];
         Ok(Next::Then { output: (), calls })
-    }
-}
-
-fn failure(event: MetadataEvent) -> Option<MetadataError> {
-    match event {
-        MetadataEvent::Error { error, .. } => Some(error),
-        _ => None,
     }
 }
 
