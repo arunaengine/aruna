@@ -27,9 +27,9 @@ use aruna_core::repository::link::{link_change_entry, schedule_drain};
 use aruna_core::shard_records::left_record_key;
 use aruna_core::storage_entries::{
     capture_key, dead_letter_entry, dead_letter_key, document_job_entry, document_job_key,
-    document_job_prefix, event_log_prefix, graph_lifecycle_key, materialization_job_entry,
-    materialization_job_key, materialization_status_entry, materialization_status_key,
-    metadata_document_key, registry_write_entries,
+    document_job_prefix, event_log_prefix, graph_lifecycle_key, hidden_record_row,
+    materialization_job_entry, materialization_job_key, materialization_status_entry,
+    materialization_status_key, metadata_document_key, registry_write_entries,
 };
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -960,8 +960,8 @@ enum CommitStage {
     Read,
     /// Whether a finished event knew every one that closed its document.
     Opening(Opening),
-    /// The entry of an opened document whose shard is away.
-    Aside(Key),
+    /// The entry of an opened document whose shard is away or which is hidden.
+    Aside([(&'static str, Key); 2]),
     /// The first repository link of the node, for the documents whose status changed.
     Links(Vec<Ulid>),
     Written,
@@ -1062,7 +1062,7 @@ impl Operation for CommitFinishOperation {
             }
             CommitStage::Read => self.rows_read(result.values()?),
             CommitStage::Opening(opening) => self.closings_read(opening, result),
-            CommitStage::Aside(key) => self.aside_read(key, result.value()?),
+            CommitStage::Aside(rows) => self.aside_read(rows, result.values()?),
             CommitStage::Links(changed) => {
                 let (links, _) = result.page()?;
                 if !links.is_empty() {
@@ -1302,20 +1302,28 @@ impl CommitFinishOperation {
             // No later commit of the graph lets readers in, so the entry has to come back open.
             (None, Some(placement)) => {
                 let key = left_record_key(&placement, opening.document_id);
-                self.stage = CommitStage::Aside(key.clone());
-                Ok(Next::Call(IoCall::Read(vec![(LEFT_RECORD_KEYSPACE, key)])))
+                let hidden = hidden_record_row(opening.document_id);
+                let rows = [(LEFT_RECORD_KEYSPACE, key), hidden];
+                self.stage = CommitStage::Aside(rows.clone());
+                Ok(Next::Call(IoCall::Read(rows.to_vec())))
             }
             (None, None) => self.next_opening(),
         }
     }
 
-    fn aside_read(&mut self, key: Key, value: Option<Value>) -> MaterializationTurn<CommitOutcome> {
-        let left = value.map(|value| postcard::from_bytes(&value)).transpose();
-        let left: Option<MetadataRegistryRecord> = left.map_err(ConversionError::from)?;
-        if let Some(mut record) = left.filter(|record| !record.public) {
-            record.public = true;
-            let bytes = postcard::to_allocvec(&record).map_err(ConversionError::from)?;
-            self.aside.push((LEFT_RECORD_KEYSPACE, key, bytes.into()));
+    fn aside_read(
+        &mut self,
+        rows: [(&'static str, Key); 2],
+        values: Vec<Option<Value>>,
+    ) -> MaterializationTurn<CommitOutcome> {
+        for ((space, key), value) in rows.into_iter().zip(values) {
+            let left = value.map(|value| postcard::from_bytes(&value)).transpose();
+            let left: Option<MetadataRegistryRecord> = left.map_err(ConversionError::from)?;
+            if let Some(mut record) = left.filter(|record| !record.public) {
+                record.public = true;
+                let bytes = postcard::to_allocvec(&record).map_err(ConversionError::from)?;
+                self.aside.push((space, key, bytes.into()));
+            }
         }
         self.next_opening()
     }
@@ -1324,7 +1332,7 @@ impl CommitFinishOperation {
         let mut values = values.into_iter();
         let mut deleted = Vec::new();
         for (document_id, value) in self.created.iter().zip(values.by_ref()) {
-            deleted.extend(is_deleted(value)?.then_some(*document_id));
+            deleted.extend(is_final(value)?.then_some(*document_id));
         }
         if !deleted.is_empty() {
             return Err(MetadataMaterializationError::DocumentsMoved(deleted));
@@ -1828,8 +1836,13 @@ impl GroupJobsOperation {
     }
 }
 
+/// A change runs under the fence of its graph. What a job reads of it is for its own rows, so it
+/// also reads a hidden graph.
 fn graph_call(effect: MetadataEffect) -> Next<ProcessedMaterializationJob> {
-    Next::Call(metadata_call(effect))
+    Next::Call(match effect.mutates_graph() {
+        true => metadata_call(effect),
+        false => IoCall::from(Effect::Metadata(effect)),
+    })
 }
 
 /// The graph store's answer to one metadata effect; an error answer is the effect's failure.
@@ -1869,12 +1882,10 @@ fn lifecycle_read(document_id: Ulid) -> (&'static str, Key) {
     (GRAPH_LIFECYCLE_KEYSPACE, graph_lifecycle_key(&graph_iri))
 }
 
-/// Whether a lifecycle row says that its graph is deleted; a graph without one is not.
-fn is_deleted(value: Option<Value>) -> Result<bool, ConversionError> {
+/// Whether a lifecycle row says that its graph is gone for good; a graph without one is not.
+fn is_final(value: Option<Value>) -> Result<bool, ConversionError> {
     let record = value.map(|value| postcard::from_bytes::<GraphLifecycleRecord>(&value));
-    Ok(record
-        .transpose()?
-        .is_some_and(|record| record.is_deleted()))
+    Ok(record.transpose()?.is_some_and(|record| record.is_final()))
 }
 
 fn sidecar_read(document_id: Ulid, event_id: Ulid) -> (&'static str, Key) {
