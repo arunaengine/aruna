@@ -441,7 +441,7 @@ fn open_section(
 
 /// Whether an `nfs_state` row references a stage file, as node startup recovery reads it: every
 /// live or retained stage, and a pending SMB close with a sealed checkpoint.
-fn holds_checkpoint(key: &[u8], value: &[u8]) -> bool {
+pub(crate) fn holds_checkpoint(key: &[u8], value: &[u8]) -> bool {
     match key.first() {
         Some(&STAGE_TAG) => true,
         Some(&CLOSE_TAG) => PendingCloseRecord::from_bytes(value)

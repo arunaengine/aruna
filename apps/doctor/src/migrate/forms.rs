@@ -4,14 +4,20 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::rows::{OldNode, RowError, decode};
+use aruna_core::compute::identity::BackendConfigRecord;
 use aruna_core::compute::quota::JobReservationRecord;
 use aruna_core::document::{DocumentSyncConflict, ShardManifestEntry};
 use aruna_core::git;
 use aruna_core::keyspaces as names;
 use aruna_core::metadata;
 use aruna_core::repository::link::{LinkQueueEntry, RepositoryLink};
-use aruna_core::structs::assistant_chat::{AssistantChatHead, AssistantChatTurn};
+use aruna_core::secret_registers::SecretDocument;
+use aruna_core::secrets::SecretRecord;
+use aruna_core::structs::assistant_chat::{
+    AssistantChatHead, AssistantChatTotals, AssistantChatTurn,
+};
 use aruna_core::structs::central_assistant::{AssistantUsage, CentralAssistant};
+use aruna_core::structs::execution::email::EmailPreference;
 use aruna_core::structs::execution::harvest::{
     HarvestProvenance, HarvestSource, RepositoryConnector,
 };
@@ -26,9 +32,15 @@ use aruna_core::structs::execution::job::record_rows::{
     ConflictRecord, OutboxEntry, PendingRecord, ProjectionCache,
 };
 use aruna_core::structs::execution::job::rows::ClaimGuard;
-use aruna_core::structs::execution::notification_watch::WatchSubscription;
+use aruna_core::structs::execution::notification_watch::{QueuedWatchEvent, WatchSubscription};
 use aruna_core::structs::execution::offered_directory::OfferedDirectory;
 use aruna_core::structs::execution::source_connector::{SourceConnector, SourceConnectorSecret};
+use aruna_core::structs::execution::webhook::WebhookSubscription;
+use aruna_core::structs::execution::workflow::{ToolRecord, WorkflowRecord, WorkflowVersionRecord};
+use aruna_core::structs::execution::workflow_run::{
+    WorkflowCacheRecord, WorkflowRunRecord, WorkflowTaskRecord,
+};
+use aruna_core::structs::identity::admin_audit::AdminAuditRecord;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::RealmAuthorizationDocument;
@@ -37,6 +49,7 @@ use aruna_core::structs::identity::user::User;
 use aruna_core::structs::identity::user::session::UserSession;
 use aruna_core::structs::identity::user::vault::{UserKeyRecord, VaultRevision};
 use aruna_core::structs::persistent_id::PersistentIdMapping;
+use aruna_core::structs::placement::coverage::CoverageCount;
 use aruna_core::structs::placement::node_subject::NodeSubjectRecord;
 use aruna_core::structs::placement::policy::document::PlacementPolicyDocument;
 use aruna_core::structs::storage::abe::{AbeParameters, ObjectEnvelope};
@@ -72,11 +85,12 @@ use aruna_core::structs::storage::metadata_registry::{
     MetadataAuditRecord, MetadataRegistryRecord,
 };
 use aruna_core::structs::storage::mirror_repair::SyncMirrorRecord;
-use aruna_core::structs::storage::multipart::{MultipartPart, MultipartUpload};
+use aruna_core::structs::storage::multipart::{MultipartPart, MultipartUpload, UploadReceipt};
 use aruna_core::structs::storage::replication_queue::{BlobJobRecord, LiveObligationRecord};
 use aruna_core::structs::storage::routing::GroupStorageRouting;
 use aruna_core::structs::storage::share::ShareUses;
 use aruna_core::structs::storage::storage_purge::{StoragePurgeCheckpoint, StoragePurgeFence};
+use aruna_core::structs::storage::table_bucket::TableBucket;
 use aruna_core::structs::storage::transition::EncryptionTransition;
 use aruna_core::structs::sync_relationship::SyncRelationship;
 use aruna_core::task::PersistedTaskTimer;
@@ -115,7 +129,11 @@ pub(super) fn read_row(
         | names::PRUNE_INDEX_KEYSPACE
         | names::REFRESH_DUE_KEYSPACE
         | names::TOKEN_GRANT_KEYSPACE
-        | names::TRANSITION_CLEANUP_KEYSPACE => empty(value)?,
+        | names::TRANSITION_CLEANUP_KEYSPACE
+        | names::COUNT_QUEUE_KEYSPACE
+        | names::LINK_CHANGE_KEYSPACE
+        | names::RECEIPT_EXPIRY_KEYSPACE
+        | names::TABLE_GROUP_KEYSPACE => empty(value)?,
         names::DOCUMENT_INDEX_KEYSPACE => read::<MetadataRegistryRecord>(value)?,
         names::IRI_INDEX_KEYSPACE => read::<metadata::IriIndexRecord>(value)?,
         names::DATA_LINK_KEYSPACE => read::<LinkPosting>(value)?,
@@ -269,6 +287,23 @@ pub(super) fn read_row(
         names::POLICY_CACHE_KEYSPACE => checked(value, PolicyCacheEntry::from_bytes)?,
         names::VISIBILITY_INDEX_KEYSPACE => sized(value, 8)?,
         names::DEDUP_INDEX_KEYSPACE => sized(value, 48)?,
+        names::ADMIN_AUDIT_KEYSPACE => read::<AdminAuditRecord>(value)?,
+        names::CHAT_TOTAL_KEYSPACE => read::<AssistantChatTotals>(value)?,
+        names::COMPUTE_BACKEND_KEYSPACE => read::<BackendConfigRecord>(value)?,
+        names::COVERAGE_COUNT_KEYSPACE => read::<CoverageCount>(value)?,
+        names::NODE_SECRETS_KEYSPACE => read::<SecretRecord>(value)?,
+        names::OWNER_SECRETS_KEYSPACE => read::<SecretDocument>(value)?,
+        names::EMAIL_SETTINGS_KEYSPACE => read::<EmailPreference>(value)?,
+        names::WEBHOOK_SETTINGS_KEYSPACE => read::<WebhookSubscription>(value)?,
+        names::WATCH_OUTBOX_KEYSPACE => read::<QueuedWatchEvent>(value)?,
+        names::TABLE_BUCKET_KEYSPACE => read::<TableBucket>(value)?,
+        names::UPLOAD_RECEIPT_KEYSPACE => read::<UploadReceipt>(value)?,
+        names::WORKFLOW_KEYSPACE => read::<WorkflowRecord>(value)?,
+        names::WORKFLOW_VERSION_KEYSPACE => read::<WorkflowVersionRecord>(value)?,
+        names::WORKFLOW_TOOL_KEYSPACE => read::<ToolRecord>(value)?,
+        names::WORKFLOW_RUN_KEYSPACE => read::<WorkflowRunRecord>(value)?,
+        names::WORKFLOW_TASK_KEYSPACE => read::<WorkflowTaskRecord>(value)?,
+        names::WORKFLOW_CACHE_KEYSPACE => read::<WorkflowCacheRecord>(value)?,
         _ => return Ok(false),
     }
     Ok(true)
