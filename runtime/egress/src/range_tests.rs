@@ -141,6 +141,26 @@ async fn rest_refusal_kept() {
     assert_eq!((refusal.status, refusal.message.as_str()), (403, "no"));
 }
 
+// A maintenance page, a cut listing and one without its next position are no empty listings.
+#[tokio::test]
+async fn broken_listing_refused() {
+    let entry = "<ListBucketResult><Contents><Key>db/a</Key></Contents>";
+    let endless = format!("{entry}<IsTruncated>true</IsTruncated></ListBucketResult>");
+    for (body, access) in [
+        ("{}", bearer()),
+        ("<html>back soon</html>", delegated()),
+        (entry, delegated()),
+        (endless.as_str(), delegated()),
+    ] {
+        let (base, _) = server(answer("200 OK", body)).await;
+        let found = list_range(&MEMBERS, listing(base, access), &KeySigner).await;
+        assert!(
+            matches!(found, RangeAnswer::Refused(_)),
+            "{body}: {found:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn s3_page_read() {
     let body = "<ListBucketResult><Contents><Key>db/a&amp;b</Key><Size>3</Size>\
