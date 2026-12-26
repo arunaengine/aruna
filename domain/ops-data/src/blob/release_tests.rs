@@ -936,6 +936,18 @@ fn refused_delete_clears() {
     assert!(matches!(ended, Ok(Next::Done(Released::Kept))));
 }
 
+// Without a version and an ETag nothing proves the bytes, so the file is kept before any mark.
+#[test]
+fn unproved_file_unmarked() {
+    let mut unversioned = file();
+    unversioned.version.clear();
+    let claim = unversioned.claim().unwrap();
+    let mut release = ReleaseClaimedOperation::new(unversioned, claim);
+    release.step = ClaimedStep::RetireSynced;
+    let ended = release.next(IoResult::Done);
+    assert!(matches!(ended, Ok(Next::Done(Released::Kept))));
+}
+
 // The last step removes a claim only as it left it, for a kept file and for a forgotten one.
 #[test]
 fn changed_claim_stays() {

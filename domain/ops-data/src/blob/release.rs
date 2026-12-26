@@ -642,6 +642,10 @@ impl Operation for ReleaseClaimedOperation {
                 if !self.file.has_blob {
                     return Ok(Next::Done(Released::Retry));
                 }
+                // The storage keeps such a file for sure, so no mark may outlive a stop.
+                if self.file.version.is_empty() && self.etag.is_none() {
+                    return Ok(Next::Done(Released::Kept));
+                }
                 // From here only a refusal clears the claim: the delete may land after any error.
                 let write = claim_call(&self.claim, Some(DELETING));
                 self.call(ClaimedStep::Deleting, write)
