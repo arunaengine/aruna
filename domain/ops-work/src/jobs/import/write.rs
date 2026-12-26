@@ -9,7 +9,7 @@ use aruna_core::jobs::{ArchiveEntryRead, ByteStream, JobEffect, JobEvent};
 use aruna_core::operation::Operation;
 use aruna_core::structs::checksum::{ChecksumAlgorithm, ExpectedChecksum};
 use aruna_core::structs::execution::harvest::RepositoryConnectorKind;
-use aruna_core::structs::execution::job::input::ImportReportRow;
+use aruna_core::structs::execution::job::input::{ImportReportRow, ReasonCode};
 use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
@@ -204,7 +204,7 @@ impl WriteEntryOperation {
         if put.version_id != entry.version_id {
             let mut row = entry_report(&entry);
             row.entry_key = format!("divergent/{}", entry.path);
-            row.code = aruna_core::structs::execution::job::input::ReasonCode::Failed;
+            row.code = ReasonCode::Failed;
             row.message = Some(format!(
                 "object write returned version {} instead of the planned {}; \
                  the written version was left in place",
@@ -219,6 +219,7 @@ impl WriteEntryOperation {
             .ok_or_else(|| ImportFailure::Retryable("written object has no BLAKE3 hash".into()))?;
         let arn = entry_arn(&self.run.spec, self.run.owner_node, &entry)?;
         let row = self.row()?;
+        (row.code, row.message) = (entry.code, None);
         row.detail.version_id = Some(put.version_id);
         row.detail.blake3 = Some(hex::encode(hash));
         row.detail.size = Some(put.location.blob_size);
@@ -286,7 +287,10 @@ impl WriteEntryOperation {
             self.row = Some(row);
             return self.open_entry();
         }
+        // Until the write is confirmed the row only reserves the version.
         row.detail.version_id = Some(entry.version_id);
+        row.code = ReasonCode::Failed;
+        row.message = Some("the write of this file was not confirmed".to_string());
         let write = report_write(&self.run, &row)?;
         self.row = Some(row);
         self.step = Step::Version;
@@ -366,6 +370,7 @@ impl WriteEntryOperation {
         let entry = self.entry()?.clone();
         let arn = entry_arn(&self.run.spec, self.run.owner_node, &entry)?;
         let row = self.row()?;
+        (row.code, row.message) = (entry.code, None);
         row.detail.size = Some(metadata.content_length);
         row.detail.arn = Some(arn.to_string());
         row.detail.w3id = Some(arn.to_w3id());
@@ -458,7 +463,6 @@ impl WriteEntryOperation {
         written(result)?;
         let code = self.entry()?.code;
         let checkpoint = &mut self.checkpoint;
-        use aruna_core::structs::execution::job::input::ReasonCode;
         match code {
             ReasonCode::Imported => checkpoint.imported = checkpoint.imported.saturating_add(1),
             ReasonCode::Unlisted => checkpoint.unlisted = checkpoint.unlisted.saturating_add(1),

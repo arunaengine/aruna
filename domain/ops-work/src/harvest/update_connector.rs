@@ -7,18 +7,25 @@ use std::time::{Duration, SystemTime};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::StorageError;
-use aruna_core::keyspaces::{CONNECTOR_INDEX_KEYSPACE, CONNECTOR_SECRET_KEYSPACE};
+use aruna_core::keyspaces::{
+    CONNECTOR_INDEX_KEYSPACE, CONNECTOR_SECRET_KEYSPACE, HARVEST_SOURCE_KEYSPACE,
+    LINK_CONNECTOR_KEYSPACE,
+};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows;
-use aruna_core::structs::execution::harvest::{RepositoryConnector, RepositoryConnectorKind};
+use aruna_core::rows::{self, PrefixPages};
+use aruna_core::structs::execution::harvest::{
+    HarvestSource, RepositoryConnector, RepositoryConnectorKind,
+};
 use aruna_core::structs::execution::source_connector::SourceConnectorSecret;
 use aruna_core::structs::identity::group_delete::{GroupWriteError, check_group_write};
 use aruna_core::types::{GroupId, Key, Value};
+use byteview::ByteView;
 use thiserror::Error;
 use ulid::Ulid;
 
 use crate::harvest::create_connector::{CreateConnectorError, validate_connector};
 use crate::harvest::read_connector::ConnectorView;
+use crate::harvest::repository::{HARVEST_PAGE_SIZE, source_prefix};
 use aruna_ops_data::connectors::harvest_rows::{
     connector_key, connector_secret_key, connector_writes,
 };
@@ -69,7 +76,7 @@ pub enum UpdateConnectorError {
     NotFound,
     #[error("a changed endpoint needs a new secret or an explicit secret removal")]
     SecretEndpoint,
-    #[error("repository connector is used by repository links; remove them first")]
+    #[error("repository connector is used by repository links or harvest sources")]
     InUse,
     #[error("a repository connector keeps its kind; register a new connector instead")]
     KindChanged,
@@ -87,6 +94,8 @@ impl From<IoError> for UpdateConnectorError {
 #[derive(Debug, PartialEq)]
 enum Stage {
     Read,
+    Links,
+    Sources(PrefixPages),
     /// The write, then the secret row removal it may need.
     Write(Vec<(&'static str, Key)>),
     Delete,
@@ -97,6 +106,7 @@ enum Stage {
 pub struct UpdateRepositoryOperation {
     input: UpdateConnectorInput,
     stage: Stage,
+    existing: Option<(RepositoryConnector, bool)>,
     view: Option<ConnectorView>,
     now_ms: u64,
 }
@@ -106,13 +116,14 @@ impl UpdateRepositoryOperation {
         Self {
             input,
             stage: Stage::Read,
+            existing: None,
             view: None,
             now_ms: 0,
         }
     }
 
-    /// Decides the change from the stored record, the group fence and the stored secret row.
-    fn write(
+    /// Validates the stored record and checks links before an endpoint change.
+    fn apply(
         &mut self,
         [record, fence, secret]: [Option<Value>; 3],
     ) -> Result<Next<ConnectorView>, UpdateConnectorError> {
@@ -123,6 +134,25 @@ impl UpdateRepositoryOperation {
         if existing.kind != self.input.kind {
             return Err(UpdateConnectorError::KindChanged);
         }
+        if existing.endpoint != self.input.endpoint {
+            self.existing = Some((existing, stored));
+            self.stage = Stage::Links;
+            return Ok(Next::Call(IoCall::Page {
+                space: LINK_CONNECTOR_KEYSPACE,
+                prefix: ByteView::from(self.input.connector_id.to_bytes().to_vec()),
+                after: None,
+                limit: 1,
+            }));
+        }
+        self.write(existing, stored)
+    }
+
+    /// Writes the replacement connector and its secret after every guard passed.
+    fn write(
+        &mut self,
+        existing: RepositoryConnector,
+        stored: bool,
+    ) -> Result<Next<ConnectorView>, UpdateConnectorError> {
         if stored && self.input.secret_config.is_none() && existing.endpoint != self.input.endpoint
         {
             return Err(UpdateConnectorError::SecretEndpoint);
@@ -195,7 +225,36 @@ impl Operation for UpdateRepositoryOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, UpdateConnectorError> {
         match std::mem::replace(&mut self.stage, Stage::Delete) {
-            Stage::Read => self.write(rows::values::<3>(result)?),
+            Stage::Read => self.apply(rows::values::<3>(result)?),
+            Stage::Links => {
+                if !result.page()?.0.is_empty() {
+                    return Err(UpdateConnectorError::InUse);
+                }
+                let prefix = source_prefix(self.input.group_id);
+                let pages = PrefixPages::new(HARVEST_SOURCE_KEYSPACE, prefix, HARVEST_PAGE_SIZE);
+                let call = pages.call();
+                self.stage = Stage::Sources(pages);
+                Ok(Next::Call(call))
+            }
+            Stage::Sources(mut pages) => {
+                for (_, value) in pages.take(result)? {
+                    let source =
+                        HarvestSource::from_bytes(&value).map_err(GroupWriteError::from)?;
+                    if source.connector_id == self.input.connector_id {
+                        return Err(UpdateConnectorError::InUse);
+                    }
+                }
+                if !pages.done() {
+                    let call = pages.call();
+                    self.stage = Stage::Sources(pages);
+                    return Ok(Next::Call(call));
+                }
+                let (existing, stored) = self
+                    .existing
+                    .take()
+                    .ok_or(UpdateConnectorError::Unexpected)?;
+                self.write(existing, stored)
+            }
             Stage::Write(deletes) => {
                 result.done()?;
                 Ok(Next::Call(IoCall::Delete(deletes)))
@@ -399,5 +458,196 @@ pub(crate) mod tests {
         .unwrap();
         let moved = drive(resolve(), &context).await.unwrap();
         assert_eq!(token(moved), None);
+    }
+
+    async fn create_oai(
+        context: &DriverContext,
+        group_id: GroupId,
+        name: &str,
+        endpoint: &str,
+    ) -> RepositoryConnector {
+        drive(
+            CreateConnectorOperation::new(CreateConnectorInput {
+                group_id,
+                created_by: Default::default(),
+                name: name.into(),
+                kind: RepositoryConnectorKind::OaiPmh,
+                endpoint: endpoint.into(),
+                public_config: HashMap::new(),
+                secret_config: HashMap::new(),
+            }),
+            context,
+        )
+        .await
+        .unwrap()
+        .connector
+    }
+
+    async fn add_source(context: &DriverContext, connector: &RepositoryConnector) {
+        use crate::harvest::create_source::{CreateSourceInput, CreateSourceOperation};
+        use aruna_core::structs::execution::harvest::HarvestSelector;
+        drive(
+            CreateSourceOperation::new(CreateSourceInput {
+                group_id: connector.group_id,
+                created_by: Default::default(),
+                connector_id: connector.connector_id,
+                namespace: "zenodo".into(),
+                target_prefix: "imported/zenodo".into(),
+                selector: HarvestSelector::default(),
+                schedule_interval_ms: None,
+            }),
+            context,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn linked_endpoint_refused() {
+        use aruna_core::effects::StorageEffect;
+        use aruna_core::events::{Event, StorageEvent};
+        let (_dir, context) = context();
+        let connector = create(&context, Ulid::generate()).await;
+        let key = aruna_core::repository::link::connector_link_key(
+            connector.connector_id,
+            Ulid::generate(),
+        );
+        let written = context
+            .storage_handle
+            .send_storage_effect(StorageEffect::Write {
+                key_space: LINK_CONNECTOR_KEYSPACE,
+                key: ByteView::from(key),
+                value: ByteView::from(Ulid::generate().to_bytes().to_vec()),
+                txn_id: None,
+            })
+            .await;
+        assert!(matches!(
+            written,
+            Event::Storage(StorageEvent::WriteResult { .. })
+        ));
+        let error = drive(
+            UpdateRepositoryOperation::new(UpdateConnectorInput {
+                secret_config: Some(HashMap::new()),
+                ..update(&connector, "https://other.example/api/")
+            }),
+            &context,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, UpdateConnectorError::InUse);
+        assert!(error.to_string().contains("repository links"));
+        assert!(error.to_string().contains("harvest sources"));
+    }
+
+    #[tokio::test]
+    async fn linked_fields_editable() {
+        use aruna_core::effects::StorageEffect;
+        let (_dir, context) = context();
+        let connector = create(&context, Ulid::generate()).await;
+        let key = aruna_core::repository::link::connector_link_key(
+            connector.connector_id,
+            Ulid::generate(),
+        );
+        context
+            .storage_handle
+            .send_storage_effect(StorageEffect::Write {
+                key_space: LINK_CONNECTOR_KEYSPACE,
+                key: ByteView::from(key.clone()),
+                value: ByteView::from(Ulid::generate().to_bytes().to_vec()),
+                txn_id: None,
+            })
+            .await;
+        let kept = drive(
+            UpdateRepositoryOperation::new(update(&connector, &connector.endpoint)),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert_eq!(kept.connector.name, "renamed");
+        context
+            .storage_handle
+            .send_storage_effect(StorageEffect::Delete {
+                key_space: LINK_CONNECTOR_KEYSPACE,
+                key: ByteView::from(key),
+                txn_id: None,
+            })
+            .await;
+        let moved = drive(
+            UpdateRepositoryOperation::new(UpdateConnectorInput {
+                secret_config: Some(HashMap::new()),
+                ..update(&connector, "https://other.example/api/")
+            }),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert_eq!(moved.connector.endpoint, "https://other.example/api/");
+    }
+
+    #[tokio::test]
+    async fn harvest_endpoint_refused() {
+        let (_dir, context) = context();
+        let connector = create_oai(
+            &context,
+            Ulid::generate(),
+            "oai",
+            "https://zenodo.org/oai2d",
+        )
+        .await;
+        add_source(&context, &connector).await;
+        let error = drive(
+            UpdateRepositoryOperation::new(UpdateConnectorInput {
+                group_id: connector.group_id,
+                connector_id: connector.connector_id,
+                name: "moved".into(),
+                kind: RepositoryConnectorKind::OaiPmh,
+                endpoint: "https://other.example/oai2d".into(),
+                public_config: HashMap::new(),
+                secret_config: Some(HashMap::new()),
+            }),
+            &context,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, UpdateConnectorError::InUse);
+    }
+
+    #[tokio::test]
+    async fn harvest_fields_editable() {
+        let (_dir, context) = context();
+        let group_id = Ulid::generate();
+        let used = create_oai(&context, group_id, "used", "https://zenodo.org/oai2d").await;
+        let idle = create_oai(&context, group_id, "idle", "https://dryad.example/oai").await;
+        add_source(&context, &used).await;
+        let renamed = drive(
+            UpdateRepositoryOperation::new(UpdateConnectorInput {
+                group_id,
+                connector_id: used.connector_id,
+                name: "renamed".into(),
+                kind: RepositoryConnectorKind::OaiPmh,
+                endpoint: used.endpoint.clone(),
+                public_config: HashMap::new(),
+                secret_config: None,
+            }),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert_eq!(renamed.connector.name, "renamed");
+        let moved = drive(
+            UpdateRepositoryOperation::new(UpdateConnectorInput {
+                group_id,
+                connector_id: idle.connector_id,
+                name: "moved".into(),
+                kind: RepositoryConnectorKind::OaiPmh,
+                endpoint: "https://other.example/oai".into(),
+                public_config: HashMap::new(),
+                secret_config: Some(HashMap::new()),
+            }),
+            &context,
+        )
+        .await
+        .unwrap();
+        assert_eq!(moved.connector.endpoint, "https://other.example/oai");
     }
 }

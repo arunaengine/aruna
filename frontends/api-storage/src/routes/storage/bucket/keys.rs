@@ -33,8 +33,8 @@ use aruna_ops_data::s3::bucket::key::lock::{LockBucketOperation, LockError, Lock
 use aruna_ops_data::s3::bucket::key::removal::{RemovalError, RemovalInput, RemoveHolderOperation};
 use aruna_ops_data::s3::bucket::key::unlock::{UnlockBucketOperation, UnlockError, UnlockInput};
 use aruna_ops_data::s3::bucket::rotate::KeyChange;
-use aruna_ops_data::s3::bucket::seal_missing::{SealMissingInput, SealMissingOperation};
 use aruna_ops_data::transfer::key_status::{AuditPageOperation, KeySnapshot};
+use aruna_ops_data::transfer::seal_bucket::SealBucketOperation;
 use aruna_ops_work::jobs::key_wake::WakeUnlockedOperation;
 use aruna_runner::driver::{DriverContext, drive};
 use axum::Json;
@@ -843,37 +843,9 @@ fn forbidden_holder() -> ServerError {
 
 /// Seals copies for holders that still lack one; a failure leaves them pending for later.
 async fn seal_missing(state: &ServerState, bucket: &str, group_id: GroupId, key: BucketKeyRef) {
-    let snapshot = match read_snapshot(state, bucket, group_id).await {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            tracing::warn!(%bucket, %error, "could not read holders to seal missing copies");
-            return;
-        }
-    };
-    let users = snapshot
-        .info
-        .as_ref()
-        .map(|info| info.created_by)
-        .into_iter()
-        .chain(snapshot.admins.iter().copied())
-        .chain(snapshot.grants.iter().map(|grant| grant.user_id))
-        .collect::<Vec<_>>();
-    // A failed lookup counts as unavailable, as a missing answer does.
-    let lookups = drive(
-        LookupKeysOperation::new(state.get_realm_id(), state.get_node_id(), users),
-        &state.get_ctx(),
-    )
-    .await
-    .unwrap_or_default();
-    let input = SealMissingInput {
-        bucket: bucket.to_string(),
-        group_id,
-        realm_id: state.get_realm_id(),
-        node_id: state.get_node_id(),
-        key,
-        lookups,
-    };
-    if let Err(error) = drive(SealMissingOperation::new(input), &state.get_ctx()).await {
+    let origin = (state.get_realm_id(), state.get_node_id());
+    let seal = SealBucketOperation::new(bucket.to_string(), Some(group_id), origin, key);
+    if let Err(error) = drive(seal, &state.get_ctx()).await {
         tracing::warn!(%bucket, ?error, "missing holder copies stay pending");
     }
 }

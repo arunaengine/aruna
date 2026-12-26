@@ -416,9 +416,11 @@ async fn gone_bucket_listed() {
 async fn statuses(node: &Node) -> Vec<ShareStatus> {
     let owner = || UnrestrictedAuth(node.owner.clone());
     let query = axum::extract::Query(Default::default());
-    let Json(listed) = list_shares(State(node.state.clone()), owner(), query)
+    let Json(mut listed) = list_shares(State(node.state.clone()), owner(), query)
         .await
         .unwrap();
+    // Links made in the same millisecond are listed in any order: the expired one goes last.
+    (listed.shares).sort_by_key(|share| share.status == ShareStatus::Expired);
     for share in &listed.shares {
         let path = Path(share.id.clone());
         let Json(read) = get_share(State(node.state.clone()), owner(), path)

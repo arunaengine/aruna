@@ -26,6 +26,8 @@ pub const MAX_METADATA_ENTRIES: usize = 128;
 pub const MAX_METADATA_KEY: usize = 128;
 /// Bytes of one metadata value at most.
 pub const MAX_METADATA_VALUE: usize = 4 * 1024;
+/// Bytes of one word that metadata search compares.
+const MAX_TOKEN_BYTES: usize = 40;
 /// Column of a record row's source ETag.
 pub const RECORD_ETAG: &str = "etag";
 /// Column of a record row's content type.
@@ -354,8 +356,13 @@ impl RowMapper {
                 .iter()
                 .map(|name| name.to_ascii_lowercase())
                 .collect();
-            if !lower.is_empty() {
-                selections.push((key.to_string(), lower.join(",")));
+            let joined = lower.join(",");
+            if joined.len() > MAX_METADATA_VALUE {
+                let reason = format!("the names of the `{key}` columns are too long together");
+                return Err(TableError::Mapping(reason));
+            }
+            if !joined.is_empty() {
+                selections.push((key.to_string(), joined));
             }
         }
         if kept.len() + selections.len() > MAX_METADATA_ENTRIES {
@@ -448,8 +455,15 @@ impl RowMapper {
         {
             return RowOutcome::Failed(reason);
         }
+        if self.kind == RowKind::Record && size.is_none() {
+            return RowOutcome::Failed("a record needs its size".to_string());
+        }
         if source_path.is_empty() && size != Some(0) {
             return RowOutcome::Failed("a record without a source must be empty".to_string());
+        }
+        // A stored version holds no earlier time; an empty record is written without its time.
+        if !source_path.is_empty() && modified.is_some_and(|time| time < SystemTime::UNIX_EPOCH) {
+            return RowOutcome::Failed("the modified time is before 1970".to_string());
         }
         RowOutcome::Import(TableEntry {
             source_path,
@@ -617,11 +631,16 @@ pub fn token_matches(tokens: &BTreeSet<String>, word: &str) -> bool {
     }
 }
 
-/// The lowercase alphanumeric words of `text` that free text search matches.
+/// The lowercase alphanumeric words of `text` that free text search matches. A longer word than
+/// [`MAX_TOKEN_BYTES`] counts with its start; left out, it would match everything.
 pub fn search_tokens(text: &str) -> Vec<String> {
     (text.split(|c: char| !c.is_alphanumeric()))
-        .filter(|word| !word.is_empty() && word.len() <= 40)
-        .map(str::to_lowercase)
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut word = word.to_lowercase();
+            word.truncate(word.floor_char_boundary(MAX_TOKEN_BYTES));
+            word
+        })
         .collect()
 }
 

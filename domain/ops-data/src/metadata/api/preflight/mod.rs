@@ -14,6 +14,7 @@ use super::{
     MetadataSearchHit, NodeId, NodeSearchResult, REFERENCES_LIMIT, REFERENCES_MAX_LIMIT, RealmId,
     SearchCursor, SearchWatermark, Ulid, Value, VersionKey, paginate,
 };
+use aruna_core::crate_ids::encode_id;
 use aruna_core::metadata::api::{
     MetadataIndexState, MetadataPreflightLocation, MetadataResolvedTarget,
     MetadataVisibleReference, ReferenceNodeExecution,
@@ -128,10 +129,13 @@ pub(super) fn add_location_iris(
     bucket: &str,
     key: &str,
 ) {
-    iris.push(format!("s3://{bucket}/{key}"));
+    let mut ids = vec![format!("s3://{bucket}/{key}")];
     if let Some(endpoint) = s3_endpoint.filter(|endpoint| !endpoint.is_empty()) {
-        iris.push(format!("{}/{bucket}/{key}", endpoint.trim_end_matches('/')));
+        ids.push(format!("{}/{bucket}/{key}", endpoint.trim_end_matches('/')));
     }
+    // A saved dataset names a file with its id encoded, as with a space or a bracket in it.
+    iris.extend(ids.iter().map(|id| encode_id(id)));
+    iris.extend(ids);
 }
 
 /// The index state of the returned documents, with documents still to be materialized

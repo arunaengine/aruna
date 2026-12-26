@@ -12,7 +12,7 @@ use aruna_core::native_reference::{
     MAX_HEADER_SIZE, NativeReferenceRequest, NativeReferenceResponse, relationship_request,
 };
 use aruna_core::stream::{BackendStream, StreamError};
-use aruna_core::structs::execution::source_access::ResolvedSourceAccess;
+use aruna_core::structs::execution::source_access::{ResolvedSourceAccess, SourceMetadata};
 use aruna_p2p::NetHandle;
 use aruna_p2p::streams::{BiStream, RecvStream, SendStream};
 use futures::StreamExt;
@@ -50,23 +50,33 @@ pub(crate) async fn read(
     access: ResolvedSourceAccess,
     range: Option<std::ops::Range<u64>>,
 ) -> Result<StagingSourceEvent, StagingSourceError> {
+    let wanted = range.clone();
     let (origin, request) = relationship_request(&access, range, false)?;
     let (response, stream) = send_request(net, origin, request).await?;
     match response {
         NativeReferenceResponse::Content(metadata)
         | NativeReferenceResponse::Described { metadata, .. } => {
-            Ok(StagingSourceEvent::ReadResult {
-                metadata,
-                stream: body_stream(stream),
-            })
+            let stream = body_stream(stream, &metadata, wanted.as_ref());
+            Ok(StagingSourceEvent::ReadResult { metadata, stream })
         }
         NativeReferenceResponse::Rejected(reject) => Err(reject.into()),
     }
 }
 
-/// The body that follows an accepted answer, as a byte stream.
-pub fn body_stream(stream: BiStream) -> BackendStream<Result<bytes::Bytes, StreamError>> {
-    BackendStream::new(ReaderStream::new(stream.into_recv()))
+/// The body that follows an accepted answer. It fails when it ends before the bytes that the
+/// answer promises for `range`; an answer without a size promises none.
+pub fn body_stream(
+    stream: BiStream,
+    metadata: &SourceMetadata,
+    range: Option<&std::ops::Range<u64>>,
+) -> BackendStream<Result<bytes::Bytes, StreamError>> {
+    let body = BackendStream::new(ReaderStream::new(stream.into_recv()));
+    let size = metadata.content_length;
+    match range {
+        _ if size == 0 => body,
+        None => body.exactly(size),
+        Some(range) => body.exactly(range.end.min(size).saturating_sub(range.start)),
+    }
 }
 
 /// Sends one request to `origin` and reads its answer; the stream then carries any body.
@@ -135,6 +145,8 @@ pub async fn write_answer(
             };
             let written = timeout(NATIVE_IO_TIMEOUT, stream.0.write_all(&chunk));
             if !matches!(written.await, Ok(Ok(()))) {
+                // A dropped stream would end like a whole one for a slow reader.
+                stream.0.reset(1u32.into()).ok();
                 return;
             }
         }

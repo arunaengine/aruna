@@ -401,7 +401,7 @@ impl RepositoryLink {
         let Some(pull) = self.pull_mut() else {
             return false;
         };
-        match check {
+        let found = match check {
             PullCheck::Found {
                 latest_id,
                 revision,
@@ -413,6 +413,7 @@ impl RepositoryLink {
                 pull.failures = 0;
                 pull.next_check_ms = now_ms.saturating_add(PULL_CHECK_MS);
                 pull.local_changed = pull.revision.is_some() && *local != pull.revision;
+                true
             }
             PullCheck::Unavailable => {
                 pull.failures = pull.failures.saturating_add(1);
@@ -420,19 +421,34 @@ impl RepositoryLink {
                     .saturating_mul(1 << pull.failures.saturating_sub(1).min(16))
                     .min(PULL_CHECK_MS);
                 pull.next_check_ms = now_ms.saturating_add(wait);
+                false
             }
-        }
+        };
         self.updated_at = now;
-        self.auto_pulls()
+        found && self.auto_pulls()
     }
 
     /// Whether auto_update imports the available version now.
     pub fn auto_pulls(&self) -> bool {
-        self.pull()
-            .is_some_and(|pull| pull.auto_update && !pull.local_changed)
-            && self.update_available()
+        self.pull().is_some_and(|pull| {
+            pull.auto_update && !pull.local_changed && pull.failures == 0 && pull.revision.is_some()
+        }) && self.update_available()
             && self.status == LinkStatus::Enabled
             && self.active_job.is_none()
+    }
+
+    /// Ends a running automatic pull that found a local edit, keeping the link enabled.
+    pub fn local_changed(&mut self, job_id: JobId, now: SystemTime) -> bool {
+        if self.active_job != Some(job_id) {
+            return false;
+        }
+        let Some(pull) = self.pull_mut() else {
+            return false;
+        };
+        pull.local_changed = true;
+        self.active_job = None;
+        self.updated_at = now;
+        true
     }
 
     /// Takes `record` as the version the dataset now holds, written as dataset `revision`.

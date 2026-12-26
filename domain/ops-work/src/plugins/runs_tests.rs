@@ -476,6 +476,7 @@ fn expired_runs_listed() {
 fn prunes_each_expired() {
     let ids = (Ulid::from_parts(1, 1), Ulid::from_parts(2, 2));
     let mut prune = PruneRuns::new(9);
+    assert_eq!(prune.hold_scope(), Some(HoldScope::PluginAdmissions));
     assert!(matches!(prune.first(), Ok(Next::Call(IoCall::Child(_)))));
     let listed = child_result(Ok::<_, RunError>(vec![ids]));
     assert!(matches!(

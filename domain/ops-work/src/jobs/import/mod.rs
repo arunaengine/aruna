@@ -24,7 +24,6 @@ use aruna_core::events::{BlobEvent, Event};
 use aruna_core::id::NodeId;
 use aruna_core::jobs::{JobEffect, JobEvent, JobStops};
 use aruna_core::metadata::MetadataValidationViolation;
-use aruna_core::repository::RepositoryPull;
 use aruna_core::rocrate_archive::{ArchiveCompression, ArchiveInspection};
 use aruna_core::structs::execution::job::identity::{JobId, SYSTEM_ENTRY_PREFIX};
 use aruna_core::structs::execution::job::input::{
@@ -345,9 +344,9 @@ fn updates_link(spec: &ImportRoCrateSpec) -> bool {
     matches!(
         &spec.source,
         ImportRoCrateSource::Repository {
-            pull: Some(RepositoryPull::Update { .. }),
+            pull: Some(pull),
             ..
-        }
+        } if pull.update_link().is_some()
     )
 }
 

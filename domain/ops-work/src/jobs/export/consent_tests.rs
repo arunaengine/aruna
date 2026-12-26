@@ -51,6 +51,17 @@ fn no_entities_pass() {
     assert_eq!(check.next(resolved(Vec::new())), Ok(Next::Done(None)));
 }
 
+// Many files without a copy here must not use up the stack.
+#[test]
+fn missing_files_pass() {
+    let mut check = checking(true);
+    let count = check.scope.spec.limits.max_entries;
+    let entities = (0..count)
+        .map(|index| plain_entity(&index.to_string()))
+        .collect();
+    assert_eq!(check.next(resolved(entities)), Ok(Next::Done(None)));
+}
+
 // Without a selection every copy is readable.
 #[test]
 fn unselected_passes() {

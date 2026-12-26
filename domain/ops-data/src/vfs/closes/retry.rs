@@ -91,6 +91,8 @@ pub struct RetryCloseOperation {
     outcome: Option<Result<CloseOutcome, VfsError>>,
     next_at_ms: u64,
     lost_lease: bool,
+    /// Same-boot publication refusal transfers an unchanged sealed checkpoint straight to recovery.
+    retain_refusal: bool,
     /// The permit under which a live instance whose base is gone leaves its name.
     held: Held,
 }
@@ -128,6 +130,7 @@ impl RetryCloseOperation {
             outcome: None,
             next_at_ms: now_ms,
             lost_lease: false,
+            retain_refusal: false,
             held: Held::default(),
         }
     }
@@ -531,7 +534,10 @@ impl RetryCloseOperation {
             self.record.prior_publish = None;
         }
         let sealed = self.record.sealed_checkpoint.is_some() && self.live_stage.is_none();
-        if sealed && matches!(close_result, Err(VfsError::Conflict)) {
+        let conflict = matches!(close_result, Err(VfsError::Conflict));
+        let refused = matches!(&close_result, Err(error) if is_sealed_refusal(error));
+        if sealed && (conflict || refused) {
+            self.retain_refusal = refused;
             let scope = self.record.scope.clone();
             let permit = VfsEffect::AcquirePermit { scope };
             return self.call(RetryCloseStep::Permit, vfs_call(permit));
@@ -567,9 +573,13 @@ impl RetryCloseOperation {
                 && found.sealed_edit == Some(found.edit_generation)
         });
         let Some(found) = whole else {
+            self.retain_refusal = false;
             return self.end_or_cleanup(Err(VfsError::Conflict));
         };
         self.record.key = found.key;
+        if std::mem::take(&mut self.retain_refusal) {
+            return self.retain_sealed();
+        }
         self.read_name()
     }
 
@@ -1413,3 +1423,18 @@ enum RetryCloseStep {
 }
 
 type RetryCloseTurn = Result<Next<RetryCloseOutcome>, VfsError>;
+
+/// True when a same-boot publication refusal is lasting and its sealed checkpoint must move to
+/// retained recovery instead of being reclaimed.
+fn is_sealed_refusal(error: &VfsError) -> bool {
+    matches!(
+        error,
+        VfsError::Denied
+            | VfsError::ReadOnly
+            | VfsError::Quarantined
+            | VfsError::KeyRequired
+            | VfsError::StaleHandle
+            | VfsError::ExpiredHandle
+            | VfsError::Distributed
+    )
+}

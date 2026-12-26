@@ -468,7 +468,7 @@ fn refused_reader_keeps() {
 
 #[test]
 fn stale_checkpoint_seals() {
-    // A lasting refusal keeps a checkpoint with every edit as it is and seals later edits first.
+    // A lasting or quota refusal keeps a current checkpoint as it is and seals later edits first.
     let current = InstanceSummary {
         stage_id: Some(id(12)),
         generation: 2,
@@ -497,15 +497,17 @@ fn stale_checkpoint_seals() {
         (copied, CloseStep::Seal),
         (joined, CloseStep::Seal),
     ];
-    for (found, step) in cases {
-        let (operation, turn) = refused_close(found);
-        assert_eq!((turn.is_ok(), operation.step), (true, step));
+    for error in [VfsError::Conflict, VfsError::QuotaExceeded] {
+        for (found, step) in &cases {
+            let (operation, turn) = refused_close(found.clone(), error.clone());
+            assert_eq!((turn.is_ok(), operation.step), (true, *step));
+        }
     }
 }
 
-/// Runs the last close of a writer whose publication was refused with a conflict, up to the
+/// Runs the last close of a writer whose publication was refused with `error`, up to the
 /// answer to its look at the instance, which is `found`.
-fn refused_close(found: InstanceSummary) -> (VfsCloseOperation, CloseTurn) {
+fn refused_close(found: InstanceSummary, error: VfsError) -> (VfsCloseOperation, CloseTurn) {
     let input = CloseInput {
         context: context(),
         scope: scope(),
@@ -520,17 +522,50 @@ fn refused_close(found: InstanceSummary) -> (VfsCloseOperation, CloseTurn) {
         ..summary(0)
     };
     operation.next(vfs(VfsEvent::Closed(last))).unwrap();
-    let refused = Err::<Published, _>(VfsError::Conflict);
+    let refused = Err::<Published, _>(error);
     let refused = IoResult::Child(ChildOutcome::new(refused));
     operation.next(refused).unwrap();
+    assert_eq!(operation.step, CloseStep::CheckSeal);
     let turn = operation.next(vfs(VfsEvent::Instance(Some(found))));
     (operation, turn)
+}
+
+/// Drives a retry-wrapped stage move against `row` and returns the row it writes.
+fn written_stage(
+    mut move_op: Box<dyn aruna_core::operation::SubOperation>,
+    row: &NfsStageRecord,
+) -> (VfsKey, NfsStageRecord) {
+    use aruna_core::effects::{Effect, StorageEffect};
+    use aruna_core::events::{Event, StorageEvent};
+    use aruna_core::types::Key;
+
+    assert_eq!(move_op.start().len(), 1);
+    let started = Event::Storage(StorageEvent::TransactionStarted { txn_id: id(50) });
+    assert_eq!(move_op.step(started).len(), 1);
+    let read = Event::Storage(StorageEvent::BatchReadResult {
+        values: vec![(
+            Key::from(Vec::new()),
+            Some(Value::from(row.to_bytes().unwrap())),
+        )],
+    });
+    assert_eq!(move_op.step(read).len(), 1);
+    let deleted = Event::Storage(StorageEvent::BatchDeleteResult {
+        entries: Vec::new(),
+    });
+    let writes = move_op.step(deleted);
+    let Some(Effect::Storage(StorageEffect::BatchWrite { writes, .. })) = writes.into_iter().next()
+    else {
+        panic!("expected the replacement stage write");
+    };
+    let (_, key, value) = &writes[0];
+    let key = VfsKey::from_bytes(key.as_ref()).unwrap();
+    (key, NfsStageRecord::from_bytes(value.as_ref()).unwrap())
 }
 
 #[test]
 fn later_writer_settles() {
     // A close that sealed its edits looks at the file once more: a writer that came during the
-    // seal keeps the file with all it wrote, and only a file nobody changed since is retained.
+    // seal keeps the file with all it wrote, and only a file nobody changed since is settled.
     let edited = InstanceSummary {
         stage_id: Some(id(12)),
         generation: 2,
@@ -552,22 +587,50 @@ fn later_writer_settles() {
         edit_generation: 5,
         ..sealed.clone()
     };
-    for (found, retains) in [(sealed, true), (joined, false), (written, false)] {
-        let (mut operation, turn) = refused_close(edited.clone());
-        assert!(turn.is_ok());
-        let turn = operation.next(child([0_u8; 8]));
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
-        let newer = NfsStageRecord {
-            generation: 3,
-            ..stage()
-        };
-        let row = Value::from(newer.to_bytes().unwrap());
-        let turn = operation.next(IoResult::Values(vec![Some(row), None]));
-        assert!(matches!(asked(&turn), VfsEffect::LookupById { .. }));
-        let turn = operation.next(vfs(VfsEvent::Instance(Some(found))));
-        match retains {
-            true => assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_))))),
-            false => assert_eq!(turn, Ok(Next::Done(CloseOutcome::Retained(id(12))))),
+    for error in [VfsError::Conflict, VfsError::QuotaExceeded] {
+        let quota = error == VfsError::QuotaExceeded;
+        for (found, settles) in [
+            (sealed.clone(), true),
+            (joined.clone(), false),
+            (written.clone(), false),
+        ] {
+            let (mut operation, turn) = refused_close(edited.clone(), error.clone());
+            assert!(turn.is_ok());
+            assert_eq!(operation.step, CloseStep::Seal);
+            let turn = operation.next(child([0_u8; 8]));
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
+            let newer = NfsStageRecord {
+                generation: 3,
+                ..stage()
+            };
+            let row = Value::from(newer.to_bytes().unwrap());
+            let turn = operation.next(IoResult::Values(vec![Some(row), None]));
+            assert!(matches!(asked(&turn), VfsEffect::LookupById { .. }));
+            let turn = operation.next(vfs(VfsEvent::Instance(Some(found))));
+            match (settles, quota) {
+                (true, false) => assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_))))),
+                (true, true) => {
+                    let Ok(Next::Call(IoCall::Child(move_op))) = turn else {
+                        panic!("expected rescheduled live stage write");
+                    };
+                    let (key, saved) = written_stage(move_op, &newer);
+                    assert_eq!(key, VfsKey::LiveStage(scope(), 4));
+                    assert_eq!(
+                        (saved.generation, saved.disposition),
+                        (3, StageDisposition::Live)
+                    );
+                    assert!(saved.quota_retry.is_some());
+                    assert_eq!(operation.next(child(())), Ok(Next::Call(IoCall::Sync)));
+                    assert_eq!(
+                        operation.next(IoResult::Done),
+                        Ok(Next::Done(CloseOutcome::QuotaBlocked))
+                    );
+                }
+                (false, false) => {
+                    assert_eq!(turn, Ok(Next::Done(CloseOutcome::Retained(id(12)))));
+                }
+                (false, true) => assert_eq!(turn, Ok(Next::Done(CloseOutcome::QuotaBlocked))),
+            }
         }
     }
 }

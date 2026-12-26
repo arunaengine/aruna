@@ -9,9 +9,9 @@ use super::super::policy::{
 };
 use super::super::publish::refusal;
 use super::super::{VfsError, head_key, head_of, live_life, unexpected, vfs_call, vfs_event};
-use super::{bucket_of, scope_of};
+use super::{bucket_of, head_range, scope_of};
 use crate::s3::object::put::{
-    PutObjectConfig, PutObjectError, PutObjectOperation, PutObjectResult,
+    PutObjectConfig, PutObjectError, PutObjectOperation, PutObjectResult, RowFence,
 };
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::keyspaces::BLOB_HEAD_KEYSPACE;
@@ -113,11 +113,15 @@ impl VfsMkdirOperation {
         }
         let config = self.put.take().ok_or(VfsError::Conflict)?;
         let grant = self.grant.as_ref().ok_or(VfsError::Denied)?;
+        let bucket = bucket_of(&self.context)?;
+        let range = head_range(&bucket, &below, None)?;
+        let fence = RowFence::new(Vec::new(), Vec::new()).with_range_guards(vec![range]);
         let expected = self.marker.as_ref().map(|marker| marker.version_id);
         let put = PutObjectOperation::new(config)
             .with_bucket_guard(grant.bucket.clone())
             .with_expected_life(None)
-            .with_expected_head(expected);
+            .with_expected_head(expected)
+            .with_row_fence(fence);
         self.call(MkdirStep::Put, IoCall::child(put))
     }
 
@@ -127,9 +131,11 @@ impl VfsMkdirOperation {
                 self.version_id = Some(written.version_id);
                 self.call(MkdirStep::Synced, IoCall::Sync)
             }
-            Err(PutObjectError::HeadChanged | PutObjectError::ObjectExists) => {
-                Err(VfsError::Exists)
-            }
+            Err(
+                PutObjectError::HeadChanged
+                | PutObjectError::ObjectExists
+                | PutObjectError::FenceTaken,
+            ) => Err(VfsError::Exists),
             Err(error) => Err(refusal(&error).unwrap_or(VfsError::Unavailable(error.to_string()))),
         }
     }

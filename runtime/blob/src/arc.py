@@ -355,17 +355,43 @@ def identities(graph, root, wanted):
     return mapping
 
 
-def apply(graph, root, base, new):
-    """Applies the values changed from base to new onto graph; without base, new values win."""
+# What only the live graph holds, since the crate in the repository leaves it out.
+STORED = {"contentUrl", "localPath", "https://w3id.org/ro/terms#localPath"}
+
+
+def edited(graph, known):
+    """The ids that graph changed since the known crates: a value of theirs or a reference to them."""
+    found, spelled = set(), lambda key: key if key in graph or "./" + key not in graph else "./" + key
+    crates = [{spelled(key): entity for key, entity in entities(crate).items()} for crate in known]
+    for key, entity in graph.items():
+        values = {(name, canon({**value, "@id": spelled(value["@id"])} if isinstance(value, dict)
+                               and isinstance(value.get("@id"), str) else value))
+                  for crate in crates for name, listing in properties(crate.get(key)).items()
+                  for value in listing}
+        for name, listing in properties(entity).items():
+            for value in listing:
+                if name not in STORED and (name, canon(value)) not in values:
+                    found.add(key)
+                    if isinstance(value, dict) and isinstance(value.get("@id"), str):
+                        found.add(value["@id"])
+    return found
+
+
+def apply(graph, root, base, new, kept_ids=None):
+    """Applies the values changed from base to new onto graph; without base, new values win.
+    Entities in kept_ids are not removed; without it, those that differ from base."""
     before, after = entities(base), entities(new)
     for source in (before, after):
         about = source.get("ro-crate-metadata.json", {}).get("about")
         identifier = about.get("@id") if isinstance(about, dict) else about
         if isinstance(identifier, str) and identifier in source and identifier != "./":
             source["./"] = {**source.pop(identifier), "@id": "./"}
+    # The order within a property is no change.
+    held = lambda entity: entity and {key: {canon(value) for value in values}
+                                      for key, values in properties(entity).items()}
     changed = [identifier for identifier in sorted(set(before) | set(after))
                if identifier != "ro-crate-metadata.json"
-               and properties(before.get(identifier)) != properties(after.get(identifier))]
+               and held(before.get(identifier)) != held(after.get(identifier))]
     referenced = {value["@id"] for identifier in changed
                   for entity in (before.get(identifier), after.get(identifier))
                   for values in properties(entity).values() for value in values
@@ -379,15 +405,36 @@ def apply(graph, root, base, new):
             return {**value, "@id": mapping.get(value["@id"], value["@id"])}
         return value
 
+    def differs(identifier):
+        """Whether the graph holds a value of a removed entity that base does not have."""
+        known = {(name, canon(term(local(value)) if name == "@type" else local(value)))
+                 for name, values in properties(before[identifier]).items() for value in values}
+        live = properties(graph.get(mapping[identifier]))
+        return any(name not in STORED and (name, canon(value)) not in known
+                   for name, values in live.items() for value in values)
+
+    if kept_ids is None:
+        # A new link keeps the removed entity too; the parts of the root only list the files.
+        def links(source, name_of):
+            return {(name_of(key), name, name_of(value["@id"])) for key, entity in source.items()
+                    for name, values in properties(entity).items() if name not in STORED | {"hasPart"}
+                    for value in values if isinstance(value, dict) and isinstance(value.get("@id"), str)}
+        known = links(before, lambda key: mapping.get(key, root if key == "./" else key))
+        linked = {target for _, _, target in links(graph, lambda key: key) - known}
+    gone = [identifier for identifier in changed if identifier not in after]
+    stays = {mapping[identifier] for identifier in gone
+             if (differs(identifier) or mapping[identifier] in linked if kept_ids is None
+                 else mapping[identifier] in kept_ids)}
     removed = set()
     for identifier in changed:
         target, current = mapping[identifier], after.get(identifier)
         if current is None:
-            if target != root and graph.pop(target, None) is not None:
+            if target != root and target not in stays and graph.pop(target, None) is not None:
                 removed.add(target)
             continue
-        entity = graph.setdefault(target, {"@id": target})
-        old, current = properties(before.get(identifier)), properties(current)
+        # An entity that the graph lost meanwhile comes back whole, not only its changed values.
+        old = properties(before.get(identifier)) if target in graph else {}
+        entity, current = graph.setdefault(target, {"@id": target}), properties(current)
         for name in sorted(set(old) | set(current)):
             key = next((key for key in entity if key != "@id" and term(key) == name), name)
             same = (lambda value: canon(term(value))) if name == "@type" else canon
@@ -397,8 +444,13 @@ def apply(graph, root, base, new):
             values = [local(value) for value in current.get(name, [])]
             if previous == {same(value) for value in values}:
                 continue
-            kept = [value for value in listed(entity.get(key)) if same(value) not in previous]
+            live = {same(value) for value in listed(entity.get(key))}
+            kept = [value for value in listed(entity.get(key)) if same(value) not in previous
+                    or isinstance(value, dict) and value.get("@id") in stays]
             for value in values:
+                # A value that the graph removed since the base does not come back.
+                if same(value) in previous and same(value) not in live:
+                    continue
                 if same(value) not in {same(item) for item in kept}:
                     kept.append(value)
             if kept:
@@ -427,9 +479,12 @@ def merge(request):
     TERMS.clear()
     TERMS.update({key: value for entry in listed((request["new"] or {}).get("@context"))
                   if isinstance(entry, dict) for key, value in entry.items() if isinstance(value, str)})
+    stays = None
     if None not in (request.get("json_base"), request.get("json_new")):
-        apply(graph, root, json.loads(request["json_base"]), json.loads(request["json_new"]))
-    apply(graph, root, request.get("base"), request["new"])
+        pushed = [json.loads(request["json_base"]), json.loads(request["json_new"])]
+        stays = edited(graph, pushed)
+        apply(graph, root, *pushed, stays)
+    apply(graph, root, request.get("base"), request["new"], stays)
     # RO-Crate links every data entity from the root; Aruna exports only those files.
     parts = listed(graph[root].get("hasPart"))
     for identifier, entity in entities(request["new"]).items():

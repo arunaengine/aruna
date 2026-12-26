@@ -7,9 +7,11 @@ use std::time::{Duration, SystemTime};
 
 use aruna_core::id::NodeId;
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::storage::encryption::BucketKeyRef;
 use aruna_ops_data::s3::access::cutoff::{CutoffSweepConfig, CutoffSweepOperation};
 use aruna_ops_data::s3::session::PURGE_BATCH;
 use aruna_ops_data::s3::session::purge::PurgeSessionsOperation;
+use aruna_ops_data::transfer::seal_bucket::SealBucketOperation;
 use aruna_ops_data::transfer::sweeps::RecoverySweepOperation;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_scheduler::shutdown::Shutdown;
@@ -80,14 +82,20 @@ pub(crate) fn spawn_cutoff_sweep(
     });
 }
 
-/// Checks the vault-locked buckets right after startup and then at a fixed interval.
+/// Seals the copies that waited for the keys `opened` at the start, then checks the vault-locked
+/// buckets right after that and at a fixed interval.
 pub(crate) fn spawn_recovery_sweep(
     context: Arc<DriverContext>,
     origin: (RealmId, NodeId),
+    opened: Vec<(String, BucketKeyRef)>,
     shutdown: &Shutdown,
 ) {
     let token = shutdown.token();
     shutdown.spawn(async move {
+        tokio::select! {
+            _ = token.cancelled() => return,
+            _ = seal_waiting_holders(&context, origin, opened) => {}
+        }
         loop {
             let now_ms = aruna_clock::unix_timestamp_millis();
             let sweep = RecoverySweepOperation::new(origin, now_ms);
@@ -105,4 +113,18 @@ pub(crate) fn spawn_recovery_sweep(
             }
         }
     });
+}
+
+/// Gives the holders who waited while a key was locked their copy, as an unlock by hand does.
+pub(crate) async fn seal_waiting_holders(
+    context: &DriverContext,
+    origin: (RealmId, NodeId),
+    keys: Vec<(String, BucketKeyRef)>,
+) {
+    for (bucket, key) in keys {
+        let seal = SealBucketOperation::new(bucket.clone(), None, origin, key);
+        if let Err(error) = drive(seal, context).await {
+            warn!(%bucket, generation = key.generation, %error, "Holders wait for the next unlock");
+        }
+    }
 }
