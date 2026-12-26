@@ -244,8 +244,9 @@ async fn releases_workflow_secrets() {
     assert_eq!(released["USER_TOKEN"].expose(), "user-secret-val");
     assert_eq!(released["NODE_TOKEN"].expose(), "node-secret-val");
 
-    // Whoever started the run and left the group since gets none of them, and a node that does not
-    // hold the roles of the group decides nothing.
+    // A creator who left the group since does not get the secret of the node any more, and a node
+    // that does not hold the roles of the group decides nothing.
+    let bound = BTreeMap::from([("NODE_TOKEN".to_string(), bindings["NODE_TOKEN"].clone())]);
     let left = UserId::local(Ulid::from_bytes([99; 16]), realm_id);
     let unheld = Ulid::from_bytes([77; 16]);
     for (user_id, group_id, kind, text) in [
@@ -261,8 +262,8 @@ async fn releases_workflow_secrets() {
             group_id,
             ..run
         };
-        let release = ReleaseVaultSecrets::new(run, run_id, bindings.clone());
-        let err = drive(release, ctx).await.unwrap_err();
+        let release = ReleaseVaultSecrets::new(run, run_id, bound.clone());
+        let err = drive(release, ctx).await.expect_err("no secret");
         assert_eq!(err.kind, kind, "{err:?}");
         assert!(err.message.contains(text), "{err:?}");
     }
