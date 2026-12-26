@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::jobs::repository::test_support::{
-    NOW_MS, child, first_rows, job_id, link, link_bytes, local_scope, realm, registry_record, scope,
+    NOW_MS, child, first_rows, job_id, link, link_bytes, local_scope, realm, scope,
 };
 use crate::jobs::store::mutation::{Rows, run_in_memory};
 use aruna_core::events::StorageEvent;
@@ -28,15 +28,6 @@ fn no_record() -> IoResult {
     crate::jobs::repository::test_support::event(Event::Storage(StorageEvent::ReadResult {
         key: ByteView::from(Vec::new()),
         value: None,
-    }))
-}
-
-fn registry_answer() -> IoResult {
-    crate::jobs::repository::test_support::event(Event::Storage(StorageEvent::ReadResult {
-        key: ByteView::from(Vec::new()),
-        value: Some(ByteView::from(
-            postcard::to_allocvec(&registry_record()).unwrap(),
-        )),
     }))
 }
 

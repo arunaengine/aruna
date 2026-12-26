@@ -268,7 +268,7 @@ impl RowPlan for CreateBatchPlan {
                     returned,
                     is_hidden,
                 } => {
-                    let document_id = apply.record.record.document_id;
+                    let (returned, document_id) = (*returned, apply.record.record.document_id);
                     closed.extend(apply.record.closes().then_some(document_id));
                     returned_records.extend(returned.output.record);
                     let notices =
@@ -382,7 +382,7 @@ enum Verdict {
     Accept {
         with_revision: bool,
         /// What this change brings back of a hidden document.
-        returned: Planned<Returned>,
+        returned: Box<Planned<Returned>>,
         /// Whether the document stays hidden all the same.
         is_hidden: bool,
     },
@@ -512,7 +512,7 @@ impl BatchRun {
         Ok(Verdict::Accept {
             with_revision,
             is_hidden: returned.deletes.is_empty() && record_hidden(rows, &apply.record.record)?,
-            returned,
+            returned: Box::new(returned),
         })
     }
 }
