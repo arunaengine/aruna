@@ -81,9 +81,11 @@ fn missing_files_refused() {
 #[test]
 fn metadata_skips_files() {
     let mut operation = history(false, ImportMode::Metadata);
+    let mut published = record("7", 1);
+    published["files"] = json!({"enabled": true, "count": 3});
     operation.first().unwrap();
-    operation.next(body(record("7", 1))).unwrap();
-    let Ok(Next::Done((selected, records))) = operation.next(body(record("7", 1))) else {
+    operation.next(body(published.clone())).unwrap();
+    let Ok(Next::Done((selected, records))) = operation.next(body(published)) else {
         panic!("the history is complete");
     };
     assert_eq!(selected, "7");
