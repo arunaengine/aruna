@@ -94,10 +94,27 @@ fn claim_ends_orphans() {
     let mut claim = claim(BTreeMap::new());
     claim.first().unwrap();
     assert!(is_child(&claim.next(queue_of(&[&run]))));
+    assert!(is_child(&claim.next(config_result((*config()).clone()))));
     assert!(is_child(&claim.next(read(&run))));
     let open = child_result(Ok::<Option<String>, StoreError>(None));
     assert!(is_child(&claim.next(open)));
     assert!(claimed(claim.next(saved())).runs.is_empty());
+}
+
+#[test]
+fn claim_refreshes_install() {
+    let run = due_run(1);
+    let mut stale = (*config()).clone();
+    stale.installs.clear();
+    let mut claim = ClaimRuns::new(Arc::new(stale), node(3), BTreeMap::new(), 50);
+    claim.first().unwrap();
+    assert!(is_child(&claim.next(queue_of(&[&run]))));
+    assert!(is_child(&claim.next(config_result((*config()).clone()))));
+    assert!(is_child(&claim.next(read(&run))));
+    let done = claimed(claim.next(saved()));
+    assert_eq!(done.failure, None);
+    assert_eq!(done.runs.len(), 1);
+    assert_eq!(done.runs[0].state, RunState::Running);
 }
 
 #[test]
@@ -130,6 +147,26 @@ fn begin_reads_install() {
     gone.first().unwrap();
     let removed = Ended::Cancelled(INSTALL_REMOVED.to_string());
     assert_eq!(gone.next(config_result((*config()).clone())), Err(removed));
+}
+
+#[test]
+fn begin_refuses_paused() {
+    let mut paused = fixtures::install();
+    paused.paused = true;
+    paused.state = InstallState::Paused;
+    let mut begin = BeginAttempt::new(place(), &due_run(1));
+    begin.first().unwrap();
+    let refused = Ended::Cancelled("the install was paused".to_string());
+    let answer = config_result(fixtures::config(&paused, json!({})));
+    assert_eq!(begin.next(answer), Err(refused));
+
+    let mut blocked = fixtures::install();
+    blocked.state = InstallState::Blocked;
+    let mut begin = BeginAttempt::new(place(), &due_run(1));
+    begin.first().unwrap();
+    let refused = Ended::Cancelled("the install is blocked".to_string());
+    let answer = config_result(fixtures::config(&blocked, json!({})));
+    assert_eq!(begin.next(answer), Err(refused));
 }
 
 fn event_begin() -> BeginAttempt {

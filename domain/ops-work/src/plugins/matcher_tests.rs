@@ -430,6 +430,30 @@ fn journal_reads_pages() {
 }
 
 #[test]
+fn journal_bounds_pages() {
+    let full = || -> Rows {
+        (0..JOURNAL_PAGE)
+            .map(|index| (vec![PENDING_ROW, index as u8], Vec::new()))
+            .collect()
+    };
+    let mut matching = MatchJournal::new((Vec::new(), true), 5, 9);
+    assert!(matches!(
+        matching.first(),
+        Ok(Next::Call(IoCall::Page { .. }))
+    ));
+    for page in 0..MATCH_PAGES {
+        let matched = matching.next(page_result(full(), None));
+        assert!(matches!(matched, Ok(Next::Call(IoCall::Child(_)))));
+        let done = matching.next(child_result(Ok::<usize, StoreError>(JOURNAL_PAGE)));
+        if page + 1 < MATCH_PAGES {
+            assert!(matches!(done, Ok(Next::Call(IoCall::Page { .. }))));
+        } else {
+            assert_eq!(done, Ok(Next::Done(MATCH_PAGES * JOURNAL_PAGE)));
+        }
+    }
+}
+
+#[test]
 fn own_upload_skipped() {
     // An upload by the subscriber's own account never triggers its own data_uploaded match.
     let realm_id = RealmId::from_bytes([1u8; 32]);
