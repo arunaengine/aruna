@@ -1052,8 +1052,9 @@ impl ExpansionsOperation {
                 .filter(|t| t.plan.strategy_id == strategy_id);
             // Onboarding owns the first expansion; requiring its record prevents duplicate
             // issuance. A finished one leaves only the higher epoch after its grace.
-            let first = (config.activation(&strategy_id, 0))
-                .is_none_or(|activation| activation.activation_epoch <= 1);
+            let first = (config.placement_activations.iter())
+                .filter(|activation| activation.strategy_id == strategy_id)
+                .all(|activation| activation.activation_epoch <= 1);
             if own.clone().next().is_none() && first || own.any(|t| !t.is_terminal()) {
                 continue;
             }

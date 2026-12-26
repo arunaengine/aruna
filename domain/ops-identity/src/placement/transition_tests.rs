@@ -1109,8 +1109,15 @@ fn released_predecessor_expands() {
     let mut config = config(&[node(1)], RealmNodeKind::Management);
     config.ensure_node(node(2), RealmNodeKind::Server);
     config.candidate_maps.push(config.freeze_map(2));
-    config.placement_activations[0].activation_epoch = 2;
-    config.placement_activations[0].candidate_map_epoch = 2;
+    // One shard moved on, and it need not be the first.
+    config.strategies[0].shard_count = 2;
+    let mut moved = config.placement_activations[0].clone();
+    (
+        moved.shard,
+        moved.activation_epoch,
+        moved.candidate_map_epoch,
+    ) = (1, 2, 2);
+    config.placement_activations.push(moved);
     config.ensure_node(node(3), RealmNodeKind::Server);
     config.candidate_maps.push(config.freeze_map(3));
     assert!(config.placement_transitions.is_empty());
