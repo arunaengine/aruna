@@ -209,3 +209,64 @@ fn deleted_document_skipped() {
     >(None)));
     assert_eq!(describe.next(gone), Ok(Next::Done(Described::Skipped)));
 }
+
+fn describe_readable(document_id: Ulid) -> DescribeOperation {
+    let record = MetadataRegistryRecord {
+        realm_id: realm(),
+        group_id: Ulid::from_parts(3, 3),
+        document_id,
+        document_path: "datasets/a".to_string(),
+        graph_iri: MetadataRegistryRecord::graph_iri_for(document_id),
+        public: false,
+        permission_path: String::new(),
+        placement: aruna_core::structs::placement::record::PlacementRef::NIL,
+        holder_node_ids: Vec::new(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        establishing_event_id: Ulid::from_parts(4, 4),
+        last_event_id: Ulid::from_parts(5, 5),
+    };
+    DescribeOperation {
+        realm_id: realm(),
+        auth: None,
+        document_id,
+        postings: Vec::new(),
+        stage: DescribeStage::Readable(record),
+    }
+}
+
+#[test]
+fn readable_failure_propagates() {
+    let document = Ulid::from_bytes([9; 16]);
+    let failed = |error| {
+        let mut describe = describe_readable(document);
+        let answer = IoResult::Child(ChildOutcome::new(Err::<(), MetadataApiError>(error)));
+        describe.next(answer)
+    };
+    assert_eq!(
+        failed(MetadataApiError::ServiceUnavailable),
+        Err(MetadataApiError::ServiceUnavailable)
+    );
+    assert_eq!(
+        failed(MetadataApiError::Internal("boom".to_string())),
+        Err(MetadataApiError::Internal("boom".to_string()))
+    );
+
+    let mut page = LinkNodePage::default();
+    let missing = IoResult::Group(GroupEvent::Finished {
+        results: Vec::new(),
+    });
+    assert_eq!(
+        described(vec![document], missing, None, &mut page),
+        Err(MetadataApiError::ServiceUnavailable)
+    );
+}
+
+#[test]
+fn denied_document_hidden() {
+    let mut describe = describe_readable(Ulid::from_bytes([9; 16]));
+    let denied = IoResult::Child(ChildOutcome::new(Err::<(), MetadataApiError>(
+        MetadataApiError::NotFound,
+    )));
+    assert_eq!(describe.next(denied), Ok(Next::Done(Described::Hidden)));
+}
