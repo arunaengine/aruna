@@ -70,9 +70,9 @@ fn refuses_foreign_paths() {
 async fn bucket_read_error() {
     use aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
     use aruna_runner::driver::drive;
-    use aruna_test_harness::metadata::refusing;
+    use aruna_test_harness::metadata::refusing_when;
     use aruna_test_harness::plugins::{node_context, rows::Txn};
-    let failing = node_context(|storage| refusing(storage, S3_BUCKET_KEYSPACE));
+    let failing = node_context(|storage| refusing_when(storage, |_| true));
     let down = drive(object(&data_path("lab/key")), &failing).await;
     assert_eq!(kind_of(down), ErrorKind::Unavailable);
     let ctx = node_context(|storage| storage);
