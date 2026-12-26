@@ -360,11 +360,14 @@ async fn release(context: &DriverContext) -> bool {
 
 /// A version of the same bytes on the old file's storage, stored with `encoding`.
 async fn alias_version(context: &DriverContext, encoding: EncodingClass) {
+    alias_on(context, old().backend, encoding).await;
+}
+
+async fn alias_on(context: &DriverContext, backend: BackendRef, encoding: EncodingClass) {
     let successor = VersionKey::new("b", "in/a.csv", Ulid::from_parts(5, 5));
-    let location = old();
     let version = BlobVersion::materialized(
         [7u8; 32],
-        location.backend.clone(),
+        backend,
         encoding,
         SystemTime::UNIX_EPOCH,
         Default::default(),
@@ -437,6 +440,28 @@ async fn keeps_literal_alias() {
     )
     .await;
     assert!(!release(&context).await);
+}
+
+#[tokio::test]
+async fn keeps_shared_bucket() {
+    // Another storage record names the same provider bucket, below another root, and its import
+    // reads the same backend version. A copy of the bytes elsewhere holds nothing back.
+    for (version, kept) in [("v1", true), ("v7", false)] {
+        let (_dir, context) = setup();
+        let mut other = old();
+        other.backend = BackendRef::Group(Ulid::from_parts(8, 8));
+        (other.root, other.backend_path) = ("raw".to_string(), "a.csv".to_string());
+        other.ulid = Ulid::from_parts(8, 9);
+        other.format = StoredFormat::default();
+        alias_on(&context, other.backend.clone(), EncodingClass::Raw).await;
+        let key = other.location_key().unwrap().to_bytes().into();
+        let row = other.to_bytes().unwrap();
+        put(&context, BLOB_LOCATIONS_KEYSPACE, key, row).await;
+        let key = version_key(other.ulid).to_vec().into();
+        put(&context, BACKEND_VERSION_KEYSPACE, key, version.into()).await;
+        let read = ReferencedOperation::new(&file());
+        assert_eq!(drive(read, &context).await.unwrap(), kept, "{version}");
+    }
 }
 
 #[tokio::test]

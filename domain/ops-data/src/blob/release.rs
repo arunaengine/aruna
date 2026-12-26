@@ -778,8 +778,13 @@ struct ReferencedOperation {
 enum ReferenceStep {
     Aliases,
     Version,
-    Location,
-    Provider,
+    /// The location of another copy, on another storage record when `foreign`.
+    Location {
+        foreign: bool,
+    },
+    Provider {
+        foreign: bool,
+    },
     Owners,
     Rules,
     RuleRow,
@@ -805,11 +810,20 @@ impl Operation for ReferencedOperation {
                 self.next_alias()
             }
             ReferenceStep::Version => self.version_read(result.value()?),
-            ReferenceStep::Location => self.location_read(result.value()?),
-            ReferenceStep::Provider => match other_version(result.value()?, &self.version)? {
-                true => self.next_alias(),
-                false => Ok(Next::Done(true)),
-            },
+            ReferenceStep::Location { foreign } => self.location_read(result.value()?, foreign),
+            // Two storage records may name one provider bucket, whose version ids are unique.
+            ReferenceStep::Provider { foreign: true } => {
+                match result.value()?.as_deref() == Some(self.version.as_bytes()) {
+                    true => Ok(Next::Done(true)),
+                    false => self.next_alias(),
+                }
+            }
+            ReferenceStep::Provider { foreign: false } => {
+                match other_version(result.value()?, &self.version)? {
+                    true => self.next_alias(),
+                    false => Ok(Next::Done(true)),
+                }
+            }
             ReferenceStep::Owners => {
                 if !iter_rows(result.event()?)?.0.is_empty() {
                     return Ok(Next::Done(true));
@@ -890,25 +904,26 @@ impl ReferencedOperation {
         if other == *wanted {
             return Ok(Next::Done(true));
         }
-        if other.backend != wanted.backend {
+        let foreign = other.backend != wanted.backend;
+        if foreign && self.version.is_empty() {
             return self.next_alias();
         }
         let read = read_row(BLOB_LOCATIONS_KEYSPACE, other.to_bytes());
-        self.call(ReferenceStep::Location, read)
+        self.call(ReferenceStep::Location { foreign }, read)
     }
 
     /// Another copy of the same bytes, such as a literal-name import, may read the same file:
     /// the same path and no other known backend version.
-    fn location_read(&mut self, value: Option<Value>) -> Turn<bool> {
+    fn location_read(&mut self, value: Option<Value>, foreign: bool) -> Turn<bool> {
         let Some(value) = value else {
             return self.next_alias();
         };
         let other = BackendLocation::from_bytes(&value)?;
-        if !same_path(&other, &self.location) {
+        if !foreign && !same_path(&other, &self.location) {
             return self.next_alias();
         }
         let read = version_read(&other);
-        self.call(ReferenceStep::Provider, read)
+        self.call(ReferenceStep::Provider { foreign }, read)
     }
 
     /// Another rule on the same storage, such as one sharing the folder, may have a row there.
