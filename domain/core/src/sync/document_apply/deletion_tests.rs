@@ -16,23 +16,25 @@ use crate::keyspaces::{
     DOCUMENT_INDEX_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE,
     GRAPH_LIFECYCLE_KEYSPACE,
 };
-use crate::metadata::deletion::{DeletionAuthor, SeenChanges, SeenDelete};
+use crate::metadata::deletion::{SeenChanges, SeenDelete};
 use crate::metadata::{
     GraphLifecycleRecord, MetadataBatchSource, MetadataDeleteRecord, MetadataEventPayload,
     MetadataEventRecord, MetadataLifecycleRecord,
 };
 use crate::storage_entries::{
-    document_lifecycle_key, graph_lifecycle_key, hidden_record_entry, hidden_record_row,
-    lifecycle_revision_change, metadata_document_key, registry_write_entries, shard_revision_read,
-    shard_revision_value,
+    delete_projection_entry, document_lifecycle_key, graph_lifecycle_key, hidden_record_entry,
+    hidden_record_row, lifecycle_revision_change, metadata_document_key, registry_write_entries,
+    shard_revision_read, shard_revision_value,
 };
+use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
 use crate::testing::batch_payload;
-use crate::user::id::UserId;
 
 /// One holder of the document: its rows, and the events that wait for the create.
 struct Holder {
     stored: Stored,
     waiting: VecDeque<MetadataLifecycleRecord>,
+    /// Whether the projection runs after each acceptance.
+    projects: bool,
 }
 
 impl Holder {
@@ -40,6 +42,7 @@ impl Holder {
         Self {
             stored: accepted_create().1,
             waiting: VecDeque::new(),
+            projects: true,
         }
     }
 
@@ -107,7 +110,9 @@ impl Holder {
         let ran = run(plan, &self.stored);
         let outcome = self.store(ran);
         for (_, event) in &outcome.accepted {
-            self.project(event);
+            if self.projects {
+                self.project(event);
+            }
         }
         outcome.notes.is_empty()
     }
@@ -124,6 +129,32 @@ impl Holder {
         for (space, key, value) in rows {
             self.stored.insert((space, key), value);
         }
+        let marker = delete_projection_entry(event.record.document_id, event.event_id);
+        self.stored.remove(&marker);
+    }
+
+    /// Accepts `changes` in one transaction.
+    fn admit_together(&mut self, changes: &[MetadataEventRecord]) {
+        let pending = changes.iter().map(|event| PendingCreateApply {
+            target: DocumentTarget::MetadataDocumentLifecycle {
+                document_id: event.record.document_id,
+            },
+            bytes: postcard::to_allocvec(event).unwrap(),
+            record: event.clone(),
+            ..accepted_create().0
+        });
+        let plan = CreateBatchPlan::new(pending.collect(), Vec::new(), Vec::new()).unwrap();
+        let ran = run(plan, &self.stored);
+        assert_eq!(self.store(ran).accepted.len(), changes.len());
+    }
+
+    /// Whether everybody may read the document, which is listed.
+    fn is_public(&self) -> bool {
+        let key = metadata_document_key(create().record.document_id);
+        let record = &self.stored[&(DOCUMENT_INDEX_KEYSPACE, key)];
+        postcard::from_bytes::<MetadataRegistryRecord>(record)
+            .unwrap()
+            .public
     }
 
     fn mark(&self) -> Option<GraphLifecycleRecord> {
@@ -192,6 +223,17 @@ fn edit(author: u8, at: u64) -> MetadataEventRecord {
     event
 }
 
+/// A save of the whole crate, which closes the document unless it is `public`.
+fn save(author: u8, at: u64, public: bool) -> MetadataEventRecord {
+    let mut event = edit(author, at);
+    event.record.public = public;
+    if let MetadataEventPayload::ApplyBatch { authored, .. } = &mut event.payload {
+        let jsonld = "{}".to_string();
+        *authored = MetadataBatchSource::ReplaceRoCrate { jsonld };
+    }
+    event
+}
+
 /// The form of a deletion that names nothing of what its author had seen.
 fn old_deletion(at: u64) -> MetadataLifecycleRecord {
     let record = create().record;
@@ -219,15 +261,7 @@ fn deletion<'a>(
     let newest = old.deletion().expect("a deletion").clone();
     let mut seen = SeenChanges::default();
     events.into_iter().for_each(|event| seen.take(event));
-    let author = DeletionAuthor {
-        user_id: UserId::nil(realm()),
-        node_id: node(),
-    };
-    let delete = Box::new(SeenDelete {
-        authors: [(newest.event_id, author)].into(),
-        newest,
-        seen,
-    });
+    let delete = Box::new(SeenDelete { newest, seen });
     MetadataLifecycleRecord::DeleteSeen { delete }
 }
 
@@ -340,5 +374,44 @@ fn old_deletion_wins() {
         );
         assert!(!holder.is_listed() && !holder.is_aside(), "{order:?}");
         assert_eq!(holder.compared(), expected, "{order:?}");
+    }
+}
+
+// A public document that returns is closed at once when a change that closes it is there but not
+// projected yet: the change that brings it back, one that waited while it was hidden, or one
+// accepted together with it. A stop right after the acceptance must not leave it open.
+#[test]
+fn returns_with_readers() {
+    let hidden = |seen: &[MetadataEventRecord]| {
+        let mut holder = Holder::after(&[upsert(create())]);
+        holder.receive(&deletion(40, [&create()].into_iter().chain(seen)));
+        assert!(holder.is_aside());
+        holder.projects = false;
+        holder
+    };
+    let (private, partial) = (save(1, 20, false), edit(2, 30));
+
+    let mut holder = hidden(&[]);
+    holder.receive(&upsert(partial.clone()));
+    assert!(holder.is_listed() && holder.is_public());
+
+    let mut holder = hidden(&[]);
+    holder.receive(&upsert(private.clone()));
+    assert!(holder.is_listed() && !holder.is_public());
+
+    let mut holder = hidden(std::slice::from_ref(&private));
+    holder.receive(&upsert(private.clone()));
+    assert!(
+        !holder.is_listed(),
+        "a change that was seen brings nothing back"
+    );
+    holder.receive(&upsert(partial.clone()));
+    assert!(holder.is_listed() && !holder.is_public());
+
+    let open = save(3, 35, true);
+    for together in orders(&[partial, private, open]) {
+        let mut holder = hidden(&[]);
+        holder.admit_together(&together);
+        assert!(holder.is_listed() && !holder.is_public(), "{together:?}");
     }
 }

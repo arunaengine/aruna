@@ -13,6 +13,7 @@ use crate::errors::ConversionError;
 use crate::keyspaces::{
     DOCUMENT_INDEX_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE,
     GRAPH_LIFECYCLE_KEYSPACE, GROUP_DELETE_KEYSPACE, ID_MAPPING_KEYSPACE, LEFT_RECORD_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE,
 };
 use crate::metadata::deletion::SeenDelete;
 use crate::metadata::{
@@ -25,8 +26,9 @@ use crate::storage_entries::{
     commit_message_entry, create_event_key, create_projection_entries, document_lifecycle_entry,
     document_lifecycle_key, event_log_prefix, graph_lifecycle_entry, graph_lifecycle_key,
     graph_prune_entry, hidden_record_entry, hidden_record_row, logged_event_key,
-    metadata_document_key, registry_delete_entries, registry_write_entries, shard_manifest_entry,
-    shard_revision_entry, shard_revision_read, shard_revision_value, sync_revision_entry,
+    logged_event_reads, logged_event_value, metadata_document_key, pending_projection_target,
+    registry_delete_entries, shard_manifest_entry, shard_revision_entry, shard_revision_read,
+    shard_revision_value, sync_revision_entry,
 };
 use crate::structs::identity::group_delete::{GroupWriteError, check_group_write};
 use crate::structs::identity::realm::RealmId;
@@ -454,25 +456,54 @@ pub fn hide_entries(
     Ok(Planned::changes((), deletes, writes))
 }
 
-/// The rows that bring a hidden document back with `event`, a change that no deletion had seen.
-pub fn return_entries(rows: &mut PlanRows, event: &MetadataEventRecord) -> Step<Planned<()>> {
+/// The registry record that comes back with `event`, a change of a hidden document that no deletion
+/// had seen, and the rows that go for it. The record is closed while a change that closes it waits
+/// for its projection, as nobody new may read it until then.
+pub fn returned_record(
+    rows: &mut PlanRows,
+    event: &MetadataEventRecord,
+) -> Step<Planned<Option<MetadataRegistryRecord>>> {
     let document_id = event.record.document_id;
     let kept = match stored_deletion(rows, document_id)? {
         Some(MetadataLifecycleRecord::DeleteSeen { delete }) => delete.seen.misses(event),
         _ => false,
     };
     if !kept || graph_record(rows, &event.record.graph_iri)?.is_none() {
-        return Ok(Planned::output(()));
+        return Ok(Planned::output(None));
     }
     let mark = graph_lifecycle_key(&event.record.graph_iri);
     let (space, key) = hidden_record_row(document_id);
-    let mut writes = Vec::new();
-    if let Some(record) = rows.read(space, key.clone())? {
-        let record: MetadataRegistryRecord = postcard::from_bytes(&record).map_err(invalid)?;
-        writes = registry_write_entries(&record).map_err(invalid)?;
+    let record = rows.read(space, key.clone())?;
+    let record = record.map(|record| postcard::from_bytes::<MetadataRegistryRecord>(&record));
+    let mut record = record.transpose().map_err(invalid)?;
+    if let Some(record) = record.as_mut().filter(|record| record.public) {
+        record.public = !closing_waits(rows, document_id)?;
     }
     let deletes = vec![(GRAPH_LIFECYCLE_KEYSPACE, mark), (space, key)];
-    Ok(Planned::changes((), deletes, writes))
+    Ok(Planned::changes(record, deletes, Vec::new()))
+}
+
+/// Whether an accepted change that closes the document is not projected yet.
+fn closing_waits(rows: &mut PlanRows, document_id: Ulid) -> Step<bool> {
+    let prefix = Key::from(document_id.to_bytes().to_vec());
+    let waiting = rows.scan(PENDING_PROJECTION_KEYSPACE, Some(prefix))?;
+    let waiting = waiting.iter();
+    let waiting: Vec<Ulid> = waiting
+        .filter_map(|(key, _)| pending_projection_target(key).map(|(_, event_id)| event_id))
+        .collect();
+    for event_id in waiting {
+        let reads = logged_event_reads(document_id, event_id);
+        let mut values = Vec::with_capacity(reads.len());
+        for (space, key) in reads {
+            values.push(rows.read(space, key)?);
+        }
+        let event = logged_event_value(event_id, &mut values.into_iter());
+        let event = event.map(|event| postcard::from_bytes::<MetadataEventRecord>(&event));
+        if (event.transpose().map_err(invalid)?).is_some_and(|event| event.closes()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The accepted create event of a document, if any: the first row of its event log.

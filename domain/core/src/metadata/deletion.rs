@@ -2,15 +2,13 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use craqle::{ActorId, Dot, VectorClock};
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
 use super::{MetadataBatch, MetadataDeleteRecord, MetadataEventPayload, MetadataEventRecord};
-use crate::id::NodeId;
-use crate::user::id::UserId;
 
 /// A deletion that ends only what its author had seen. It holds the union of all deletions its
 /// node knew, in the form that is stored and sent.
@@ -19,8 +17,6 @@ pub struct SeenDelete {
     /// The newest one of the deletions.
     pub newest: MetadataDeleteRecord,
     pub seen: SeenChanges,
-    /// Who made each deletion, by its event.
-    pub authors: BTreeMap<Ulid, DeletionAuthor>,
 }
 
 impl SeenDelete {
@@ -31,16 +27,7 @@ impl SeenDelete {
         }
         self.seen.events.extend(&other.seen.events);
         self.seen.edits.merge(&other.seen.edits);
-        let authors = other.authors.iter();
-        (self.authors).extend(authors.map(|(id, author)| (*id, author.clone())));
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeletionAuthor {
-    pub user_id: UserId,
-    #[serde(deserialize_with = "crate::id::stored_node")]
-    pub node_id: NodeId,
 }
 
 /// The changes of a document that somebody had seen. An edit names the one before it of the same

@@ -331,7 +331,12 @@ impl ApplyEventPlan {
             }
             record @ (MetadataLifecycleRecord::Delete { .. }
             | MetadataLifecycleRecord::DeleteSeen { .. }) => {
-                let tombstone = record.deletion().map(|event| event.tombstone.clone());
+                let tombstone = match &record {
+                    MetadataLifecycleRecord::DeleteSeen { delete } => {
+                        Some(delete.newest.tombstone.clone().hidden())
+                    }
+                    record => record.deletion().map(|event| event.tombstone.clone()),
+                };
                 let plan = DocumentLifecyclePlan {
                     record,
                     change: *change,

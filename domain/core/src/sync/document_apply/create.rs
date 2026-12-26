@@ -13,7 +13,7 @@ use super::followups::{FollowUpNode, followup_id, followup_row, order_rows};
 use super::quarantine::quarantine_entries;
 use super::registry::{
     PidMappingPlan, Row, accepted_create, create_fence, delete_record, event_logged,
-    lifecycle_stale, placement_fence, return_entries, same_create_event, validate_metadata_event,
+    lifecycle_stale, placement_fence, returned_record, same_create_event, validate_metadata_event,
     want_fences,
 };
 use super::{ApplyError, PlacementOutcome, Step, invalid};
@@ -27,9 +27,10 @@ use crate::metadata::MetadataEventRecord;
 use crate::row_plan::{NeedsRows, PlanRows, PlanStop, Planned, RowPlan};
 use crate::storage_entries::{
     commit_message_entry, create_event_key, create_projection_entries, logged_event_key,
-    shard_revision_entry, shard_revision_read,
+    registry_write_entries, shard_revision_entry, shard_revision_read,
 };
 use crate::structs::persistent_id::{PersistentIdMapping, persistent_id_key};
+use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
 use crate::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
 
 /// One replicated create or update waiting for the batch's single transaction.
@@ -186,6 +187,7 @@ impl RowPlan for CreateBatchPlan {
             rows.want(space, key.clone());
         }
         let mut run = BatchRun::default();
+        let (mut closed, mut returned_records) = (BTreeSet::new(), Vec::new());
         let mut rejections = self.rejections.clone();
         let mut writes = Vec::new();
         let mut held = BTreeSet::new();
@@ -258,7 +260,10 @@ impl RowPlan for CreateBatchPlan {
                     with_revision,
                     returned,
                 } => {
-                    rows.stage(returned.deletes, returned.writes);
+                    let document_id = apply.record.record.document_id;
+                    closed.extend(apply.record.closes().then_some(document_id));
+                    returned_records.extend(returned.output);
+                    rows.stage(returned.deletes, Vec::new());
                     // Staged, so it meets the mapping events of this pass and never replaces a
                     // newer one.
                     if let Some(mapping) = &apply.mapping {
@@ -307,6 +312,12 @@ impl RowPlan for CreateBatchPlan {
                 }
             }
         }
+        // None of the changes accepted here is projected yet, so each that closes counts already.
+        for mut record in returned_records {
+            record.public &= !closed.contains(&record.document_id);
+            let entries = registry_write_entries(&record).map_err(invalid)?;
+            rows.stage(Vec::new(), entries);
+        }
         let mut joined = rows.end_run();
         if waiting {
             return Err(NeedsRows.into());
@@ -354,8 +365,8 @@ struct Candidate {
 enum Verdict {
     Accept {
         with_revision: bool,
-        /// The rows that bring the document back, if it was hidden without this change.
-        returned: Planned<()>,
+        /// The record of a hidden document that this change brings back.
+        returned: Planned<Option<MetadataRegistryRecord>>,
     },
     Skip,
     /// The document is deleted for good. Only its newest revision may move on.
@@ -475,7 +486,7 @@ impl BatchRun {
         }
         Ok(Verdict::Accept {
             with_revision,
-            returned: return_entries(rows, &apply.record)?,
+            returned: returned_record(rows, &apply.record)?,
         })
     }
 }

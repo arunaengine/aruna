@@ -706,28 +706,6 @@ pub fn lifecycle_revision_change(
     }
 }
 
-/// Build the revision carried by a graph lifecycle outbox event. Graph
-/// lifecycle records do not own an event id, so the sync event id is supplied
-/// by the outbox publisher and becomes the deterministic tie-breaker.
-pub fn graph_revision_change(
-    record: &GraphLifecycleRecord,
-    event_id: Ulid,
-    actor: NodeId,
-    placement: PlacementRef,
-) -> DocumentChange {
-    DocumentChange {
-        base: None,
-        current: DocumentSyncRevision {
-            generation: record.updated_at_ms,
-            event_id,
-            actor,
-            updated_at_ms: record.updated_at_ms,
-        },
-        kind: DocumentChangeKind::Upsert,
-        placement,
-    }
-}
-
 pub fn lifecycle_revision_entry(
     record: &MetadataLifecycleRecord,
     delete_actor: NodeId,
