@@ -497,6 +497,13 @@ fn authors_are_needed() {
     let nodes = servers.nodes.map(|node| (node, view.clone(), &known[..]));
     let other = WriterView::default();
     assert!(check_agreed(&nodes, &other).is_err());
+    // A create without its delete, which the only server that has it could not count yet.
+    let nodes = [
+        (servers.nodes[0], view.clone(), &known[..0]),
+        (servers.nodes[1], other, &known[..3]),
+        (servers.nodes[2], view.clone(), &known[..0]),
+    ];
+    assert!(check_agreed(&nodes, view).is_err());
 }
 
 /// The whole way: the realm decides, and every server still finds the secret with its rules.

@@ -166,7 +166,8 @@ pub(super) fn check_agreed(
         .collect();
     let names: BTreeSet<&str> = known
         .iter()
-        .flat_map(|(own, _)| own.keys().copied())
+        // One that waits for a part of the settings counts nowhere yet, only once they are joined.
+        .flat_map(|(own, joined)| own.keys().chain(joined.keys()).copied())
         .collect();
     let mut open = Vec::new();
     for name in names {
@@ -196,7 +197,8 @@ pub(super) fn check_agreed(
         false => Err(refused(format!(
             "a server that joins later could show an older or deleted value of these secrets and \
              settings:\n- {}\nStart all nodes of the old release again until they agree. If that does \
-             not help, write or delete each of them there once more",
+             not help, write each of them there once more, and create a deleted secret again before \
+             you delete it",
             open.join("\n- ")
         ))),
     }
