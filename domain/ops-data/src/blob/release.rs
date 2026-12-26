@@ -940,7 +940,6 @@ impl ReferencedOperation {
         }
         let step = match other.backend == wanted.backend {
             true => ReferenceStep::Location,
-            false if self.version.is_empty() => return self.next_alias(),
             false => ReferenceStep::ForeignLocation(alias),
         };
         let read = read_row(BLOB_LOCATIONS_KEYSPACE, other.to_bytes());
@@ -961,8 +960,19 @@ impl ReferencedOperation {
         self.call(ReferenceStep::Provider, read)
     }
 
-    /// Two storage records may name one provider bucket, whose version ids are unique.
+    /// Two storage records may name one provider bucket, whose version ids are unique. A file
+    /// without one has the id of its Aruna version in its name, so the same name is the same file.
     fn next_foreign(&mut self) -> Turn<bool> {
+        let name = |location: &BackendLocation| {
+            let name = location.backend_path.rsplit('/').next();
+            name.map(str::to_owned)
+        };
+        if self.version.is_empty() {
+            let own = name(&self.location);
+            if self.foreign.drain(..).any(|copy| name(&copy) == own) {
+                return Ok(Next::Done(true));
+            }
+        }
         match self.foreign.pop_front() {
             Some(copy) => self.call(ReferenceStep::ForeignProvider, version_read(&copy)),
             None => self.next_alias(),

@@ -530,6 +530,38 @@ async fn keeps_shared_bucket() {
     }
 }
 
+#[tokio::test]
+async fn shared_unversioned_copy() {
+    // Without versions the same provider bucket and path are the same file.
+    let (_dir, context) = setup();
+    let mut other = old();
+    other.backend = BackendRef::Group(Ulid::from_parts(8, 8));
+    other.ulid = Ulid::from_parts(8, 9);
+    other.format = StoredFormat::default();
+    alias_on(&context, other.backend.clone(), EncodingClass::Raw).await;
+    let key = other.location_key().unwrap().to_bytes().into();
+    let row = other.to_bytes().unwrap();
+    put(&context, BLOB_LOCATIONS_KEYSPACE, key, row).await;
+    let purged = ReleaseFile {
+        version: String::new(),
+        purged: true,
+        ..file()
+    };
+    let read = || drive(ReferencedOperation::new(&purged), &context);
+    assert!(read().await.unwrap());
+    // Below another root it is still that file; the same bytes under another name are not.
+    for (path, kept) in [
+        (purged.location.backend_path.replace("raw/", ""), true),
+        ("b".into(), false),
+    ] {
+        (other.root, other.backend_path) = ("raw".to_string(), path);
+        let row = other.to_bytes().unwrap();
+        let key = other.location_key().unwrap().to_bytes().into();
+        put(&context, BLOB_LOCATIONS_KEYSPACE, key, row).await;
+        assert_eq!(read().await.unwrap(), kept, "{}", other.backend_path);
+    }
+}
+
 fn shared_rule(import_id: Ulid) -> BackendImport {
     BackendImport {
         import_id,
