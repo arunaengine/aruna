@@ -896,6 +896,15 @@ fn notification_response(record: &NotificationRecord) -> NotificationResponse {
             response.document_id = Some(document_id.to_string());
             response.actor_user_id = Some(actor_user_id.to_string());
         }
+        NotificationKind::ChangeDropped {
+            path,
+            group_id,
+            document_id,
+        } => {
+            response.path = Some(path.clone());
+            response.group_id = Some(group_id.to_string());
+            response.document_id = Some(document_id.to_string());
+        }
         NotificationKind::DataUploaded {
             path,
             group_id,

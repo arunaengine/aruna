@@ -3,13 +3,15 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeMap;
+
 use byteview::ByteView;
 use ulid::Ulid;
 
 use super::admin::{AdminFollowUp, AdminOperationPlan, ConfigRunPlan};
 use super::distribution::{DistributionPlan, Handled};
 use super::events::{ApplyEventPlan, ApplyOutcome};
-use super::registry::Row;
+use super::registry::{Row, accepted_events};
 use super::stated::StatePlan;
 use super::{ApplyError, Step, invalid};
 use crate::document::{
@@ -17,10 +19,18 @@ use crate::document::{
     order_counter_key, order_entry_key,
 };
 use crate::id::NodeId;
-use crate::keyspaces::{APPLIED_ORDER_KEYSPACE, NODE_STATS_KEYSPACE};
+use crate::keyspaces::{
+    APPLIED_ORDER_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
+    NODE_STATS_KEYSPACE,
+};
+use crate::metadata::{MetadataEventRecord, MetadataLifecycleRecord};
 use crate::operation::TransactionMode;
 use crate::row_plan::{PlanRows, Planned, RowPlan};
-use crate::structs::execution::notification_watch::dirty_marker_write;
+use crate::storage_entries::outbox_write_entry;
+use crate::structs::execution::notification::{
+    NotificationClass, NotificationKind, NotificationRecord, new_outbox_record,
+};
+use crate::structs::execution::notification_watch::{dirty_marker_write, watch_notification_id};
 use crate::structs::identity::realm::RealmId;
 use crate::structs::storage::usage::{DIRTY_GLOBAL_KEY, dirty_group_key};
 use crate::structs::sync_quarantine::SyncQuarantineIdentity;
@@ -95,6 +105,47 @@ impl<P> QueuedApply<P> {
     }
 }
 
+impl QueuedApply<ApplyEventPlan> {
+    /// Tells each user whose change this node accepted that the deletion which hides the document in
+    /// `writes` drops it. A change that some deletion had seen was meant to go.
+    fn dropped_notices(&self, rows: &mut PlanRows, writes: &[Row]) -> Step<Vec<Row>> {
+        let written = |wanted| writes.iter().find(|(space, ..)| *space == wanted);
+        let (Some((space, mark, _)), Some((.., deletion))) = (
+            written(GRAPH_LIFECYCLE_KEYSPACE),
+            written(DOCUMENT_LIFECYCLE_KEYSPACE),
+        ) else {
+            return Ok(Vec::new());
+        };
+        let MetadataLifecycleRecord::DeleteSeen { delete } =
+            postcard::from_bytes(deletion).map_err(invalid)?
+        else {
+            return Ok(Vec::new());
+        };
+        // The authors learned it from the deletion that hid the document first.
+        if rows.read(space, mark.clone())?.is_some() {
+            return Ok(Vec::new());
+        }
+        let log = accepted_events(rows, delete.newest.tombstone.document_id)?;
+        let own = |event: &&MetadataEventRecord| event.node_id == self.node.node_id;
+        let dropped = log.iter().filter(own).filter(|event| delete.misses(event));
+        let authors: BTreeMap<_, _> = dropped.map(|event| (event.user_id, event)).collect();
+        let now_ms = rows.now_ms();
+        let notices = authors.into_iter().map(|(recipient, event)| {
+            let kind = NotificationKind::ChangeDropped {
+                path: event.record.document_path.clone(),
+                group_id: event.record.group_id,
+                document_id: event.record.document_id,
+            };
+            let id = watch_notification_id(self.plan.event.event_id(), recipient.user_ulid);
+            let class = NotificationClass::Direct;
+            let notice = NotificationRecord::new(id, recipient, class, kind, now_ms);
+            outbox_write_entry(&new_outbox_record(id, notice))
+                .map_err(|error| invalid(error).into())
+        });
+        notices.collect()
+    }
+}
+
 impl RowPlan for QueuedApply<ApplyEventPlan> {
     type Output = ApplyOutcome;
     type Error = ApplyError;
@@ -112,6 +163,9 @@ impl RowPlan for QueuedApply<ApplyEventPlan> {
             metadata_graph_tombstones: tombstone.iter().map(|record| (**record).clone()).collect(),
             ..DocumentReconcileResult::default()
         };
+        planned
+            .writes
+            .extend(self.dropped_notices(rows, &planned.writes)?);
         // An own event from before a restore may replace newer content, which the marker brings back.
         if let Some((space, key, mut value)) = self.dirty_marker(target) {
             let stored = rows.read(target.storage_keyspace(), target.storage_key())?;

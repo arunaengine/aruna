@@ -407,6 +407,15 @@ pub(crate) fn validate_inbound_kind(
             }
             validate_group_user("actor_user_id", actor_user_id)?;
         }
+        NotificationKind::ChangeDropped {
+            path,
+            group_id,
+            document_id,
+        } => {
+            if path.is_empty() || group_id.is_nil() || document_id.is_nil() {
+                return Err("change notice has an empty path, group or document".to_string());
+            }
+        }
     }
     Ok(())
 }

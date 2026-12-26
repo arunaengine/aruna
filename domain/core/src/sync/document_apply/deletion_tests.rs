@@ -523,6 +523,44 @@ fn deletions_judged_alone() {
     }
 }
 
+// The node that accepted a change tells its author once that a deletion dropped it. Nobody hears of
+// a change that the deletion had seen, or that another node accepted.
+#[test]
+fn dropped_change_told() {
+    let by = |author: u8, node_id| {
+        let user_id = UserId::local(Ulid::from_parts(4, author.into()), realm());
+        let change = edit(author, DAY);
+        MetadataEventRecord {
+            user_id,
+            node_id,
+            ..change
+        }
+    };
+    let elsewhere = iroh::SecretKey::from_bytes(&[99; 32]).public();
+    let (own, seen, other) = (by(1, node()), by(2, node()), by(3, elsewhere));
+    let again = MetadataEventRecord {
+        user_id: own.user_id,
+        ..by(4, node())
+    };
+    let changes = [create(), own.clone(), seen.clone(), other, again].map(upsert);
+    let mut holder = Holder::after(&changes);
+    let known = [&create(), &seen];
+    for at in [20, 21] {
+        holder.receive(&deletion(at * DAY, known));
+        assert!(holder.is_deleted());
+        let [notice] = &holder.notices()[..] else {
+            panic!("one notice waits");
+        };
+        assert_eq!(notice.record.recipient, own.user_id);
+        let kind = NotificationKind::ChangeDropped {
+            path: own.record.document_path.clone(),
+            group_id: own.record.group_id,
+            document_id: own.record.document_id,
+        };
+        assert_eq!(notice.record.kind, kind);
+    }
+}
+
 /// A checkpoint of what `clock` holds, by a node itself unless a user stated the graph anew.
 fn checkpoint(at: u64, user_id: UserId, clock: VectorClock) -> MetadataEventRecord {
     let snapshot = GraphReplicaSnapshot {

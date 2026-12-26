@@ -376,6 +376,8 @@ impl ReconcileTopicsOperation {
             ..
         } = cursor;
         self.result.targets.append(&mut outcome.applied_targets);
+        // A deletion may drop changes that were accepted here, and their authors get a notice.
+        self.notified |= outcome.graph_tombstones.iter().any(|mark| !mark.is_final());
         self.result
             .metadata_graph_tombstones
             .append(&mut outcome.graph_tombstones);

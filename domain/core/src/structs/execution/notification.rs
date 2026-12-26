@@ -213,6 +213,13 @@ pub enum NotificationKind {
         document_id: Ulid,
         actor_user_id: UserId,
     },
+    /// A change of the recipient went with this dataset. Whoever deleted it did not know the change,
+    /// but the two lie too far apart in time for the dataset to stay.
+    ChangeDropped {
+        path: String,
+        group_id: GroupId,
+        document_id: Ulid,
+    },
 }
 
 impl NotificationKind {
@@ -237,6 +244,7 @@ impl NotificationKind {
             NotificationKind::SecretUseWidened { .. } => "secret.use",
             NotificationKind::AutomationNotice { .. } => "automation.notice",
             NotificationKind::DatasetKept { .. } => "dataset.kept",
+            NotificationKind::ChangeDropped { .. } => "change.dropped",
         }
     }
 
@@ -260,6 +268,7 @@ impl NotificationKind {
             NotificationKind::SecretUseWidened { .. } => "secret_use_widened",
             NotificationKind::AutomationNotice { .. } => "automation_notice",
             NotificationKind::DatasetKept { .. } => "dataset_kept",
+            NotificationKind::ChangeDropped { .. } => "change_dropped",
         }
     }
 
