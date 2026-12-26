@@ -289,7 +289,8 @@ fn continues_handover_pages() {
     let next = Some(marker.clone());
     op.next(IoResult::Page { rows, next }).unwrap();
     op.next(none()).unwrap();
-    let page = op.next(IoResult::Done);
+    let dropped = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(true)));
+    let page = op.next(dropped);
     assert!(matches!(
         page,
         Ok(Next::Call(IoCall::Page { after: Some(after), .. })) if after == marker
