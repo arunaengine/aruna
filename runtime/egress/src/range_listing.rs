@@ -292,8 +292,9 @@ fn s3_page(body: &str) -> Option<RangePage> {
     if !body.trim_end().ends_with("</ListBucketResult>") || (truncated && next.is_none()) {
         return None;
     }
+    // An entry without its name makes the whole page unusable, as it would be missed silently.
     let objects = (xml_elements(body, "Contents").into_iter())
-        .filter_map(|entry| {
+        .map(|entry| {
             Some(RangeEntry {
                 key: xml_field(entry, "Key")?,
                 size: xml_field(entry, "Size").and_then(|size| size.parse().ok()),
@@ -302,10 +303,10 @@ fn s3_page(body: &str) -> Option<RangePage> {
                 ..RangeEntry::default()
             })
         })
-        .collect();
+        .collect::<Option<_>>()?;
     let prefixes = (xml_elements(body, "CommonPrefixes").into_iter())
-        .filter_map(|entry| xml_field(entry, "Prefix"))
-        .collect();
+        .map(|entry| xml_field(entry, "Prefix"))
+        .collect::<Option<_>>()?;
     Some(RangePage {
         objects,
         prefixes,

@@ -146,11 +146,15 @@ async fn rest_refusal_kept() {
 async fn broken_listing_refused() {
     let entry = "<ListBucketResult><Contents><Key>db/a</Key></Contents>";
     let endless = format!("{entry}<IsTruncated>true</IsTruncated></ListBucketResult>");
+    let nameless = format!("{entry}<Contents><Size>3</Size></Contents></ListBucketResult>");
+    let prefix = format!("{entry}<CommonPrefixes></CommonPrefixes></ListBucketResult>");
     for (body, access) in [
         ("{}", bearer()),
         ("<html>back soon</html>", delegated()),
         (entry, delegated()),
         (endless.as_str(), delegated()),
+        (nameless.as_str(), delegated()),
+        (prefix.as_str(), delegated()),
     ] {
         let (base, _) = server(answer("200 OK", body)).await;
         let found = list_range(&MEMBERS, listing(base, access), &KeySigner).await;
