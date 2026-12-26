@@ -135,6 +135,33 @@ async fn follow_ups_continue() {
     }
 }
 
+// A job that waits for the key of a bucket ends as well, before the key can wake it. One that began
+// a moment ago may come from a person who is active again.
+#[tokio::test]
+async fn parked_job_ends() {
+    use aruna_core::structs::execution::job::key_wait::{KeyWait, job_wait_key};
+    let context = memory_context();
+    let alice = person(1);
+    write_account(&context, alice, account_row(alice, &[OFF])).await;
+    let now = aruna_core::time::unix_timestamp_millis();
+    let mut jobs = Vec::new();
+    for (seed, created, state) in [(1, 1, JobState::Cancelled), (2, now, JobState::AwaitingKey)] {
+        let job_id = JobId::from_bytes([seed; 16]);
+        let mut job = JobRecord::new(job_id, probe(), alice, node(1), created, created, None);
+        job.state = JobState::AwaitingKey;
+        insert_job(&context.storage_handle, &job).await;
+        let list = postcard::to_allocvec(&Vec::<KeyWait>::new()).unwrap();
+        let key = job_wait_key(job_id).to_vec();
+        write_value(&context.storage_handle, KEY_WAIT_KEYSPACE, key, list).await;
+        jobs.push((job_id, state));
+    }
+
+    pass(&context).await;
+    for (job_id, state) in jobs {
+        assert_eq!(stored(&context, job_id).await.state, state);
+    }
+}
+
 // The run of the first job is gone, so its cancel fails; the job after it is still cancelled.
 #[tokio::test]
 async fn failed_cancel_continues() {

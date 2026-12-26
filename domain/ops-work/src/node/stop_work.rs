@@ -7,15 +7,19 @@ use std::sync::Arc;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{JOB_KEYSPACE, SCHEDULE_INDEX_KEYSPACE, USER_KEYSPACE};
+use aruna_core::keyspaces::{
+    JOB_KEYSPACE, KEY_WAIT_KEYSPACE, SCHEDULE_INDEX_KEYSPACE, USER_KEYSPACE,
+};
 use aruna_core::operation::Operation;
+use aruna_core::structs::execution::job::family::CLOCK_MARGIN_MS;
 use aruna_core::structs::execution::job::identity::{DUE_INDEX_PREFIX, JobId, LEASE_INDEX_PREFIX};
 use aruna_core::structs::execution::job::input::JobPayload;
+use aruna_core::structs::execution::job::key_wait::{JOB_WAITS, waiting_job};
 use aruna_core::structs::execution::job::local::{JobRecord, job_record_key, parse_schedule_key};
 use aruna_core::structs::execution::workflow_run::WorkflowRunRecord;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::identity::user::User;
-use aruna_core::types::{Key, Value};
+use aruna_core::types::{Key, KeySpace, Value};
 use tracing::{info, warn};
 
 use crate::jobs::lifecycle::cancel::FlagRunOperation;
@@ -36,9 +40,9 @@ pub struct StopWorkOperation {
     local: NodeId,
     realm_id: RealmId,
     now_ms: u64,
-    /// The schedule indexes still to read, the current one last. A job that starts meanwhile
-    /// moves from the waiting ones to the running ones, so those come second.
-    indexes: Vec<&'static [u8]>,
+    /// The indexes still to read, the current one last. A job moves from those that wait for a
+    /// key to the due ones and on to the running ones, so they are read in that order.
+    indexes: Vec<(KeySpace, &'static [u8])>,
     after: Option<Key>,
     /// The jobs of the current page, then those of them to cancel.
     jobs: Vec<JobRecord>,
@@ -96,9 +100,13 @@ impl Operation for StopWorkOperation {
                 if self.after.is_none() {
                     self.indexes.pop();
                 }
+                let job_of = |key: &Key| {
+                    let scheduled = parse_schedule_key(key).ok().map(|(_, job_id)| job_id);
+                    scheduled.or_else(|| waiting_job(key))
+                };
                 let reads = (rows.iter())
-                    .filter_map(|(key, _)| parse_schedule_key(key).ok())
-                    .map(|(_, job_id)| (JOB_KEYSPACE, job_record_key(job_id)));
+                    .filter_map(|(key, _)| job_of(key))
+                    .map(|job_id| (JOB_KEYSPACE, job_record_key(job_id)));
                 self.step = StopStep::Records;
                 Ok(Next::Call(IoCall::Read(reads.collect())))
             }
@@ -106,6 +114,8 @@ impl Operation for StopWorkOperation {
                 self.jobs = (result.values()?.iter().flatten())
                     .filter_map(|row| JobRecord::from_bytes(row).ok())
                     .filter(started_work)
+                    // A person who is active again may have started it before this node knew.
+                    .filter(|job| job.created_at_ms.saturating_add(CLOCK_MARGIN_MS) <= self.now_ms)
                     .collect();
                 let creators = self
                     .jobs
@@ -143,7 +153,11 @@ impl StopWorkOperation {
             local,
             realm_id,
             now_ms: 0,
-            indexes: vec![LEASE_INDEX_PREFIX, DUE_INDEX_PREFIX],
+            indexes: vec![
+                (SCHEDULE_INDEX_KEYSPACE, LEASE_INDEX_PREFIX),
+                (SCHEDULE_INDEX_KEYSPACE, DUE_INDEX_PREFIX),
+                (KEY_WAIT_KEYSPACE, JOB_WAITS),
+            ],
             after: None,
             jobs: Vec::new(),
             step: StopStep::Config,
@@ -151,7 +165,7 @@ impl StopWorkOperation {
     }
 
     fn page(&mut self) -> StopNext {
-        let Some(index) = self.indexes.last() else {
+        let Some((space, prefix)) = self.indexes.last() else {
             // The drain settles what the cancelled jobs left behind.
             return Ok(Next::Then {
                 output: (),
@@ -160,8 +174,8 @@ impl StopWorkOperation {
         };
         self.step = StopStep::Page;
         Ok(Next::Call(IoCall::Page {
-            space: SCHEDULE_INDEX_KEYSPACE,
-            prefix: Key::from(index.to_vec()),
+            space,
+            prefix: Key::from(prefix.to_vec()),
             after: self.after.take(),
             limit: SCHEDULE_PAGE,
         }))
