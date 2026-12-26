@@ -32,10 +32,9 @@ use aruna_ops_identity::realm::get_nodes::{
     GetNodesError, GetNodesOperation, REALM_DISCOVERY_TIMEOUT, RealmPresence,
 };
 
-/// The sync nodes of the realm that announce presence, this node always included, sorted by id.
-/// An unreadable config, a failed or late presence lookup, or invalid node ids leave this node
-/// alone and mark the discovery as failed. A server without presence marks it as well, since only
-/// that one may hold what the others lack.
+/// The sync nodes of the realm that announce presence and this node, sorted by id. An unreadable
+/// config, a failed presence lookup or invalid node ids leave this node alone and mark the
+/// discovery as failed, as does a silent server, which may hold what the others lack.
 #[derive(Debug, PartialEq)]
 pub struct DiscoveryOperation {
     realm_id: RealmId,
