@@ -392,8 +392,10 @@ impl StorageFilesOperation {
         }
         let path = file.location.backend_path.as_str();
         let waits = storage.filter(|storage| storage.may_delete(path) != Some(true));
-        if let Some(notice) = waits.and_then(|storage| storage.place_notice()) {
-            file.kept = Some(notice);
+        // The reader may not know the other buckets of the storage, which its notice names.
+        if waits.is_some_and(|storage| storage.place_notice().is_some()) {
+            let reason = "its storage deletes no files for good at the provider yet";
+            file.kept = Some(reason.to_string());
             return self.next_file();
         }
         let wanted = file.location.location_key()?;
