@@ -25,7 +25,6 @@ use crate::metadata::deletion_guard::metadata_call;
 use crate::metadata::forward::replay::{
     CreateRows, CreateRowsOperation, HeldRecordError, HeldRecordOperation, replay_answer,
 };
-use crate::metadata::persistent_id::forward::pid_authority_node;
 use crate::metadata::update_document::{
     UpdateDocumentConfig, UpdateDocumentError, UpdateDocumentOperation,
 };
@@ -65,7 +64,7 @@ enum WriteStage {
     Create,
     /// A create lost the race against a concurrent delivery and reads the winner.
     Raced,
-    Held(Box<RealmConfigDocument>),
+    Held,
     Check(Box<MetadataRegistryRecord>),
     Update,
     Delete(ulid::Ulid),
@@ -156,7 +155,7 @@ impl Operation for WriteServeOperation {
                     ))),
                 }
             }
-            WriteStage::Held(config) => {
+            WriteStage::Held => {
                 let document_id = match self.request.as_ref() {
                     Some(
                         Message::ForwardUpdateDocument { document_id, .. }
@@ -174,9 +173,6 @@ impl Operation for WriteServeOperation {
                         return done(Message::ForwardedWriteUnavailable);
                     }
                 };
-                if delete && pid_authority_node(&config, realm_id, document_id) != Some(node) {
-                    return done(Message::ForwardedWriteUnavailable);
-                }
                 let path = record.permission_path.clone();
                 self.write_check(WriteStage::Check(Box::new(record)), &path)
             }
@@ -331,7 +327,7 @@ impl WriteServeOperation {
             ) => {
                 let held = HeldRecordOperation::new(config.clone(), node, document_id);
                 self.request = Some(request);
-                self.call(WriteStage::Held(Box::new(config)), IoCall::child(held))
+                self.call(WriteStage::Held, IoCall::child(held))
             }
             _ => done(reject("unexpected forwarded metadata message")),
         }
