@@ -231,8 +231,8 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
   files included, and its list of results holds at most 4 MiB, which only long names exceed: with
   more it keeps the first ones that fit in sorted order, fails, and its `error` names the limit
   and the real number.
-- `placement.site` pins every task of the run to that site; a task never falls back to
-  another site.
+- `placement.site` pins tasks to that site unless a step's own settings name another; a
+  task never falls back to another site.
 - A run is `protected` when a pinned input bucket of this node or the output bucket encrypts:
   it reuses only its own tasks, keeps the files of every task below its output prefix and
   never publishes its crate as a group document. An encrypting input needs an encrypting output
