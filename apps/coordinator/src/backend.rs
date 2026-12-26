@@ -8,8 +8,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use aruna_workflow_contract::host::{
-    DirectInput, DirectoryFile, ExpectedOutput, STDOUT_FILE, SecretPlaceholder, StagedFile,
-    StartTask, TaskFinished, TaskFolders, TaskOutput, TaskResources,
+    DirectInput, DirectoryFile, ExpectedOutput, STDOUT_FILE, SavedResults, SecretPlaceholder,
+    StagedFile, StartTask, TaskFinished, TaskFolders, TaskOutput, TaskResources,
 };
 use aruna_workflow_contract::settings::ArunaStepSettings;
 use aruna_workflow_contract::{ContractError, HostRpcRequest, HostRpcResult, MAX_UPLOAD_BYTES};
@@ -236,6 +236,7 @@ impl CoordinatorBackend {
                 .collect(),
             secret_placeholders,
             step_settings: settings,
+            saved_results: SavedResults::Use,
         })
     }
 
