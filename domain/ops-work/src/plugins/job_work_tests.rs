@@ -281,6 +281,11 @@ mod operations {
         assert!(is_child(&settle.next(reconciled(None))));
         let dropped = child_result(Ok::<_, StoreError>(true));
         assert_eq!(settle.next(dropped), Ok(Next::Done(0)));
+        // A run that is at work may have taken it up again just now.
+        let mut settle = SettleWork::new(late).beside([fixtures::install().install_id]);
+        settle.first().unwrap();
+        assert!(is_child(&settle.next(scanned(&[row()]))));
+        assert_eq!(settle.next(reconciled(None)), Ok(Next::Done(0)));
     }
 
     fn deleted() -> IoResult {

@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -382,6 +382,8 @@ const RESERVED_LEFT_MS: u64 = 10 * 60 * 1000;
 #[derive(Debug, PartialEq)]
 pub struct SettleWork {
     now_ms: u64,
+    /// The installs with a run at work, which may take up a reserved work again.
+    busy: BTreeSet<Ulid>,
     rows: VecDeque<(Vec<u8>, Vec<u8>)>,
     settled: usize,
     phase: SettlePhase,
@@ -391,10 +393,17 @@ impl SettleWork {
     pub fn new(now_ms: u64) -> Self {
         Self {
             now_ms,
+            busy: BTreeSet::new(),
             rows: VecDeque::new(),
             settled: 0,
             phase: SettlePhase::Scan,
         }
+    }
+
+    /// Drops no work that a run of one of the installs `busy` left without a job.
+    pub fn beside(mut self, busy: impl IntoIterator<Item = Ulid>) -> Self {
+        self.busy.extend(busy);
+        self
     }
 
     fn advance(&mut self) -> Result<Next<usize>, StoreError> {
@@ -443,7 +452,9 @@ impl Operation for SettleWork {
                     self.phase = SettlePhase::Record(install_id, work_id);
                     Ok(Next::Call(record_call(job)))
                 }
-                None if work_id.timestamp_ms().saturating_add(RESERVED_LEFT_MS) <= self.now_ms => {
+                None if !self.busy.contains(&install_id)
+                    && work_id.timestamp_ms().saturating_add(RESERVED_LEFT_MS) <= self.now_ms =>
+                {
                     self.phase = SettlePhase::Drop;
                     let drop = drop_reserved((install_id, work_id));
                     Ok(Next::Call(IoCall::child(drop)))
