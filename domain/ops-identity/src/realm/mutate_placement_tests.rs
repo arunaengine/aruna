@@ -1364,6 +1364,7 @@ fn reports_require_roles() {
     );
 
     let drained = |reported_by| RealmPlacementMutation::ReportDrained {
+        limit: None,
         transition_id,
         bucket: bucket.bucket,
         reported_by,

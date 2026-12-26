@@ -26,6 +26,7 @@ use aruna_ops_data::transfer::sharding::begin_range_rebuilds;
 use aruna_ops_data::usage_publish::PublishUsageOperation;
 use aruna_ops_identity::groups::deletion::coordinator::InstallOnboardingOperation;
 use aruna_ops_identity::shard::recovery::RecoveryStatus;
+use aruna_ops_identity::shard::restore::PreparePolicyOperation;
 use aruna_ops_work::jobs::fence::RaiseFenceOperation;
 use aruna_ops_work::node::counter_check::CounterCheckOperation;
 use aruna_p2p::NetHandle;
@@ -680,6 +681,11 @@ async fn fill(
     acquired
         .jobs_runtime
         .set_disabled(config.disabled_features.clone());
+    // What a peer sends right after the start is judged by the reported limits of former holders.
+    let policy = PreparePolicyOperation::new(config.node_id, config.realm_id);
+    if let Err(error) = drive(policy, &driver_ctx).await {
+        warn!(%error, "Shard publishers were not prepared before the first peer stream");
+    }
     // Release inbound application streams after local storage recovery and before task recovery.
     initialize_net_holder(
         driver_ctx.clone(),

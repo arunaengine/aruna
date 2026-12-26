@@ -291,6 +291,8 @@ pub enum RealmPlacementMutation {
         transition_id: Ulid,
         bucket: u32,
         reported_by: NodeId,
+        /// The encoded `DrainLimit`; `None` from a node without the topic.
+        limit: Option<Vec<u8>>,
     },
 }
 
@@ -409,6 +411,18 @@ impl RealmPlacementMutation {
                 transition_id,
                 bucket,
                 reported_by,
+                limit: Some(limit),
+            } => AdminDocumentOperation::TransitionDrainCounted {
+                transition_id: *transition_id,
+                bucket: *bucket,
+                reported_by: *reported_by,
+                limit: limit.clone(),
+            },
+            Self::ReportDrained {
+                transition_id,
+                bucket,
+                reported_by,
+                limit: None,
             } => AdminDocumentOperation::TransitionDrainReported {
                 transition_id: *transition_id,
                 bucket: *bucket,
@@ -466,6 +480,7 @@ impl RealmPlacementMutation {
                 transition_id,
                 bucket,
                 reported_by,
+                ..
             } => bucket_plan(document, transition_id, *bucket).is_some_and(|plan| {
                 *reported_by == actor.node_id
                     && plan.old_holders.contains(reported_by)

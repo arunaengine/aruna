@@ -37,6 +37,8 @@ pub struct ShardRecordsOperation {
     placement: PlacementRef,
     now_ms: u64,
     generation: Option<u64>,
+    /// Whether records moved aside come back, which they do not on a node that leaves the shard.
+    enters: bool,
     markers: PrefixPages,
     config: Option<RealmConfigDocument>,
     stage: RecordsStage,
@@ -60,15 +62,29 @@ impl ShardRecordsOperation {
             placement,
             now_ms: 0,
             generation: None,
+            enters: true,
             markers: PrefixPages::new(space, Vec::new(), RECORD_PAGE),
             config: None,
             stage: RecordsStage::Generation,
         }
     }
 
+    /// Only answers whether a document still waits, for a node that left the shard.
+    pub fn leaving(realm_id: RealmId, placement: PlacementRef) -> Self {
+        Self {
+            enters: false,
+            ..Self::new(realm_id, placement)
+        }
+    }
+
     fn call(&mut self, stage: RecordsStage, call: IoCall) -> RecordsTurn {
         self.stage = stage;
         Ok(Next::Call(call))
+    }
+
+    fn read_config(&mut self) -> RecordsTurn {
+        let config = GetConfigOperation::new(self.realm_id);
+        self.call(RecordsStage::Config, IoCall::child(config))
     }
 
     /// The first page each time, since entered records leave the key space.
@@ -104,6 +120,9 @@ impl Operation for ShardRecordsOperation {
     }
 
     fn first(&mut self) -> RecordsTurn {
+        if !self.enters {
+            return self.read_config();
+        }
         let generation = metadata_call(MetadataEffect::CacheGeneration);
         self.call(RecordsStage::Generation, generation)
     }
@@ -122,8 +141,7 @@ impl Operation for ShardRecordsOperation {
             RecordsStage::Left => {
                 let (rows, _) = result.page()?;
                 if rows.is_empty() {
-                    let config = GetConfigOperation::new(self.realm_id);
-                    return self.call(RecordsStage::Config, IoCall::child(config));
+                    return self.read_config();
                 }
                 let records = (rows.iter())
                     .map(|(_, value)| decode::<MetadataRegistryRecord>(value))
@@ -210,10 +228,14 @@ mod call_tests {
     fn whole(shard: u16, now_ms: u64) -> bool {
         let placement = document_shard(&config(), document(3)).unwrap();
         let mut records = ShardRecordsOperation::new(realm(), placement);
-        records.stamp(now_ms);
         records.first().unwrap();
         records.next(IoResult::Done).unwrap();
         records.next(page(Vec::new())).unwrap();
+        entered(records, shard, now_ms)
+    }
+
+    fn entered(mut records: ShardRecordsOperation, shard: u16, now_ms: u64) -> bool {
+        records.stamp(now_ms);
         let read = Ok::<_, GetConfigError>(config());
         records
             .next(IoResult::Child(ChildOutcome::new(read)))
@@ -232,5 +254,17 @@ mod call_tests {
         // Another shard's document or one that just arrived does not hold the shard up.
         assert!(whole(4, 60_000));
         assert!(whole(3, 1_500));
+    }
+
+    // A node that left the shard brings nothing back, and only asks what still waits.
+    #[test]
+    fn leaving_enters_nothing() {
+        let placement = document_shard(&config(), document(3)).unwrap();
+        for (shard, is_clear) in [(3, false), (4, true)] {
+            let mut records = ShardRecordsOperation::leaving(realm(), placement);
+            records.first().unwrap();
+            assert_eq!(records.stage, RecordsStage::Config);
+            assert_eq!(entered(records, shard, 60_000), is_clear);
+        }
     }
 }

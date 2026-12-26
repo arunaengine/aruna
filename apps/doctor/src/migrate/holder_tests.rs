@@ -272,6 +272,18 @@ fn former_holder_marks() {
         };
         runtime.block_on(take_decision(request)).unwrap();
     }
+    // The first node is out of the shard, but its report of before names no number. So it has no
+    // limit, and whatever it wrote goes on to count.
+    for (folder, _) in &nodes {
+        let settings = Settings::of(&node_rows(&folder.to));
+        let moves = settings.state.materialized_transitions();
+        let mut last = moves
+            .iter()
+            .filter(|change| change.plan.covers(shard.shard));
+        assert!(last.any(|change| change.drain_reported(shard.shard, keys[0].public())));
+        assert!(!resolve_shard_holders(&settings.config, &shard).contains(&keys[0].public()));
+        assert_eq!(settings.state.drain_limits(), Vec::new());
+    }
     let vault = format!("vault {}: ", first.user_id);
     let compared = || {
         let files = nodes

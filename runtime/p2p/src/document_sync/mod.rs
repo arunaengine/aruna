@@ -17,6 +17,7 @@ use aruna_core::node::state::{author_series_row, decode_series};
 use aruna_core::persistence::FjallPersistPolicy;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
+use aruna_core::structs::placement::transition::DrainLimit;
 use aruna_core::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
 use aruna_core::types::Value;
 use commonstorage::{Database, Durability, Keyspace, KeyspaceOptions};
@@ -354,19 +355,20 @@ impl PeerSelection {
 #[derive(Clone, Debug)]
 struct ShardPublisherPolicy {
     current: BTreeSet<PeerId>,
-    // Existing history remains applicable across holder replacement. Once a
-    // topic is local, only former-holder ops above this cutover clock are stale.
-    history_cutoff: Option<::irokle::ActorClock>,
+    /// Where the history of each former holder ends, as it reported it itself.
+    limits: BTreeMap<PeerId, DrainLimit>,
 }
 
 impl ShardPublisherPolicy {
-    fn allows(&self, event: &SyncQuarantineIdentity) -> bool {
-        let mut current = self.current.iter();
-        current.any(|peer| event.actor.belongs_to(event.topic, *peer))
-            || self
-                .history_cutoff
-                .as_ref()
-                .is_none_or(|cutoff| event.actor_seq <= cutoff.get(&event.actor))
+    /// Whether an event of the lineage from `genesis` counts, or `None` if its author neither holds
+    /// the shard nor reported a number. Such an author may be about to become a holder.
+    fn allows(&self, event: &SyncQuarantineIdentity, genesis: ::irokle::OpId) -> Option<bool> {
+        let wrote = |peer: &PeerId| event.actor.belongs_to(event.topic, *peer);
+        if self.current.iter().any(wrote) {
+            return Some(true);
+        }
+        let (_, limit) = self.limits.iter().find(|(peer, _)| wrote(peer))?;
+        Some(limit.genesis == genesis && event.actor_seq <= limit.last.get(&event.actor))
     }
 }
 

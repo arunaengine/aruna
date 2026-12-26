@@ -251,6 +251,12 @@ pub fn operation_paths(op: &AdminDocumentOperation) -> Vec<String> {
             transition_id,
             bucket,
             reported_by,
+        }
+        | AdminDocumentOperation::TransitionDrainCounted {
+            transition_id,
+            bucket,
+            reported_by,
+            ..
         } => {
             vec![transition_drain_path(transition_id, *bucket, reported_by)]
         }

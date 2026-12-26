@@ -380,6 +380,15 @@ pub enum AdminDocumentOperation {
             crate::structs::identity::features::FeatureMode,
         >,
     },
+    /// A drain report with the encoded [`crate::structs::placement::transition::DrainLimit`] of the
+    /// reporter. Without it, as in `TransitionDrainReported`, its changes keep counting.
+    #[serde(rename = "RealmConfigTransitionDrainCounted")]
+    TransitionDrainCounted {
+        transition_id: Ulid,
+        bucket: u32,
+        reported_by: NodeId,
+        limit: Vec<u8>,
+    },
 }
 
 impl AdminDocumentOperation {

@@ -14,6 +14,7 @@ use crate::error::{NetError, Result};
 use ::irokle::{PeerId, TopicControl, TopicPayload};
 use aruna_core::document::{DocumentBatch, DocumentEvent, DocumentNetEvent};
 use aruna_core::document_apply::topic_cursor_key;
+use aruna_core::effects::ShardLimits;
 use aruna_core::id::NodeId;
 use aruna_core::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
 use aruna_core::types::Value;
@@ -22,15 +23,15 @@ use std::sync::Arc;
 
 impl DocumentSyncService {
     /// Reconciles shard topic membership to the current holder set: the publisher
-    /// cutover installs before controls. `history_cutoff` freezes only for
-    /// `verified_topics`; retained draining peers stay members until flushed.
+    /// cutover installs before controls, with the reported `limits` of former holders.
+    /// Retained draining peers stay members until flushed.
     pub async fn reconcile_shard_membership(
         &self,
         topics: &[::irokle::TopicId],
         members: Vec<NodeId>,
         publishers: Vec<NodeId>,
         retained: &BTreeSet<NodeId>,
-        verified_topics: &BTreeSet<::irokle::TopicId>,
+        limits: &ShardLimits,
     ) -> Result<()> {
         if topics.is_empty() {
             return Ok(());
@@ -71,7 +72,14 @@ impl DocumentSyncService {
                 .storage()
                 .topic_state(&topic_id)
                 .map_err(|error| NetError::Bootstrap(error.to_string()))?;
-            let current = publisher_peers.clone();
+            let reported = limits.get(&topic_id).into_iter().flatten();
+            let policy = ShardPublisherPolicy {
+                current: publisher_peers.clone(),
+                limits: reported
+                    .map(|(node_id, limit)| (node_to_peer(node_id), limit.clone()))
+                    .collect(),
+            };
+            policies.push((topic_id, policy));
             match state {
                 Some(state) => {
                     if state.event_type_id != DocumentBatch::TYPE_ID {
@@ -81,28 +89,10 @@ impl DocumentSyncService {
                             DocumentBatch::TYPE_ID
                         )));
                     }
-                    let verified = verified_topics.contains(&topic_id);
-                    let history_cutoff = verified
-                        .then(|| self.history_cutoff(topic_id))
-                        .transpose()?;
-                    policies.push((
-                        topic_id,
-                        ShardPublisherPolicy {
-                            current,
-                            history_cutoff,
-                        },
-                    ));
                     states.push((topic_id, state));
                 }
                 None => {
                     missing_topic.get_or_insert(topic_id);
-                    policies.push((
-                        topic_id,
-                        ShardPublisherPolicy {
-                            current,
-                            history_cutoff: None,
-                        },
-                    ));
                 }
             }
         }
@@ -309,7 +299,10 @@ impl DocumentSyncService {
         let policy = policies.get(&topic_id);
         let events = (batch.events.into_iter())
             .map(|(event, identity)| BatchEvent {
-                publisher_allowed: policy.is_none_or(|policy| policy.allows(&identity)),
+                // What waits is not in the batch, so an unknown author is one that left.
+                publisher_allowed: policy
+                    .and_then(|policy| policy.allows(&identity, genesis))
+                    .unwrap_or(true),
                 event,
                 actor: identity.actor,
                 actor_seq: identity.actor_seq,
@@ -363,45 +356,19 @@ impl DocumentSyncService {
 }
 
 impl DocumentSyncService {
-    /// The clock up to which a topic's history counts from any author. For an author outside the set
-    /// installed before, it stays where that set had it: what came since waits or was refused.
-    fn history_cutoff(&self, topic_id: ::irokle::TopicId) -> Result<::irokle::ActorClock> {
-        let clock = (self.node.storage().actor_clock(&topic_id))
-            .map_err(|error| NetError::Bootstrap(error.to_string()))?;
-        let policies = self.shard_publishers.read();
-        let Some(ShardPublisherPolicy {
-            current,
-            history_cutoff: Some(before),
-        }) = policies.get(&topic_id)
-        else {
-            return Ok(clock);
-        };
-        let mut cutoff = ::irokle::ActorClock::default();
-        for (actor_id, actor_seq) in clock.iter() {
-            let mut holders = current.iter();
-            let kept = match holders.any(|peer| actor_id.belongs_to(topic_id, *peer)) {
-                true => *actor_seq,
-                false => before.get(actor_id).min(*actor_seq),
-            };
-            cutoff.observe(*actor_id, kept);
-        }
-        Ok(cutoff)
-    }
-
-    /// The holder set of a shard topic with the topic's members. A member that the set does not name
+    /// The holder set of a shard topic with the topic's state. A member that the set does not name
     /// may have learned first that it holds the shard, so its documents wait for the next set instead
     /// of being refused for good.
     fn holder_view(
         &self,
         topic_id: ::irokle::TopicId,
-    ) -> Result<Option<(ShardPublisherPolicy, BTreeSet<PeerId>)>> {
+    ) -> Result<Option<(ShardPublisherPolicy, ::irokle::storage::TopicState)>> {
         let Some(policy) = self.shard_publishers.read().get(&topic_id).cloned() else {
             return Ok(None);
         };
         let state = (self.node.storage().topic_state(&topic_id))
             .map_err(|error| NetError::Bootstrap(error.to_string()))?;
-        let members = state.map(|state| state.members).unwrap_or_default();
-        Ok(Some((policy, members)))
+        Ok(state.map(|state| (policy, state)))
     }
 
     /// Returns one bounded causal batch above a component-wise cursor. It holds whole signed events
@@ -527,9 +494,9 @@ impl DocumentSyncService {
             let envelope = match &op.signed.body.payload {
                 // Only documents wait: what the holders publish may build on a change of members.
                 TopicPayload::Event(_)
-                    if holders.as_ref().is_some_and(|(policy, members)| {
-                        let mut members = members.iter();
-                        !policy.allows(&identity)
+                    if holders.as_ref().is_some_and(|(policy, state)| {
+                        let mut members = state.members.iter();
+                        policy.allows(&identity, state.genesis) != Some(true)
                             && members.any(|peer| actor_id.belongs_to(topic_id, *peer))
                     }) =>
                 {

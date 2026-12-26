@@ -4,9 +4,10 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
-use aruna_core::effects::{ShardMembership, ShardNetEffect};
+use aruna_core::effects::{ShardLimits, ShardMembership, ShardNetEffect};
 use aruna_core::events::{GenesisProbe, ShardNetEvent};
 use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
@@ -22,14 +23,14 @@ pub fn membership_call(
     members: Vec<NodeId>,
     publishers: Vec<NodeId>,
     retained: BTreeSet<NodeId>,
-    verified: BTreeSet<TopicId>,
+    limits: Arc<ShardLimits>,
 ) -> IoCall {
     shard_call(ShardNetEffect::Membership(ShardMembership {
         topics,
         members,
         publishers,
         retained,
-        verified,
+        limits,
     }))
 }
 
@@ -243,7 +244,7 @@ pub struct EnsureGenesisOperation {
     publishers: Vec<NodeId>,
     topics: Vec<TopicId>,
     retained: BTreeSet<NodeId>,
-    verified: BTreeSet<TopicId>,
+    limits: Arc<ShardLimits>,
     unreachable: BTreeSet<NodeId>,
     stage: GenesisStage,
     withheld: bool,
@@ -256,7 +257,7 @@ impl EnsureGenesisOperation {
         publishers: Vec<NodeId>,
         topics: Vec<TopicId>,
         retained: BTreeSet<NodeId>,
-        verified: BTreeSet<TopicId>,
+        limits: Arc<ShardLimits>,
         unreachable: BTreeSet<NodeId>,
     ) -> Self {
         Self {
@@ -265,7 +266,7 @@ impl EnsureGenesisOperation {
             publishers,
             topics,
             retained,
-            verified,
+            limits,
             unreachable,
             stage: GenesisStage::Policy,
             withheld: false,
@@ -281,7 +282,7 @@ impl EnsureGenesisOperation {
             members,
             self.publishers.clone(),
             self.retained.clone(),
-            self.verified.clone(),
+            self.limits.clone(),
         )
     }
 

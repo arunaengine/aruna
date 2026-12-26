@@ -34,7 +34,7 @@ fn joining() -> MemberGroupOperation {
         publishers: vec![node(2)],
         topics: vec![topic(1)],
         retained: BTreeSet::new(),
-        verified: BTreeSet::new(),
+        limits: Arc::default(),
         stage: MemberStage::Policy,
         outcome: HeldTopicOutcome::default(),
     };
@@ -111,7 +111,7 @@ fn stranger_holds_nothing() {
 
 fn holding() -> HeldTopicsOperation {
     let config = Arc::new(config(&[node(1)]));
-    let mut operation = HeldTopicsOperation::new(realm(), node(1), config, BTreeSet::new());
+    let mut operation = HeldTopicsOperation::new(realm(), node(1), config, Arc::default());
     assert_eq!(
         shard_effect(operation.first()),
         ShardNetEffect::Reopen(vec![shard_topic_id(realm(), &placement())])
@@ -168,10 +168,8 @@ fn after_held(run_transitions: bool, held: HeldTopicOutcome) -> ReconcilePlaceme
         ShardNetEffect::Existing(_)
     ));
     assert!(runs_child(operation.next(existing(&[]))));
-    let verified = BTreeSet::<TopicId>::new();
-    assert!(runs_child(
-        operation.next(child(Ok::<_, IoError>(verified)))
-    ));
+    let limits = Arc::<ShardLimits>::default();
+    assert!(runs_child(operation.next(child(Ok::<_, IoError>(limits)))));
     assert!(runs_child(operation.next(child(Ok::<_, IoError>(held)))));
     operation
 }
@@ -194,6 +192,19 @@ fn timer_set() -> IoResult {
         after: Duration::ZERO,
     });
     IoResult::Event(Box::new(event))
+}
+
+// Without the limits a set would refuse for good what still counts, so the pass is repeated.
+#[test]
+fn unread_limits_stop() {
+    let mut operation = reconciling(true);
+    operation.next(config_answer()).unwrap();
+    assert!(runs_child(operation.next(existing(&[]))));
+    let failed = child(Err::<Arc<ShardLimits>, _>(IoError::Conflict));
+    assert_eq!(
+        operation.next(failed),
+        Ok(Next::Done(PlacementReconcileOutcome::storage_failure()))
+    );
 }
 
 #[test]
@@ -381,7 +392,7 @@ fn record_step(value: Value, nodes: &[NodeId], local: NodeId) -> PlacementRecord
         realm_id: realm(),
         local,
         config: Arc::new(config(nodes)),
-        verified: BTreeSet::new(),
+        limits: Arc::default(),
         key: Key::from(vec![1]),
         value,
         now_ms: 0,
