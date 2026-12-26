@@ -42,7 +42,7 @@ const RULE_PAGE: usize = 128;
 const DROP_PAGES: usize = 16;
 
 /// The value of a pending delete claim, of one whose delete was sent, and of the tombstone of
-/// a deleted backend version. Only a pending claim is ever cleared.
+/// a deleted backend version. Only a pending claim, or one whose delete was refused, is cleared.
 const PENDING: &[u8] = b"";
 pub(super) const DELETING: &[u8] = b"deleting";
 const TOMBSTONE: &[u8] = b"deleted";
@@ -577,6 +577,7 @@ enum ClaimedStep {
     Deleting,
     DeletingSynced,
     Delete,
+    Refused,
     Tombstone,
     TombstoneSynced,
     Dropped,
@@ -639,7 +640,7 @@ impl Operation for ReleaseClaimedOperation {
                 if !self.file.has_blob {
                     return Ok(Next::Done(Released::Retry));
                 }
-                // From here the claim is never cleared: the delete may land whatever it answers.
+                // From here only a refusal clears the claim: the delete may land after any error.
                 let write = claim_call(&self.claim, Some(DELETING));
                 self.call(ClaimedStep::Deleting, write)
             }
@@ -654,6 +655,10 @@ impl Operation for ReleaseClaimedOperation {
                 self.call(ClaimedStep::Delete, delete)
             }
             ClaimedStep::Delete => self.deleted(result.event()?),
+            ClaimedStep::Refused => {
+                result.child::<bool, IoError>()??;
+                Ok(Next::Done(Released::Kept))
+            }
             ClaimedStep::Tombstone => {
                 result.done()?;
                 self.call(ClaimedStep::TombstoneSynced, IoCall::Sync)
@@ -740,7 +745,11 @@ impl ReleaseClaimedOperation {
                 self.call(ClaimedStep::Tombstone, write)
             }
             // A storage that cannot delete this exact version surely kept the file and its row.
-            Ok(BlobEvent::Error(BlobError::CleanupUnsupported)) => Ok(Next::Done(Released::Kept)),
+            Ok(BlobEvent::Error(BlobError::CleanupUnsupported)) => {
+                let deleting = Some(DELETING.to_vec().into());
+                let clear = held_claim(&self.claim, deleting, None);
+                self.call(ClaimedStep::Refused, clear)
+            }
             Ok(event) => {
                 let event = Event::blob(event);
                 {

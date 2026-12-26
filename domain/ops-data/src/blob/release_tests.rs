@@ -835,6 +835,21 @@ async fn counted(context: &DriverContext) -> Option<(u64, u64)> {
     Some((counts.objects, counts.logical_bytes))
 }
 
+// A storage that refused the delete kept the file, so its path is free for an import again.
+#[test]
+fn refused_delete_clears() {
+    let mut release = ReleaseClaimedOperation::new(file(), file().claim().unwrap());
+    let refused = Event::blob(BlobEvent::Error(BlobError::CleanupUnsupported));
+    let Ok(Next::Call(clear)) = release.deleted(refused) else {
+        panic!("expected the held claim delete");
+    };
+    let changes = child_changes(clear, |_| Some(Value::from(DELETING.to_vec())));
+    assert_eq!(changes.deletes.len(), 2);
+    let cleared = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(true)));
+    let ended = release.next(cleared);
+    assert!(matches!(ended, Ok(Next::Done(Released::Kept))));
+}
+
 // The last step removes a claim only as it left it, for a kept file and for a forgotten one.
 #[test]
 fn changed_claim_stays() {
