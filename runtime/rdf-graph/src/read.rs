@@ -405,7 +405,10 @@ fn query_error(error: CraqleError) -> MetadataError {
         | CraqleErrorKind::QueryLimit => MetadataError::InvalidInput(error.to_string()),
         CraqleErrorKind::Cancelled => MetadataError::TimedOut(error.to_string()),
         // Such as an index that is behind: another holder or a later try may answer.
-        kind if transient_kind(kind) => MetadataError::LocalUnavailable(error.to_string()),
+        kind if transient_kind(kind) => {
+            warn!(%error, "A metadata query could not be read here");
+            MetadataError::LocalUnavailable(error.to_string())
+        }
         _ => MetadataError::Backend(error.to_string()),
     }
 }
