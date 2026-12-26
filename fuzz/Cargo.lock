@@ -1958,7 +1958,7 @@ dependencies = [
 [[package]]
 name = "commonstorage"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/commonstorage?rev=fc7fa7a7f39ce6d2e14e03af7d028b3195f1c2b5#fc7fa7a7f39ce6d2e14e03af7d028b3195f1c2b5"
+source = "git+https://github.com/arunaengine/commonstorage?rev=5a6b66406dfa4e3926ef43f42edf46dc8fa3007c#5a6b66406dfa4e3926ef43f42edf46dc8fa3007c"
 dependencies = [
  "blake3",
  "byteview",
@@ -2118,7 +2118,7 @@ dependencies = [
 [[package]]
 name = "craqle"
 version = "0.3.2"
-source = "git+https://github.com/arunaengine/craqle?rev=7455c613dd0bd07801e93a71bbd5509a951c2944#7455c613dd0bd07801e93a71bbd5509a951c2944"
+source = "git+https://github.com/arunaengine/craqle?rev=fb4c83af1c84d02521ce89afa3a627beb87ef261#fb4c83af1c84d02521ce89afa3a627beb87ef261"
 dependencies = [
  "blake3",
  "chrono",
@@ -4077,7 +4077,7 @@ dependencies = [
 [[package]]
 name = "irokle"
 version = "0.3.2"
-source = "git+https://github.com/arunaengine/irokle.git?rev=daa5b3deb2bcb860672cd19356337322b925a530#daa5b3deb2bcb860672cd19356337322b925a530"
+source = "git+https://github.com/arunaengine/irokle.git?rev=8f3259b05c4f2bd621aa1a815076065e4ab399ba#8f3259b05c4f2bd621aa1a815076065e4ab399ba"
 dependencies = [
  "blake3",
  "bytes",
@@ -4098,7 +4098,7 @@ dependencies = [
 [[package]]
 name = "irokle-derive"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/irokle.git?rev=daa5b3deb2bcb860672cd19356337322b925a530#daa5b3deb2bcb860672cd19356337322b925a530"
+source = "git+https://github.com/arunaengine/irokle.git?rev=8f3259b05c4f2bd621aa1a815076065e4ab399ba#8f3259b05c4f2bd621aa1a815076065e4ab399ba"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6373,9 +6373,9 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.107"
+version = "1.0.112"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
 dependencies = [
  "unicode-ident",
 ]

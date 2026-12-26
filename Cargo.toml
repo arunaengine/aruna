@@ -167,9 +167,12 @@ chacha20poly1305 = "0.11.0"
 chrono = { version = "0.4.46", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 cmac = "0.8.0"
-commonstorage = { version = "0.1.0", features = ["fjall", "sqlite"] }
+commonstorage = { git = "https://github.com/arunaengine/commonstorage", rev = "5a6b66406dfa4e3926ef43f42edf46dc8fa3007c", features = [
+    "fjall",
+    "sqlite",
+] }
 # Pinned to an unreleased commit that stores graphs in a shared database; resolves the irokle below.
-craqle = { git = "https://github.com/arunaengine/craqle", rev = "7455c613dd0bd07801e93a71bbd5509a951c2944", features = [
+craqle = { git = "https://github.com/arunaengine/craqle", rev = "fb4c83af1c84d02521ce89afa3a627beb87ef261", features = [
     "iroh",
     "shacl-core",
     "sqlite",
@@ -223,7 +226,7 @@ iceberg-datafusion = "0.11.0"
 ipnet = "2.12.3"
 iroh = "1.7.0"
 # Pinned to the exact revision craqle uses so one irokle crate is resolved.
-irokle = { git = "https://github.com/arunaengine/irokle.git", rev = "daa5b3deb2bcb860672cd19356337322b925a530", features = [
+irokle = { git = "https://github.com/arunaengine/irokle.git", rev = "8f3259b05c4f2bd621aa1a815076065e4ab399ba", features = [
     "fjall",
     "iroh",
     "sqlite",
@@ -474,7 +477,3 @@ debug = 0
 [profile.ci-platform.package."*"]
 opt-level = 0
 debug = 0
-
-# Until the library is published.
-[patch.crates-io]
-commonstorage = { git = "https://github.com/arunaengine/commonstorage", rev = "fc7fa7a7f39ce6d2e14e03af7d028b3195f1c2b5" }
