@@ -15,8 +15,8 @@ use aruna_core::document::{DocumentOutboxRecord, DocumentTarget};
 use aruna_core::keyspaces::COMPUTE_DEPARTURE_KEYSPACE;
 use aruna_core::keyspaces::{
     CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, METADATA_ACTOR_KEYSPACE, NFS_STATE_KEYSPACE,
-    NODE_INFO_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
-    SYNC_SPACE_PREFIX,
+    NODE_INFO_KEYSPACE, S3_BUCKET_KEYSPACE, SHARD_VERIFICATION_KEYSPACE, STORAGE_CHECK_KEYSPACE,
+    SYNC_OUTBOX_KEYSPACE, SYNC_SPACE_PREFIX,
 };
 use aruna_core::metadata::MetadataActor;
 use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, decode_floor, encode_floor, restored_row};
@@ -249,6 +249,7 @@ fn restore_into(
     start_series(&main)?;
     raise_floor(&main)?;
     raise_announcement(&main)?;
+    forget_comparisons(&main)?;
     main.sync(Durability::SyncAll)?;
     Ok(bundle)
 }
@@ -294,6 +295,13 @@ fn mark_restored(main: &Database) -> Result<(), BackupError> {
     rows.insert(&*key, now)?;
     rows.insert(RESTORE_TIME_KEY, now)?;
     Ok(())
+}
+
+/// Lets the node compare each shard with its other holders again. What was equal at the backup may
+/// lack later changes, also of nodes that hold the shard no longer.
+fn forget_comparisons(main: &Database) -> Result<(), BackupError> {
+    let compared = main.keyspace(SHARD_VERIFICATION_KEYSPACE, KeyspaceOptions::default())?;
+    Ok(compared.clear()?)
 }
 
 /// Lets the node count its events and graph changes in a new random series. Its peers ignore a
@@ -456,7 +464,8 @@ mod tests {
     use aruna_core::id::NodeId;
     use aruna_core::keyspaces::{
         CHECK_QUEUE_KEYSPACE, METADATA_ACTOR_KEYSPACE, NODE_STATE_KEY, NODE_STATE_KEYSPACE,
-        S3_BUCKET_KEYSPACE, STORAGE_CHECK_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+        S3_BUCKET_KEYSPACE, SHARD_VERIFICATION_KEYSPACE, STORAGE_CHECK_KEYSPACE,
+        SYNC_OUTBOX_KEYSPACE,
     };
     use aruna_core::metadata::MetadataActor;
     use aruna_core::node::state::{SetDrainOperation, author_series_row, decode_series};
@@ -755,6 +764,28 @@ mod tests {
                 last = published;
             }
         }
+    }
+
+    // The others may have changed a shard since the backup, so none counts as compared.
+    #[test]
+    fn restore_compares_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        let source = open_source(&root);
+        let compared = (source.main)
+            .keyspace(SHARD_VERIFICATION_KEYSPACE, KeyspaceOptions::default())
+            .unwrap();
+        compared.insert("shard", b"").unwrap();
+        let file = dir.path().join("node.backup");
+        std::fs::write(&file, backup_bytes(&root, &source)).unwrap();
+        let target = dir.path().join("restored");
+        restore_backup(&file, &target, named_kind()).unwrap();
+
+        let main = open_database(&target);
+        assert_eq!(
+            read_value(&main, SHARD_VERIFICATION_KEYSPACE, "shard"),
+            None
+        );
     }
 
     // Peers may hold later numbers of this node than its backup, so it counts in a new series.
