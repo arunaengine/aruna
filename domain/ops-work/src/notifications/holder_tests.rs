@@ -7,7 +7,12 @@ use super::*;
 use crate::notifications::watch::paths::WatchAuthorizationDenial;
 use crate::tests::notifications::{record, user};
 use aruna_core::calls::ChildOutcome;
+use aruna_core::effects::{Effect, StorageEffect};
+use aruna_core::errors::StorageError;
+use aruna_core::events::{Event, StorageEvent};
+use aruna_core::structs::execution::notification::notification_inbox_key;
 use aruna_core::structs::execution::notification_watch::WatchAuthorizationBinding;
+use aruna_core::types::Value;
 
 fn recipient() -> UserId {
     user(1, 2)
@@ -145,4 +150,136 @@ fn unexpected_results_fail() {
         list.next(IoResult::Done),
         Err(HolderReadError::Io(IoError::Unexpected { .. }))
     ));
+}
+
+/// A transaction conflict while marking backs off and retries instead of failing the call.
+#[test]
+fn mark_retries_conflict() {
+    let named = notice(30);
+    let read = HolderRead::Mark {
+        ids: vec![named.notification_id],
+        up_to_ms: None,
+        now_ms: 99,
+    };
+    let mut mark = HolderReadOperation::new(recipient(), read);
+    mark.first().unwrap();
+    let Ok(Next::Call(IoCall::Child(mut sub))) = mark.next(page(vec![named.clone()], None)) else {
+        panic!("a retrying mark child");
+    };
+
+    let effects = sub.start();
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Storage(StorageEffect::StartTransaction {
+            read: false
+        })]
+    ));
+    let first = Ulid::from_parts(1, 1);
+    let effects = sub.step(Event::Storage(StorageEvent::TransactionStarted {
+        txn_id: first,
+    }));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Storage(StorageEffect::Iter { txn_id: Some(id), .. })] if *id == first
+    ));
+    let effects = sub.step(Event::Storage(StorageEvent::Error {
+        error: StorageError::TransactionConflict,
+    }));
+    assert!(!sub.is_complete());
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Delay(_)))
+    );
+
+    let effects = sub.step(Event::Delayed);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Storage(StorageEffect::StartTransaction {
+            read: false
+        })]
+    ));
+    let second = Ulid::from_parts(2, 2);
+    sub.step(Event::Storage(StorageEvent::TransactionStarted {
+        txn_id: second,
+    }));
+    let key = notification_inbox_key(named.recipient, named.created_at_ms, named.notification_id);
+    let bytes = Value::from(named.to_bytes().unwrap());
+    let effects = sub.step(Event::Storage(StorageEvent::IterResult {
+        values: vec![(key, bytes)],
+        next_start_after: None,
+    }));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Storage(StorageEffect::BatchWrite { txn_id: Some(id), .. })] if *id == second
+    ));
+    let effects = sub.step(Event::Storage(StorageEvent::BatchWriteResult {
+        entries: Vec::new(),
+    }));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Storage(StorageEffect::CommitTransaction { txn_id })] if *txn_id == second
+    ));
+    sub.step(Event::Storage(StorageEvent::TransactionCommitted {
+        txn_id: second,
+        sequence: 1,
+    }));
+    assert!(sub.is_complete());
+    let Event::Child(outcome) = sub.finalize() else {
+        panic!("a child outcome");
+    };
+    assert_eq!(
+        outcome.take::<MarkReadOutput, MarkReadError>(),
+        Some(Ok(MarkReadOutput { marked: 1 }))
+    );
+}
+
+/// Marking skips unrelated and already-read watch notices, while still checking targeted ones.
+#[test]
+fn unrelated_watch_skipped() {
+    let other = watched(40);
+    let mut read = watched(30);
+    read.read_at_ms = Some(31);
+    let named = notice(20);
+
+    let by_id = HolderRead::Mark {
+        ids: vec![named.notification_id],
+        up_to_ms: None,
+        now_ms: 99,
+    };
+    let mut mark = HolderReadOperation::new(recipient(), by_id);
+    mark.first().unwrap();
+    let step = mark.next(page(vec![other.clone(), read.clone(), named.clone()], None));
+    assert!(matches!(step, Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(mark.state, HolderState::Mark);
+    let done = IoResult::Child(ChildOutcome::new(Ok::<_, MarkReadError>(MarkReadOutput {
+        marked: 1,
+    })));
+    assert_eq!(mark.next(done), Ok(Next::Done(HolderAnswer::Marked(1))));
+
+    let by_time = HolderRead::Mark {
+        ids: Vec::new(),
+        up_to_ms: Some(30),
+        now_ms: 99,
+    };
+    let mut mark = HolderReadOperation::new(recipient(), by_time);
+    mark.first().unwrap();
+    let step = mark.next(page(vec![other.clone(), read, named], None));
+    assert!(matches!(step, Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(mark.state, HolderState::Mark);
+
+    let target = HolderRead::Mark {
+        ids: vec![other.notification_id],
+        up_to_ms: None,
+        now_ms: 99,
+    };
+    let mut mark = HolderReadOperation::new(recipient(), target);
+    mark.first().unwrap();
+    let step = mark.next(page(vec![other], None));
+    assert!(matches!(step, Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(mark.state, HolderState::Check);
+    assert_eq!(
+        mark.next(verdict(denied())),
+        Ok(Next::Done(HolderAnswer::Marked(0)))
+    );
 }

@@ -659,6 +659,52 @@ async fn remote_stream_emits() {
     assert_eq!(changed, 1);
 }
 
+// A poll emits again when only the capped flag flips while the count stays at 100.
+#[tokio::test(start_paused = true)]
+async fn remote_emits_capped() {
+    let realm = realm_id(14);
+    let holder = node(14);
+    let (_dir, state) = build_state(realm, holder).await;
+    install_holder_config(&state, realm, holder).await;
+    let user = UserId::new(Ulid::generate(), realm);
+    let records: Vec<_> = (0..100).map(|i| direct_record(user, i)).collect();
+    seed_inbox(&state, &records).await;
+
+    let mut events = Box::pin(unread_count_stream(
+        state.get_ctx(),
+        holder,
+        user,
+        UnreadStreamMode::Remote,
+        CancellationToken::new(),
+        Duration::from_secs(5),
+        Duration::from_secs(60),
+    ));
+
+    assert_eq!(events.next().await, Some((100, false)));
+
+    let extra = direct_record(user, 101);
+    seed_inbox(&state, &[extra.clone()]).await;
+    let next = timeout(Duration::from_secs(10), events.next())
+        .await
+        .expect("poll emits when capped turns true");
+    assert_eq!(next, Some((100, true)));
+
+    mark_read(
+        State(state),
+        UnrestrictedAuth(auth_for(user, realm)),
+        JsonBody(MarkReadRequest {
+            ids: vec![extra.notification_id.to_string()],
+            up_to_ms: None,
+        }),
+    )
+    .await
+    .expect("mark read succeeds");
+    let next = timeout(Duration::from_secs(10), events.next())
+        .await
+        .expect("poll emits when capped turns false");
+    assert_eq!(next, Some((100, false)));
+}
+
 // The stream must end promptly once node shutdown begins: an open SSE
 // response otherwise pins the ingress drain until the client disconnects.
 #[tokio::test]
