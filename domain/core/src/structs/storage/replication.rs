@@ -389,6 +389,8 @@ pub enum ReplicationFailure {
     PlaintextRefused,
     /// The requested source version is gone or no longer matches; terminal.
     SourceVersionMissing,
+    /// The target holds a copy of the version that a reference advance follows.
+    PredecessorCopied,
 }
 
 impl ReplicationFailure {
@@ -426,6 +428,7 @@ impl ReplicationItemError {
             "manifest_access_denied" | "access_denied" | "source access denied" => {
                 ReplicationFailure::AccessDenied
             }
+            "reference_predecessor_copied" => ReplicationFailure::PredecessorCopied,
             _ => ReplicationFailure::Other,
         };
         Self {
@@ -446,6 +449,10 @@ mod failure_tests {
             ("manifest_access_denied", ReplicationFailure::AccessDenied),
             ("access_denied", ReplicationFailure::AccessDenied),
             ("source access denied", ReplicationFailure::AccessDenied),
+            (
+                "reference_predecessor_copied",
+                ReplicationFailure::PredecessorCopied,
+            ),
             ("quota", ReplicationFailure::Other),
             ("some future refusal", ReplicationFailure::Other),
         ];

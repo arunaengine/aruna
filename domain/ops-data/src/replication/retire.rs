@@ -34,6 +34,8 @@ pub enum BlobJobOutcome {
     AwaitingKey(Vec<BucketKeyRef>),
     /// The run saved its place at its budget; the job stays queued and due.
     Continues,
+    /// The target took no advance, so the version goes again as an ordinary one.
+    Ordinary,
 }
 
 #[derive(Debug, PartialEq)]
@@ -67,7 +69,8 @@ impl RetireJobOperation {
             BlobJobOutcome::Failed => Some(SourceKind::SyncFailed),
             BlobJobOutcome::Retired
             | BlobJobOutcome::AwaitingKey(_)
-            | BlobJobOutcome::Continues => None,
+            | BlobJobOutcome::Continues
+            | BlobJobOutcome::Ordinary => None,
         };
         Self {
             key,

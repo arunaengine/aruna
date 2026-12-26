@@ -24,7 +24,7 @@ use aruna_core::structs::checksum::ChecksumAlgorithm;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::abe::{AbeEffect, AbeEvent, EnvelopePlan, ObjectEnvelope};
 use aruna_core::structs::storage::backend_import::PlainPath;
-use aruna_core::structs::storage::blob::{BackendRef, BucketInfo, ResolvedBackend};
+use aruna_core::structs::storage::blob::{BackendRef, BucketIdentity, BucketInfo, ResolvedBackend};
 use aruna_core::structs::storage::encryption::{
     BucketEncryption, BucketKeyError, BucketKeyRecord, SealPlan,
 };
@@ -163,6 +163,8 @@ pub struct CreateMultipartOperation {
     plain_owned: bool,
     /// Bucket and settings read before the gate, kept until the key record completes the plan.
     settings: Option<(Option<BucketInfo>, BucketEncryption)>,
+    /// The bucket the upload opens in; its record commits only while this bucket is there.
+    opened_in: Option<BucketIdentity>,
     encryption: Option<UploadEncryption>,
     /// The pending envelope of an encrypted upload, stored beside its record.
     envelope: Option<ObjectEnvelope>,
@@ -230,7 +232,7 @@ impl Operation for CreateMultipartOperation {
             CreateMultipartState::CheckPurgeFence => self.fence_checked(result.value()?),
             CreateMultipartState::CheckAuthority => self.authority_checked(result.values()?),
             CreateMultipartState::FenceBackend => self.backend_fenced(result.value()?),
-            CreateMultipartState::CheckSettings => self.settings_checked(result.value()?),
+            CreateMultipartState::CheckSettings => self.settings_checked(result.values()?),
             CreateMultipartState::WriteUpload => {
                 result.done()?;
                 self.record_written()
@@ -297,6 +299,7 @@ impl CreateMultipartOperation {
             places: Vec::new(),
             plain_owned: false,
             settings: None,
+            opened_in: None,
             encryption: None,
             envelope: None,
             inventory: None,
@@ -380,10 +383,6 @@ impl CreateMultipartOperation {
         // Under an import rule the provider upload ends at the plain path its version id names.
         let id = self.ids.mint(self.now_ms);
         let (bucket, key) = (&self.input.bucket, &self.input.key);
-        // A folder object holds no bytes, so no upload can compose one.
-        if key.ends_with('/') && self.input.routing.mapped(bucket) {
-            return Err(CreateMultipartError::Unmapped);
-        }
         let mut places = self.input.routing.plain_targets(bucket, key, id);
         places.retain(|place| place.backend == resolved.backend);
         let Some(target) = places.first() else {
@@ -392,6 +391,10 @@ impl CreateMultipartOperation {
             }
             return self.open_native(None);
         };
+        // A folder object holds no bytes, so no upload can compose one.
+        if key.ends_with('/') {
+            return Err(CreateMultipartError::Unmapped);
+        }
         let plain = PlainPath {
             path: target.path.clone(),
             ulid: id,
@@ -565,6 +568,7 @@ impl CreateMultipartOperation {
 
     fn gate_bucket(&mut self, bucket: Option<BucketInfo>) -> Turn {
         self.stored_policies = GatedBucket::observe(bucket.as_ref()).policies;
+        self.opened_in = bucket.as_ref().map(BucketInfo::identity);
         self.binding = bucket
             .as_ref()
             .and_then(|bucket| bucket.distribution.clone());
@@ -664,19 +668,28 @@ impl CreateMultipartOperation {
         self.check_settings()
     }
 
-    /// Rereads the settings in the transaction, so a mode change or rotation that started
-    /// meanwhile conflicts instead of leaving an upload with a stale plan.
+    /// Rereads the bucket and its settings in the transaction, so a deletion, mode change or
+    /// rotation that started meanwhile conflicts instead of leaving a stale upload.
     fn check_settings(&mut self) -> Turn {
-        let read = read_row(
-            BUCKET_ENCRYPTION_KEYSPACE,
-            self.input.bucket.as_bytes().to_vec(),
-        );
-        self.call(CreateMultipartState::CheckSettings, read)
+        let key: Key = self.input.bucket.as_bytes().to_vec().into();
+        let reads = vec![
+            (BUCKET_ENCRYPTION_KEYSPACE, key.clone()),
+            (S3_BUCKET_KEYSPACE, key),
+        ];
+        self.call(CreateMultipartState::CheckSettings, IoCall::Read(reads))
     }
 
-    fn settings_checked(&mut self, value: Option<Value>) -> Turn {
+    fn settings_checked(&mut self, values: Vec<Option<Value>>) -> Turn {
+        let [settings, bucket] =
+            <[_; 2]>::try_from(values).map_err(|_| CreateMultipartError::CreateUploadFailed)?;
+        let bucket = (bucket.as_deref())
+            .map(BucketInfo::from_bytes)
+            .transpose()?;
+        if bucket.as_ref().map(BucketInfo::identity) != self.opened_in {
+            return Err(PolicyGateError::Drift.into());
+        }
         let plan = self.encryption.map(|encryption| encryption.plan);
-        let settings = BucketEncryption::from_row(value.as_deref())?;
+        let settings = BucketEncryption::from_row(settings.as_deref())?;
         storage_current(plan.as_ref(), &settings)?;
         self.write_upload()
     }

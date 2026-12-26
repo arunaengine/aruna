@@ -26,6 +26,8 @@ pub const MAX_METADATA_ENTRIES: usize = 128;
 pub const MAX_METADATA_KEY: usize = 128;
 /// Bytes of one metadata value at most.
 pub const MAX_METADATA_VALUE: usize = 4 * 1024;
+/// Bytes of one word that metadata search compares.
+const MAX_TOKEN_BYTES: usize = 40;
 /// Column of a record row's source ETag.
 pub const RECORD_ETAG: &str = "etag";
 /// Column of a record row's content type.
@@ -629,11 +631,16 @@ pub fn token_matches(tokens: &BTreeSet<String>, word: &str) -> bool {
     }
 }
 
-/// The lowercase alphanumeric words of `text` that free text search matches.
+/// The lowercase alphanumeric words of `text` that free text search matches. A longer word than
+/// [`MAX_TOKEN_BYTES`] counts with its start; left out, it would match everything.
 pub fn search_tokens(text: &str) -> Vec<String> {
     (text.split(|c: char| !c.is_alphanumeric()))
-        .filter(|word| !word.is_empty() && word.len() <= 40)
-        .map(str::to_lowercase)
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut word = word.to_lowercase();
+            word.truncate(word.floor_char_boundary(MAX_TOKEN_BYTES));
+            word
+        })
         .collect()
 }
 

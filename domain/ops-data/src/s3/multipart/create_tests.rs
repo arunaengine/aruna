@@ -32,6 +32,7 @@ use aruna_core::structs::storage::routing::{
 };
 use aruna_core::types::Effects;
 use aruna_ops_identity::groups::backends::BackendFenceError;
+use aruna_ops_identity::placement::policy::gate::PolicyGateError;
 use std::collections::BTreeSet;
 use ulid::Ulid;
 
@@ -69,9 +70,9 @@ fn fence_clear() -> IoResult {
     values(vec![None])
 }
 
-/// The settings reread inside the record transaction, for a bucket without encryption.
+/// The settings and bucket reread inside the record transaction, for a bucket without encryption.
 fn plain_settings() -> IoResult {
-    values(vec![None])
+    values(vec![None, None])
 }
 
 fn opened(backend_upload: Option<BackendUpload>) -> IoResult {
@@ -184,7 +185,7 @@ fn mapped_refuses_layout() {
         write_pattern: PLAIN_PATTERN.to_string(),
     };
     // The upload resolves to the mapped storage itself, as a real mapped bucket does.
-    let created = |key: &str| {
+    let created = |rule: &BackendImport, key: &str| {
         let snapshot = snapshot().with_group_inputs(GroupRoutingInputs {
             default_target: Some(RoutingTarget::Backend(BackendRef::Group(backend_id))),
             backend_ids: BTreeSet::from([backend_id]),
@@ -200,16 +201,24 @@ fn mapped_refuses_layout() {
         (operation, turn)
     };
     // A plain key checks its exact key before the provider upload opens there.
-    let (mut operation, _) = created("data/a.csv");
+    let (mut operation, _) = created(&rule, "data/a.csv");
     let turn = owner_answer(&mut operation, None);
     assert!(
         matches!((asked(&turn)).as_blob(), Some(BlobEffect::StatPlain { path, .. }) if path == "team-a-bucket/data/a.csv")
     );
     // A folder key or a key without a plain path never opens an upload.
     for key in ["reports/", "reports//a.csv"] {
-        let (_, turn) = created(key);
+        let (_, turn) = created(&rule, key);
         assert_eq!(turn.err(), Some(CreateMultipartError::Unmapped), "{key}");
     }
+    // The same holds where only a folder of the bucket is linked.
+    let folder = BackendImport {
+        backend_prefix: "team-a-bucket/in/".to_string(),
+        key_prefix: "reports/".to_string(),
+        ..rule.clone()
+    };
+    let (_, turn) = created(&folder, "reports/sub/");
+    assert_eq!(turn.err(), Some(CreateMultipartError::Unmapped));
 }
 
 #[test]
@@ -392,7 +401,7 @@ fn sealed_upload_snapshot() {
     assert_eq!(space(&turn), PURGE_FENCE_KEYSPACE);
     let turn = operation.next(fence_clear());
     assert_eq!(space(&turn), BUCKET_ENCRYPTION_KEYSPACE);
-    let rows = written(operation.next(values(vec![Some(settings.to_bytes().unwrap())])));
+    let rows = written(operation.next(values(vec![Some(settings.to_bytes().unwrap()), None])));
     let [(_, _, value)] = rows.as_slice() else {
         panic!("expected the upload record, got {rows:?}")
     };
@@ -427,7 +436,7 @@ fn bucket_only_upload() {
     assert_eq!(space(&turn), PURGE_FENCE_KEYSPACE);
     operation.next(fence_clear()).unwrap();
     operation
-        .next(values(vec![Some(settings.to_bytes().unwrap())]))
+        .next(values(vec![Some(settings.to_bytes().unwrap()), None]))
         .unwrap();
     let turn = operation.next(IoResult::Done);
     assert_eq!(operation.state, CreateMultipartState::CountUpload);
@@ -456,7 +465,7 @@ fn sealed_rotation_conflicts() {
     open_sealed(&mut operation).unwrap();
     operation.next(fence_clear()).unwrap();
     settings.key_generation = 3;
-    let turn = operation.next(values(vec![Some(settings.to_bytes().unwrap())]));
+    let turn = operation.next(values(vec![Some(settings.to_bytes().unwrap()), None]));
     assert!(matches!(turn, Err(CreateMultipartError::BucketKey(_))));
 }
 
@@ -567,10 +576,47 @@ fn plain_create_refused() {
     operation.next(opened(Some(upload.clone()))).unwrap();
     operation.next(fence_clear()).unwrap();
     let (settings, _) = sealed_settings();
-    let turn = operation.next(values(vec![Some(settings.to_bytes().unwrap())]));
+    let turn = operation.next(values(vec![Some(settings.to_bytes().unwrap()), None]));
 
     assert!(matches!(turn, Err(CreateMultipartError::BucketKey(_))));
     assert_eq!(aborted(&operation.abort()), Some(&upload));
+}
+
+#[test]
+fn deleted_bucket_refused() {
+    // The bucket went, or another one took its name, while the provider opened the upload. A
+    // record would show the old upload in the next bucket of the name.
+    let bucket = |group: u64| aruna_core::structs::storage::blob::BucketInfo {
+        group_id: Ulid::from_parts(group, 1),
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: aruna_core::user::id::UserId::default(),
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Compression::Off,
+        distribution: None,
+    };
+    let stored = |group: u64| Some(bucket(group).to_bytes().unwrap());
+    for (now, records) in [(stored(1), true), (None, false), (stored(2), false)] {
+        let mut operation = CreateMultipartOperation::new(input(snapshot()));
+        operation.first().unwrap();
+        operation.next(bucket_read(stored(1), None)).unwrap();
+        operation.next(fence_clear()).unwrap();
+        let upload = provider_upload(BackendRef::node_default(), "bucket");
+        operation.next(opened(Some(upload.clone()))).unwrap();
+        operation.next(fence_clear()).unwrap();
+        let turn = operation.next(values(vec![None, now]));
+        assert_eq!(turn.is_ok(), records);
+        if !records {
+            let drift = PolicyGateError::Drift;
+            assert_eq!(
+                turn.err(),
+                Some(CreateMultipartError::PolicyGateError(drift))
+            );
+            assert_eq!(aborted(&operation.abort()), Some(&upload));
+        }
+    }
 }
 
 #[test]

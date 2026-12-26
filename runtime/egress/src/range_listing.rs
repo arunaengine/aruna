@@ -105,11 +105,10 @@ impl ListingSigner for NoSigner {
     }
 }
 
+/// A listing always holds its first two fields, so another answer is no empty page.
 #[derive(Deserialize)]
 struct RestPage {
-    #[serde(default)]
     objects: Vec<RangeEntry>,
-    #[serde(default)]
     prefixes: Vec<String>,
     next_cursor: Option<String>,
     #[serde(default)]
@@ -204,9 +203,9 @@ fn signed_header(
 /// The body of an answer, at most [`MAX_ANSWER_BYTES`]; a broken body is an error.
 async fn capped_body(mut response: Response) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+    while let Some(chunk) = tokio::time::timeout(ANSWER_TIMEOUT, response.chunk())
         .await
+        .map_err(|_| "the answer stopped".to_string())?
         .map_err(|error| error.without_url().to_string())?
     {
         if body.len() + chunk.len() > MAX_ANSWER_BYTES {
@@ -277,11 +276,22 @@ fn s3_answer(
             "a member answered with invalid text".to_string(),
         );
     };
-    RangeAnswer::Page(s3_page(&body))
+    match s3_page(&body) {
+        Some(page) => RangeAnswer::Page(page),
+        None => {
+            let message = "a member's answer is no whole listing".to_string();
+            refused(listing, 503, None, message)
+        }
+    }
 }
 
-/// A member's S3 listing body as one page.
-fn s3_page(body: &str) -> RangePage {
+/// A member's S3 listing body as one page; `None` for a cut listing or any other answer.
+fn s3_page(body: &str) -> Option<RangePage> {
+    let next = xml_field(body, "NextContinuationToken");
+    let truncated = xml_field(body, "IsTruncated").is_some_and(|truncated| truncated == "true");
+    if !body.trim_end().ends_with("</ListBucketResult>") || (truncated && next.is_none()) {
+        return None;
+    }
     let objects = (xml_elements(body, "Contents").into_iter())
         .filter_map(|entry| {
             Some(RangeEntry {
@@ -296,12 +306,12 @@ fn s3_page(body: &str) -> RangePage {
     let prefixes = (xml_elements(body, "CommonPrefixes").into_iter())
         .filter_map(|entry| xml_field(entry, "Prefix"))
         .collect();
-    RangePage {
+    Some(RangePage {
         objects,
         prefixes,
-        next: xml_field(body, "NextContinuationToken"),
+        next,
         stale_ranges: Vec::new(),
-    }
+    })
 }
 
 fn refused(

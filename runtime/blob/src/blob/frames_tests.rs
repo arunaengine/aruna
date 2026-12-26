@@ -191,6 +191,27 @@ async fn compose_writes_frames() {
     assert_eq!(read_back(&handler, location).await, data);
 }
 
+// The parts are deleted after the completion, so a changed one must not become the object.
+#[tokio::test]
+async fn compose_refuses_changed() {
+    let context = setup_two_backends().await;
+    let handler = context.blob_handle.handler.clone();
+    for backend in [zstd_backend(), ResolvedBackend::node_default()] {
+        let part = MultipartPartKey::new(ulid::Ulid::generate(), 1);
+        let bytes = stream_from_bytes(b"tail");
+        let event = handler.write_blob_part(part, backend.clone(), test_user_id(), bytes);
+        let BlobEvent::WriteFinished { location } = event.await else {
+            panic!("part write failed")
+        };
+        std::fs::write(location.get_full_path().unwrap(), b"TAIL").unwrap();
+        let parts = vec![location];
+        let event = handler.compose_blob("bucket", "parts.bin", backend, test_user_id(), parts);
+        let event = event.await;
+        let refused = matches!(event, BlobEvent::Error(BlobError::IntegrityCheckFailed(_)));
+        assert!(refused, "{event:?}");
+    }
+}
+
 #[tokio::test]
 async fn replica_streams_original() {
     // A bao transfer of a framed copy carries the original bytes and their hash.

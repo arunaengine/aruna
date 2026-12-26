@@ -116,6 +116,35 @@ impl BackendStream<Result<Bytes, StreamError>> {
         })))
     }
 
+    /// Fails unless exactly `length` bytes come, as a stream that broke off can end like a whole.
+    pub fn exactly(self, length: u64) -> Self {
+        let wrong = || {
+            let kind = std::io::ErrorKind::UnexpectedEof;
+            StreamError(Box::new(std::io::Error::new(
+                kind,
+                "the body has another length",
+            )))
+        };
+        let ended = stream::once(future::ready(None));
+        let checked = (self.0.map(Some).chain(ended)).scan(Some(length), move |left, chunk| {
+            let item = match (chunk, *left) {
+                // One error is enough, and nothing follows it.
+                (_, None) => return future::ready(None),
+                (Some(Ok(chunk)), Some(open)) => {
+                    *left = open.checked_sub(chunk.len() as u64);
+                    Some(left.map(|_| chunk).ok_or_else(wrong))
+                }
+                (Some(Err(error)), _) => {
+                    *left = None;
+                    Some(Err(error))
+                }
+                (None, Some(open)) => (open > 0).then(|| Err(wrong())),
+            };
+            future::ready(Some(item))
+        });
+        BackendStream(Box::pin(checked.filter_map(future::ready)))
+    }
+
     /// The bytes of `range` from a stream of the whole object; the rest is skipped.
     pub fn slice(self, range: Range<u64>) -> Self {
         let sliced = self
@@ -286,6 +315,7 @@ impl<T> Stream for BackendStream<T> {
 #[cfg(test)]
 mod tests {
     use super::BackendStream;
+    use bytes::Bytes;
     use futures_util::{StreamExt, stream};
     use std::sync::{
         Arc,
@@ -349,5 +379,19 @@ mod tests {
         assert_eq!(stream.next().await.unwrap().unwrap(), 1);
         assert!(stream.next().await.unwrap().is_err());
         assert!(stream.next().await.is_none());
+    }
+
+    // A body passes only with its whole length, and a failure ends it once.
+    #[tokio::test]
+    async fn exact_length_checked() {
+        for (length, whole) in [(4, true), (5, false), (3, false), (0, false)] {
+            let chunks = [Ok::<_, std::io::Error>("ab".into()), Ok("cd".into())];
+            let body = BackendStream::<Result<Bytes, _>>::new(stream::iter(chunks));
+            let read: Vec<_> = body.exactly(length).collect().await;
+            let failed = read.iter().filter(|chunk| chunk.is_err()).count();
+            assert_eq!(failed, usize::from(!whole), "{length}");
+        }
+        let empty = BackendStream::<Result<Bytes, _>>::empty();
+        assert_eq!(empty.exactly(0).count().await, 0);
     }
 }
