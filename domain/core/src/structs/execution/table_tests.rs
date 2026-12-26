@@ -304,6 +304,16 @@ fn metadata_bounds_hold() {
     wide_rows.text = vec!["c2".to_string()];
     wide_rows.exact = Vec::new();
     assert!(RowMapper::new(&wide_rows, &wide).is_err());
+    // Each name fits, but the list of the searched columns is a value of its own.
+    let names: Vec<String> = (0..64).map(|index| format!("c{index:063}")).collect();
+    let mut listed = rows.clone();
+    listed.source = format!("{{{}}}", names[0]);
+    listed.target = format!("{{{}}}", names[1]);
+    (listed.keep, listed.exact) = (Some(Vec::new()), Vec::new());
+    listed.text = names.clone();
+    assert!(RowMapper::new(&listed, &names).is_err());
+    listed.text.truncate(8);
+    assert!(RowMapper::new(&listed, &names).is_ok());
     let columns = vec![
         "url".to_string(),
         "sample".to_string(),
@@ -570,7 +580,15 @@ fn record_rows_trusted() {
         (folder.source_path.as_str(), folder.target.as_str()),
         ("", "g/")
     );
+    let old = Some("1969-12-31T23:59:59Z".to_string());
+    let mut empty = row("g/empty", "", "0", "");
+    empty[3] = old.clone();
+    assert_eq!(imported(mapper.map(&empty, None)).source_path, "");
+    let mut early = row("g/b", "all/g/b", "3", "");
+    early[3] = old;
     for bad in [
+        early,
+        row("g/b", "all/g/b", "", ""),
         row("g/b", "", "3", ""),
         row("g/b", "all/g/b", "3", "[1]"),
         row("g/b", "all/g/b", "3", r#"{"aruna-owner": "x"}"#),
@@ -631,4 +649,17 @@ fn metadata_prefixes_match() {
     assert!(!metadata_matches(&metadata, "sa", &[]));
     assert!(!metadata_matches(&metadata, "amd0", &[]));
     assert!(!metadata_matches(&metadata, "", &["taxid=56".to_string()]));
+    // A long word is searched by its start, not left out.
+    let (long, other) = ("x".repeat(60), "y".repeat(60));
+    let metadata = std::collections::HashMap::from([
+        (SEARCH_TEXT_KEY.to_string(), "name".to_string()),
+        ("name".to_string(), long.clone()),
+    ]);
+    for (word, found) in [
+        (long.as_str(), true),
+        ("xxx", true),
+        (other.as_str(), false),
+    ] {
+        assert_eq!(metadata_matches(&metadata, word, &[]), found, "{word}");
+    }
 }

@@ -942,7 +942,11 @@ impl ApplyRecordOperation {
                 let stored = existing.map_or(0, |provenance| provenance.source_datestamp_ms);
                 row.source_datestamp_ms = self.datestamp_ms.max(stored);
                 self.row = Some(row);
-                self.create_access(meta_resource_id)
+                // The newer date is kept first, as this create may lose its answer as well.
+                match self.datestamp_ms > stored {
+                    true => self.write_row(ApplyStep::MintPending(meta_resource_id)),
+                    false => self.create_access(meta_resource_id),
+                }
             }
             ProvenanceDecision::Update { meta_resource_id } => {
                 self.row = Some(row);

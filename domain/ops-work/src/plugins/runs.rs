@@ -794,6 +794,11 @@ impl Operation for PruneRuns {
     type Output = usize;
     type Error = RunError;
 
+    /// No run starts again between its choice and its removal.
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::PluginAdmissions)
+    }
+
     fn first(&mut self) -> Result<Next<usize>, RunError> {
         Ok(Next::Call(IoCall::child(expired_runs(self.now_ms))))
     }

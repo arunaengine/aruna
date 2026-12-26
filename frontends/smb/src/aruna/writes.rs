@@ -531,10 +531,28 @@ impl ArunaSmbBackend {
         let outcome = match self.run_close(&open, parts).await {
             Ok(outcome) => outcome,
             Err(error) => {
-                if is_transient_close(&error) {
+                let transient = is_transient_close(&error);
+                let refused = publish.is_some()
+                    && matches!(
+                        error,
+                        VfsError::QuotaExceeded
+                            | VfsError::Denied
+                            | VfsError::ReadOnly
+                            | VfsError::Quarantined
+                            | VfsError::StaleHandle
+                            | VfsError::KeyRequired
+                    );
+                if transient || refused {
                     return match self.queue_pending(open, publish).await {
                         Ok(()) => CloseHandoff::HandedOff(vfs_failure(error)),
-                        Err(handoff) => CloseHandoff::Retained(handoff),
+                        Err(handoff)
+                            if transient
+                                || error == VfsError::QuotaExceeded
+                                || matches!(handoff, BackendError::Internal(_)) =>
+                        {
+                            CloseHandoff::Retained(handoff)
+                        }
+                        Err(_) => CloseHandoff::HandedOff(vfs_failure(error)),
                     };
                 }
                 return CloseHandoff::HandedOff(vfs_failure(error));
@@ -618,7 +636,11 @@ impl ArunaSmbBackend {
             Resolution::Missing(key) => (key, false),
         };
         if to == open.key {
-            let delete = VfsRequest::new(VfsAccess::Delete, &open.bucket, Some(&open.key));
+            let target = match open.kind {
+                HandleKind::File => open.key.clone(),
+                HandleKind::Directory => marker_key(&open.key),
+            };
+            let delete = VfsRequest::new(VfsAccess::Delete, &open.bucket, Some(&target));
             return match self.allows(&context, delete).await? {
                 true => Ok(()),
                 false => Err(BackendError::Denied),

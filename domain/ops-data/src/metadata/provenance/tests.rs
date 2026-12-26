@@ -322,6 +322,8 @@ fn releases_join_export() {
         node(&document, &version)["isPartOf"][0]["@id"],
         release.as_str()
     );
+    let status = node(&document, "./")["creativeWorkStatus"].as_str();
+    assert!(status.unwrap().starts_with("Incomplete"), "{status:?}");
     // The readable release crate is nested and named from the release.
     let [nested] = files.as_slice() else {
         panic!("one nested crate: {files:?}");

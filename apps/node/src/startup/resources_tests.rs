@@ -523,3 +523,301 @@ async fn fence_retries_timeouts() {
     assert_eq!(raised, Err(IoError::Storage(StorageError::ChannelClosed)));
     assert_eq!(closed.get_errors(), 1, "only the first try ran");
 }
+
+// Managed startup seals pending holders with published keys; lookup failures keep startup open.
+#[tokio::test]
+async fn managed_startup_seals() {
+    use crate::startup::sweeps::seal_waiting_holders;
+    use aruna_core::compute::SecretBytes;
+    use aruna_core::key_seal::{SealedSecret, open_sealed};
+    use aruna_core::keyspaces::{
+        AUTH_KEYSPACE, REALM_CONFIG_KEYSPACE, S3_BUCKET_KEYSPACE, USER_KEY_KEYSPACE,
+    };
+    use aruna_core::node::vault::NodeVaultKey;
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::group::GroupAuthorizationDocument;
+    use aruna_core::structs::identity::realm::{
+        RealmAuthorizationDocument, RealmConfigDocument, RealmNodeKind,
+    };
+    use aruna_core::structs::identity::user::vault::{UserKeyRecord, user_record_key};
+    use aruna_core::structs::placement::record::PlacementRef;
+    use aruna_core::structs::storage::blob::{Backend, BackendConfig, BucketInfo};
+    use aruna_core::structs::storage::encryption::{
+        BlockCipher, BlockKeys, EncryptionMode, GrantState, copy_info, public_key_of,
+    };
+    use aruna_core::structs::storage::format::Compression;
+    use aruna_core::structs::storage::holders::KeyLookup;
+    use aruna_core::user::id::UserId;
+    use aruna_core::vault_format::key_fingerprint;
+    use aruna_ops_data::s3::bucket::encryption::{EnableEncryptionOperation, EnableInput};
+    use aruna_ops_data::s3::bucket::key::grant::{GrantHolderOperation, GrantInput};
+    use aruna_ops_data::s3::bucket::key::install::{InstallInput, InstallKeyOperation};
+    use aruna_ops_data::s3::bucket::key::lock::{LockBucketOperation, LockInput};
+    use aruna_ops_data::transfer::key_status::KeyStatusOperation;
+    use aruna_p2p::config::{DiscoveryMethod, RelayMethod};
+    use std::collections::{BTreeMap, HashMap};
+    use std::time::SystemTime;
+    use ulid::Ulid;
+
+    let dir = tempdir().expect("temp dir");
+    let path = dir.path().to_str().expect("utf8 path");
+    let (config, storage) = resolve_settings(reopen_settings(path))
+        .await
+        .expect("settings resolve");
+    storage.open_vault(NodeVaultKey::derive(&config.node_state.net_secret_key));
+    let net = NetHandle::new(
+        NetConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            secret_key: Some(config.net_secret_key.clone()),
+            realm_id: config.realm_id,
+            discovery_method: DiscoveryMethod::None,
+            relay_method: RelayMethod::None,
+            ..NetConfig::default()
+        },
+        storage.clone(),
+    )
+    .await
+    .unwrap();
+    let backend = BackendConfig {
+        backend_type: Backend::FileSystem,
+        root: format!("{path}/blobs"),
+        service_config: HashMap::new(),
+        bucket_prefix: Some("aruna-".to_string()),
+        max_bucket_size: Some(1_000_000),
+        multipart_bucket: Some("multipart".to_string()),
+        timeouts: Default::default(),
+    };
+    let blob = BlobHandler::new(backend, storage.clone(), net.clone())
+        .await
+        .unwrap();
+    let driver_ctx = DriverContext {
+        storage_handle: storage.clone(),
+        net_handle: Some(net),
+        blob_handle: Some(blob),
+        graph_handle: None,
+        task_handle: Some(TaskHandle::new()),
+        compute_handle: None,
+        outbound_handle: None,
+        vfs_handle: None,
+        jobs_runtime: None,
+        query_handle: None,
+    };
+
+    let (realm_id, node_id) = (config.realm_id, config.node_id);
+    let admin = UserId::local(Ulid::generate(), realm_id);
+    let grantee = UserId::local(Ulid::generate(), realm_id);
+    let other = UserId::local(Ulid::generate(), realm_id);
+    let group_id = Ulid::generate();
+    let actor = Actor {
+        node_id,
+        user_id: admin,
+        realm_id,
+    };
+    let mut realm = RealmConfigDocument::new(realm_id, Vec::new(), 1);
+    realm.seed_default_placement();
+    realm.ensure_node(node_id, RealmNodeKind::Management);
+    let info = BucketInfo {
+        group_id,
+        created_at: SystemTime::UNIX_EPOCH,
+        created_by: admin,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Compression::Off,
+        distribution: None,
+    };
+    let pub_key = |seed: u8, user_id: UserId| {
+        let public_key = public_key_of(&SecretBytes::new(vec![seed; 32])).unwrap();
+        UserKeyRecord {
+            realm_id,
+            user_id,
+            record_id: Ulid::from_bytes([seed; 16]),
+            key_id: format!("slot-{seed}"),
+            public_key,
+            fingerprint: key_fingerprint(&public_key),
+            has_recovery: true,
+            node_id,
+            placement: PlacementRef::NIL,
+            created_at_ms: 1,
+            signature: None,
+        }
+    };
+    let admin_key = pub_key(5, admin);
+    let grantee_key = pub_key(6, grantee);
+    let other_key = pub_key(7, other);
+    let rows = [
+        (
+            REALM_CONFIG_KEYSPACE,
+            realm_id.as_bytes().to_vec(),
+            realm.to_bytes(&actor).unwrap(),
+        ),
+        (
+            AUTH_KEYSPACE,
+            realm_id.as_bytes().to_vec(),
+            RealmAuthorizationDocument::default_realm_doc(realm_id)
+                .to_bytes(&actor)
+                .unwrap(),
+        ),
+        (
+            AUTH_KEYSPACE,
+            group_id.to_bytes().to_vec(),
+            GroupAuthorizationDocument::default_group_doc(admin, realm_id, group_id)
+                .to_bytes(&actor)
+                .unwrap(),
+        ),
+        (
+            S3_BUCKET_KEYSPACE,
+            b"managed".to_vec(),
+            info.to_bytes().unwrap(),
+        ),
+        (
+            USER_KEY_KEYSPACE,
+            user_record_key(grantee, grantee_key.record_id).to_vec(),
+            grantee_key.to_bytes().unwrap(),
+        ),
+        (
+            USER_KEY_KEYSPACE,
+            user_record_key(other, other_key.record_id).to_vec(),
+            other_key.to_bytes().unwrap(),
+        ),
+    ];
+    for (key_space, key, value) in rows {
+        storage
+            .send_storage_effect(StorageEffect::Write {
+                key_space,
+                key: key.into(),
+                value: value.into(),
+                txn_id: None,
+            })
+            .await;
+    }
+
+    let enabled = drive(
+        EnableEncryptionOperation::new(EnableInput {
+            bucket: "managed".to_string(),
+            group_id,
+            realm_id,
+            node_id,
+            caller: admin,
+            mode: EncryptionMode::NodeManaged,
+            cipher: BlockCipher::ChaCha20Poly1305,
+            block_keys: BlockKeys::ContentDerived,
+            max_unlock_ms: None,
+            expected_generation: 0,
+            lookups: BTreeMap::from([(admin, KeyLookup::Keys(vec![admin_key]))]),
+            now_ms: 1,
+        }),
+        &driver_ctx,
+    )
+    .await
+    .unwrap();
+    let key = enabled.key.key;
+    drive(
+        InstallKeyOperation::new(InstallInput {
+            key,
+            public_key: enabled.key.public_key,
+            private_key: enabled.private_key,
+            duration: None,
+            max: None,
+        }),
+        &driver_ctx,
+    )
+    .await
+    .unwrap();
+
+    // Lock the bucket, grant to a user with a published key, then run startup open.
+    let lock = |now_ms| {
+        LockBucketOperation::new(LockInput {
+            bucket: "managed".to_string(),
+            group_id,
+            realm_id,
+            node_id,
+            caller: Some(admin),
+            accounts: vec![admin],
+            session: None,
+            now_ms,
+        })
+    };
+    drive(lock(2), &driver_ctx).await.unwrap();
+    let granted = drive(
+        GrantHolderOperation::new(GrantInput {
+            bucket: "managed".to_string(),
+            group_id,
+            realm_id,
+            node_id,
+            user_id: grantee,
+            granted_by: admin,
+            lookup: KeyLookup::Keys(vec![grantee_key.clone()]),
+            now_ms: 3,
+        }),
+        &driver_ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(granted.grant.state, GrantState::Pending);
+
+    let opened = open_managed_keys(&driver_ctx, &config).await.unwrap();
+    assert_eq!(opened, [("managed".to_string(), key)]);
+    seal_waiting_holders(&driver_ctx, (realm_id, node_id), opened).await;
+    let status = drive(
+        KeyStatusOperation::new("managed".to_string(), realm_id, group_id),
+        &driver_ctx,
+    )
+    .await
+    .unwrap();
+    assert!(status.unlocks.iter().any(|u| u.key == key && u.active));
+    let copy = status
+        .copies
+        .iter()
+        .find(|copy| copy.key == key && copy.user_id == grantee)
+        .expect("startup must seal the active generation for the pending holder");
+    let sealed = SealedSecret {
+        enc: copy.enc,
+        ciphertext: copy.ciphertext.clone(),
+    };
+    let aad = copy_info(realm_id, node_id, key, grantee, grantee_key.record_id);
+    assert!(open_sealed(&[6; 32], &sealed, &aad, &[]).is_ok());
+    assert!(
+        status
+            .grants
+            .iter()
+            .any(|g| g.user_id == grantee && g.state == GrantState::Ready)
+    );
+
+    // A failed key directory lookup leaves startup succeeding and the bucket unlocked.
+    drive(lock(4), &driver_ctx).await.unwrap();
+    drive(
+        GrantHolderOperation::new(GrantInput {
+            bucket: "managed".to_string(),
+            group_id,
+            realm_id,
+            node_id,
+            user_id: other,
+            granted_by: admin,
+            lookup: KeyLookup::Keys(vec![other_key]),
+            now_ms: 5,
+        }),
+        &driver_ctx,
+    )
+    .await
+    .unwrap();
+    storage
+        .send_storage_effect(StorageEffect::Delete {
+            key_space: REALM_CONFIG_KEYSPACE,
+            key: realm_id.as_bytes().to_vec().into(),
+            txn_id: None,
+        })
+        .await;
+    let opened = open_managed_keys(&driver_ctx, &config).await.unwrap();
+    assert_eq!(opened, [("managed".to_string(), key)]);
+    seal_waiting_holders(&driver_ctx, (realm_id, node_id), opened).await;
+    let status = drive(
+        KeyStatusOperation::new("managed".to_string(), realm_id, group_id),
+        &driver_ctx,
+    )
+    .await
+    .unwrap();
+    assert!(status.unlocks.iter().any(|u| u.key == key && u.active));
+    assert!(status.copies.iter().all(|copy| copy.user_id != other));
+}

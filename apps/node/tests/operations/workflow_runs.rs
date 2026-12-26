@@ -316,6 +316,7 @@ async fn drives_workflow_lifecycle() -> TestResult<()> {
         },
         site: None,
         step_settings: None,
+        saved_results: Default::default(),
         network_allowed: false,
         secret_placeholders: vec![SecretPlaceholder {
             name: "NODE_TOKEN".into(),

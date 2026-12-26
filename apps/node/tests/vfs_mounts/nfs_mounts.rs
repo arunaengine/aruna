@@ -29,6 +29,9 @@ async fn lifecycle_steps(mounts: &Mounts) -> TestResult<()> {
     let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
     let mut client = nfs_client::plain(address).await?;
     let root = client.export_root(&mount.mount_id).await?;
+    mounts.put("implicit/file", b"x").await?;
+    assert!(client.mkdir(&root, "implicit").await.is_err());
+    assert!(mounts.missing("implicit/").await);
     let sub = client.mkdir(&root, "sub").await?;
     let hello = b"hello over NFSv4.1".to_vec();
     let (stateid, file) = client.open(&sub, "hello.txt", CREATOR).await?;

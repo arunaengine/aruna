@@ -1,38 +1,44 @@
-//! Tests of the task cache, resume and repeat on memory storage: scopes, reuse within a group,
-//! isolation of groups, the READ recheck, anonymous foreign hits and the lineage of new runs.
+//! Tests of the task cache, resume and repeat on memory storage: scopes, verdicts, reuse within a
+//! group, isolation of groups, the READ recheck, anonymous foreign hits and the lineage of runs.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::time::Duration;
 
-use aruna_core::keyspaces::WORKFLOW_CACHE_KEYSPACE;
+use aruna_core::keyspaces::{RUN_LOG_KEYSPACE, WORKFLOW_CACHE_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
+use aruna_core::structs::execution::job::identity::{JobId, JobState};
+use aruna_core::structs::execution::job::input::JobPayload;
+use aruna_core::structs::execution::job::local::{JobRecord, JobResultPayload};
 use aruna_core::structs::execution::workflow_run::{
-    CacheScope, RunFile, RunState, WorkflowCacheRecord, WorkflowRunRecord, cache_row,
+    CacheScope, RunFile, RunState, WorkflowCacheRecord, WorkflowRunRecord, cache_row, run_key,
+    waiting_key,
 };
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_ops_data::s3::object::put::{PutObjectError, PutObjectOperation, PutObjectResult};
 use aruna_ops_data::testing_objects::put_config;
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_workflow_contract::HostRpcResult;
-use aruna_workflow_contract::host::{SecretPlaceholder, StartTask};
+use aruna_runner::testing::read_value;
+use aruna_workflow_contract::host::{SavedResults, SecretPlaceholder, StartTask, TaskFinished};
 use aruna_workflow_contract::message::HostToCoordinator;
 use aruna_workflow_contract::preflight::RunLogEntry;
+use aruna_workflow_contract::{HostRpcRequest, HostRpcResult};
 use serde_json::json;
 use ulid::Ulid;
 
 use super::super::control::{Follow, FollowRunOperation};
 use super::super::events::{ReadEventsOperation, task_json};
-use super::super::log::AppendLogOperation;
+use super::super::log::{AppendLogOperation, LoadLogOperation};
 use super::super::reads::GetTaskOperation;
-use super::super::run::{FinishRunOperation, Prepared};
-use super::super::tasks::{RunTaskOperation, task_key_of};
+use super::super::run::{AnswerCallOperation, FinishRunOperation, Prepared};
+use super::super::tasks::{RunTaskOperation, task_key_of, task_record};
 use super::super::tests::{Runs, changed_task, runs, sample_run, start_task};
 use super::super::{ChangeRunOperation, RunChange};
 use super::{
     CacheEntry, CacheHit, LookupCacheOperation, StoreCacheOperation, deterministic, namespaces,
     task_scope,
 };
+use crate::jobs::store::row_calls::insert_job;
 use crate::workflows::CatalogError;
 use crate::workflows::tests::write;
 
@@ -109,6 +115,120 @@ fn run_of(run: &WorkflowRunRecord, auth: &AuthContext, group: Ulid) -> WorkflowR
     other
 }
 
+/// The first start of a new run of alice's group, whose jobs run on this node alone.
+async fn local_run(runs: &Runs) -> WorkflowRunRecord {
+    let mut record = runs.started().await;
+    record.local_only = true;
+    let (key, row) = (run_key(record.run_id).to_vec(), record.to_bytes().unwrap());
+    write(&runs.fixture.context, WORKFLOW_RUN_KEYSPACE, key, row).await;
+    next_start(runs, &record).await
+}
+
+async fn next_start(runs: &Runs, record: &WorkflowRunRecord) -> WorkflowRunRecord {
+    match runs.prepare(record).await {
+        Prepared::Ready(record) => *record,
+        other => panic!("the start is prepared: {other:?}"),
+    }
+}
+
+/// Gives the task a job that ended well, which the next call for the task finds.
+async fn end_job(runs: &Runs, run: &WorkflowRunRecord, request: &StartTask) {
+    let context = &runs.fixture.context;
+    let job_id = JobId::from_bytes(run.run_id.to_bytes());
+    let probe = JobPayload::Probe {
+        steps: 1,
+        step_sleep_ms: 0,
+        fail_at: None,
+        panic_at: None,
+        cleanup_marker: None,
+    };
+    let mut job = JobRecord::new(job_id, probe, run.created_by, run.node_id, 1, 1, None);
+    job.state = JobState::Succeeded;
+    job.result = Some(JobResultPayload::Execution {
+        exit_code: Some(0),
+        workspace_bucket: None,
+        outputs: Vec::new(),
+        stdout: "said".into(),
+        stderr: String::new(),
+        output_digest: None,
+    });
+    drive(insert_job(&job), context).await.unwrap();
+    let key = task_key_of(&request.task_key_seed);
+    let mut task = task_record(run, request, &key, RunState::Running);
+    task.child_job_id = Some(job_id);
+    let change = ChangeRunOperation::new(run.run_id, vec![RunChange::Task(Box::new(task))]);
+    drive(change, context).await.unwrap();
+}
+
+/// Answers the call for a task whose job ended or that a saved result answers.
+async fn run_task(runs: &Runs, run: &WorkflowRunRecord, request: &StartTask) {
+    let finished = answer_task(runs, run, request).await;
+    assert_eq!(finished.exit_code, Some(0), "{finished:?}");
+}
+
+/// Answers the call for a task. This node runs no jobs, so one that needs a job gets an error.
+async fn answer_task(runs: &Runs, run: &WorkflowRunRecord, request: &StartTask) -> TaskFinished {
+    let ingress = runs.call_node().ingress;
+    let task = RunTaskOperation::new(run.clone(), ingress, Box::new(request.clone()));
+    let task = drive(task, &runs.fixture.context);
+    let answered = tokio::time::timeout(Duration::from_secs(60), task).await;
+    let answered = answered.expect("nothing is left to run").unwrap();
+    let HostRpcResult::TaskFinished(finished) = answered else {
+        panic!("a finished task: {answered:?}");
+    };
+    *finished
+}
+
+/// The next attempt of the task as the engine asks for it.
+fn second_try(request: &StartTask) -> StartTask {
+    StartTask {
+        attempt: 2,
+        name: "run-7-2".into(),
+        ..request.clone()
+    }
+}
+
+/// Sends the verdict of the workflow on an attempt as the coordinator does.
+async fn judge(
+    runs: &Runs,
+    run: &WorkflowRunRecord,
+    seq: u64,
+    (task, attempt): (u64, u32),
+    accepted: bool,
+) -> HostRpcResult {
+    let request = HostRpcRequest::RunLogAppend {
+        seq,
+        change_json: json!({
+            "change": "validated",
+            "task": task,
+            "attempt": attempt,
+            "accepted": accepted,
+            "time": 5,
+        }),
+        is_event: true,
+    };
+    let call = AnswerCallOperation::new(run.clone(), runs.call_node(), seq, request);
+    drive(call, &runs.fixture.context).await.unwrap()
+}
+
+/// A new run whose task `7` ended well and got this verdict.
+async fn judged_run(runs: &Runs, request: &StartTask, accepted: bool) -> WorkflowRunRecord {
+    let run = local_run(runs).await;
+    end_job(runs, &run, request).await;
+    run_task(runs, &run, request).await;
+    let answer = judge(runs, &run, 1, (7, 1), accepted).await;
+    assert_eq!(answer, HostRpcResult::RunLogAck { seq: 1 });
+    run
+}
+
+/// The run whose saved result another run of the group gets for the task.
+async fn producer(runs: &Runs, run: &WorkflowRunRecord, request: &StartTask) -> Option<Ulid> {
+    let other = run_of(run, &runs.fixture.alice, run.group_id);
+    let key = task_key_of(&request.task_key_seed);
+    let hit = lookup(&runs.fixture.context, &other, CacheScope::Group, &key).await;
+    hit.map(|hit| hit.record.producer_run_id)
+}
+
 // Only a deterministic task uses the run's scope; network, secrets, an unpinned image or an
 // unpinned input narrow it to the run, as a repeat does for every task.
 #[test]
@@ -152,12 +272,10 @@ async fn reuses_group_results() {
     let context = &blobs(&runs, root.path()).await;
     let first = runs.started().await;
     let version = put(&runs, context, ("results", "hello/out.txt"), b"hello").await;
-    let store = StoreCacheOperation::new(
-        &first,
-        CacheScope::Group,
-        entry("k1", vec![output("hello/out.txt", None)]),
-    );
+    let saved = entry("k1", vec![output("hello/out.txt", None)]);
+    let store = StoreCacheOperation::new(&first, (1, 1), saved);
     let pinned = drive(store, context).await.unwrap();
+    judge(&runs, &first, 1, (1, 1), true).await;
     assert_eq!(pinned[0].version_id, Some(version.to_string()));
     assert!(pinned[0].digest.is_some());
 
@@ -176,12 +294,12 @@ async fn reuses_group_results() {
         lookup(context, &foreign, CacheScope::Group, "k1").await,
         None
     );
-    let shared = StoreCacheOperation::new(
-        &first,
-        CacheScope::Realm,
-        entry("k2", vec![output("hello/out.txt", None)]),
-    );
+    let mut wide = first.clone();
+    wide.cache_scope = CacheScope::Realm;
+    let saved = entry("k2", vec![output("hello/out.txt", None)]);
+    let shared = StoreCacheOperation::new(&wide, (2, 1), saved);
     drive(shared, context).await.unwrap();
+    judge(&runs, &wide, 2, (2, 1), true).await;
     // The realm row is there, but bob may not read the outputs of group a.
     assert_eq!(
         lookup(context, &foreign, CacheScope::Realm, "k2").await,
@@ -230,6 +348,236 @@ async fn reuses_group_results() {
     )
     .await;
     assert_eq!(lookup(context, &other, CacheScope::Group, "k4").await, None);
+}
+
+// A result that ended well for its job reaches the group only once the workflow accepted it, and
+// never when it refused it, such as one without its output file.
+#[tokio::test]
+async fn shares_accepted_results() {
+    let runs = runs().await;
+    let request = pinned_task();
+    for accepted in [false, true] {
+        let run = local_run(&runs).await;
+        end_job(&runs, &run, &request).await;
+        run_task(&runs, &run, &request).await;
+        assert_eq!(producer(&runs, &run, &request).await, None);
+        judge(&runs, &run, 1, (7, 1), accepted).await;
+        let shared = producer(&runs, &run, &request).await;
+        assert_eq!(shared, accepted.then_some(run.run_id));
+    }
+}
+
+// A refused result leaves what another run of the group saved for the same task.
+#[tokio::test]
+async fn refusal_keeps_others() {
+    let runs = runs().await;
+    let request = pinned_task();
+    let good = judged_run(&runs, &request, true).await;
+    let bad = judged_run(&runs, &request, false).await;
+    let kept = producer(&runs, &bad, &request).await;
+    assert_eq!(kept, Some(good.run_id));
+}
+
+// A refused saved result answers nobody again, but one that replaced it meanwhile stays.
+#[tokio::test]
+async fn drops_refused_hits() {
+    let runs = runs().await;
+    let request = pinned_task();
+    for (accepted, replaced) in [(true, false), (false, false), (false, true)] {
+        let maker = judged_run(&runs, &request, true).await;
+        let run = local_run(&runs).await;
+        run_task(&runs, &run, &request).await;
+        let read = GetTaskOperation::new(&runs.fixture.alice, run.run_id, 7);
+        assert!(drive(read, &runs.fixture.context).await.unwrap().cached);
+        let next = match replaced {
+            true => Some(judged_run(&runs, &request, true).await),
+            false => None,
+        };
+        judge(&runs, &run, 1, (7, 1), accepted).await;
+        let left = producer(&runs, &run, &request).await;
+        let kept = next.or(accepted.then_some(maker)).map(|run| run.run_id);
+        assert_eq!(left, kept, "accepted {accepted}, replaced {replaced}");
+    }
+}
+
+// A task that leaves no result never reaches the group; one that replaces the saved result does
+// so after its verdict.
+#[tokio::test]
+async fn follows_saved_setting() {
+    let runs = runs().await;
+    let first = judged_run(&runs, &pinned_task(), true).await.run_id;
+    for (saved_results, replaces) in [(SavedResults::Ignore, false), (SavedResults::Replace, true)]
+    {
+        let request = StartTask {
+            saved_results,
+            ..pinned_task()
+        };
+        let run = local_run(&runs).await;
+        end_job(&runs, &run, &request).await;
+        run_task(&runs, &run, &request).await;
+        assert_eq!(producer(&runs, &run, &request).await, Some(first));
+        judge(&runs, &run, 1, (7, 1), true).await;
+        let expected = if replaces { run.run_id } else { first };
+        assert_eq!(producer(&runs, &run, &request).await, Some(expected));
+    }
+}
+
+// Every start of a run judges its own attempts, also those with the numbers of an earlier start.
+// A finished job that a start takes over is shared after the verdict of that start.
+#[tokio::test]
+async fn waits_per_start() {
+    let runs = runs().await;
+    let request = pinned_task();
+    let first = local_run(&runs).await;
+    end_job(&runs, &first, &request).await;
+    run_task(&runs, &first, &request).await;
+    let waits = async |run: &WorkflowRunRecord| {
+        let key = waiting_key(run.run_id, run.attempts, 7, 1).to_vec();
+        let storage = &runs.fixture.context.storage_handle;
+        read_value(storage, RUN_LOG_KEYSPACE, key).await.is_some()
+    };
+
+    let second = next_start(&runs, &first).await;
+    assert_eq!((first.attempts, second.attempts), (1, 2));
+    judge(&runs, &second, 1, (7, 1), true).await;
+    assert_eq!(producer(&runs, &first, &request).await, None);
+    assert!(waits(&first).await && !waits(&second).await);
+
+    run_task(&runs, &second, &request).await;
+    assert_eq!(producer(&runs, &first, &request).await, None);
+    assert!(waits(&second).await);
+    judge(&runs, &second, 2, (7, 1), true).await;
+    let shared = producer(&runs, &first, &request).await;
+    assert_eq!(shared, Some(first.run_id));
+    assert!(waits(&first).await && !waits(&second).await);
+}
+
+// A second attempt gets the result of the first when the workflow judged that one never, as when
+// the coordinator could not fetch its files. It counts as run, and is shared after its verdict.
+#[tokio::test]
+async fn answers_unjudged_retry() {
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let mut open = pinned_task();
+    open.network_allowed = true;
+    let mut secret = pinned_task();
+    secret.secret_placeholders.push(SecretPlaceholder {
+        name: "TOKEN".into(),
+        placeholder: "@@TOKEN@@".into(),
+        env_name: None,
+    });
+    let cases = [(pinned_task(), true), (open, false), (secret, false)];
+    for (number, (mut request, shares)) in cases.into_iter().enumerate() {
+        request.task_key_seed = number.to_string();
+        let run = local_run(&runs).await;
+        end_job(&runs, &run, &request).await;
+        run_task(&runs, &run, &request).await;
+        run_task(&runs, &run, &second_try(&request)).await;
+        let read = GetTaskOperation::new(&runs.fixture.alice, run.run_id, 7);
+        let task = drive(read, context).await.unwrap();
+        assert_eq!((task.attempt, task.cached), (2, false));
+        assert_eq!(producer(&runs, &run, &request).await, None);
+
+        judge(&runs, &run, 1, (7, 2), true).await;
+        let shared = producer(&runs, &run, &request).await;
+        assert_eq!(shared, shares.then_some(run.run_id), "case {number}");
+        let scope = if shares {
+            CacheScope::Group
+        } else {
+            CacheScope::Run
+        };
+        let key = task_key_of(&request.task_key_seed);
+        assert!(lookup(context, &run, scope, &key).await.is_some());
+    }
+}
+
+// Only an unjudged result of the same start answers a second attempt. After a refused one, for a
+// task that has to run and in another start the task needs a job.
+#[tokio::test]
+async fn reruns_judged_retry() {
+    let runs = runs().await;
+    let [mut replace, mut ignore] = [pinned_task(), pinned_task()];
+    replace.saved_results = SavedResults::Replace;
+    ignore.saved_results = SavedResults::Ignore;
+    let mut answered = Vec::new();
+    for (request, refused, start) in [
+        (pinned_task(), false, 1),
+        (pinned_task(), true, 1),
+        (replace, false, 1),
+        (ignore, false, 1),
+        (pinned_task(), false, 2),
+    ] {
+        let mut run = local_run(&runs).await;
+        end_job(&runs, &run, &request).await;
+        run_task(&runs, &run, &request).await;
+        if refused {
+            judge(&runs, &run, 1, (7, 1), false).await;
+        }
+        run.attempts = start;
+        let finished = answer_task(&runs, &run, &second_try(&request)).await;
+        assert_eq!(finished.exit_code.is_none(), finished.error.is_some());
+        answered.push(finished.exit_code == Some(0));
+    }
+    assert_eq!(answered, [true, false, false, false, false]);
+}
+
+// An accepted result with network, secrets or an unpinned image stays with its run, and so does
+// every result of a run whose creator is restricted to some paths.
+#[tokio::test]
+async fn keeps_private_results() {
+    let runs = runs().await;
+    let mut open = pinned_task();
+    open.network_allowed = true;
+    let mut secret = pinned_task();
+    secret.secret_placeholders.push(SecretPlaceholder {
+        name: "TOKEN".into(),
+        placeholder: "@@TOKEN@@".into(),
+        env_name: None,
+    });
+    let cases = [
+        (open, false),
+        (secret, false),
+        (start_task(), false),
+        (pinned_task(), true),
+    ];
+    for (request, restricted) in cases {
+        let mut run = local_run(&runs).await;
+        run.path_restrictions = restricted.then(Vec::new);
+        end_job(&runs, &run, &request).await;
+        run_task(&runs, &run, &request).await;
+        judge(&runs, &run, 1, (7, 1), true).await;
+        assert_eq!(producer(&runs, &run, &request).await, None, "{request:?}");
+        let key = task_key_of(&request.task_key_seed);
+        let own = lookup(&runs.fixture.context, &run, CacheScope::Run, &key).await;
+        let own = own.expect("the run itself gets the result").record;
+        assert_eq!(own.stdout_tail.is_empty(), own.has_secrets);
+    }
+}
+
+// A repeated verdict changes nothing and one without a waiting result is only logged. When the
+// result cannot be judged, the call fails and logs nothing.
+#[tokio::test]
+async fn repeats_verdicts() {
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let request = pinned_task();
+    let run = judged_run(&runs, &request, true).await;
+    let key = task_key_of(&request.task_key_seed);
+    let shared = lookup(context, &run, CacheScope::Group, &key).await;
+    assert!(shared.is_some());
+    for (seq, task, accepted) in [(2, 7, true), (3, 7, false), (4, 9, false)] {
+        let answer = judge(&runs, &run, seq, (task, 1), accepted).await;
+        assert_eq!(answer, HostRpcResult::RunLogAck { seq });
+        let left = lookup(context, &run, CacheScope::Group, &key).await;
+        assert_eq!(left, shared);
+    }
+
+    let broken = waiting_key(run.run_id, run.attempts, 8, 1).to_vec();
+    write(context, RUN_LOG_KEYSPACE, broken, vec![0xff]).await;
+    let answer = judge(&runs, &run, 5, (8, 1), true).await;
+    assert!(matches!(answer, HostRpcResult::Failed(_)), "{answer:?}");
+    let pages = drive(LoadLogOperation::new(run.run_id), context).await;
+    assert_eq!(pages.unwrap()[0].entries.len(), 4);
 }
 
 // A realm hit of another group is copied into the run's area: the task is answered as cached

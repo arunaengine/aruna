@@ -201,7 +201,7 @@ impl Operation for ReconcilePlacementsOperation {
                 self.prune()
             }
             ReconcileStage::Armed => {
-                result.event()?;
+                self.retry_needed |= timer_refused(result)?;
                 self.prune()
             }
             ReconcileStage::Pruned => {
@@ -212,7 +212,7 @@ impl Operation for ReconcilePlacementsOperation {
                 self.deadline()
             }
             ReconcileStage::Deadline => {
-                result.event()?;
+                self.retry_needed |= timer_refused(result)?;
                 self.next_page()
             }
             ReconcileStage::Page => {
@@ -243,6 +243,10 @@ impl Operation for ReconcilePlacementsOperation {
                 // Without a task handle nothing can run the retry.
                 Event::Task(TaskEvent::Error { key: None, .. }) => {
                     PlacementReconcileOutcome::clean()
+                }
+                // A refused timer runs nothing, so the caller plans the next run itself.
+                Event::Task(TaskEvent::Error { .. }) => {
+                    PlacementReconcileOutcome::storage_failure()
                 }
                 _ => PlacementReconcileOutcome::retry_scheduled(self.held.pull_pending),
             })),
@@ -862,6 +866,15 @@ struct HeldTopics {
 
 /// Whether the transitions engine may have local steps to run: an unsettled
 /// transition, or a strategy whose activations nobody initialized yet.
+/// Whether a timer of this pass was refused. Without a task handle there is none to refuse.
+fn timer_refused(result: IoResult) -> Result<bool, IoError> {
+    let event = result.event()?;
+    Ok(matches!(
+        event,
+        Event::Task(TaskEvent::Error { key: Some(_), .. })
+    ))
+}
+
 fn has_transition_work(config: &RealmConfigDocument, now_ms: u64) -> bool {
     config
         .placement_transitions

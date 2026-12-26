@@ -20,7 +20,7 @@ fn pull_state(latest: Option<&str>, auto_update: bool) -> LinkPull {
         last_checked_at: None,
         next_check_ms: 0,
         failures: 0,
-        revision: None,
+        revision: Some(Ulid::from_bytes([20; 16])),
         local_changed: false,
     }
 }
@@ -62,21 +62,31 @@ fn due_checks_lineage() {
 #[test]
 fn limited_pull_retries() {
     let stored = pull_link(Some("2"), true);
+    let rev = stored.pull().unwrap().revision.unwrap();
     let mut operation = due(stored.clone());
     operation.first().unwrap();
     let start = operation.next(child::<_, LinkError>(Ok(Some(stored.clone()))));
     assert_eq!(
         start,
-        Ok(Next::Call(IoCall::child(StartPullOperation::new(
-            local_scope(),
-            stored
-        ))))
+        Ok(Next::Call(IoCall::child(
+            StartPullOperation::new(local_scope(), stored).automatic(rev)
+        )))
     );
     let limited = child::<JobId, LinkError>(Err(LinkError::JobLimit(1)));
     assert_eq!(
         operation.next(limited),
         Ok(Next::Done(Some(NOW_MS + ACTIVE_RETRY_MS)))
     );
+}
+
+#[test]
+fn unavailable_skips_pull() {
+    let mut stored = pull_link(Some("2"), true);
+    stored.pull_mut().unwrap().failures = 1;
+    let mut operation = due(stored.clone());
+    operation.first().unwrap();
+    let checked = child::<_, LinkError>(Ok(Some(stored)));
+    assert_eq!(operation.next(checked), Ok(Next::Done(None)));
 }
 
 #[test]
@@ -388,4 +398,55 @@ fn replaced_update_left() {
     operation.first().unwrap();
     let answer = child::<_, LinkError>(Ok(Some(stored)));
     assert_eq!(operation.next(answer), Ok(Next::Done(())));
+}
+
+#[test]
+fn auto_pull_changed() {
+    let mut stored = pull_link(Some("2"), true);
+    stored.active_job = Some(job_id(1));
+    let rev1 = Ulid::from_bytes([20; 16]);
+    let rev2 = Ulid::from_bytes([21; 16]);
+    let update = RepositoryPull::AutoUpdate {
+        link_id: stored.link_id,
+        expected: rev1,
+    };
+
+    // An edited dataset records local_changed instead of failing the link.
+    let mut operation = settle(Some(update.clone()), None, Some("edited"));
+    operation.first().unwrap();
+    assert_eq!(
+        operation.next(child::<_, LinkError>(Ok(Some(stored.clone())))),
+        Ok(Next::Call(IoCall::child(PushRevisionOperation::new(
+            stored.document_id
+        ))))
+    );
+    let changed = LinkChange::LocalChanged { job_id: job_id(1) };
+    assert_eq!(
+        operation.next(child::<Option<Revision>, LinkError>(Ok(Some((rev2, None))))),
+        Ok(Next::Call(IoCall::child(ApplyChangeOperation::new(
+            local_scope(),
+            stored.clone(),
+            changed
+        ))))
+    );
+
+    // An unrelated failure on an unchanged dataset still fails the link.
+    let mut operation = settle(Some(update), None, Some("broken"));
+    operation.first().unwrap();
+    operation
+        .next(child::<_, LinkError>(Ok(Some(stored.clone()))))
+        .unwrap();
+    let failed = LinkChange::Finish {
+        job_id: job_id(1),
+        outcome: Box::new(PushOutcome::Failed(LinkFailure::Other("broken".into()))),
+        requeue: false,
+    };
+    assert_eq!(
+        operation.next(child::<Option<Revision>, LinkError>(Ok(Some((rev1, None))))),
+        Ok(Next::Call(IoCall::child(ApplyChangeOperation::new(
+            local_scope(),
+            stored,
+            failed
+        ))))
+    );
 }

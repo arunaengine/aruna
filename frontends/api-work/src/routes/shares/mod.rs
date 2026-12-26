@@ -21,7 +21,8 @@ use aruna_ops_data::shares::lifecycle::{
 };
 use aruna_ops_data::shares::rules::required_permission;
 use aruna_ops_data::shares::store::{
-    GetShareOperation, ListSharesOperation, ReadUsesOperation, ShareEventsOperation,
+    GetShareOperation, ListSharesOperation, LiveLinksOperation, ReadUsesOperation,
+    ShareEventsOperation,
 };
 use aruna_ops_identity::auth::bearer_token::UserCutoffOperation;
 use aruna_ops_identity::auth::error::AuthorizeError;
@@ -316,7 +317,7 @@ pub async fn create_share(
         .map_err(share_error)?;
     tracing::info!(share_id = %link.id, "Created share link");
     let details = ShareDetails {
-        share: share_info(&link, ShareUses::default(), (now, None)),
+        share: share_info(&link, ShareUses::default(), true, (now, None)),
         token: link.link_token(),
     };
     Ok((StatusCode::CREATED, Json(details)))
@@ -334,6 +335,8 @@ pub async fn create_share(
 **Behavior**
 - The filter applies to each scanned page. An empty filtered page can carry a next cursor.
 - Tokens are not listed; read one link to copy its token again.
+- `status` is `revoked` for a link that was revoked, that a cutoff of the caller ended, or whose
+  bucket was deleted, also when another one has its name now. `revoked_at` tells only the first.
 - `downloads`, `uploads` and `last_access_at` are counted with each access log entry, so the
   list needs no log reads."#,
     params(InventoryQuery),
@@ -364,11 +367,10 @@ pub async fn list_shares(
         ])
     });
     let uses = link_uses(&state, &links).await?;
+    let live = live_links(&state, &links).await?;
     let times = (unix_timestamp_secs(), links_cutoff(&state, &auth).await?);
-    let shares = links
-        .iter()
-        .zip(uses)
-        .map(|(link, uses)| share_info(link, uses, times))
+    let shares = (links.iter().zip(uses).zip(live))
+        .map(|((link, uses), live)| share_info(link, uses, live, times))
         .collect();
     Ok(Json(ShareList {
         shares,
@@ -401,9 +403,11 @@ pub async fn get_share(
     let link = own_share(&state, &auth, &id).await?;
     let uses = link_uses(&state, std::slice::from_ref(&link)).await?;
     let uses = uses.first().copied().unwrap_or_default();
+    let live = live_links(&state, std::slice::from_ref(&link)).await?;
+    let live = live.first().copied().unwrap_or_default();
     let times = (unix_timestamp_secs(), links_cutoff(&state, &auth).await?);
     Ok(Json(ShareDetails {
-        share: share_info(&link, uses, times),
+        share: share_info(&link, uses, live, times),
         token: link.link_token(),
     }))
 }
@@ -511,12 +515,19 @@ async fn links_cutoff(state: &ServerState, auth: &AuthContext) -> ServerResult<O
     cutoff.map_err(|error| ServerError::InternalError(error.into()))
 }
 
-fn share_info(link: &ShareLink, uses: ShareUses, (now, cutoff): (u64, Option<u64>)) -> ShareInfo {
+/// The link as its owner sees it; `live` tells whether its bucket is still the one it was made for.
+fn share_info(
+    link: &ShareLink,
+    uses: ShareUses,
+    live: bool,
+    (now, cutoff): (u64, Option<u64>),
+) -> ShareInfo {
     let ended = link.revoked_at.is_some() || link.cut_off(cutoff);
     let status = match (ended, link.active(now)) {
         (true, _) => ShareStatus::Revoked,
-        (false, true) => ShareStatus::Active,
         (false, false) => ShareStatus::Expired,
+        (false, true) if live => ShareStatus::Active,
+        (false, true) => ShareStatus::Revoked,
     };
     ShareInfo {
         id: link.id.to_string(),
@@ -638,6 +649,13 @@ fn share_error(error: ShareError) -> ServerError {
 async fn link_uses(state: &ServerState, links: &[ShareLink]) -> ServerResult<Vec<ShareUses>> {
     let ids = links.iter().map(|link| link.id).collect();
     drive(ReadUsesOperation::new(ids), &state.get_ctx())
+        .await
+        .map_err(store_error)
+}
+
+/// Whether the bucket of each of `links` is still the one it was made for, in order.
+async fn live_links(state: &ServerState, links: &[ShareLink]) -> ServerResult<Vec<bool>> {
+    drive(LiveLinksOperation::new(links), &state.get_ctx())
         .await
         .map_err(store_error)
 }

@@ -222,6 +222,22 @@ async fn names_paged_hits() {
     assert_eq!(found.keys, ["c/s1.fastq", "e/s1.fastq"]);
 }
 
+// A long name part is found by its start, like a short one.
+#[tokio::test]
+async fn long_names_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let indexes = Arc::new(RangeIndexes::new(dir.path()));
+    let key = format!("runs/sample{}.csv", "x".repeat(60));
+    let changes = vec![put(&key)];
+    indexes.apply(set(), range(), 1, changes).await.unwrap();
+    let part = format!("SAMPLE{}", "x".repeat(60));
+    for names in ["sample", part.as_str()] {
+        let names = query(Bound::Unbounded, Bound::Unbounded, Some(names), 10);
+        let found = indexes.search(set(), range(), 1, names).await.unwrap();
+        assert_eq!(found.keys, [key.as_str()]);
+    }
+}
+
 // A term too common to scan walks a bounded number of keys per page and still continues
 // to every hit, while a rare term of the same index is scanned.
 #[tokio::test]

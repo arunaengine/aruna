@@ -5,18 +5,19 @@
 
 use std::collections::BTreeMap;
 
+use aruna_workflow_contract::host::SavedResults;
 use aruna_workflow_contract::message::{RunStartPayload, TaskState};
 use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage, WorkflowLanguage};
 use aruna_workflow_contract::{
-    ContractError, CoordinatorMode, HostToCoordinator, LiveWorkflowEvent, PreflightKind,
-    PreflightResult,
+    ContractError, CoordinatorMode, CoordinatorToHost, HostRpcRequest, HostToCoordinator,
+    LiveWorkflowEvent, PreflightKind, PreflightResult,
 };
 use serde_json::{Map, Value, json};
 
 use crate::host::{FakeHost, MockNode, TaskMode, drive_run};
 use crate::workflows::{
-    COMPOSED, COMPOSED_NEXTFLOW, EQUAL_FILES, REVERSE_TOOL, SHOUT_PROCESS, SHOUT_TOOL, SNAKEMAKE,
-    source,
+    ARGO, COMPOSED, COMPOSED_NEXTFLOW, CWL, EQUAL_FILES, FIXTURES, REVERSE_TOOL, SHOUT_PROCESS,
+    SHOUT_TOOL, SNAKEMAKE, source,
 };
 
 pub fn snakemake_start() -> RunStartPayload {
@@ -514,6 +515,200 @@ async fn retries_killed_step() {
         }
         host.finished().await.expect("a clean end");
     }
+}
+
+const FORGETFUL: &str = r#"process WRITE {
+    container 'debian:stable-slim'
+    errorStrategy 'retry'
+    maxRetries 1
+
+    output:
+    path 'written.txt'
+
+    script:
+    'touch written.txt'
+}
+
+workflow {
+    WRITE()
+}
+"#;
+
+/// The task number and attempt of each verdict in the run log, and whether it accepted them, as
+/// the node reads them.
+fn verdicts(node: &MockNode) -> Vec<(Option<u64>, u64, bool)> {
+    let changes = node.log.iter().filter_map(|entry| match entry {
+        RunLogEntry::Change { change_json, .. } => Some(change_json),
+        RunLogEntry::Begin { .. } => None,
+    });
+    (changes.filter(|change| change["change"] == "validated"))
+        .map(|change| {
+            let attempt = change["attempt"].as_u64().expect("an attempt");
+            let accepted = change["accepted"].as_bool().expect("a verdict");
+            (change["task"].as_u64(), attempt, accepted)
+        })
+        .collect()
+}
+
+// A task that ends with 0 but writes no output file counts as failed. The node hears that verdict
+// before the task is tried again, so it shares only the result of the second try.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reports_missing_output() {
+    let mut start = snakemake_start();
+    start.source = source(&[("main.nf", FORGETFUL)]);
+    start.entrypoint = "main.nf".into();
+    start.language = Some(WorkflowLanguage::Nextflow);
+    let (mut host, _) = FakeHost::greeted(CoordinatorMode::Run, "run-forgetful").await;
+    let mut node = MockNode::new(TaskMode::Succeed);
+    node.forgetful = 1;
+    host.send(&HostToCoordinator::RunStart(start)).await;
+    let finished = loop {
+        match host.receive().await.expect("an open channel") {
+            CoordinatorToHost::RpcRequest { call_id, request } => {
+                if let HostRpcRequest::StartTask(task) = &request {
+                    let judged = verdicts(&node).len() as u32;
+                    assert_eq!(judged + 1, task.attempt, "{}", task.name);
+                }
+                let result = node.answer(request).expect("an answer");
+                let answer = HostToCoordinator::RpcResponse { call_id, result };
+                host.send(&answer).await;
+            }
+            CoordinatorToHost::LiveEvent { .. } => {}
+            CoordinatorToHost::RunFinished(finished) => break finished,
+            other => panic!("unexpected frame {other:?}"),
+        }
+    };
+    assert!(finished.success, "{:?}", finished.error);
+    let seeds: Vec<_> = (node.tasks.iter())
+        .map(|task| &task.task_key_seed)
+        .collect();
+    assert!(
+        matches!(&seeds[..], [first, second] if first == second),
+        "both tries have one key"
+    );
+    let saved = node.tasks.iter().map(|task| task.saved_results);
+    let saved: Vec<_> = saved.collect();
+    assert_eq!(saved, [SavedResults::Use, SavedResults::Replace]);
+    let number = node.tasks[0].task_id;
+    assert!(number.is_some());
+    assert_eq!(verdicts(&node), [(number, 1, false), (number, 2, true)]);
+    host.finished().await.expect("a clean end");
+}
+
+// In every language the workflow accepts each attempt that ended well by the task number and the
+// attempt it started with, also after the node lost the first attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn judges_started_attempts() {
+    for fixture in &FIXTURES {
+        let mut start = snakemake_start();
+        start.source = fixture.source();
+        start.entrypoint = fixture.entrypoint.into();
+        start.language = fixture.language;
+        let (mut lost, mut again) = (1, None);
+        match fixture.name {
+            "argo" => {
+                let rule = "retryStrategy: {retryPolicy: Always}\n    container:";
+                let text = ARGO.replace("container:", rule);
+                start.source = source(&[(fixture.entrypoint, &text)]);
+                // Argo makes every try a task of its own.
+                again = Some((Some(2), 1));
+            }
+            // Its Argo tools have no rule for another try.
+            "composed" => {
+                start.inputs = json!({"text": INPUT});
+                (lost, again) = (0, Some((Some(2), 1)));
+            }
+            "galaxy" => start.inputs = json!({"input": INPUT}),
+            _ => {}
+        }
+        let mut node = input_node();
+        node.lost = lost;
+        let node = finished_run(&format!("run-{}", fixture.name), start, node).await;
+        // WDL and Galaxy write the files of their results as text.
+        let values = logged_results(&node);
+        assert!(values.is_empty(), "{}: {values:?}", fixture.name);
+        let started = (node.tasks.iter()).map(|task| (task.task_id, u64::from(task.attempt)));
+        let started: Vec<_> = started.collect();
+        let again = again.unwrap_or((started[0].0, 2));
+        let numbered = started.iter().all(|(task, _)| task.is_some());
+        let whole = numbered && started.contains(&again);
+        assert!(whole, "{}: {started:?}", fixture.name);
+        let mut accepted: Vec<_> = (verdicts(&node).into_iter())
+            // A task without a job, like a Snakemake target, is accepted too.
+            .filter(|(task, attempt, yes)| *yes && started.contains(&(*task, *attempt)))
+            .map(|(task, attempt, _)| (task, attempt))
+            .collect();
+        let mut expected = started[lost..].to_vec();
+        accepted.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(accepted, expected, "{}", fixture.name);
+    }
+}
+
+const UNCACHED: &str = r#"process KEEP {
+    container 'debian:stable-slim'
+
+    output:
+    path 'kept.txt'
+
+    script:
+    'touch kept.txt'
+}
+
+process STAMP {
+    container 'debian:stable-slim'
+    cache false
+
+    output:
+    path 'stamp.txt'
+
+    script:
+    'date > stamp.txt'
+}
+
+workflow {
+    KEEP()
+    STAMP()
+}
+"#;
+
+const UNREUSED: &str = r#"cwlVersion: v1.2
+class: CommandLineTool
+baseCommand: [date]
+hints:
+  DockerRequirement:
+    dockerPull: debian:stable-slim
+  WorkReuse:
+    enableReuse: false
+inputs: []
+outputs: []
+"#;
+
+// Nextflow's `cache false` and CWL's `enableReuse: false` reach the node, which then answers with
+// no saved result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sends_cache_directive() {
+    let mut start = snakemake_start();
+    start.source = source(&[("main.nf", UNCACHED)]);
+    start.entrypoint = "main.nf".into();
+    start.language = Some(WorkflowLanguage::Nextflow);
+    let node = MockNode::new(TaskMode::Succeed);
+    let node = finished_run("run-uncached", start, node).await;
+    let mut saved: Vec<_> = (node.tasks.iter())
+        .map(|task| (task.step_id.as_str(), task.saved_results))
+        .collect();
+    saved.sort_by_key(|(step, _)| *step);
+    let expected = [("KEEP", SavedResults::Use), ("STAMP", SavedResults::Ignore)];
+    assert_eq!(saved, expected);
+
+    let mut start = snakemake_start();
+    start.source = source(&[("tool.cwl", UNREUSED)]);
+    start.entrypoint = "tool.cwl".into();
+    start.language = Some(WorkflowLanguage::Cwl);
+    let node = MockNode::new(TaskMode::Succeed);
+    let node = finished_run("run-unreused", start, node).await;
+    let saved: Vec<_> = node.tasks.iter().map(|task| task.saved_results).collect();
+    assert_eq!(saved, [SavedResults::Replace]);
 }
 
 const PRINTING: &str = r#"process SAY {
@@ -1051,4 +1246,95 @@ async fn lowered_step_settings() {
         .find(|t| t.step_id == "shout")
         .expect("shout");
     assert_eq!(second.site.as_deref(), Some("giessen"));
+}
+
+pub fn code_start() -> RunStartPayload {
+    let tool = r#"cwlVersion: v1.2
+class: CommandLineTool
+baseCommand: [grep, nothing, /dev/null]
+successCodes: [0, 1]
+hints:
+  DockerRequirement:
+    dockerPull: debian:stable-slim
+inputs: []
+outputs:
+  code:
+    type: int
+    outputBinding:
+      outputEval: $(runtime.exitCode)
+"#;
+    let mut start = snakemake_start();
+    start.source = source(&[("tool.cwl", tool)]);
+    start.entrypoint = "tool.cwl".into();
+    start.language = Some(WorkflowLanguage::Cwl);
+    start
+}
+
+fn logged_results(node: &MockNode) -> Vec<Value> {
+    (node.log.iter())
+        .filter_map(|entry| match entry {
+            RunLogEntry::Change { change_json, .. } if change_json["change"] == "outputs" => {
+                change_json.get("values").cloned()
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logs_result_values() {
+    let mut int_node = MockNode::new(TaskMode::Succeed);
+    int_node.accepted_code = Some(1);
+    let int_node = finished_run("run-val-int", code_start(), int_node).await;
+    assert_eq!(logged_results(&int_node), [json!({"code": 1})]);
+    let seqs: Vec<u64> = (int_node.log.iter())
+        .filter_map(|entry| match entry {
+            RunLogEntry::Change { seq, .. } => Some(*seq),
+            RunLogEntry::Begin { .. } => None,
+        })
+        .collect();
+    assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
+
+    let mut file_start = snakemake_start();
+    file_start.source = source(&[("hello.cwl", CWL)]);
+    file_start.entrypoint = "hello.cwl".into();
+    file_start.language = Some(WorkflowLanguage::Cwl);
+    let file_node =
+        finished_run("run-val-file", file_start, MockNode::new(TaskMode::Succeed)).await;
+    assert!(logged_results(&file_node).is_empty());
+
+    let record_tool = r#"cwlVersion: v1.2
+class: CommandLineTool
+baseCommand: [grep, nothing, /dev/null]
+successCodes: [0, 1]
+hints:
+  DockerRequirement:
+    dockerPull: debian:stable-slim
+inputs: []
+outputs:
+  code:
+    type: int
+    outputBinding:
+      outputEval: $(runtime.exitCode)
+  bundle:
+    type:
+      type: record
+      fields:
+        count:
+          type: int
+          outputBinding:
+            outputEval: $(runtime.exitCode)
+        file:
+          type: File
+          outputBinding:
+            glob: out.txt
+"#;
+    let mut rec_start = snakemake_start();
+    rec_start.source = source(&[("record.cwl", record_tool)]);
+    rec_start.entrypoint = "record.cwl".into();
+    rec_start.language = Some(WorkflowLanguage::Cwl);
+    let mut rec_node = MockNode::new(TaskMode::Succeed);
+    rec_node.accepted_code = Some(1);
+    let rec_node = finished_run("run-val-rec", rec_start, rec_node).await;
+    assert_eq!(logged_results(&rec_node), [json!({"code": 1})]);
 }

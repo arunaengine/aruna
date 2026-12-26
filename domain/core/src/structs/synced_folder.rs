@@ -381,6 +381,13 @@ pub enum SyncAction {
     Forget,
 }
 
+/// Whether a scan of a folder answers a file under this name: every part is a plain name and none
+/// is the directory that the folder keeps its own files in.
+pub fn scannable(relative: &str) -> bool {
+    let own = SYNC_TRASH_DIR.split('/').next();
+    (relative.split('/')).all(|part| !matches!(part, "" | "." | "..") && Some(part) != own)
+}
+
 /// The one place LB1 is decided. It is pure, total and takes no I/O: the
 /// adapter's guard repeats the same rule when it renames.
 pub fn decide(

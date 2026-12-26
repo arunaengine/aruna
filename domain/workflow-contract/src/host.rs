@@ -101,6 +101,21 @@ pub struct StartTask {
     /// The environment variables whose values the node takes from the run's secrets.
     pub secret_placeholders: Vec<SecretPlaceholder>,
     pub step_settings: Option<ArunaStepSettings>,
+    #[serde(default)]
+    pub saved_results: SavedResults,
+}
+
+/// What a task does with the saved results of its scope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedResults {
+    /// A saved result answers the task.
+    #[default]
+    Use,
+    /// The task runs, and its result replaces the saved one, as for a retry.
+    Replace,
+    /// The task runs, and its result is not saved, as with Nextflow `cache false`.
+    Ignore,
 }
 
 /// Where the wrapper expects its folders inside the task container.

@@ -346,3 +346,26 @@ fn kept_branch_merged() {
     let answer = run.next(child(Ok::<_, GitError>(merged.clone())));
     assert_eq!(answer, Ok(Next::Done(merged)));
 }
+
+// Shared record ids must not merge the wrong conflict; each derived id picks its own ref.
+#[test]
+fn resolves_shared_record() {
+    let record = Ulid::from(7);
+    let branch = conflict_ref("heads", record);
+    let tag = conflict_ref("tags", record);
+    let branch_id = super::super::versions::parse_conflict(&branch, "a")
+        .expect("branch")
+        .id;
+    let tag_id = super::super::versions::parse_conflict(&tag, "b")
+        .expect("tag")
+        .id;
+    assert_ne!(branch_id, tag_id);
+    let refs = [(branch.as_str(), "a"), (tag.as_str(), "b")];
+    let answer = resolving(record).next(opened(&refs));
+    assert_eq!(answer, Err(GitError::NotFound));
+    // Tag sorts after heads; resolving its id must refuse the tag instead of merging the branch.
+    let answer = resolving(tag_id).next(opened(&refs));
+    assert!(matches!(answer, Err(GitError::Refused(_))));
+    let mut run = resolving(branch_id);
+    assert!(asks_child(&run.next(opened(&refs))));
+}

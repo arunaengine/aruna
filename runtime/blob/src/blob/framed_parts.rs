@@ -6,7 +6,7 @@
 use super::BlobHandler;
 use super::backend::rebuild_backend_path;
 use super::frames::{READ_MEMORY, read_range};
-use super::io::compose_chunk;
+use super::io::{check_part, compose_chunk};
 use super::pithos::Share;
 use crate::codec::{
     FRAME_SIZE, FrameEncoder, FrameWriter, Guard, PART_MIN, compressor_memory, padding, padding_len,
@@ -395,11 +395,13 @@ impl BlobHandler {
             .map_err(|_| late())?
             .map_err(read)?;
         let mut encoder = FrameEncoder::new(level).holding(share.clone());
+        let mut hasher = blake3::Hasher::new();
         while let Some(chunk) = timeout(self.transfer_idle_timeout(), stream.next())
             .await
             .map_err(|_| late())?
         {
             let chunk = chunk.map_err(|error| BlobError::ReadError(error.to_string()))?;
+            hasher.update(&chunk);
             for piece in encoder.push(&chunk).await? {
                 if let Some(sink) = sink.as_mut()
                     && !sink.send(piece).await
@@ -415,11 +417,7 @@ impl BlobHandler {
             return Err(stopped());
         }
         let original: u64 = frames.iter().map(|frame| u64::from(frame.original)).sum();
-        if original != location.blob_size {
-            return Err(BlobError::IntegrityCheckFailed(
-                "a staged part has the wrong size".to_string(),
-            ));
-        }
+        check_part(location, (original, location.blob_size), Some(&hasher))?;
         Ok(frames)
     }
 

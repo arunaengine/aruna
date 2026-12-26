@@ -346,7 +346,7 @@ impl IncomingVersionOperation {
                 return self.fail(IncomingVersionError::InvalidReferenceAdvance);
             };
             let Some(pointer) = existing_pointer else {
-                return self.fail(IncomingVersionError::InvalidReferenceAdvance);
+                return self.fail(IncomingVersionError::OrdinaryNeeded);
             };
             if incoming_generation != advance.generation {
                 return self.fail(IncomingVersionError::InvalidReferenceAdvance);
@@ -370,7 +370,7 @@ impl IncomingVersionOperation {
                 || pointer.version_id != advance.predecessor
                 || !advanced.supersedes(Some(&pointer))
             {
-                return self.fail(IncomingVersionError::InvalidReferenceAdvance);
+                return self.fail(IncomingVersionError::OrdinaryNeeded);
             }
 
             self.existing_current_pointer = Some(pointer.clone());

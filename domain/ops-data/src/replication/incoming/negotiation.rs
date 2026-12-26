@@ -631,14 +631,18 @@ impl IncomingVersionOperation {
             Err(error) => return self.fail(error.into()),
         };
         self.replaced_logical_bytes = location.as_ref().map_or(0, |location| location.blob_size);
-        // The same content is already here only while the backend still has its copy.
+        // The same content is already here only while the backend still has its copy. A reference to
+        // the version keeps a copy too, unless a distributed bucket decides which member holds one.
         let incoming = self.manifest.blob.as_ref().map(|blob| &blob.hash);
         let stored = self
             .replaced_version
             .as_ref()
             .and_then(BlobVersion::blob_hash);
-        let same = stored.is_some() && stored == incoming;
-        if let Some(location) = location.filter(|_| same && !self.is_reference_item()) {
+        let same = match self.is_reference_item() {
+            true => self.manifest.distribution.is_none(),
+            false => stored.is_some() && stored == incoming,
+        };
+        if let Some(location) = location.filter(|_| same) {
             let stat = BlobEffect::StatCopy { location };
             return self.blob(IncomingVersionState::StatReplacedCopy, stat);
         }
@@ -646,11 +650,15 @@ impl IncomingVersionOperation {
     }
 
     /// A copy the backend reports missing, or cannot report on, is replaced like other content.
+    /// A reference brings no content, so it waits for the backend's answer.
     pub(super) fn accept_replaced_stat(&mut self, event: Event) -> Turn {
         let received = event.label();
         match event.into_blob() {
             Ok(BlobEvent::CopyStat { exists: true }) => {
                 self.send_negotiation(ReplicationNegotiationResult::AlreadyReplicatedVersion)
+            }
+            Ok(BlobEvent::Error(error)) if self.is_reference_item() => {
+                self.reject_negotiation(error.into())
             }
             Ok(BlobEvent::CopyStat { exists: false } | BlobEvent::Error(_)) => {
                 let replaced = self.replaced_version.as_ref();

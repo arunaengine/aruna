@@ -182,6 +182,7 @@ impl ProvenanceCrate {
             property.insert("description".into(), json!(RELEASE_INCOMPLETE));
             self.put(&key, &property);
             self.add_ref(id, "additionalProperty", &key);
+            self.incomplete(RELEASE_INCOMPLETE);
         }
         crates
     }

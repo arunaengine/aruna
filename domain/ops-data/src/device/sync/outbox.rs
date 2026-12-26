@@ -22,7 +22,7 @@ use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_core::structs::synced_folder::{
     EntrySide, EntryState, FolderState, LocalOrigin, SyncBase, SyncPull, SyncPullAck, SyncRefusal,
-    SyncedBytes, SyncedFolder,
+    SyncedBytes, SyncedFolder, scannable,
 };
 use aruna_core::types::{Key, Value};
 use tracing::{info, warn};
@@ -362,7 +362,9 @@ impl ForwardUploadOperation {
             return Ok(Next::Done(ForwardOutcome::Settled));
         }
         // A deletion the owner stopped propagating stays local; the next pass reports it.
-        if self.upload.deleted && !folder.propagate_deletes {
+        // A name that no scan of the folder answers was never missing, so it is no deletion.
+        let stays = !folder.propagate_deletes || !scannable(&self.upload.relative);
+        if self.upload.deleted && stays {
             return self.drop_row();
         }
         let ids = (self.realm_id, self.node_id);
@@ -999,31 +1001,38 @@ mod tests {
 
     #[tokio::test]
     async fn drops_suppressed_delete() {
-        // Propagation was turned off after the deletion queued: it is never forwarded.
+        // Propagation was turned off after the deletion queued, or no scan answers the name:
+        // it is never forwarded.
         let (_tempdir, context) = context().await;
         let context = Arc::new(context);
-        let folder = folder(Ulid::generate());
-        store_folder(&context, &folder).await.unwrap();
-        let entry = SyncUpload {
-            deleted: true,
-            ..upload(folder.folder_id)
-        };
-        store(&context, &entry).await;
+        for (propagate_deletes, relative) in [(false, "notes.txt"), (true, "data//notes.txt")] {
+            let folder = SyncedFolder {
+                propagate_deletes,
+                ..folder(Ulid::generate())
+            };
+            store_folder(&context, &folder).await.unwrap();
+            let entry = SyncUpload {
+                relative: relative.to_string(),
+                deleted: true,
+                ..upload(folder.folder_id)
+            };
+            store(&context, &entry).await;
 
-        assert_eq!(
-            forward(&context, entry.clone()).await,
-            ForwardOutcome::Settled
-        );
-        assert!(
-            read_value(
-                &context,
-                SYNC_UPLOAD_KEYSPACE,
-                base_key(entry.folder_id, &entry.relative),
-                None,
-            )
-            .await
-            .is_none()
-        );
+            assert_eq!(
+                forward(&context, entry.clone()).await,
+                ForwardOutcome::Settled
+            );
+            assert!(
+                read_value(
+                    &context,
+                    SYNC_UPLOAD_KEYSPACE,
+                    base_key(entry.folder_id, &entry.relative),
+                    None,
+                )
+                .await
+                .is_none()
+            );
+        }
     }
 
     #[tokio::test]

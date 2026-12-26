@@ -46,13 +46,15 @@ fn local_object(
         ));
     }
     let location = ObjectLocation::parse(value)?;
-    match location.key.split_once("?versionId=") {
-        Some((key, version)) => Some((
-            location.bucket,
-            key.to_string(),
-            Some(Ulid::from_string(version).ok()?),
-        )),
-        None => Some((location.bucket, location.key, None)),
+    let (key, version) = split_version(&location.key)?;
+    Some((location.bucket, key.to_string(), version))
+}
+
+/// The key of an `s3://` name and the version that `?versionId=` names behind it.
+pub(crate) fn split_version(key: &str) -> Option<(&str, Option<Ulid>)> {
+    match key.split_once("?versionId=") {
+        Some((key, version)) => Some((key, Some(Ulid::from_string(version).ok()?))),
+        None => Some((key, None)),
     }
 }
 
