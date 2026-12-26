@@ -563,20 +563,36 @@ pub async fn get_metadata_document(
     path = "/metadata/{document_id}",
     tag = "metadata/documents",
     summary = "Delete a metadata document",
-    description = r#"Deletes a metadata document and tombstones its RO-Crate graph.
+    description = r#"Deletes a metadata document as far as the answering holder knows its changes.
 
 **Authentication**: realm bearer token with WRITE on the document's permission path. A node that
 does not hold the document forwards the delete to a holder that re-runs that check under the
 caller's own token.
 
 **Behavior**
-- The delete itself is applied by the document's persistent-id authority.
-- Acceptance is durable but asynchronous: the graph tombstone, the removal from listings, search
-  and query results, and the pruning of remote replicas follow, so the document can still answer
-  reads for a short window."#,
+- Any holder of the document applies the delete. It covers every change that this holder had
+  accepted.
+- If another holder had accepted a create or edit that no delete covers, at most 7 days before or
+  after the delete, the document comes back with all its changes on every holder. The user who
+  deleted it gets a `dataset.kept` notification. After several deletes, each needs such a change.
+- Otherwise a change that no delete covers goes with the document, and its author gets a
+  `change.dropped` notification.
+- Until it comes back the document answers like a deleted one in reads, listings, search and queries, and
+  its persistent identifier answers 404.
+- Acceptance is durable but asynchronous: the other holders follow, so the document can still
+  answer reads for a short window.
+
+**Limits**
+- A draft that no server has accepted is no change and does not keep a document.
+- Only the server that accepted a save is certain to know it right after. A delete that another
+  server answers may not cover that save, and the document then comes back.
+- The 7 days are counted by the clocks of the servers that accepted the save and the delete. If one
+  of them is off by more than that, the document stays deleted and the author of the save is told.
+- Whoever operates a server of the realm can state a false time for its saves and deletes, and so
+  bring a document back or keep a delete from being overruled."#,
     params(("document_id" = String, Path, description = "Metadata document id, a structured document ULID as returned by create or list")),
     responses(
-        (status = 204, description = "Delete durably accepted; tombstoning, listing and query visibility, and replica pruning may still be catching up"),
+        (status = 204, description = "Delete durably accepted; other holders, listings and query visibility may still be catching up"),
         (status = 400, description = "Document id that is not a structured metadata id, or an unusable bearer forwarding carrier", body = ErrorResponse),
         (status = 401, description = "Missing or invalid bearer token, or a holder rejected the forwarded credential", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or WRITE is denied on the document", body = ErrorResponse),

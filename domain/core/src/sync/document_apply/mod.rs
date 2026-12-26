@@ -8,6 +8,8 @@ mod agreement_tests;
 pub mod batch;
 pub mod create;
 pub mod cursor;
+#[cfg(test)]
+mod deletion_tests;
 pub mod distribution;
 #[cfg(test)]
 mod event_rules;

@@ -231,11 +231,14 @@ fn document_lifecycle_deleted(
                 && event.record.realm_id == record.realm_id
                 && event.record.group_id == record.group_id
         }
-        MetadataLifecycleRecord::Delete { event } => {
-            event.tombstone.document_id == record.document_id
-                && event.tombstone.graph_iri == record.graph_iri
-                && event.tombstone.realm_id == record.realm_id
-                && event.tombstone.group_id == record.group_id
+        MetadataLifecycleRecord::Delete { .. } | MetadataLifecycleRecord::DeleteSeen { .. } => {
+            let tombstone = lifecycle.deletion().map(|event| &event.tombstone);
+            tombstone.is_some_and(|tombstone| {
+                tombstone.document_id == record.document_id
+                    && tombstone.graph_iri == record.graph_iri
+                    && tombstone.realm_id == record.realm_id
+                    && tombstone.group_id == record.group_id
+            })
         }
     };
     if !matches {
@@ -243,6 +246,7 @@ fn document_lifecycle_deleted(
             "metadata document lifecycle record mismatch".to_string(),
         ));
     }
+    // Whether a deletion that names what it had seen hides the document, its graph row says.
     Ok(matches!(lifecycle, MetadataLifecycleRecord::Delete { .. }))
 }
 

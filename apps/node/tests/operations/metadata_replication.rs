@@ -1602,6 +1602,8 @@ async fn wait_metadata_state(
     .await
 }
 
+/// Waits until no node shows the document any more. Each keeps its graph, for a change that the
+/// deletion had not seen.
 async fn wait_metadata_absence(
     nodes: &[TestNode],
     group_id: Ulid,
@@ -1618,8 +1620,8 @@ async fn wait_metadata_absence(
             .await
             .is_err();
             let export = export_rocrate_jsonld(&node.context, graph_iri.to_string());
-            let graph_absent = export.await.is_err();
-            if !(document_absent && graph_absent) {
+            let graph_kept = export.await.is_ok();
+            if !(document_absent && graph_kept) {
                 pending += 1;
             }
         }

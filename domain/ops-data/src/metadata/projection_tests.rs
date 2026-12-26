@@ -59,7 +59,9 @@ async fn transactional_projection_write(
     let commit = ProjectionCommitOperation {
         deletes: Vec::new(),
         writes,
-        graph_iris,
+        graphs: (graph_iris.into_iter())
+            .map(|graph_iri| (graph_iri, None))
+            .collect(),
         held: Vec::new(),
         fence: fence.clone(),
     };
@@ -1763,7 +1765,7 @@ fn deleted_graph_conflicts() {
     let mut commit = ProjectionCommitOperation {
         deletes: Vec::new(),
         writes: aruna_core::storage_entries::registry_write_entries(&event.record).unwrap(),
-        graph_iris: BTreeSet::from([event.record.graph_iri.clone()]),
+        graphs: BTreeMap::from([(event.record.graph_iri.clone(), None)]),
         held: Vec::new(),
         fence: WriteFence::default(),
     };

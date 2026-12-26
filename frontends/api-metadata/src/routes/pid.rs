@@ -228,7 +228,7 @@ async fn resolve_pid(
 **Behavior**
 - The authority stores `admin-withdrawn`, the actor and the reason, and writes a
   `WithdrawPersistentId` metadata audit row in the same transaction.
-- Normal document deletion instead stores `tombstoned`.
+- Normal document deletion keeps the identifier, which answers 404 until the document comes back.
 - The transition is terminal and idempotent.
 
 **Limits**

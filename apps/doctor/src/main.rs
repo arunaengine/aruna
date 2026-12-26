@@ -256,8 +256,17 @@ async fn run_command() -> Result<(), CliError> {
             })
             .await?
         }
-        Commands::Compare { files, shards } => {
-            compare_nodes(CompareRequest { files, shards }).await?
+        Commands::Compare {
+            files,
+            shards,
+            confirm,
+        } => {
+            let request = CompareRequest {
+                files,
+                shards,
+                confirm,
+            };
+            compare_nodes(request).await?
         }
         Commands::Realm { command } => match command {
             RealmCommands::Export {

@@ -4,7 +4,10 @@
 
 use super::*;
 use aruna_core::calls::ChildOutcome;
-use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
+use aruna_core::document::{
+    DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentOutboxRecord,
+    DocumentSyncRevision,
+};
 use aruna_core::events::StorageEvent;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::run_entropy;
@@ -207,7 +210,7 @@ fn to_sidecars(commit: &mut UpdateCommitOperation, stored: &MetadataRegistryReco
 }
 
 fn sidecars(record: &MetadataRegistryRecord) -> Vec<Option<Value>> {
-    vec![encoded(&create_event(record))]
+    vec![encoded(&create_event(record)), None]
 }
 
 /// Runs a commit with the create's history to its writes.
@@ -510,7 +513,7 @@ fn commit_runs_ordered() {
     let Ok(Next::Call(IoCall::Read(reads))) = commit.next(page(Vec::new(), None)) else {
         panic!("expected the sidecar reads");
     };
-    assert_eq!(reads.len(), 1);
+    assert_eq!(reads.len(), 2);
     let Ok(Next::Call(IoCall::Effect(scan))) = commit.next(IoResult::Values(sidecars(&record)))
     else {
         panic!("expected the history scan");
@@ -637,7 +640,7 @@ fn fenced_commit(
     let Ok(Next::Call(IoCall::Read(reads))) = to_sidecars(&mut commit, &record) else {
         panic!("expected the sidecar and fence reads");
     };
-    assert_eq!(reads.len(), 1 + closed.len(), "one read per fenced bucket");
+    assert_eq!(reads.len(), 2 + closed.len(), "one read per fenced bucket");
     let mut values = sidecars(&record);
     values.extend(
         closed
@@ -1231,6 +1234,40 @@ fn retry_follows_log() {
             .unwrap();
         retry.next(IoResult::Values(vec![None, None])).unwrap();
         assert!(retry.event_id > logged);
+    }
+}
+
+// A document outlived a deletion whose author has a clock ahead of this one. A change keeps its own
+// time, so nobody holds it back, and the newer revision stays the one that the holders compare.
+#[test]
+fn newer_revision_stays() {
+    let record = record(&actor());
+    let document_id = record.document_id;
+    let target = DocumentTarget::MetadataDocumentLifecycle { document_id };
+    for (stored_ms, moves) in [(fixed_ms() - 1_000, true), (fixed_ms() + 1_000, false)] {
+        let change = DocumentChange {
+            base: None,
+            current: DocumentSyncRevision {
+                generation: stored_ms,
+                event_id: Ulid::from_parts(stored_ms, 1),
+                actor: actor().node_id,
+                updated_at_ms: stored_ms,
+            },
+            kind: DocumentChangeKind::Delete,
+            placement: record.placement,
+        };
+        let (space, key, stored) = shard_revision_entry(&target, &change).unwrap();
+        let mut commit = commit(&record, upsert());
+        to_sidecars(&mut commit, &record).unwrap();
+        let mut values = sidecars(&record);
+        values[1] = Some(stored);
+        commit.next(IoResult::Values(values)).unwrap();
+        let rows = written(commit.next(sizes()));
+        let revisions = rows.iter().filter(|row| (row.0, &row.1) == (space, &key));
+        assert_eq!(revisions.count(), usize::from(moves));
+        let logged = values_in(&rows, EVENT_LOG_KEYSPACE);
+        let event: MetadataEventRecord = postcard::from_bytes(logged[0]).unwrap();
+        assert_eq!(event.occurred_at_ms, fixed_ms());
     }
 }
 

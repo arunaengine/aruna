@@ -341,7 +341,11 @@ async fn read_while_writing(kind: DatabaseKind) {
     assert_eq!(names(&context, record).await, [steady]);
     let graph = context.graph_handle.as_ref().expect("a graph store");
     let held = graph.contains_graph(record.graph_iri.clone()).await;
-    assert_eq!(held, Ok(false), "the graph went with the document");
+    assert_eq!(
+        held,
+        Ok(true),
+        "the graph stays for a change nobody had seen"
+    );
 }
 
 async fn names(context: &DriverContext, record: &MetadataRegistryRecord) -> Vec<String> {

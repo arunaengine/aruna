@@ -18,8 +18,9 @@ use aruna_core::keyspaces::{
     PENDING_PROJECTION_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::{
-    GraphLifecycleRecord, MaterializationStatusRecord, MetadataEffect, MetadataError,
-    MetadataEvent, MetadataEventPayload, MetadataEventRecord, MetadataMaterializationRecord,
+    GraphLifecycleRecord, GraphLifecycleStatus, MaterializationStatusRecord, MetadataEffect,
+    MetadataError, MetadataEvent, MetadataEventPayload, MetadataEventRecord,
+    MetadataMaterializationRecord,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::fence::WriteFence;
@@ -31,9 +32,10 @@ use aruna_core::rows::read_row;
 use aruna_core::shard_records::left_record_key;
 use aruna_core::storage_entries::{
     delete_projection_entry, document_event_key, document_job_entry, graph_lifecycle_key,
-    logged_event_reads, logged_event_value, materialization_job_entry, materialization_status_key,
-    metadata_document_key, pending_projection_key, pending_projection_target,
-    registry_delete_entries, registry_write_entries, shard_revision_value, stale_index_deletes,
+    hidden_record_entry, hidden_record_row, logged_event_reads, logged_event_value,
+    materialization_job_entry, materialization_status_key, metadata_document_key,
+    pending_projection_key, pending_projection_target, registry_delete_entries,
+    registry_write_entries, shard_revision_value, stale_index_deletes,
 };
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::persistent_id::{PersistentIdMapping, persistent_id_key};
@@ -173,7 +175,7 @@ pub struct ProjectEventsOperation {
     started: bool,
     cache_generation: Option<u64>,
     realm_configs: BTreeMap<RealmId, Option<RealmConfigDocument>>,
-    lifecycle_cache: BTreeMap<String, bool>,
+    lifecycle_cache: BTreeMap<String, Option<GraphLifecycleStatus>>,
     registry_cache: BTreeMap<Ulid, Option<MetadataRegistryRecord>>,
     status_cache: BTreeMap<Ulid, Option<MaterializationStatusRecord>>,
     /// The registry, status and journal rows the plan rests on, as they were read.
@@ -247,6 +249,8 @@ enum Step {
 struct Current {
     event: MetadataEventRecord,
     step: Step,
+    /// Whether the document is hidden, so that its record is written aside.
+    is_hidden: bool,
     registry: Option<MetadataRegistryRecord>,
     needs_materialization: bool,
     needs_projection: bool,
@@ -618,6 +622,7 @@ impl ProjectEventsOperation {
         Some(Current {
             event,
             step: Step::Lifecycle,
+            is_hidden: false,
             registry: None,
             needs_materialization: false,
             needs_projection: false,
@@ -657,8 +662,8 @@ impl ProjectEventsOperation {
         answer: Option<IoResult>,
     ) -> Result<Flow, MetadataProjectionError> {
         let graph_iri = current.event.record.graph_iri.clone();
-        let deleted = match (self.lifecycle_cache.get(&graph_iri), answer) {
-            (Some(deleted), _) => *deleted,
+        let status = match (self.lifecycle_cache.get(&graph_iri), answer) {
+            (Some(status), _) => *status,
             (None, None) => {
                 let key = graph_lifecycle_key(&graph_iri);
                 return Ok(Flow::Call(read_row(GRAPH_LIFECYCLE_KEYSPACE, key)));
@@ -667,14 +672,13 @@ impl ProjectEventsOperation {
                 let lifecycle = result
                     .value()?
                     .map(|bytes| decode::<GraphLifecycleRecord>(&bytes));
-                let deleted = lifecycle
-                    .transpose()?
-                    .is_some_and(|record| record.is_deleted());
-                self.lifecycle_cache.insert(graph_iri, deleted);
-                deleted
+                let status = lifecycle.transpose()?.map(|record| record.status);
+                self.lifecycle_cache.insert(graph_iri, status);
+                status
             }
         };
-        if deleted {
+        current.is_hidden = status == Some(GraphLifecycleStatus::Hidden);
+        if status == Some(GraphLifecycleStatus::Deleted) {
             current.step = Step::DeletedRegistry;
             return Ok(Flow::Continue);
         }
@@ -731,7 +735,10 @@ impl ProjectEventsOperation {
         answer: Option<IoResult>,
     ) -> Result<Flow, MetadataProjectionError> {
         let document_id = current.event.record.document_id;
-        let row = (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id));
+        let row = match current.is_hidden {
+            true => hidden_record_row(document_id),
+            false => (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id)),
+        };
         let existing = match (self.registry_cache.get(&document_id), answer) {
             (Some(record), _) => record.clone(),
             (None, None) => return Ok(Flow::Call(IoCall::Read(vec![row]))),
@@ -755,7 +762,7 @@ impl ProjectEventsOperation {
         current: &mut Current,
         answer: Option<IoResult>,
     ) -> Result<Flow, MetadataProjectionError> {
-        if current.registry.is_none() {
+        if current.registry.is_none() && !current.is_hidden {
             let record = &current.event.record;
             let key = left_record_key(&record.placement, record.document_id);
             let row = (LEFT_RECORD_KEYSPACE, key);
@@ -801,6 +808,7 @@ impl ProjectEventsOperation {
         // Each infrastructure holder journals a create or change once by its source id, also an
         // older merge, while a receiver could still run it; a late one counts a gap.
         current.source = SourceEvent::from_metadata(&current.event, self.now_ms)
+            .filter(|_| !current.is_hidden)
             .filter(|source| self.now_ms <= source.anchor_ms.saturating_add(DEDUP_RETENTION_MS))
             .filter(|source| self.journaled.insert(source.source.clone()));
         current.step = Step::JournalConfig;
@@ -916,7 +924,8 @@ impl ProjectEventsOperation {
                         ..open
                     };
                     self.drop_stale(current, &closed);
-                    self.writes.extend(registry_write_entries(&closed)?);
+                    let rows = registry_write_entries(&closed)?;
+                    self.plan_rows(current, &closed, rows)?;
                     self.enter(closed);
                 }
                 return Ok(Flow::EventDone);
@@ -1079,28 +1088,42 @@ impl ProjectEventsOperation {
         if current.needs_materialization {
             let status = MaterializationStatusRecord::pending(&event, self.now_ms);
             let job = MetadataMaterializationRecord::new(&event, self.now_ms);
-            self.writes.extend(create_materialization_entries(
+            let rows = create_materialization_entries(
                 &record,
                 audit.as_ref(),
                 event.event_id,
                 outbox.as_ref(),
                 &status,
                 &job,
-            )?);
+            )?;
+            self.plan_rows(current, &record, rows)?;
             self.needs_materialization_drain = true;
             self.status_cache.insert(document_id, Some(status));
         } else {
-            self.writes.extend(create_outbox_entries(
-                &record,
-                audit.as_ref(),
-                event.event_id,
-                outbox.as_ref(),
-            )?);
+            let audit = audit.as_ref();
+            let rows = create_outbox_entries(&record, audit, event.event_id, outbox.as_ref())?;
+            self.plan_rows(current, &record, rows)?;
         }
         self.has_outboxes |= outbox.is_some();
         self.enter(record);
         self.projected = self.projected.saturating_add(1);
         Ok(Flow::EventDone)
+    }
+
+    /// Plans the rows of a document. While it is hidden its record stays out of all lists.
+    fn plan_rows(
+        &mut self,
+        current: &Current,
+        record: &MetadataRegistryRecord,
+        mut rows: Vec<(&'static str, ByteView, ByteView)>,
+    ) -> Result<(), MetadataProjectionError> {
+        if current.is_hidden {
+            let listed = registry_delete_entries(record);
+            rows.retain(|(space, key, _)| !listed.contains(&(*space, key.clone())));
+            rows.push(hidden_record_entry(record)?);
+        }
+        self.writes.extend(rows);
+        Ok(())
     }
 
     /// Deletes the index rows of the stored entry that `record` leaves behind.
@@ -1181,12 +1204,15 @@ impl ProjectEventsOperation {
                 );
                 let graph_iris = (self.projected_records.iter())
                     .map(|record| record.graph_iri.clone())
-                    .chain(std::mem::take(&mut self.late_graphs))
-                    .collect();
+                    .chain(std::mem::take(&mut self.late_graphs));
+                let states = &self.lifecycle_cache;
+                let planned = |graph_iri: &String| states.get(graph_iri).copied().flatten();
+                let graphs = graph_iris.map(|graph_iri| (graph_iri.clone(), planned(&graph_iri)));
+                let graphs = graphs.collect();
                 let commit = ProjectionCommitOperation {
                     deletes: std::mem::take(&mut self.stale_rows),
                     writes: std::mem::take(&mut self.writes),
-                    graph_iris,
+                    graphs,
                     held: (std::mem::take(&mut self.held).into_iter())
                         .map(|((space, key), value)| (space, key, value))
                         .collect(),
@@ -1267,14 +1293,15 @@ impl ProjectEventsOperation {
 }
 
 /// Writes a projection's rows in one transaction that reads the graph lifecycle of every
-/// projected graph, the rows it was planned from and the bucket fence, so a delete commit, a
+/// projected graph, the rows it was planned from and the bucket fence, so a deletion, a return, a
 /// newer event or a departing holder's close conflicts the write instead of being undone by it.
 #[derive(Debug, PartialEq)]
 pub struct ProjectionCommitOperation {
     /// Go before the writes, which may bring one of these rows back.
     deletes: Vec<(&'static str, ByteView)>,
     writes: Vec<(&'static str, ByteView, ByteView)>,
-    graph_iris: BTreeSet<String>,
+    /// The graphs of the documents, with the state that the writes were planned for.
+    graphs: BTreeMap<String, Option<GraphLifecycleStatus>>,
     /// The rows the writes were planned from, as they were read.
     held: Vec<(&'static str, Key, Option<Value>)>,
     fence: WriteFence,
@@ -1289,12 +1316,12 @@ impl Operation for ProjectionCommitOperation {
     }
 
     fn first(&mut self) -> Result<Next<()>, MetadataProjectionError> {
-        if self.graph_iris.is_empty() {
+        if self.graphs.is_empty() {
             return Err(MetadataProjectionError::UnexpectedEvent(
                 "metadata projection write missing lifecycle fence".to_string(),
             ));
         }
-        let mut reads: Vec<(&'static str, Key)> = (self.graph_iris.iter())
+        let mut reads: Vec<(&'static str, Key)> = (self.graphs.keys())
             .map(|graph_iri| (GRAPH_LIFECYCLE_KEYSPACE, graph_lifecycle_key(graph_iri)))
             .collect();
         reads.extend((self.held.iter()).map(|(space, key, _)| (*space, key.clone())));
@@ -1312,7 +1339,7 @@ impl Operation for ProjectionCommitOperation {
             return Ok(Next::Call(IoCall::Write(std::mem::take(&mut self.writes))));
         }
         let read: Vec<Option<Value>> = result.values()?;
-        let lifecycle_reads = self.graph_iris.len();
+        let lifecycle_reads = self.graphs.len();
         let held_reads = lifecycle_reads + self.held.len();
         let fence_end = held_reads + self.fence.reads().len();
         if read.len() != fence_end + self.revisions().len() {
@@ -1327,8 +1354,9 @@ impl Operation for ProjectionCommitOperation {
         if !self.fence.admits(&fence_reads) {
             return Err(MetadataProjectionError::PlacementFenced);
         }
-        for value in read[..lifecycle_reads].iter().flatten() {
-            if decode::<GraphLifecycleRecord>(value)?.is_deleted() {
+        for (value, planned) in read[..lifecycle_reads].iter().zip(self.graphs.values()) {
+            let state = value.as_deref().map(decode::<GraphLifecycleRecord>);
+            if state.transpose()?.map(|record| record.status) != *planned {
                 return Err(StorageError::TransactionConflict.into());
             }
         }

@@ -344,6 +344,7 @@ pub(super) fn kind_of(name: &str) -> Option<Kind> {
         | names::AUTOMATION_CREATES_KEYSPACE
         | names::PROVENANCE_SPOOL_KEYSPACE
         | names::LEFT_RECORD_KEYSPACE
+        | names::HIDDEN_RECORD_KEYSPACE
         | names::GROUP_UPDATED_KEYSPACE
         | names::RECENT_INDEX_KEYSPACE
         | names::PATH_CLAIM_KEYSPACE

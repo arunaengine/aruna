@@ -33,6 +33,7 @@ use crate::keyspaces::APPLIED_OPS_KEYSPACE;
 use crate::operation::{HoldScope, Operation, TransactionMode};
 use crate::row_plan::{NeedsRows, PlanRows, PlanStop, Planned, RowPlan};
 use crate::rows::read_row;
+use crate::structs::execution::notification::schedule_drain_effect;
 use crate::structs::identity::realm::RealmId;
 use crate::structs::placement::record::PlacementRef;
 use crate::structs::sync_quarantine::SyncRejection;
@@ -86,6 +87,8 @@ pub struct ReconcileTopicsOperation {
     ready: ReadyEvents,
     /// The node whose drain runs the follow-ups of what the pass applies, when it queues them.
     followups: Option<FollowUpNode>,
+    /// Whether users wait for a notice that the pass queued.
+    notified: bool,
     stage: Stage,
 }
 
@@ -270,6 +273,7 @@ impl ReconcileTopicsOperation {
             saved_deferred: Vec::new(),
             ready: ReadyEvents::default(),
             followups: None,
+            notified: false,
             stage: Stage::Planning,
         }
     }
@@ -372,6 +376,8 @@ impl ReconcileTopicsOperation {
             ..
         } = cursor;
         self.result.targets.append(&mut outcome.applied_targets);
+        // A deletion may drop changes that were accepted here, and their authors get a notice.
+        self.notified |= outcome.graph_tombstones.iter().any(|mark| !mark.is_final());
         self.result
             .metadata_graph_tombstones
             .append(&mut outcome.graph_tombstones);
@@ -541,6 +547,7 @@ impl ReconcileTopicsOperation {
     }
 
     fn on_applied(&mut self, outcome: CreateBatchOutcome) {
+        self.notified |= outcome.notified;
         if let Some(error) = outcome.failed {
             warn!(%error, "A replicated event failed; its topic waits for the next pass");
             self.result.failed.get_or_insert(error);
@@ -588,7 +595,12 @@ impl ReconcileTopicsOperation {
         if self.reload_peers && realm_config_applied {
             return self.net_call(Stage::ReloadingPeers, DocumentEffect::ReloadRealmPeers);
         }
-        Ok(Next::Done(std::mem::take(&mut self.result)))
+        let output = std::mem::take(&mut self.result);
+        if !self.notified {
+            return Ok(Next::Done(output));
+        }
+        let calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
+        Ok(Next::Then { output, calls })
     }
 }
 

@@ -510,7 +510,7 @@ enum LocalStage {
     Checked,
     /// A stored status waits for the registry row that says whether it is public now.
     Visibility(Box<PersistentIdMapping>),
-    /// An active status without a registry row waits for what its projection does.
+    /// A status without a registry row waits for whether the document is hidden or comes yet.
     Unprojected(Box<PersistentIdMapping>),
     /// A private status waits for the caller's READ on the document.
     Reader(Box<PersistentIdMapping>),
@@ -564,7 +564,7 @@ impl Operation for LocalPidOperation {
                 let record = record.map_err(|error| {
                     MetadataApiError::Internal(format!("metadata registry read failed: {error:?}"))
                 })?;
-                if record.is_none() && mapping.is_active() {
+                if record.is_none() && !mapping.is_retired() {
                     self.stage = LocalStage::Unprojected(mapping);
                     let unprojected = UnprojectedOperation::new(self.document_id);
                     return Ok(Next::Call(IoCall::child(unprojected)));
@@ -576,12 +576,18 @@ impl Operation for LocalPidOperation {
                 let record = match unprojected {
                     UnprojectedDocument::Landed(record) => Some(*record),
                     // Active promises that the landing answers, which waits for the projection.
-                    UnprojectedDocument::Pending => {
+                    UnprojectedDocument::Pending if mapping.is_active() => {
                         mapping.status = PersistentIdStatus::Requested;
                         (mapping.minted_at_ms, mapping.minted_by) = (None, None);
                         None
                     }
-                    UnprojectedDocument::Deleted | UnprojectedDocument::Unknown => None,
+                    UnprojectedDocument::Pending
+                    | UnprojectedDocument::Deleted
+                    | UnprojectedDocument::Unknown => None,
+                    // Who could read it when the id was minted says nothing about today.
+                    UnprojectedDocument::Hidden => {
+                        return Ok(Next::Done(PersistentIdOutcome::Status(None)));
+                    }
                 };
                 self.judged(mapping, record)
             }
@@ -765,7 +771,8 @@ impl Operation for LocalResolveOperation {
                         }))
                     }
                     // A create commits its identifier as active before its document is readable.
-                    Ok(UnprojectedDocument::Pending) => {
+                    // A hidden document is not gone for good, so its identifier is not either.
+                    Ok(UnprojectedDocument::Pending | UnprojectedDocument::Hidden) => {
                         Ok(Next::Done(PersistentIdResolution::Missing))
                     }
                     Ok(UnprojectedDocument::Landed(record)) => {
@@ -1221,11 +1228,18 @@ mod tests {
             local.next(row(Some(record(true)))),
             shown_status(mapping(true))
         );
-        // Without a registry row the visibility frozen with the intent decides.
-        let mut kept = status_read(None, mapping(true));
-        assert_eq!(kept.next(row(None)), shown_status(mapping(true)));
-        let mut hidden = status_read(None, mapping(false));
-        assert_eq!(hidden.next(row(None)), Err(MetadataApiError::NotFound));
+        // Without a registry row the visibility frozen with the intent decides, unless the document
+        // is hidden, which looks unminted whatever it was.
+        let unread = |public, known| {
+            let mut local = status_read(None, mapping(public));
+            assert_eq!(local.next(row(None)), Ok(Next::Call(unprojected())));
+            local.next(child(Ok::<_, IoError>(known)))
+        };
+        let pending = UnprojectedDocument::Pending;
+        assert_eq!(unread(true, pending.clone()), shown_status(mapping(true)));
+        assert_eq!(unread(false, pending), Err(MetadataApiError::NotFound));
+        let unminted = Ok(Next::Done(PersistentIdOutcome::Status(None)));
+        assert_eq!(unread(true, UnprojectedDocument::Hidden), unminted);
     }
 
     /// Asks what the projection of a document without a registry row does.
@@ -1273,10 +1287,10 @@ mod tests {
             assert_eq!(resolve.next(row(None)), Ok(Next::Call(unprojected())));
             resolve.next(child(Ok::<_, IoError>(known)))
         };
-        assert_eq!(
-            landing(UnprojectedDocument::Pending),
-            Ok(Next::Done(PersistentIdResolution::Missing))
-        );
+        for known in [UnprojectedDocument::Pending, UnprojectedDocument::Hidden] {
+            let missing = PersistentIdResolution::Missing;
+            assert_eq!(landing(known), Ok(Next::Done(missing)));
+        }
         let gone = PersistentIdResolution::Gone { pid: pid.clone() };
         assert_eq!(landing(UnprojectedDocument::Deleted), Ok(Next::Done(gone)));
         assert_eq!(

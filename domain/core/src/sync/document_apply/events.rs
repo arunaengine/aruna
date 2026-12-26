@@ -329,10 +329,16 @@ impl ApplyEventPlan {
                     },
                 ))))
             }
-            MetadataLifecycleRecord::Delete { event } => {
-                let tombstone = event.tombstone.clone();
+            record @ (MetadataLifecycleRecord::Delete { .. }
+            | MetadataLifecycleRecord::DeleteSeen { .. }) => {
+                let tombstone = match &record {
+                    MetadataLifecycleRecord::DeleteSeen { delete } => {
+                        Some(delete.newest.tombstone.clone().hidden())
+                    }
+                    record => record.deletion().map(|event| event.tombstone.clone()),
+                };
                 let plan = DocumentLifecyclePlan {
-                    record: MetadataLifecycleRecord::Delete { event },
+                    record,
                     change: *change,
                 };
                 let Planned {
@@ -344,7 +350,7 @@ impl ApplyEventPlan {
                     true => Planned::changes(
                         ApplyOutcome::Applied {
                             target: target.clone(),
-                            tombstone: tombstone.is_deleted().then_some(Box::new(tombstone)),
+                            tombstone: tombstone.map(Box::new),
                             git_document: None,
                         },
                         deletes,
@@ -395,7 +401,7 @@ impl ApplyEventPlan {
             true => Planned::changes(
                 ApplyOutcome::Applied {
                     target: target.clone(),
-                    tombstone: record.is_deleted().then_some(Box::new(record)),
+                    tombstone: record.is_final().then_some(Box::new(record)),
                     git_document: None,
                 },
                 deletes,

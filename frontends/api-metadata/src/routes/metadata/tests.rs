@@ -1347,6 +1347,118 @@ async fn tombstone_hides_listing() {
     assert!(matches!(fetched, Err(ServerError::NotFound)));
 }
 
+// A deleted dataset keeps its graph and its history for a change that no deletion had seen. Until
+// one arrives, each way to read it answers as if there had never been such a dataset.
+#[tokio::test]
+async fn hidden_answers_missing() {
+    use crate::auth::ValidatedBearer;
+    use crate::tests::datasets::describe;
+    use aruna_core::keyspaces::{EVENT_LOG_KEYSPACE, HIDDEN_RECORD_KEYSPACE};
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, header};
+    use tower::ServiceExt;
+
+    let test = setup_network_state().await;
+    let (router, _) = super::router()
+        .merge(crate::routes::git::router())
+        .merge(crate::routes::pid::router())
+        .split_for_parts();
+    let router = router
+        .layer(Extension(Some(test.auth.clone())))
+        .layer(Extension(Option::<ValidatedBearer>::None))
+        .with_state(test.state.clone());
+    let send = async |method: &str, uri: &str, body: Value| {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let answer = router.clone().oneshot(request).await.unwrap();
+        let status = answer.status();
+        let bytes = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let group = test.group_id;
+    let query = "SELECT DISTINCT ?name WHERE { ?s <http://schema.org/name> ?name } LIMIT 10";
+    let query = json!({ "query": query });
+    // What each way to read answers for the dataset `id`, with `{id}` in place of its id.
+    let read_all = async |id: Ulid| {
+        let mut answers = Vec::new();
+        for uri in [
+            "/metadata/{id}",
+            "/metadata/{id}/rocrate",
+            "/metadata/{id}/rocrate?view=raw",
+            "/metadata/{id}/pids",
+            "/pid/{id}",
+            "/metadata/{id}/versions",
+            "/metadata/{id}/versions/main",
+            "/metadata/{id}/versions/main/rocrate",
+            "/metadata/{id}/compare?to=main",
+            "/metadata/{id}/branches",
+            "/metadata/{id}/tags",
+            "/metadata/{id}/conflicts",
+            "/metadata/{id}/git",
+            "/metadata/{id}/storage-location",
+            "/git/{id}.git/info/refs?service=git-upload-pack",
+            "/metadata",
+            "/metadata/groups/{group}",
+            "/metadata/groups/{group}/path?path=datasets/kept",
+            "/metadata/search?q=Described",
+        ] {
+            let named = uri.replace("{id}", &id.to_string());
+            let named = named.replace("{group}", &group.to_string());
+            answers.push((uri, send("GET", &named, Value::Null).await));
+        }
+        for uri in ["/metadata/{id}/sparql/query", "/metadata/sparql/query"] {
+            let named = uri.replace("{id}", &id.to_string());
+            answers.push((uri, send("POST", &named, query.clone()).await));
+        }
+        for (_, (_, text)) in &mut answers {
+            *text = text.replace(&id.to_string(), "{id}");
+        }
+        answers
+    };
+
+    let id = describe(&test, "datasets/kept", true, "https://example.org/kept/").await;
+    let shown = read_all(id).await;
+    let (status, _) = send("DELETE", &format!("/metadata/{id}"), Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let hidden = read_all(id).await;
+
+    // The last bit is random, so this id lies in a range that the realm knows as well.
+    let missing = read_all(Ulid(id.0 ^ 1)).await;
+    for ((shown, hidden), missing) in shown.iter().zip(&hidden).zip(&missing) {
+        assert_ne!(
+            shown, missing,
+            "the way to read shows a dataset that is there"
+        );
+        assert_eq!(hidden, missing);
+        let (uri, (_, text)) = hidden;
+        assert!(!text.contains("Described"), "{uri}: {text}");
+        assert!(
+            uri.contains("{id}") || !text.contains("{id}"),
+            "{uri}: {text}"
+        );
+    }
+    let storage = &test.state.get_ctx().storage_handle;
+    for key_space in [HIDDEN_RECORD_KEYSPACE, EVENT_LOG_KEYSPACE] {
+        let read = StorageEffect::Iter {
+            key_space,
+            prefix: Some(id.to_bytes().to_vec().into()),
+            start: None,
+            limit: 1,
+            txn_id: None,
+        };
+        let Event::Storage(StorageEvent::IterResult { values, .. }) =
+            storage.send_storage_effect(read).await
+        else {
+            panic!("the rows of {key_space} are readable");
+        };
+        assert_eq!(values.len(), 1, "{key_space} keeps the dataset");
+    }
+}
+
 #[tokio::test]
 async fn drain_timer_armed() {
     let test = setup_state().await;

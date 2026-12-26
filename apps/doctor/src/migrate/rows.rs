@@ -37,6 +37,8 @@ pub(super) struct Run<'a> {
     pub(super) notes: Vec<String>,
     /// Why the node cannot be migrated.
     pub(super) problems: Vec<String>,
+    /// How many deletions it announces though nobody looked whether another node has the dataset.
+    pub(super) unseen: u64,
 }
 
 impl<'a> Run<'a> {
@@ -49,6 +51,7 @@ impl<'a> Run<'a> {
             open_changes: Vec::new(),
             notes: Vec::new(),
             problems: Vec::new(),
+            unseen: 0,
         }
     }
 

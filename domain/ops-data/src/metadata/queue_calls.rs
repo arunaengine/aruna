@@ -1604,7 +1604,9 @@ fn readers_follow_content() {
             }
         }
         let export = MetadataEffect::ExportRoCrate { graph_iri };
-        same_call(turn, Ok(Next::Call(metadata_call(export))));
+        // The job reads the graph for its own rows, also while no reader may see it.
+        let export = IoCall::from(Effect::Metadata(export));
+        same_call(turn, Ok(Next::Call(export)));
     }
 }
 

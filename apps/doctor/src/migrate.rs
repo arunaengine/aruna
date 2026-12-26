@@ -222,6 +222,14 @@ impl MigrateOutput {
         run.new.write(NODE_STATE_KEYSPACE, MIGRATION_ROW, &open)?;
         self.open_changes = std::mem::take(&mut run.open_changes);
         self.problems.append(&mut run.problems);
+        if run.unseen > 0 {
+            self.problems.push(format!(
+                "{} datasets are deleted here, which ends them on all nodes, and nobody looked \
+                 whether another node still has one. Compare the files of all nodes first and name \
+                 the list of shards",
+                run.unseen
+            ));
+        }
         let unreadable = run.counts.iter().filter_map(RowCount::problem);
         self.problems.extend(unreadable);
         self.notes = run.notes;

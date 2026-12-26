@@ -4,6 +4,7 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::crate_ids::encode_document;
+use aruna_core::document::DocumentTarget;
 use aruna_core::effects::{Effect, IterStart, StorageEffect};
 use aruna_core::errors::ConversionError;
 use aruna_core::events::Event;
@@ -27,7 +28,7 @@ use aruna_core::storage_entries::{
     commit_message_entry, create_event_key, document_event_key, event_log_prefix,
     materialization_status_key, metadata_actor_entry, metadata_actor_key, metadata_registry_key,
     pending_projection_key, pending_projection_target, profile_validation_entry,
-    shard_revision_entry, stale_index_deletes,
+    shard_revision_entry, shard_revision_read, shard_revision_value, stale_index_deletes,
 };
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::record::PlacementRef;
@@ -479,6 +480,7 @@ impl UpdateDocumentOperation {
             route_profile_status: self.route_profile_status.take(),
             message: self.message.clone(),
             accepted_create: None,
+            revision: None,
             window: None,
             opening: None,
             fenced: Vec::new(),
@@ -517,6 +519,9 @@ pub struct UpdateCommitOperation {
     route_profile_status: Option<ProfileValidationStatus>,
     message: Option<String>,
     accepted_create: Option<MetadataEventRecord>,
+    /// The stored revision of the document. That of a deletion which the document outlived may be
+    /// newer than this change, from a clock ahead of this one.
+    revision: Option<Value>,
     /// The latest checkpoint; the budget counts events from it on.
     window: Option<Ulid>,
     /// That checkpoint's event, which sets the window's quota.
@@ -714,6 +719,13 @@ impl UpdateCommitOperation {
                 unreachable!("metadata lifecycle update outbox must be an upsert");
             };
             writes.push(shard_revision_entry(&lifecycle_outbox.target, &change)?);
+        }
+        if let Some(stored) = &self.revision {
+            let (space, key) = revision_row(&event.record);
+            let stored = shard_revision_value(space, stored)?;
+            let is_older =
+                |row: &Value| shard_revision_value(space, row).is_ok_and(|new| new < stored);
+            writes.retain(|row| (row.0, &row.1) != (space, &key) || !is_older(&row.2));
         }
         if let Some(actor) = &self.actor {
             writes.push(metadata_actor_entry(actor)?);
@@ -1003,11 +1015,15 @@ impl UpdateCommitOperation {
             ),
             None => None,
         };
-        let realm_id = self.update_event()?.record.realm_id;
-        let mut reads = vec![(
-            EVENT_LOG_KEYSPACE,
-            create_event_key(self.config.document_id),
-        )];
+        let record = &self.update_event()?.record;
+        let realm_id = record.realm_id;
+        let mut reads = vec![
+            (
+                EVENT_LOG_KEYSPACE,
+                create_event_key(self.config.document_id),
+            ),
+            revision_row(record),
+        ];
         // The fence joins this transaction's read set, so a
         // departing holder's close conflicts an uncommitted write.
         reads.extend(
@@ -1028,12 +1044,13 @@ impl UpdateCommitOperation {
     /// Checks the fences and the accepted create.
     fn sidecars_read(&mut self, result: IoResult) -> CommitTurn {
         let values = result.values()?;
-        let [accepted_create, rest @ ..] = values.as_slice() else {
+        let [accepted_create, revision, rest @ ..] = values.as_slice() else {
             return Err(UpdateDocumentError::Io(IoError::Unexpected {
                 expected: "the raw sidecar values",
                 got: "fewer values",
             }));
         };
+        self.revision = revision.clone();
         let (fences, opening) = match self.window {
             Some(_) => match rest.split_last() {
                 Some((opening, fences)) => (fences, opening.clone()),
@@ -1127,6 +1144,13 @@ impl UpdateCommitOperation {
         self.stage = CommitStage::Write;
         Ok(Next::Call(IoCall::Write(writes)))
     }
+}
+
+/// The row with the newest revision of a document, which its holders compare.
+fn revision_row(record: &MetadataRegistryRecord) -> (&'static str, Key) {
+    let document_id = record.document_id;
+    let target = DocumentTarget::MetadataDocumentLifecycle { document_id };
+    shard_revision_read(&target, &record.placement)
 }
 
 /// The batch source a mutation plans from; a checkpoint plans none.

@@ -128,56 +128,11 @@ async fn withdraw_precedes_mint() -> TestResult<()> {
     Ok(())
 }
 
-/// Deleting the document withdraws its mapping inside the transaction that
-/// removes the registry row, and the mapping outlives that row so the PID stays a
-/// 410, even on an authority that has only the delete and not the tombstone.
+/// A deleted dataset may come back, so its identifier stays as it was minted, while the landing
+/// answers as for one that was never minted. Each holder deletes itself, also one that is not the
+/// authority of the identifier.
 #[tokio::test]
-async fn delete_withdraws_mapping() -> TestResult<()> {
-    let realm = Topology::spawn(MANAGEMENT_NODES, USER_NODES, REPLICATION_FACTOR).await?;
-    let group_id = realm.seed_group().await?;
-    let (document_id, placement) = seed_document(&realm, group_id, "datasets/doomed", true).await?;
-    let forwarder = realm.non_holder(&placement);
-    let holder = realm.holder(&placement);
-
-    mint_routed(&realm, forwarder, document_id).await?;
-    wait_until("mint reaches the holder", holder.node_id(), || {
-        mapping_active(holder, document_id)
-    })
-    .await?;
-
-    let record = registry_record(holder, document_id)
-        .await
-        .expect("the holder carries the registry row");
-    delete_until_applied(&realm, holder, &record, document_id).await?;
-
-    let mapping = read_mapping(holder.context.as_ref(), document_id)
-        .await?
-        .expect("the mapping survives the registry row it can no longer be derived from");
-    assert_eq!(mapping.status, PersistentIdStatus::Tombstoned);
-    assert!(mapping.minted_at_ms.is_some());
-    assert!(registry_record(holder, document_id).await.is_none());
-    assert!(matches!(
-        resolve_until_answer(&realm, holder, document_id).await?,
-        PersistentIdResolution::Gone { .. }
-    ));
-
-    // The create this node accepted is durable evidence the document existed, so
-    // even an active mapping resolves Gone once the row is gone.
-    write_mapping(holder, active_mapping(document_id, realm.user_id)).await?;
-    assert!(matches!(
-        resolve_until_answer(&realm, holder, document_id).await?,
-        PersistentIdResolution::Gone { .. }
-    ));
-
-    realm.shutdown().await;
-    Ok(())
-}
-
-/// A delete accepted by another replica must execute on the same rank-0 authority
-/// that answers PID landing requests; otherwise the successful delete can race an
-/// authoritative redirect until its tombstone happens to replicate.
-#[tokio::test]
-async fn delete_routes_authority() -> TestResult<()> {
+async fn delete_keeps_mapping() -> TestResult<()> {
     let realm = Topology::spawn(MANAGEMENT_NODES, USER_NODES, REPLICATION_FACTOR).await?;
     let group_id = realm.seed_group().await?;
     let (document_id, placement) =
@@ -195,13 +150,58 @@ async fn delete_routes_authority() -> TestResult<()> {
         .await
         .expect("the replica carries the registry row");
     delete_until_applied(&realm, replica, &record, document_id).await?;
+    assert!(
+        registry_record(replica, document_id).await.is_none(),
+        "the holder that was asked deletes itself"
+    );
+    wait_until(
+        "the deletion reaches the authority",
+        authority.node_id(),
+        || async { registry_record(authority, document_id).await.is_none() },
+    )
+    .await?;
 
-    let mapping = read_mapping(authority.context.as_ref(), document_id)
-        .await?
-        .expect("the authority retains the withdrawn mapping");
-    assert_eq!(mapping.status, PersistentIdStatus::Tombstoned);
-    assert_eq!(mapping.revision.actor, authority.node_id());
-    assert!(registry_record(authority, document_id).await.is_none());
+    for holder in [authority, replica] {
+        let mapping = read_mapping(holder.context.as_ref(), document_id)
+            .await?
+            .expect("the mapping stays");
+        assert_eq!(mapping.status, PersistentIdStatus::Active);
+        assert!(matches!(
+            resolve_until_answer(&realm, holder, document_id).await?,
+            PersistentIdResolution::Missing
+        ));
+    }
+
+    realm.shutdown().await;
+    Ok(())
+}
+
+/// The first holder of the dataset is away. A deletion from a node that holds nothing goes to the
+/// next one, as a change would.
+#[tokio::test]
+async fn next_holder_deletes() -> TestResult<()> {
+    let realm = Topology::spawn(MANAGEMENT_NODES, USER_NODES, REPLICATION_FACTOR).await?;
+    let group_id = realm.seed_group().await?;
+    let (document_id, placement) = seed_document(&realm, group_id, "datasets/away", true).await?;
+    let holders = realm.holders(&placement);
+    let replica = realm.find(holders[1]);
+    let sender = realm.non_holder(&placement);
+    wait_until("the replica has the dataset", replica.node_id(), || async {
+        registry_record(replica, document_id).await.is_some()
+    })
+    .await?;
+    realm.find(holders[0]).net.shutdown().await;
+
+    wait_for_convergence::<_, _, Box<dyn std::error::Error>>(
+        "no other holder took the deletion",
+        || async {
+            let _ = routed_delete(&realm, sender, document_id).await;
+            Ok(usize::from(
+                registry_record(replica, document_id).await.is_some(),
+            ))
+        },
+    )
+    .await?;
 
     realm.shutdown().await;
     Ok(())

@@ -8,22 +8,28 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use aruna_core::calls::{IoResult, Next};
-use aruna_core::document::{DocumentOutboxRecord, DocumentTarget};
+use aruna_core::document::{DocumentEvent, DocumentOutboxRecord, DocumentTarget};
+use aruna_core::document_apply::create::{CreateBatchPlan, PendingCreateApply};
 use aruna_core::git::GitNode;
 use aruna_core::handle::Handle;
 use aruna_core::keyspaces::{
     CAPTURE_SEQUENCE_KEYSPACE, DOCUMENT_IRI_KEYSPACE, DOCUMENT_JOB_KEYSPACE,
     EVENT_JOURNAL_KEYSPACE, EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
-    IRI_INDEX_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
-    METADATA_AUDIT_KEYSPACE, METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
-    PRUNE_JOB_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    HIDDEN_RECORD_KEYSPACE, IRI_INDEX_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, METADATA_AUDIT_KEYSPACE, METADATA_INDEX_KEYSPACE,
+    NOTIFICATION_OUTBOX_KEYSPACE, PENDING_PROJECTION_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
 use aruna_core::metadata::{
-    GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataEventRecord,
+    GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataBatch,
+    MetadataBatchSource, MetadataDot, MetadataEventPayload, MetadataEventRecord,
+    MetadataLifecycleRecord, MetadataQuadOp,
 };
 use aruna_core::operation::Operation;
-use aruna_core::storage_entries::{shard_revision_read, shard_revision_value};
+use aruna_core::row_plan::PlanOperation;
+use aruna_core::storage_entries::{
+    lifecycle_revision_change, shard_revision_read, shard_revision_value,
+};
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::{
@@ -31,6 +37,7 @@ use aruna_core::structs::placement::record::{
     PlacementScope,
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
 use aruna_core::structured_id::PlacementHandle;
 use aruna_core::user::id::UserId;
 use aruna_rdf_graph::{GraphHandle, GraphOptions};
@@ -502,7 +509,7 @@ impl Scenario for DeleteDocument {
         deleted.map_err(|error| error.to_string())
     }
 
-    // Graph and rows are one commit, so they agree before any repair runs.
+    // All rows are one commit, so they agree before any repair runs.
     async fn recover(&self, _context: &DriverContext) {}
 
     async fn check(
@@ -515,10 +522,8 @@ impl Scenario for DeleteDocument {
         let held = graph.contains_graph(self.record().graph_iri).await;
         let kept = !rows(context, METADATA_INDEX_KEYSPACE).await.is_empty();
         let mut problems = Vec::new();
-        if held != Ok(kept) {
-            problems.push(format!(
-                "the registry row is there: {kept}, the graph: {held:?}"
-            ));
+        if held != Ok(true) {
+            problems.push(format!("the graph is there: {held:?}"));
         }
         if acknowledged && kept {
             problems.push("the acknowledged deletion is gone".to_string());
@@ -529,14 +534,150 @@ impl Scenario for DeleteDocument {
         };
         let lifecycles = rows(context, GRAPH_LIFECYCLE_KEYSPACE).await;
         let marked = lifecycles.iter().any(deleted);
-        let queued = !rows(context, PRUNE_JOB_KEYSPACE).await.is_empty();
-        if marked == kept || queued == kept {
+        let aside = !rows(context, HIDDEN_RECORD_KEYSPACE).await.is_empty();
+        if marked == kept || aside == kept {
             problems.push(format!(
-                "the registry row is there: {kept}, a tombstone: {marked}, a prune job: {queued}"
+                "the registry row is there: {kept}, a tombstone: {marked}, a record aside: {aside}"
             ));
         }
         problems
     }
+}
+
+/// Accepts a private save of another node for the document that [`DeleteDocument`] deletes, which
+/// that deletion had not seen.
+#[derive(Default)]
+struct ReturnDocument {
+    document: DeleteDocument,
+}
+
+impl ReturnDocument {
+    fn change(&self) -> MetadataEventRecord {
+        let mut record = self.document.record();
+        let actor = [9; 32];
+        let batch = MetadataBatch {
+            graph_iri: record.graph_iri.clone(),
+            actor,
+            counter: 1,
+            base_clock: Default::default(),
+            ops: vec![MetadataQuadOp::Add {
+                subject: format!("<{}>", record.graph_iri),
+                predicate: "<http://schema.org/keywords>".to_string(),
+                object: "\"Returned\"".to_string(),
+                dot: MetadataDot { actor, counter: 1 },
+            }],
+            timestamp_millis: 1,
+        };
+        record.updated_at_ms += 1;
+        record.last_event_id = Ulid::from_parts(record.updated_at_ms, 9);
+        record.public = false;
+        MetadataEventRecord {
+            event_id: record.last_event_id,
+            occurred_at_ms: record.updated_at_ms,
+            record,
+            user_id: self::actor().user_id,
+            node_id: iroh::SecretKey::from_bytes(&[2; 32]).public(),
+            payload: MetadataEventPayload::ApplyBatch {
+                batch,
+                authored: MetadataBatchSource::ReplaceRoCrate {
+                    jsonld: "{}".to_string(),
+                },
+            },
+        }
+    }
+}
+
+impl Scenario for ReturnDocument {
+    async fn context(&self, storage: StorageHandle, files: &Path) -> DriverContext {
+        self.document.context(storage, files).await
+    }
+
+    async fn seed(&self, context: &DriverContext) {
+        self.document.seed(context).await;
+        self.document
+            .act(context)
+            .await
+            .expect("the document is hidden");
+    }
+
+    async fn act(&self, context: &DriverContext) -> Result<(), String> {
+        let record = self.change();
+        let lifecycle = MetadataLifecycleRecord::for_event(record.clone(), None);
+        let placement = record.record.placement;
+        let change = lifecycle_revision_change(&lifecycle, record.node_id, placement);
+        let target = DocumentTarget::MetadataDocumentLifecycle {
+            document_id: record.record.document_id,
+        };
+        let bytes = postcard::to_allocvec(&record).unwrap();
+        let pending = PendingCreateApply {
+            identity: SyncQuarantineIdentity::from_parts([1; 32], [2; 32], 1),
+            event: DocumentEvent::Upsert {
+                event_id: record.event_id,
+                target: target.clone(),
+                bytes: bytes.clone(),
+                change,
+            },
+            target,
+            record,
+            bytes,
+            lifecycle_revision: Some(change),
+            message: None,
+            mapping: None,
+        };
+        let plan = CreateBatchPlan::new(vec![pending], Vec::new(), Vec::new()).unwrap();
+        let accepted = drive(PlanOperation::new(plan), context).await;
+        accepted.map_err(|error| error.to_string())?;
+        match drain(context).await {
+            true => Ok(()),
+            false => Err("the drains did not build the change".to_string()),
+        }
+    }
+
+    async fn recover(&self, context: &DriverContext) {
+        // Before any projection runs, the record that is back is closed as the change asks.
+        for record in rows(context, METADATA_INDEX_KEYSPACE).await {
+            let record: MetadataRegistryRecord = postcard::from_bytes(&record).unwrap();
+            assert!(!record.public, "everybody may read what the change closed");
+        }
+        assert!(drain(context).await, "the drains run without a fault");
+    }
+
+    async fn check(&self, context: &DriverContext, _: &Path, acknowledged: bool) -> Vec<String> {
+        let mut problems = Vec::new();
+        let is_back = rows(context, EVENT_LOG_KEYSPACE).await.len() == 2;
+        if acknowledged && !is_back {
+            problems.push("the acknowledged change is gone".to_string());
+        }
+        for (space, expected) in [
+            (METADATA_INDEX_KEYSPACE, is_back),
+            (GRAPH_LIFECYCLE_KEYSPACE, !is_back),
+            (HIDDEN_RECORD_KEYSPACE, !is_back),
+            (PENDING_PROJECTION_KEYSPACE, false),
+            (DOCUMENT_JOB_KEYSPACE, false),
+        ] {
+            if rows(context, space).await.is_empty() == expected {
+                problems.push(format!("{space} has rows: {}, back: {is_back}", !expected));
+            }
+        }
+        let export = export_rocrate_jsonld(context, self.document.record().graph_iri).await;
+        let is_built = export.is_ok_and(|jsonld| jsonld.contains("Returned"));
+        if is_built != is_back {
+            problems.push(format!(
+                "the graph has the change: {is_built}, back: {is_back}"
+            ));
+        }
+        // The deletion was made here, so its author is told once.
+        let notices = rows(context, NOTIFICATION_OUTBOX_KEYSPACE).await.len();
+        if notices != usize::from(is_back) {
+            problems.push(format!("{notices} notices, back: {is_back}"));
+        }
+        problems
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_survives_faults() {
+    assert_sound(&ReturnDocument::default()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -734,11 +734,20 @@ fn served_write(
     checks: Vec<IoResult>,
     outcome: IoResult,
 ) -> MetadataTransportMessage {
+    served_by(local(), request, checks, outcome)
+}
+
+fn served_by(
+    local: ServeNode,
+    request: MetadataTransportMessage,
+    checks: Vec<IoResult>,
+    outcome: IoResult,
+) -> MetadataTransportMessage {
     use super::writes::WriteServeOperation;
     use aruna_ops_identity::forward::authorize::ForwardAuthError;
     let holders = holding(&[1, 3]);
     let digest = holders.digest().unwrap();
-    let mut write = WriteServeOperation::new((node(3), local()), digest, request);
+    let mut write = WriteServeOperation::new((node(3), local), digest, request);
     write.first().unwrap();
     let caller: Result<AuthContext, ForwardAuthError> = Ok(caller_of(RealmId([1u8; 32])));
     let start = [child(Ok::<_, GetConfigError>(holders)), child(caller)];
@@ -766,6 +775,47 @@ fn unpublished() -> MetadataError {
         pointer: "/@graph/1".to_string(),
         entity_id: Some("./".to_string()),
     }])
+}
+
+// Each holder deletes itself, and each checks the caller's rights on its own record first, also one
+// that is not the first holder.
+#[test]
+fn delete_rights_checked() {
+    use crate::metadata::delete_document::DeleteDocumentError;
+    use crate::metadata::forward::replay::HeldRecordError;
+    use crate::metadata::persistent_id::forward::pid_authority_node;
+    use aruna_core::metadata::protocol::WriteAuthError;
+    use aruna_ops_identity::auth::error::AuthorizeError;
+    let first = pid_authority_node(&holding(&[1, 3]), RealmId([1u8; 32]), profile_id());
+    assert_eq!(first, Some(node(1)));
+    let second = || ServeNode {
+        local: Some((node(3), RealmId([1u8; 32]))),
+        ..local()
+    };
+    let request = || MetadataTransportMessage::ForwardDeleteDocument {
+        auth_token: None,
+        config_digest: digest(1),
+        document_id: profile_id(),
+    };
+    let held = || child(Ok::<_, HeldRecordError>(held_record()));
+    let denied = child(Err::<(), _>(AuthorizeError::PermissionDenied));
+    let refused = served_by(second(), request(), vec![held()], denied);
+    assert!(
+        matches!(
+            refused,
+            MetadataTransportMessage::ForwardedWriteDenied {
+                error: WriteAuthError::Forbidden
+            }
+        ),
+        "{refused:?}"
+    );
+    let allowed = vec![held(), child(Ok::<(), AuthorizeError>(()))];
+    let fenced = child(Err::<(), _>(DeleteDocumentError::PlacementFenced));
+    let reply = served_by(second(), request(), allowed, fenced);
+    assert!(
+        matches!(&reply, MetadataTransportMessage::Reject(reason) if reason.contains("delete")),
+        "{reply:?}"
+    );
 }
 
 // A finished batch in a forwarded update is refused before the document is read.

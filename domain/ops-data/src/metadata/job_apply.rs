@@ -21,7 +21,7 @@ use super::{
     CompletedMaterializationJob, FinishedMaterializationJob, GroupJobs, JobMode,
     MaterializationJobObsolescence, MaterializationTurn, MetadataMaterializationError,
     ProcessedMaterializationJob, defer_materialization_job, elapsed, event_policy, graph_call,
-    graph_event, is_deleted, job_obsolescence, lifecycle_read, logged_event, merges, record_read,
+    graph_event, is_final, job_obsolescence, lifecycle_read, logged_event, merges, record_read,
     status_obsoletes_job, unexpected,
 };
 use crate::metadata::checkpoint::{CheckpointError, CheckpointOperation, fills_window};
@@ -637,7 +637,8 @@ impl MaterializationJobOperation {
         };
         let row = row.map(|row| postcard::from_bytes(&row)).transpose();
         self.row = row.map_err(ConversionError::from)?;
-        let deleted = is_deleted(lifecycle)?;
+        // A hidden graph is built all the same, so that it is whole when it returns.
+        let deleted = is_final(lifecycle)?;
         let mut event = event;
         // A private checkpoint of a node joins without its graph, since it may arrive before the change
         // that closed the document. A closed one gets new readers only from a save that may open it.

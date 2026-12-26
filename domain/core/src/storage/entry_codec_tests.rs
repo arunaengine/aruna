@@ -7,13 +7,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use ulid::Ulid;
 
 use super::{
-    conflict_write_entries, graph_revision_change, iri_object_prefix, iri_reference_document,
-    iri_reference_entry, iri_reference_key, iri_reference_prefix, metadata_document_key,
-    metadata_registry_key, parse_group_updated, parse_path_claim, parse_recent_key,
-    parse_updated_value, reducer_conflict_key, reducer_conflict_prefix, reducer_state_entry,
-    reducer_state_key, registry_delete_entries, registry_write_entries, shard_manifest_entry,
-    shard_manifest_key, shard_manifest_prefix, stale_conflict_deletes, sync_conflict_entry,
-    sync_conflict_key, sync_revision_entry, sync_revision_key,
+    conflict_write_entries, iri_object_prefix, iri_reference_document, iri_reference_entry,
+    iri_reference_key, iri_reference_prefix, metadata_document_key, metadata_registry_key,
+    parse_group_updated, parse_path_claim, parse_recent_key, parse_updated_value,
+    reducer_conflict_key, reducer_conflict_prefix, reducer_state_entry, reducer_state_key,
+    registry_delete_entries, registry_write_entries, shard_manifest_entry, shard_manifest_key,
+    shard_manifest_prefix, stale_conflict_deletes, sync_conflict_entry, sync_conflict_key,
+    sync_revision_entry, sync_revision_key,
 };
 use crate::admin_documents::{AdminDocumentClock, AdminDocumentDot, AdminDocumentTarget};
 use crate::document::ShardManifestEntry;
@@ -26,7 +26,7 @@ use crate::keyspaces::{
     GROUP_UPDATED_KEYSPACE, IRI_INDEX_KEYSPACE, METADATA_INDEX_KEYSPACE, PATH_CLAIM_KEYSPACE,
     RECENT_INDEX_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_CONFLICT_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
-use crate::metadata::{GraphLifecycleRecord, IriIndexRecord};
+use crate::metadata::IriIndexRecord;
 use crate::reducer::{AdminAttributeVersion, AdminConflict, AdminDocumentState};
 use crate::structs::identity::realm::RealmId;
 use crate::structs::placement::record::PlacementRef;
@@ -200,36 +200,6 @@ fn document_sync_roundtrips() {
     assert_eq!(keyspace, SYNC_REVISION_KEYSPACE);
     assert_eq!(key, sync_revision_key(&target));
     assert_eq!(decoded, change);
-}
-
-#[test]
-fn graph_revision_order() {
-    let graph_iri = "urn:graph:revision".to_string();
-    let target = DocumentTarget::MetadataGraphLifecycle {
-        graph_iri: graph_iri.clone(),
-    };
-    let record = GraphLifecycleRecord::deleted(
-        graph_iri,
-        realm_id(2),
-        Ulid::from_bytes([3; 16]),
-        Ulid::from_bytes([4; 16]),
-        7,
-    );
-    let placement = shard_placement(3);
-    let older = graph_revision_change(&record, Ulid::from_bytes([5; 16]), node(5), placement);
-    let newer = graph_revision_change(&record, Ulid::from_bytes([6; 16]), node(6), placement);
-
-    assert!(older.current < newer.current);
-    let (keyspace, key, value) = sync_revision_entry(&target, &newer).unwrap();
-    let decoded: DocumentChange = postcard::from_bytes(value.as_ref()).unwrap();
-    assert_eq!(keyspace, SYNC_REVISION_KEYSPACE);
-    assert_eq!(key, sync_revision_key(&target));
-    assert_eq!(decoded, newer);
-
-    let (_, manifest_key, manifest_value) = shard_manifest_entry(&target, &newer).unwrap().unwrap();
-    let manifest: ShardManifestEntry = postcard::from_bytes(manifest_value.as_ref()).unwrap();
-    assert_eq!(manifest_key, shard_manifest_key(&placement, &target));
-    assert_eq!(manifest.revision, newer.current);
 }
 
 fn shard_placement(shard: u32) -> PlacementRef {

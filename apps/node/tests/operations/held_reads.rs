@@ -7,9 +7,11 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use aruna_core::id::NodeId;
+use aruna_core::keyspaces::DOCUMENT_LIFECYCLE_KEYSPACE;
 use aruna_core::metadata::api::UpdateDocumentMutation;
 use aruna_core::metadata::{AuthToken, MetadataSearchHit};
 use aruna_core::placement::cover::document_shard;
+use aruna_core::storage_entries::document_lifecycle_key;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::path_claim::{PathClaimRecord, resolve_path_claim};
@@ -36,6 +38,7 @@ use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
 use aruna_ops_data::metadata::shard_sweep::{ShardSweep, ShardSweepOperation};
 use aruna_ops_identity::realm::mutate_placement::RealmPlacementMutation;
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::scan_prefix;
 use futures_util::future::try_join_all;
 use ulid::Ulid;
 
@@ -405,6 +408,14 @@ async fn random_changes_match() -> TestResult<()> {
             }
             8 if !alive.is_empty() => {
                 let id = *choices.pick(&alive);
+                let known = model.documents[&id].record.clone();
+                for holder in realm.holders(&known.placement) {
+                    let context = &realm.find(holder).context;
+                    wait_until("a holder has the last change", holder, || async {
+                        last_event(context, id).await == Some(known.last_event_id)
+                    })
+                    .await?;
+                }
                 let origin = realm.node(node);
                 let token = Some(realm.bearer_token());
                 let actor = realm.actor(origin);
@@ -466,6 +477,192 @@ async fn entered(context: &DriverContext, document_id: Ulid) -> bool {
     drive(read, context)
         .await
         .is_ok_and(|record| record.is_some())
+}
+
+/// The newest change of a document that this node shows.
+async fn last_event(context: &DriverContext, document_id: Ulid) -> Option<Ulid> {
+    let read = DocumentRecordOperation::new(document_id);
+    let record = drive(read, context).await.ok()??;
+    Some(record.last_event_id)
+}
+
+/// Changes a document on a holder itself, which has its record.
+async fn change_part(
+    realm: &Topology,
+    node: &TestNode,
+    document_id: Ulid,
+    word: &str,
+) -> TestResult<MetadataRegistryRecord> {
+    let jsonld = format!(r#"{{"@id":"./{word}.txt","@type":"File","name":"{word}"}}"#);
+    let held = drive(DocumentRecordOperation::new(document_id), &node.context).await?;
+    let updated = route_metadata_update(
+        &node.context,
+        realm.actor(node),
+        held.as_ref(),
+        document_id,
+        None,
+        UpdateDocumentMutation::UpsertDataEntity { jsonld },
+        None,
+        Some(realm.bearer_token()),
+        None,
+    );
+    Ok(updated.await?)
+}
+
+/// Deletes a document on a holder itself, which has its record.
+async fn delete_at(realm: &Topology, node: &TestNode, document_id: Ulid) -> TestResult<()> {
+    let token = Some(realm.bearer_token());
+    let actor = realm.actor(node);
+    let held = drive(DocumentRecordOperation::new(document_id), &node.context).await?;
+    assert!(held.is_some(), "the holder deletes what it has");
+    route_metadata_delete(&node.context, actor, held.as_ref(), document_id, token).await?;
+    Ok(())
+}
+
+/// What a holder keeps about the deletions of a document, whether they hide it or not.
+async fn deletion_row(node: &TestNode, document_id: Ulid) -> Vec<u8> {
+    let key = document_lifecycle_key(document_id);
+    let storage = &node.context.storage_handle;
+    let rows = scan_prefix(storage, DOCUMENT_LIFECYCLE_KEYSPACE, &key).await;
+    rows.first()
+        .map(|(_, row)| row.to_vec())
+        .unwrap_or_default()
+}
+
+// One of three holders is away and takes a change, while another one deletes the dataset. Once the
+// change arrives, the dataset is back on every node with that change: reads by id, lists, paths,
+// searches and queries agree. A later deletion ends it everywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_change_returns() -> TestResult<()> {
+    let realm = Topology::spawn_sharded(NODES, 0, COPIES, SHARDS).await?;
+    let group_id = realm.seed_group().await?;
+    let nodes = node_targets(&realm.nodes);
+    let users = [Some(realm.user_id), None];
+    let mut model = Model::default();
+    let readable = BTreeSet::from([group_id]);
+    model.readable.insert(realm.user_id, readable);
+    let record = create(&realm, realm.node(0), group_id, "datasets/late").await?;
+    let id = record.document_id;
+    let holders = realm.holders(&record.placement);
+    model.learn(record);
+    settle(&realm, &nodes, &users, &model).await?;
+
+    let [deleter, other, late] = holders[..] else {
+        panic!("three holders have the dataset");
+    };
+    let late = realm.find(late);
+    realm.hold_tasks(late.node_id()).await;
+    let changed = change_part(&realm, late, id, "latecomer").await?;
+    delete_at(&realm, realm.find(deleter), id).await?;
+    for holder in [deleter, other] {
+        let context = &realm.find(holder).context;
+        wait_until("the deletion hides the dataset", holder, || async {
+            !entered(context, id).await
+        })
+        .await?;
+    }
+    assert!(
+        entered(&late.context, id).await,
+        "the change is not out yet"
+    );
+
+    realm.resume_tasks(late.node_id()).await;
+    model.learn(changed);
+    settle(&realm, &nodes, &users, &model).await?;
+    for node in &nodes {
+        let query = DocumentQueryRequest {
+            document_id: id,
+            auth: Some(realm.auth_context()),
+            bearer_token: Some(realm.bearer_string()),
+            query: "SELECT ?name WHERE { ?file <http://schema.org/name> ?name }".to_string(),
+            mode: Some(ApiQueryMode::Distributed),
+            allow_partial: false,
+        };
+        let query = &query;
+        wait_until("a query shows the change", node.0, || async {
+            let query = DocumentQueryOperation::new(realm.realm_id, node.0, query.clone());
+            let answer = drive(query, node.1.as_ref()).await;
+            answer.is_ok_and(|answer| format!("{:?}", answer.results).contains("latecomer"))
+        })
+        .await?;
+    }
+    let kept = deletion_row(realm.find(deleter), id).await;
+    assert!(!kept.is_empty(), "what the deletion had seen stays known");
+    for holder in [other, late.node_id()] {
+        assert_eq!(deletion_row(realm.find(holder), id).await, kept);
+    }
+
+    delete_at(&realm, realm.find(other), id).await?;
+    model.documents.get_mut(&id).expect("known").alive = false;
+    settle(&realm, &nodes, &users, &model).await?;
+    realm.shutdown().await;
+    Ok(())
+}
+
+// Two holders delete a dataset, and each had seen only its own change. A node that gets the shard
+// later learns both deletions from the history of the shard, so it hides the dataset as well. So
+// does the holder that left when it is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn later_holder_hides() -> TestResult<()> {
+    let mut realm = Topology::spawn_sharded(NODES, 0, COPIES, SHARDS).await?;
+    let group_id = realm.seed_group().await?;
+    let nodes = node_targets(&realm.nodes);
+    let users = [Some(realm.user_id), None];
+    let mut model = Model::default();
+    let readable = BTreeSet::from([group_id]);
+    model.readable.insert(realm.user_id, readable);
+    let record = create(&realm, realm.node(0), group_id, "datasets/moved").await?;
+    let (id, moved) = (record.document_id, record.placement);
+    model.learn(record);
+    settle(&realm, &nodes, &users, &model).await?;
+
+    let first = realm.holders(&moved);
+    for (holder, word) in first.iter().zip(["one", "other"]) {
+        realm.hold_tasks(*holder).await;
+        change_part(&realm, realm.find(*holder), id, word).await?;
+    }
+    for holder in &first[..2] {
+        delete_at(&realm, realm.find(*holder), id).await?;
+    }
+    for holder in &first[..2] {
+        realm.resume_tasks(*holder).await;
+    }
+    model.documents.get_mut(&id).expect("known").alive = false;
+    settle(&realm, &nodes, &users, &model).await?;
+    let union = deletion_row(realm.find(first[2]), id).await;
+    assert!(!union.is_empty());
+
+    let leaver = first[0];
+    for full in [true, false] {
+        let mut entry = (realm.config.placement_entry(leaver).cloned()).expect("a mapped node");
+        entry.full = full;
+        realm
+            .mutate(0, RealmPlacementMutation::UpsertNode(entry))
+            .await?;
+        let epoch = realm.publish_map(0).await?;
+        let limits = TransitionLimits {
+            max_incomplete_buckets: 1,
+            grace_ms: 0,
+        };
+        let (strategy, shard) = (moved.strategy_id, vec![moved.shard]);
+        let transition = realm
+            .start_transition(1, strategy, shard, epoch, limits)
+            .await?;
+        realm.await_transition(transition).await?;
+        assert_eq!(realm.is_holder(leaver, &moved), !full);
+        realm.await_release(transition).await?;
+        for holder in realm.holders(&moved) {
+            let node = realm.find(holder);
+            wait_until("a holder knows both deletions", holder, || async {
+                deletion_row(node, id).await == union
+            })
+            .await?;
+            assert!(!entered(&node.context, id).await);
+        }
+        settle(&realm, &nodes, &users, &model).await?;
+    }
+    realm.shutdown().await;
+    Ok(())
 }
 
 // Two of three holders may be gone and every answer stays whole. Without the last holder of a

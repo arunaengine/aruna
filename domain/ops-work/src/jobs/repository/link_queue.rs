@@ -8,7 +8,9 @@ use std::time::Duration;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::StorageError;
 use aruna_core::events::Event;
-use aruna_core::keyspaces::{LINK_CHANGE_KEYSPACE, LINK_QUEUE_KEYSPACE, REPOSITORY_LINK_KEYSPACE};
+use aruna_core::keyspaces::{
+    DOCUMENT_INDEX_KEYSPACE, LINK_CHANGE_KEYSPACE, LINK_QUEUE_KEYSPACE, REPOSITORY_LINK_KEYSPACE,
+};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::holds_placement;
 use aruna_core::repository::link::{
@@ -17,6 +19,7 @@ use aruna_core::repository::link::{
 };
 use aruna_core::repository::remote::NodeScope;
 use aruna_core::rows::{PrefixPages, SettleRowsOperation};
+use aruna_core::storage_entries::{hidden_record_row, metadata_document_key};
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::input::ExportRoCrateSpec;
 use aruna_core::structs::execution::job::local::JobRecord;
@@ -849,16 +852,23 @@ impl Operation for CheckLinkOperation {
                     Some(link) if local.is_none_or(|node| node == link.owner_node) => {
                         self.link = Some(link);
                         self.step = CheckStep::Registry;
-                        Ok(Next::Call(registry_read(self.entry.document_id)))
+                        let document_id = self.entry.document_id;
+                        let entry = (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id));
+                        let rows = vec![entry, hidden_record_row(document_id)];
+                        Ok(Next::Call(IoCall::Read(rows)))
                     }
                     _ => self.drop_entry(),
                 }
             }
-            // A deleted dataset takes its links and their sealed tokens along; remote records
-            // stay.
+            // A dataset that is gone takes its links and their sealed tokens along; remote records
+            // stay. Those of a hidden one wait, since it may return and no token is made again.
             CheckStep::Registry => {
                 let link = self.link()?.clone();
-                if registry_row(result)?.is_none() {
+                let [entry, hidden] = aruna_core::rows::values::<2>(result)?;
+                if entry.is_none() && hidden.is_some() {
+                    return self.retry_after(REVIEW_POLL_MS);
+                }
+                if entry.is_none() {
                     self.step = CheckStep::Delete;
                     let delete =
                         ApplyChangeOperation::new(self.scope.clone(), link, LinkChange::Delete);

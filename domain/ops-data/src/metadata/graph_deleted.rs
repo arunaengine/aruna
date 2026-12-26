@@ -1,11 +1,11 @@
-//! Reads whether a metadata graph carries a delete tombstone.
+//! Reads whether a metadata graph is deleted, for good or only hidden.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::keyspaces::GRAPH_LIFECYCLE_KEYSPACE;
-use aruna_core::metadata::{GraphLifecycleRecord, MetadataError};
+use aruna_core::metadata::{GraphLifecycleRecord, GraphLifecycleStatus, MetadataError};
 use aruna_core::operation::Operation;
 use aruna_core::storage_entries::graph_lifecycle_key;
 use thiserror::Error;
@@ -50,7 +50,7 @@ impl From<GraphDeletedError> for MetadataError {
     }
 }
 
-/// Reads the lifecycle row of `graph_iri`; a graph without one is not deleted.
+/// Reads the lifecycle row of `graph_iri`; a graph without one is live.
 #[derive(Debug, PartialEq)]
 pub struct GraphDeletedOperation {
     graph_iri: String,
@@ -65,23 +65,23 @@ impl GraphDeletedOperation {
 }
 
 impl Operation for GraphDeletedOperation {
-    type Output = bool;
+    type Output = Option<GraphLifecycleStatus>;
     type Error = GraphDeletedError;
 
-    fn first(&mut self) -> Result<Next<bool>, GraphDeletedError> {
+    fn first(&mut self) -> Result<Next<Self::Output>, GraphDeletedError> {
         let key = graph_lifecycle_key(&self.graph_iri);
         let read = vec![(GRAPH_LIFECYCLE_KEYSPACE, key)];
         Ok(Next::Call(IoCall::Read(read)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<bool>, GraphDeletedError> {
-        let deleted = result
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, GraphDeletedError> {
+        let status = result
             .value()?
             .map(|bytes| postcard::from_bytes::<GraphLifecycleRecord>(&bytes))
             .transpose()
             .map_err(ConversionError::from)?
-            .is_some_and(|record| record.is_deleted());
-        Ok(Next::Done(deleted))
+            .map(|record| record.status);
+        Ok(Next::Done(status))
     }
 }
 
@@ -105,7 +105,7 @@ mod call_tests {
         postcard::to_allocvec(&record).unwrap().into()
     }
 
-    fn read_call() -> Next<bool> {
+    fn read_call() -> Next<Option<GraphLifecycleStatus>> {
         let read = vec![(GRAPH_LIFECYCLE_KEYSPACE, graph_lifecycle_key(GRAPH))];
         Next::Call(IoCall::Read(read))
     }
@@ -115,7 +115,8 @@ mod call_tests {
         let mut operation = GraphDeletedOperation::new(GRAPH);
         assert_eq!(operation.first(), Ok(read_call()));
         let answer = IoResult::Values(vec![Some(tombstone())]);
-        assert_eq!(operation.next(answer), Ok(Next::Done(true)));
+        let deleted = Some(GraphLifecycleStatus::Deleted);
+        assert_eq!(operation.next(answer), Ok(Next::Done(deleted)));
     }
 
     #[test]
@@ -124,7 +125,7 @@ mod call_tests {
         operation.first().unwrap();
         assert_eq!(
             operation.next(IoResult::Values(vec![None])),
-            Ok(Next::Done(false))
+            Ok(Next::Done(None))
         );
     }
 

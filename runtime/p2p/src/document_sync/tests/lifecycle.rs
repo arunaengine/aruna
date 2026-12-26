@@ -48,9 +48,9 @@ async fn registry_fence_ulid() {
         Ulid::from_parts(2_124, 1),
     );
     assert!(
-        !run_plan(&storage, FencePlan(stale))
+        run_plan(&storage, FencePlan(stale))
             .await
-            .expect("stale registry fence checks live primary")
+            .expect("a live row does not lift a final deletion")
     );
 }
 
@@ -683,7 +683,7 @@ async fn live_lifecycle_preserved() {
 }
 
 #[tokio::test]
-async fn newer_registry_preserved() {
+async fn newer_registry_deleted() {
     let (_dir, storage) = test_storage();
     let group_id = Ulid::from_parts(70, 1);
     let document_id = Ulid::from_parts(71, 1);
@@ -710,20 +710,19 @@ async fn newer_registry_preserved() {
     let graph = event.tombstone;
 
     assert!(
-        !store_graph_lifecycle(
+        store_graph_lifecycle(
             &storage,
             &graph,
             postcard::to_allocvec(&graph).expect("graph lifecycle serializes"),
         )
         .await
-        .expect("stale graph lifecycle delete is fenced")
+        .expect("a final deletion ends a newer document")
     );
 
-    assert_registry_present(&storage, &record).await;
-    assert!(
-        read_graph_lifecycle(&storage, &graph.graph_iri)
-            .await
-            .is_none()
+    assert_registry_deleted(&storage, group_id, document_id).await;
+    assert_eq!(
+        read_graph_lifecycle(&storage, &graph.graph_iri).await,
+        Some(graph)
     );
 }
 

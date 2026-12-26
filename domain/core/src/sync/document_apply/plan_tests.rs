@@ -406,9 +406,13 @@ fn lifecycle_stores_delete() {
     let unplaced_row = shard_revision_entry(&target, &unplaced.change).unwrap();
     assert_eq!(unplaced_row.0, SYNC_REVISION_KEYSPACE);
     for (plan, row) in [(plan, entry), (unplaced, unplaced_row)] {
-        let ran = run(plan, &with_row(nothing(), row));
+        let first = run(plan.clone(), &nothing());
+        let stored = first.writes.into_iter().fold(nothing(), with_row);
+        let ran = run(plan.clone(), &stored);
         assert!(ran.unchanged());
         assert!(!ran.output());
+        // A revision without its deletion does not keep the deletion out.
+        assert!(run(plan, &with_row(nothing(), row)).output());
     }
 }
 
@@ -728,7 +732,7 @@ fn batch_moves_cursors() {
 
 /// A create whose structured id rides the seeded metadata binding, and the stored realm config
 /// that accepts its placement.
-fn accepted_create() -> (PendingCreateApply, Stored) {
+pub(super) fn accepted_create() -> (PendingCreateApply, Stored) {
     let mut config = RealmConfigDocument::default_for_realm(realm(), Vec::new());
     config.seed_default_placement();
     let strategy_id = config.default_strategy_id.expect("seeded default strategy");
@@ -781,7 +785,7 @@ fn accepted_create() -> (PendingCreateApply, Stored) {
     (pending, stored)
 }
 
-fn followup_node() -> FollowUpNode {
+pub(super) fn followup_node() -> FollowUpNode {
     FollowUpNode {
         node_id: node(),
         realm_id: realm(),
