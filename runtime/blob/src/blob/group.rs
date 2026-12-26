@@ -248,8 +248,9 @@ impl BlobHandler {
         };
         // A test object left behind proves that writes work, and another write may add a version.
         let probed = match content {
-            BucketContent::Nothing => write_probe(&operator, backend_id).await,
-            _ => operator.stat(&probe_key(backend_id)).await,
+            BucketContent::Nothing => write_probe(&operator, backend_id).await.map(Some),
+            // A key that may not read it still deletes it, without its version.
+            _ => Ok(operator.stat(&probe_key(backend_id)).await.ok()),
         };
         let written = match probed {
             Ok(written) => written,
@@ -263,7 +264,7 @@ impl BlobHandler {
                 });
             }
         };
-        match delete_probe(&operator, backend_id, &written, ("bucket", bucket)).await {
+        match delete_probe(&operator, backend_id, written, ("bucket", bucket)).await {
             Ok(()) => BlobEvent::BucketReady {
                 created,
                 used: false,
@@ -652,7 +653,7 @@ async fn probe(
     name: &str,
 ) -> Result<(), BlobError> {
     match write_probe(operator, backend_id).await {
-        Ok(written) => delete_probe(operator, backend_id, &written, (label, name)).await,
+        Ok(written) => delete_probe(operator, backend_id, Some(written), (label, name)).await,
         Err(error) => Err(BlobError::WriteError(probe_message(
             label, name, &error, false,
         ))),
@@ -681,11 +682,11 @@ async fn write_probe(
 async fn delete_probe(
     operator: &opendal::Operator,
     backend_id: Ulid,
-    written: &opendal::Metadata,
+    written: Option<opendal::Metadata>,
     (label, name): (&str, &str),
 ) -> Result<(), BlobError> {
     let probe = probe_key(backend_id);
-    if let Some(version) = backend_version(operator, written)
+    if let Some(version) = written.and_then(|written| backend_version(operator, &written))
         && operator.info().capability().delete_with_version()
         && operator.delete_with(&probe).version(&version).await.is_ok()
     {
