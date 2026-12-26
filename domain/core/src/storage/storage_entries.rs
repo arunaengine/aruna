@@ -16,17 +16,17 @@ use crate::keyspaces::{
     COMMIT_MESSAGE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE,
     DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE,
     DOCUMENT_STATE_KEYSPACE, EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
-    GROUP_UPDATED_KEYSPACE, IRI_INDEX_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
-    MATERIALIZATION_STATUS_KEYSPACE, METADATA_INDEX_KEYSPACE, NOTIFICATION_INBOX_KEYSPACE,
-    NOTIFICATION_OUTBOX_KEYSPACE, PATH_CLAIM_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
-    PRUNE_INDEX_KEYSPACE, PRUNE_JOB_KEYSPACE, RECENT_INDEX_KEYSPACE, SHARD_MANIFEST_KEYSPACE,
-    SUBJECT_INDEX_KEYSPACE, SYNC_CONFLICT_KEYSPACE, SYNC_REVISION_KEYSPACE,
-    VALIDATION_STATUS_KEYSPACE, WATCH_SUBSCRIPTIONS_KEYSPACE,
+    GROUP_UPDATED_KEYSPACE, HIDDEN_RECORD_KEYSPACE, IRI_INDEX_KEYSPACE,
+    MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE, METADATA_INDEX_KEYSPACE,
+    NOTIFICATION_INBOX_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE, PATH_CLAIM_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE, PRUNE_INDEX_KEYSPACE, PRUNE_JOB_KEYSPACE, RECENT_INDEX_KEYSPACE,
+    SHARD_MANIFEST_KEYSPACE, SUBJECT_INDEX_KEYSPACE, SYNC_CONFLICT_KEYSPACE,
+    SYNC_REVISION_KEYSPACE, VALIDATION_STATUS_KEYSPACE, WATCH_SUBSCRIPTIONS_KEYSPACE,
 };
 use crate::metadata::{
     DeadLetterRecord, EventSize, GraphLifecycleRecord, GraphPruneRecord, IriIndexRecord,
-    MaterializationStatusRecord, MetadataEventRecord, MetadataLifecycleRecord,
-    MetadataMaterializationRecord, ProfileValidationStatus,
+    MaterializationStatusRecord, MetadataDeleteRecord, MetadataEventRecord,
+    MetadataLifecycleRecord, MetadataMaterializationRecord, ProfileValidationStatus,
 };
 use crate::reducer::{AdminConflict, AdminDocumentState};
 use crate::structs::execution::notification::{
@@ -676,6 +676,17 @@ pub fn lifecycle_revision_change(
     delete_actor: NodeId,
     placement: PlacementRef,
 ) -> DocumentChange {
+    let deleted = |event: &MetadataDeleteRecord| DocumentChange {
+        base: None,
+        current: DocumentSyncRevision {
+            generation: event.tombstone.updated_at_ms,
+            event_id: event.event_id,
+            actor: delete_actor,
+            updated_at_ms: event.tombstone.updated_at_ms,
+        },
+        kind: DocumentChangeKind::Delete,
+        placement,
+    };
     match record {
         MetadataLifecycleRecord::Upsert { event }
         | MetadataLifecycleRecord::UpsertWithMessage { event, .. }
@@ -690,17 +701,8 @@ pub fn lifecycle_revision_change(
             kind: DocumentChangeKind::Upsert,
             placement,
         },
-        MetadataLifecycleRecord::Delete { event } => DocumentChange {
-            base: None,
-            current: DocumentSyncRevision {
-                generation: event.tombstone.updated_at_ms,
-                event_id: event.event_id,
-                actor: delete_actor,
-                updated_at_ms: event.tombstone.updated_at_ms,
-            },
-            kind: DocumentChangeKind::Delete,
-            placement,
-        },
+        MetadataLifecycleRecord::Delete { event } => deleted(event),
+        MetadataLifecycleRecord::DeleteSeen { delete } => deleted(&delete.newest),
     }
 }
 
@@ -986,6 +988,18 @@ pub fn registry_delete_entries(record: &MetadataRegistryRecord) -> Vec<(KeySpace
         ),
         (PATH_CLAIM_KEYSPACE, path_claim_key(record)),
     ]
+}
+
+/// The registry record of a hidden document, which no reader looks for.
+pub fn hidden_record_entry(
+    record: &MetadataRegistryRecord,
+) -> Result<(KeySpace, Key, Value), ConversionError> {
+    let (space, key) = hidden_record_row(record.document_id);
+    Ok((space, key, postcard::to_allocvec(record)?.into()))
+}
+
+pub fn hidden_record_row(document_id: Ulid) -> (KeySpace, Key) {
+    (HIDDEN_RECORD_KEYSPACE, metadata_document_key(document_id))
 }
 
 /// The rows that find a record by its group, its time and its path.

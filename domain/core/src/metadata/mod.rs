@@ -12,6 +12,7 @@ use ulid::Ulid;
 
 use crate::errors::{ConversionError, StorageError};
 use crate::id::NodeId;
+use crate::metadata::deletion::SeenDelete;
 use crate::structs::identity::auth::AuthContext;
 use crate::structs::identity::realm::RealmId;
 use crate::structs::persistent_id::PersistentIdMapping;
@@ -20,6 +21,7 @@ use crate::types::{GroupId, TxnId};
 use crate::user::id::UserId;
 
 pub mod api;
+pub mod deletion;
 pub mod graph_scope;
 pub mod protocol;
 pub mod rank;
@@ -955,6 +957,10 @@ pub enum MetadataLifecycleRecord {
         message: Option<String>,
         mapping: Box<PersistentIdMapping>,
     },
+    /// A deletion that names what its author had seen. [`Self::Delete`] names nothing and is final.
+    DeleteSeen {
+        delete: Box<SeenDelete>,
+    },
 }
 
 impl MetadataLifecycleRecord {
@@ -973,6 +979,7 @@ impl MetadataLifecycleRecord {
             | Self::UpsertWithMessage { event, .. }
             | Self::Create { event, .. } => event.record.document_id,
             Self::Delete { event } => event.tombstone.document_id,
+            Self::DeleteSeen { delete } => delete.newest.tombstone.document_id,
         }
     }
 
@@ -982,6 +989,7 @@ impl MetadataLifecycleRecord {
             | Self::UpsertWithMessage { event, .. }
             | Self::Create { event, .. } => event.event_id,
             Self::Delete { event } => event.event_id,
+            Self::DeleteSeen { delete } => delete.newest.event_id,
         }
     }
 
@@ -991,7 +999,16 @@ impl MetadataLifecycleRecord {
             Self::Upsert { event }
             | Self::UpsertWithMessage { event, .. }
             | Self::Create { event, .. } => Some(event),
-            Self::Delete { .. } => None,
+            Self::Delete { .. } | Self::DeleteSeen { .. } => None,
+        }
+    }
+
+    /// The deletion, whether final or not; `None` for an upsert.
+    pub fn deletion(&self) -> Option<&MetadataDeleteRecord> {
+        match self {
+            Self::Delete { event } => Some(event),
+            Self::DeleteSeen { delete } => Some(&delete.newest),
+            Self::Upsert { .. } | Self::UpsertWithMessage { .. } | Self::Create { .. } => None,
         }
     }
 
@@ -999,7 +1016,7 @@ impl MetadataLifecycleRecord {
         match self {
             Self::UpsertWithMessage { message, .. } => Some(message),
             Self::Create { message, .. } => message.as_deref(),
-            Self::Upsert { .. } | Self::Delete { .. } => None,
+            Self::Upsert { .. } | Self::Delete { .. } | Self::DeleteSeen { .. } => None,
         }
     }
 
@@ -1007,7 +1024,10 @@ impl MetadataLifecycleRecord {
     pub fn mapping(&self) -> Option<&PersistentIdMapping> {
         match self {
             Self::Create { mapping, .. } => Some(mapping),
-            Self::Upsert { .. } | Self::UpsertWithMessage { .. } | Self::Delete { .. } => None,
+            Self::Upsert { .. }
+            | Self::UpsertWithMessage { .. }
+            | Self::Delete { .. }
+            | Self::DeleteSeen { .. } => None,
         }
     }
 }
@@ -1021,6 +1041,11 @@ pub struct MetadataDeleteRecord {
 }
 
 impl MetadataDeleteRecord {
+    /// The place among the deletions of a document.
+    pub fn order(&self) -> (u64, Ulid) {
+        (self.tombstone.updated_at_ms, self.event_id)
+    }
+
     /// Whether this delete tombstones the document `document_id` of `group_id`.
     pub fn deletes_document(&self, group_id: GroupId, document_id: Ulid) -> bool {
         self.tombstone.is_deleted()
@@ -1265,7 +1290,10 @@ pub struct MetadataBatch {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GraphLifecycleStatus {
+    /// Gone for good: its rows and its graph are removed.
     Deleted,
+    /// Deleted for every reader, but kept, as a change that no deletion had seen brings it back.
+    Hidden,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1296,7 +1324,23 @@ impl GraphLifecycleRecord {
         }
     }
 
+    /// The same record for a graph that is only hidden.
+    pub fn hidden(self) -> Self {
+        Self {
+            status: GraphLifecycleStatus::Hidden,
+            ..self
+        }
+    }
+
+    /// Whether no reader may see the graph.
     pub fn is_deleted(&self) -> bool {
+        match self.status {
+            GraphLifecycleStatus::Deleted | GraphLifecycleStatus::Hidden => true,
+        }
+    }
+
+    /// Whether the graph never comes back, so that its rows may go.
+    pub fn is_final(&self) -> bool {
         matches!(self.status, GraphLifecycleStatus::Deleted)
     }
 }

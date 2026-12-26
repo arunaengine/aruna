@@ -28,6 +28,9 @@ pub const DOCUMENT_LINK_KEYSPACE: &str = "metadata_document_links";
 /// Registry records of documents whose shard this node left, by shard and document. They are
 /// entered again when the node holds the shard once more.
 pub const LEFT_RECORD_KEYSPACE: &str = "metadata_left_records";
+/// Registry records of hidden documents, by document. They return with a change that no deletion
+/// had seen.
+pub const HIDDEN_RECORD_KEYSPACE: &str = "metadata_hidden_records";
 /// One small row per registry record by group and time of its last change, with its shard and
 /// whether everybody may read it. Lists of one group by time and all counts rest on it.
 pub const GROUP_UPDATED_KEYSPACE: &str = "metadata_group_updated";
@@ -725,6 +728,7 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     DATA_LINK_KEYSPACE,
     DOCUMENT_LINK_KEYSPACE,
     LEFT_RECORD_KEYSPACE,
+    HIDDEN_RECORD_KEYSPACE,
     GROUP_UPDATED_KEYSPACE,
     RECENT_INDEX_KEYSPACE,
     PATH_CLAIM_KEYSPACE,
