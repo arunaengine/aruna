@@ -12,7 +12,7 @@ use super::events::{ApplyEventPlan, ApplyOutcome};
 use super::followups::{FollowUpNode, followup_id, followup_row, order_rows};
 use super::quarantine::quarantine_entries;
 use super::registry::{
-    PidMappingPlan, Row, accepted_create, create_fence, delete_record, event_logged,
+    PidMappingPlan, Returned, Row, accepted_create, create_fence, delete_record, event_logged,
     lifecycle_stale, placement_fence, record_hidden, returned_record, same_create_event,
     validate_metadata_event, want_fences,
 };
@@ -29,11 +29,14 @@ use crate::metadata::MetadataEventRecord;
 use crate::row_plan::{NeedsRows, PlanRows, PlanStop, Planned, RowPlan};
 use crate::storage_entries::{
     commit_message_entry, create_event_key, create_projection_entries, logged_event_key,
-    registry_write_entries, shard_revision_entry, shard_revision_read,
+    outbox_write_entry, registry_write_entries, shard_revision_entry, shard_revision_read,
+};
+use crate::structs::execution::notification::{
+    NotificationClass, NotificationKind, NotificationRecord, new_outbox_record,
 };
 use crate::structs::persistent_id::{PersistentIdMapping, persistent_id_key};
-use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
 use crate::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
+use crate::user::id::UserId;
 
 /// One replicated create or update waiting for the batch's single transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +107,8 @@ pub struct CreateBatchOutcome {
     pub failed: Option<ApplyError>,
     /// The topics with an event that failed.
     pub failed_topics: BTreeSet<irokle::TopicId>,
+    /// Whether it queued notices for users who deleted a document that is back.
+    pub notified: bool,
 }
 
 /// Applies the mapping events a reconcile pass kept for its end, admits its pending creates and
@@ -265,8 +270,11 @@ impl RowPlan for CreateBatchPlan {
                 } => {
                     let document_id = apply.record.record.document_id;
                     closed.extend(apply.record.closes().then_some(document_id));
-                    returned_records.extend(returned.output);
-                    rows.stage(returned.deletes, Vec::new());
+                    returned_records.extend(returned.output.record);
+                    let notices =
+                        kept_notices(&apply.record, returned.output.authors, rows.now_ms())?;
+                    outcome.notified |= !notices.is_empty();
+                    rows.stage(returned.deletes, notices);
                     // Staged, so it meets the mapping events of this pass and never replaces a
                     // newer one.
                     if let Some(mapping) = &apply.mapping {
@@ -373,8 +381,8 @@ struct Candidate {
 enum Verdict {
     Accept {
         with_revision: bool,
-        /// The record of a hidden document that this change brings back.
-        returned: Planned<Option<MetadataRegistryRecord>>,
+        /// What this change brings back of a hidden document.
+        returned: Planned<Returned>,
         /// Whether the document stays hidden all the same.
         is_hidden: bool,
     },
@@ -510,6 +518,27 @@ fn mapping_plan(apply: &PendingCreateApply, mapping: &PersistentIdMapping) -> Pi
         incoming: mapping.clone(),
         placement: apply.record.record.placement,
     }
+}
+
+/// Tells each user in `authors`, who deleted the document of `event` here, that this change keeps it.
+fn kept_notices(
+    event: &MetadataEventRecord,
+    authors: Vec<(Ulid, UserId)>,
+    now_ms: u64,
+) -> Step<Vec<Row>> {
+    let notices = authors.into_iter().map(|(deletion, recipient)| {
+        let kind = NotificationKind::DatasetKept {
+            path: event.record.document_path.clone(),
+            group_id: event.record.group_id,
+            document_id: event.record.document_id,
+            actor_user_id: event.user_id,
+        };
+        let class = NotificationClass::Direct;
+        let notice = NotificationRecord::new(deletion, recipient, class, kind, now_ms);
+        outbox_write_entry(&new_outbox_record(deletion, notice))
+            .map_err(|error| invalid(error).into())
+    });
+    notices.collect()
 }
 
 fn note(apply: &PendingCreateApply, message: &str) -> CreateNote {

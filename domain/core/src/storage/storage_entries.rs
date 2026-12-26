@@ -976,6 +976,19 @@ pub fn hidden_record_entry(
     Ok((space, key, postcard::to_allocvec(record)?.into()))
 }
 
+/// Who deleted a document on this node, kept beside its hidden record until it returns.
+pub fn deletion_author_entry(
+    (document_id, event_id): (Ulid, Ulid),
+    user_id: &UserId,
+) -> Result<(KeySpace, Key, Value), ConversionError> {
+    let key = document_event_key(document_id, event_id);
+    Ok((
+        HIDDEN_RECORD_KEYSPACE,
+        key,
+        postcard::to_allocvec(user_id)?.into(),
+    ))
+}
+
 pub fn hidden_record_row(document_id: Ulid) -> (KeySpace, Key) {
     (HIDDEN_RECORD_KEYSPACE, metadata_document_key(document_id))
 }

@@ -396,6 +396,17 @@ pub(crate) fn validate_inbound_kind(
                 return Err("automation notice has missing identifiers or text".to_string());
             }
         }
+        NotificationKind::DatasetKept {
+            path,
+            group_id,
+            document_id,
+            actor_user_id,
+        } => {
+            if path.is_empty() || group_id.is_nil() || document_id.is_nil() {
+                return Err("dataset notice has an empty path, group or document".to_string());
+            }
+            validate_group_user("actor_user_id", actor_user_id)?;
+        }
     }
     Ok(())
 }

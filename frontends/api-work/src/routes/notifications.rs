@@ -884,6 +884,12 @@ fn notification_response(record: &NotificationRecord) -> NotificationResponse {
             group_id,
             document_id,
             actor_user_id,
+        }
+        | NotificationKind::DatasetKept {
+            path,
+            group_id,
+            document_id,
+            actor_user_id,
         } => {
             response.path = Some(path.clone());
             response.group_id = Some(group_id.to_string());

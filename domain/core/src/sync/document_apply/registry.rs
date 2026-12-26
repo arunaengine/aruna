@@ -44,6 +44,7 @@ use crate::structs::placement::record::{DocumentClass, PlacementRef, PlacementSc
 use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
 use crate::structured_id::MetaResourceId;
 use crate::types::{Key, KeySpace, Value};
+use crate::user::id::UserId;
 
 /// A row to write: key space, key and value.
 pub type Row = (KeySpace, Key, Value);
@@ -456,31 +457,48 @@ pub fn hide_entries(
     Ok(Planned::changes((), deletes, writes))
 }
 
-/// The registry record that comes back with `event`, a change of a hidden document that no deletion
-/// had seen, and the rows that go for it. The record is closed while a change that closes it waits
-/// for its projection, as nobody new may read it until then.
+/// What a hidden document left aside on this node.
+#[derive(Debug, Default, PartialEq)]
+pub struct Returned {
+    /// Its registry record; none while its create is not projected yet.
+    pub record: Option<MetadataRegistryRecord>,
+    /// Who deleted it here, by the event of the deletion.
+    pub authors: Vec<(Ulid, UserId)>,
+}
+
+/// What comes back with `event`, a change of a hidden document that no deletion had seen, and the
+/// rows that go for it. The record is closed while a change that closes it waits for its projection,
+/// as nobody new may read it until then.
 pub fn returned_record(
     rows: &mut PlanRows,
     event: &MetadataEventRecord,
-) -> Step<Planned<Option<MetadataRegistryRecord>>> {
+) -> Step<Planned<Returned>> {
     let document_id = event.record.document_id;
     let kept = match stored_deletion(rows, document_id)? {
         Some(MetadataLifecycleRecord::DeleteSeen { delete }) => delete.seen.misses(event),
         _ => false,
     };
     if !kept || graph_record(rows, &event.record.graph_iri)?.is_none() {
-        return Ok(Planned::output(None));
+        return Ok(Planned::output(Returned::default()));
     }
     let mark = graph_lifecycle_key(&event.record.graph_iri);
-    let (space, key) = hidden_record_row(document_id);
-    let record = rows.read(space, key.clone())?;
-    let record = record.map(|record| postcard::from_bytes::<MetadataRegistryRecord>(&record));
-    let mut record = record.transpose().map_err(invalid)?;
-    if let Some(record) = record.as_mut().filter(|record| record.public) {
+    let mut deletes = vec![(GRAPH_LIFECYCLE_KEYSPACE, mark)];
+    let mut returned = Returned::default();
+    let (space, prefix) = hidden_record_row(document_id);
+    for (key, value) in rows.scan(space, Some(prefix))? {
+        match pending_projection_target(&key) {
+            Some((_, deletion)) => {
+                let user_id = postcard::from_bytes(&value).map_err(invalid)?;
+                returned.authors.push((deletion, user_id));
+            }
+            None => returned.record = Some(postcard::from_bytes(&value).map_err(invalid)?),
+        }
+        deletes.push((space, key));
+    }
+    if let Some(record) = returned.record.as_mut().filter(|record| record.public) {
         record.public = !closing_waits(rows, document_id)?;
     }
-    let deletes = vec![(GRAPH_LIFECYCLE_KEYSPACE, mark), (space, key)];
-    Ok(Planned::changes(record, deletes, Vec::new()))
+    Ok(Planned::changes(returned, deletes, Vec::new()))
 }
 
 /// Whether an accepted change that closes the document is not projected yet.
@@ -618,16 +636,15 @@ fn registry_cleanup(
         group_id: delete.tombstone.group_id,
         document_id: delete.tombstone.document_id,
     };
-    let (space, key) = hidden_record_row(delete.tombstone.document_id);
-    if rows.read(space, key.clone())?.is_some() {
-        return Ok(vec![(space, key)]);
-    }
+    let (space, prefix) = hidden_record_row(delete.tombstone.document_id);
+    let aside = rows.scan(space, Some(prefix))?.into_iter();
+    let mut deletes: Vec<_> = aside.map(|(key, _)| (space, key)).collect();
     // A missing registry row means cleanup already ran; an equal delete replay stays a no-op.
-    let Some(value) = rows.read(target.storage_keyspace(), target.storage_key())? else {
-        return Ok(Vec::new());
-    };
-    let record: MetadataRegistryRecord = postcard::from_bytes(&value).map_err(invalid)?;
-    Ok(registry_delete_entries(&record))
+    if let Some(value) = rows.read(target.storage_keyspace(), target.storage_key())? {
+        let record: MetadataRegistryRecord = postcard::from_bytes(&value).map_err(invalid)?;
+        deletes.extend(registry_delete_entries(&record));
+    }
+    Ok(deletes)
 }
 
 /// Fences a registry record by the placement of its document.

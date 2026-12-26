@@ -14,7 +14,8 @@ use super::plan_tests::{Ran, Stored, accepted_create, followup_node, run};
 use crate::document::{DocumentEvent, DocumentTarget};
 use crate::keyspaces::{
     DOCUMENT_INDEX_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE,
-    GRAPH_LIFECYCLE_KEYSPACE, PATH_CLAIM_KEYSPACE,
+    GRAPH_LIFECYCLE_KEYSPACE, HIDDEN_RECORD_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE,
+    PATH_CLAIM_KEYSPACE,
 };
 use crate::metadata::deletion::{SeenChanges, SeenDelete};
 use crate::metadata::{
@@ -22,13 +23,15 @@ use crate::metadata::{
     MetadataEventRecord, MetadataLifecycleRecord,
 };
 use crate::storage_entries::{
-    delete_projection_entry, document_lifecycle_key, graph_lifecycle_key, hidden_record_entry,
-    hidden_record_row, lifecycle_revision_change, metadata_document_key, registry_write_entries,
-    shard_revision_read, shard_revision_value,
+    delete_projection_entry, deletion_author_entry, document_lifecycle_key, graph_lifecycle_key,
+    hidden_record_entry, hidden_record_row, lifecycle_revision_change, metadata_document_key,
+    registry_write_entries, shard_revision_read, shard_revision_value,
 };
+use crate::structs::execution::notification::{NotificationKind, NotificationOutboxRecord};
 use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
 use crate::testing::batch_payload;
 use crate::types::{Key, KeySpace};
+use crate::user::id::UserId;
 
 /// One holder of the document: its rows, and the events that wait for the create.
 struct Holder {
@@ -418,4 +421,45 @@ fn returns_with_readers() {
         holder.admit_together(&together);
         assert!(holder.is_listed() && !holder.is_public(), "{together:?}");
     }
+}
+
+// The node where a document was deleted tells the user once that it is still there. A second return,
+// after a deletion on another node, tells nobody here.
+#[test]
+fn deletion_told_once() {
+    let document_id = create().record.document_id;
+    let user_id = UserId::local(Ulid::from_parts(3, 3), realm());
+    let unseen = [edit(1, 50), edit(2, 70)];
+    let own = deletion(40, [&create()]);
+    let mut holder = Holder::after(&[upsert(create()), own.clone()]);
+    let author = deletion_author_entry((document_id, own.event_id()), &user_id).unwrap();
+    holder.stored.insert((author.0, author.1), author.2);
+
+    holder.receive(&upsert(unseen[0].clone()));
+    let told = |holder: &Holder| {
+        let rows = holder.stored.iter();
+        let queued = rows.filter(|((space, _), _)| *space == NOTIFICATION_OUTBOX_KEYSPACE);
+        let queued = queued.map(|(_, row)| NotificationOutboxRecord::from_bytes(row).unwrap());
+        queued.collect::<Vec<_>>()
+    };
+    let [notice] = &told(&holder)[..] else {
+        panic!("one notice waits");
+    };
+    assert_eq!(notice.outbox_id, own.event_id());
+    assert_eq!(notice.record.recipient, user_id);
+    let kind = NotificationKind::DatasetKept {
+        path: create().record.document_path,
+        group_id: create().record.group_id,
+        document_id,
+        actor_user_id: unseen[0].user_id,
+    };
+    assert_eq!(notice.record.kind, kind);
+    let aside = |(space, _): &&(KeySpace, Key)| *space == HIDDEN_RECORD_KEYSPACE;
+    assert_eq!(holder.stored.keys().filter(aside).count(), 0);
+
+    holder.receive(&deletion(60, [&create(), &unseen[0]]));
+    assert!(holder.is_deleted());
+    holder.receive(&upsert(unseen[1].clone()));
+    assert!(!holder.is_deleted());
+    assert_eq!(told(&holder).len(), 1);
 }

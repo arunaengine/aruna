@@ -205,6 +205,14 @@ pub enum NotificationKind {
         message: String,
         run_link: String,
     },
+    /// The recipient deleted this dataset. It is still there, since the actor had changed it before
+    /// the deletion was known.
+    DatasetKept {
+        path: String,
+        group_id: GroupId,
+        document_id: Ulid,
+        actor_user_id: UserId,
+    },
 }
 
 impl NotificationKind {
@@ -228,6 +236,7 @@ impl NotificationKind {
             NotificationKind::BucketDeleted { .. } => "bucket.deleted",
             NotificationKind::SecretUseWidened { .. } => "secret.use",
             NotificationKind::AutomationNotice { .. } => "automation.notice",
+            NotificationKind::DatasetKept { .. } => "dataset.kept",
         }
     }
 
@@ -250,6 +259,7 @@ impl NotificationKind {
             NotificationKind::BucketDeleted { .. } => "bucket_deleted",
             NotificationKind::SecretUseWidened { .. } => "secret_use_widened",
             NotificationKind::AutomationNotice { .. } => "automation_notice",
+            NotificationKind::DatasetKept { .. } => "dataset_kept",
         }
     }
 

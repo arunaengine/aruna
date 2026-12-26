@@ -221,7 +221,6 @@ fn delete_runs_ordered() {
     let rows = after_log(&mut operation, &record);
     for space in [
         GRAPH_LIFECYCLE_KEYSPACE,
-        HIDDEN_RECORD_KEYSPACE,
         DOCUMENT_LIFECYCLE_KEYSPACE,
         SYNC_REVISION_KEYSPACE,
         METADATA_AUDIT_KEYSPACE,
@@ -235,10 +234,10 @@ fn delete_runs_ordered() {
     let mark: GraphLifecycleRecord =
         postcard::from_bytes(rows_in(&rows, GRAPH_LIFECYCLE_KEYSPACE)[0]).unwrap();
     assert!(mark.is_deleted() && !mark.is_final());
-    assert_eq!(
-        rows_in(&rows, HIDDEN_RECORD_KEYSPACE)[0],
-        &encoded(&record).unwrap()
-    );
+    // The record lies aside, with who is told if the document returns.
+    let user_id = encoded(&actor.user_id).unwrap();
+    let aside = [encoded(&record).unwrap(), user_id];
+    assert_eq!(rows_in(&rows, HIDDEN_RECORD_KEYSPACE), aside.each_ref());
     assert_eq!(
         operation.next(IoResult::Done),
         Ok(Next::Call(IoCall::Delete(registry_delete_entries(&record))))

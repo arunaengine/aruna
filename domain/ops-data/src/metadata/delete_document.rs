@@ -19,7 +19,8 @@ use aruna_core::metadata::{
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{decode, values};
 use aruna_core::storage_entries::{
-    document_lifecycle_key, event_log_prefix, lifecycle_revision_change, metadata_registry_key,
+    deletion_author_entry, document_lifecycle_key, event_log_prefix, lifecycle_revision_change,
+    metadata_registry_key,
 };
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::group_delete::{GroupWriteError, check_group_write};
@@ -322,6 +323,9 @@ impl DeleteDocumentOperation {
         let hidden = hide_entries(&delete, Some(&record))?;
         self.deletes = hidden.deletes;
         let mut writes = hidden.writes;
+        // Told once if the document returns, and only from here, where the deletion was made.
+        let deletion = (record.document_id, event_id);
+        writes.push(deletion_author_entry(deletion, &self.actor.user_id)?);
         let delete = Box::new(delete);
         let lifecycle = MetadataLifecycleRecord::DeleteSeen { delete };
         writes.extend(lifecycle_revision_entries(
