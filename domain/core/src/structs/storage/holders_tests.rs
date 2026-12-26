@@ -222,6 +222,16 @@ fn primary_copy_counts() {
             (1, 0)
         );
     }
+    // While the directory of the primary is silent, nobody knows whether its copy can be recovered.
+    let answer = Box::new(keys(older, true));
+    let lookups = BTreeMap::from([
+        (older, KeyLookup::Merged(primary, answer)),
+        (primary, KeyLookup::Unavailable),
+    ]);
+    let report = resolve_holders(older, &BTreeSet::new(), &[], &lookups, &[copy(primary)]);
+    assert_eq!(report.holder(older).unwrap().state, HolderState::Ready);
+    assert_eq!(report.recovery.state, RecoveryState::Unknown);
+    assert!(!report.complete);
 }
 
 #[test]

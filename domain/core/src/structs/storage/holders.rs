@@ -210,7 +210,11 @@ pub fn resolve_holders(
             let own = |copy: &&SealedCopy| copy.user_id == owner;
             let ready = copies.iter().any(|copy| own(&copy));
             let lookup = lookups.get(&user_id).unwrap_or(&KeyLookup::Unavailable);
+            // The keys known here are those of the merged account and say nothing about that copy.
+            let silent =
+                owner != user_id && matches!(lookups.get(&owner), Some(KeyLookup::Unavailable));
             let (state, has_recovery) = match lookup.answer() {
+                _ if silent => (HolderState::Ready, None),
                 KeyLookup::Keys(keys) if !keys.is_empty() => {
                     let state = if ready {
                         HolderState::Ready
