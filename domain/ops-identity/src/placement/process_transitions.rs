@@ -44,6 +44,7 @@ use crate::realm::mutate_placement::{
 };
 use crate::shard::pull::PullTopicsOperation;
 use crate::shard::verify::ConvergeOperation;
+use crate::shard::verify::forget_verification;
 use crate::shard::{AssembleManifestOperation, ManifestError, shard_answer, shard_call};
 use crate::sync::document_outbox::OutboxTimerOperation;
 use crate::sync::outbox::record::outbox_stream_prefixes;
@@ -361,6 +362,7 @@ struct DrainStepOperation {
 enum DrainStage {
     Close,
     Topic,
+    Forget,
     Blocker,
 }
 
@@ -406,6 +408,13 @@ impl Operation for DrainStepOperation {
                         });
                     }
                 }
+                // A return of the bucket compares it again, with what others wrote meanwhile.
+                self.stage = DrainStage::Forget;
+                let forget = forget_verification(self.realm_id, &self.placement);
+                Ok(Next::Call(forget))
+            }
+            DrainStage::Forget => {
+                result.done()?;
                 Ok(self.blocker())
             }
             DrainStage::Blocker => {

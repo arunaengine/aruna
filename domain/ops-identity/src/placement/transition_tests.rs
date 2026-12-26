@@ -130,8 +130,11 @@ fn drain_checked() -> DrainStepOperation {
         shard_effect(operation.next(fence_closed())),
         ShardNetEffect::Close(topic)
     );
+    // The comparison with another holder is forgotten, so a return of the bucket makes a new one.
     let closed = shard_event(ShardNetEvent::Closed(Ok(false)));
-    assert!(runs_child(operation.next(closed)));
+    let forget = crate::shard::verify::forget_verification(realm(), &placement());
+    assert_eq!(operation.next(closed), Ok(Next::Call(forget)));
+    assert!(runs_child(operation.next(IoResult::Done)));
     operation
 }
 
@@ -176,7 +179,8 @@ fn no_network_continues() {
     let mut operation = draining();
     operation.next(fence_closed()).unwrap();
     let absent = shard_event(ShardNetEvent::NoNetwork);
-    assert!(runs_child(operation.next(absent)));
+    operation.next(absent).unwrap();
+    assert!(runs_child(operation.next(IoResult::Done)));
 }
 
 // A shard answer that no topic close gives is refused, not taken as a closed topic.
