@@ -456,8 +456,10 @@ impl Operation for DescribeOperation {
                 Ok(Next::Call(IoCall::child(readable)))
             }
             DescribeStage::Readable(record) => {
-                if result.child::<(), MetadataApiError>()?.is_err() {
-                    return Ok(Next::Done(Described::Hidden));
+                match result.child::<(), MetadataApiError>()? {
+                    Ok(()) => {}
+                    Err(MetadataApiError::NotFound) => return Ok(Next::Done(Described::Hidden)),
+                    Err(error) => return Err(error),
                 }
                 let title = DocumentTitleOperation::new(&record);
                 self.stage = DescribeStage::Title(record);
@@ -547,6 +549,9 @@ fn described(
     let IoResult::Group(GroupEvent::Finished { results }) = result else {
         return Err(MetadataApiError::ServiceUnavailable);
     };
+    if results.len() != documents.len() {
+        return Err(MetadataApiError::ServiceUnavailable);
+    }
     for (document_id, member) in documents.into_iter().zip(results) {
         let GroupResult::Done(event) = member else {
             return Err(MetadataApiError::ServiceUnavailable);
