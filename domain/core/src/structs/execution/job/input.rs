@@ -1131,8 +1131,7 @@ impl JobPayload {
         self.is_rocrate()
             || matches!(
                 self,
-                JobPayload::Staging(_)
-                    | JobPayload::MintPersistentId(_)
+                JobPayload::MintPersistentId(_)
                     | JobPayload::StoragePurge(_)
                     | JobPayload::StoragePurgeFiles(_)
                     | JobPayload::WebhookDelivery(_)

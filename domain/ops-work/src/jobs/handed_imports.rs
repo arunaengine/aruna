@@ -95,7 +95,8 @@ impl StartKeptOperation {
         Ok(Next::Call(IoCall::child(handed)))
     }
 
-    /// Stable dedup key for the head of `ready`, so a retry after a crash joins that job.
+    /// Stable dedup key for the head of `ready`, so a retry after a crash joins that job. An ended
+    /// job gives its key free, for the range may come back with another import of the same files.
     fn dedup_key(&self, spec: &StagingJobSpec, resume: Option<&StagingJobCheckpoint>) -> Vec<u8> {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"aruna/handed-import/v1");
@@ -347,5 +348,9 @@ mod tests {
         pair.key = Key::from(vec![8u8]);
         drive(pair, &ctx).await.unwrap();
         assert_eq!(count_jobs(), 3);
+
+        // An ended job gives its key free, so a later handover of the same files runs again.
+        let (spec, _) = start(1, serving()).kept.ready.remove(0);
+        assert!(!JobPayload::Staging(spec).dedup_until_prune());
     }
 }
