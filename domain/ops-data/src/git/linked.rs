@@ -21,7 +21,7 @@ use aruna_core::structs::storage::replication::VersionedObjectArn;
 
 use super::calls::{child_member, group_call, group_results, member_outcome};
 use super::{GitError, download, location, objects};
-use crate::metadata::global_entries::{LocalVersionError, LocalVersionOperation};
+use crate::metadata::global_entries::{LocalVersionError, LocalVersionOperation, split_version};
 use crate::replication::bao_read::{BaoReadError, BaoReadOutput};
 use crate::replication::managed_read::ManagedReadOperation;
 use crate::s3::object::get::{GetObjectError, GetObjectInput};
@@ -380,7 +380,10 @@ impl Operation for LocatedOperation {
                     let location = self.identity.location.as_ref();
                     let location = location.ok_or(IoError::Unfinished)?;
                     let scope = (location.bucket.as_str(), bucket.group_id);
-                    let read = objects::described(self.node(), scope, &location.key, None);
+                    let Some((key, version)) = split_version(&location.key) else {
+                        return self.check_hash();
+                    };
+                    let read = objects::described(self.node(), scope, key, version);
                     self.step = LocateStep::Object;
                     Ok(Next::Call(IoCall::child(read)))
                 }
@@ -408,8 +411,10 @@ impl Operation for LocatedOperation {
                         .filter(|alias| alias.realm_id == realm_id)
                         .collect();
                     aliases.sort_by_key(|alias| Some(alias.node_id) != node);
-                    let copies = aliases.into_iter().take(MAX_CANDIDATES);
-                    self.found.extend(copies.filter_map(|alias| {
+                    // Only a copy elsewhere costs a request, so every one here is a candidate.
+                    let copies = (aliases.into_iter().enumerate())
+                        .filter(|(at, alias)| *at < MAX_CANDIDATES || Some(alias.node_id) == node);
+                    self.found.extend(copies.filter_map(|(_, alias)| {
                         VersionedObjectArn::new(
                             realm_id,
                             alias.node_id,

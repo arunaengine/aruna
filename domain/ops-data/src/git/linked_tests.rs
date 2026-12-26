@@ -107,6 +107,61 @@ fn global_found_here() {
     assert_eq!(answer, Ok(Next::Done(vec![arn(node(1))])));
 }
 
+// A location may name a version behind its key.
+#[test]
+fn location_names_version() {
+    let version = Ulid::from(3);
+    let location = format!("s3://open/data.csv?versionId={version}");
+    let mut find = located(ids(), realm(), &DataIdentity::read(&location, &[]));
+    assert!(asks_child(&find.first()));
+    let group_id = Ulid::from(9);
+    let bucket = BucketInfo {
+        group_id,
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: auth().user_id,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    };
+    let scope = ("open", group_id);
+    let read = objects::described(Some(node(1)), scope, "data.csv", Some(version));
+    assert_eq!(
+        find.next(child(Ok::<_, GetBucketError>(bucket))),
+        Ok(Next::Call(IoCall::child(read)))
+    );
+}
+
+// Every copy on this node is a candidate, of the copies elsewhere only a few.
+#[test]
+fn local_copies_kept() {
+    let identity = DataIdentity {
+        hash: Some([9; 32]),
+        ..DataIdentity::default()
+    };
+    let copy = |holder: u8, index: u128| HashIndex {
+        blake3_hash: [9; 32],
+        realm_id: realm(),
+        group_id: Ulid::from(9),
+        node_id: node(holder),
+        bucket: "bucket".to_string(),
+        key: format!("key-{index}"),
+        version_id: Ulid::from(index),
+    };
+    for (holder, kept) in [(1, 6), (2, MAX_CANDIDATES)] {
+        let mut find = located(ids(), realm(), &identity);
+        assert!(asks_child(&find.first()));
+        let copies: Vec<_> = (0..6).map(|index| copy(holder, index)).collect();
+        let found = find.next(child(Ok::<_, ResolvePathsError>(copies)));
+        let Ok(Next::Done(found)) = found else {
+            panic!("expected the candidates");
+        };
+        assert_eq!(found.len(), kept);
+    }
+}
+
 // A global id this node cannot look up goes to the resolver under its budget.
 #[test]
 fn global_asks_resolver() {
