@@ -18,12 +18,13 @@ use aruna_ops_data::vfs::io::{
 };
 use aruna_ops_data::vfs::mutate::{MkdirInput, RemoveInput, RenameInput};
 use aruna_ops_data::vfs::path::{NameUse, check_component, child_key, split_parent};
+use aruna_ops_data::vfs::policy::VfsAccess;
 use aruna_ops_data::vfs::publish::{CloseInput, CloseOutcome, PublishInput};
 use aruna_ops_data::vfs::{
     AllocateHandleOperation, InstanceTarget, LiveStageOperation, LookupInstanceOperation,
     QuotaStageOperation, UpdateShareOperation, VfsCloseOperation, VfsCommitOperation, VfsError,
-    VfsLockOperation, VfsMkdirOperation, VfsOpenOperation, VfsReadOperation, VfsRemoveOperation,
-    VfsRenameOperation, VfsWriteOperation, stage_scope,
+    VfsLockOperation, VfsMkdirOperation, VfsOpenOperation, VfsPublishOperation, VfsReadOperation,
+    VfsRemoveOperation, VfsRenameOperation, VfsWriteOperation, stage_scope,
 };
 use aruna_runner::driver::{drive, drive_owned};
 use bytes::Bytes;
@@ -152,24 +153,36 @@ impl ArunaNfsBackend {
             return Err(NfsStat4::ReadOnly);
         }
         let existing = self.tables.lock().opens.get(&key).cloned();
-        if existing
-            .as_ref()
-            .is_some_and(|slot| slot.access == share.access && slot.deny == share.deny)
-        {
+        if let Some(existing) = existing {
+            let wants_write = share.access & share::WRITE != 0;
+            let access = match wants_write {
+                true => VfsAccess::Put,
+                false => VfsAccess::Head,
+            };
+            self.authorize(binding, access, Some(located.key), None)
+                .await
+                .map_err(status_of)?;
+            if existing.access == share.access && existing.deny == share.deny {
+                return Ok(());
+            }
+            if existing.write && !wants_write {
+                self.flush_open(binding, object, &existing).await?;
+            }
+            let scope = bucket_scope(binding).map_err(status_of)?;
+            let updated = share_mode(share.access, share.deny);
+            let update = UpdateShareOperation::new(scope, existing.open_id, updated);
+            drive(update, &self.context).await.map_err(status_of)?;
+            let mut tables = self.tables.lock();
+            tables.closed_errors.remove(&key);
+            if let Some(slot) = tables.opens.get_mut(&key)
+                && slot.open_id == existing.open_id
+            {
+                (slot.write, slot.access, slot.deny) = (wants_write, share.access, share.deny);
+            }
             return Ok(());
         }
         let modes = (share.access, share.deny);
-        let slot = match self.open_slot(binding, &located, modes).await {
-            // The owner's own earlier modes conflict with the new ones; they end first.
-            Err(NfsStat4::ShareDenied) if existing.is_some() => {
-                let old = self.tables.lock().opens.remove(&key);
-                if let Some(old) = old {
-                    self.release(binding, object, old).await?;
-                }
-                self.open_slot(binding, &located, modes).await?
-            }
-            other => other?,
-        };
+        let slot = self.open_slot(binding, &located, modes).await?;
         let replaced = {
             let mut tables = self.tables.lock();
             tables.closed_errors.remove(&key);
@@ -177,6 +190,52 @@ impl ArunaNfsBackend {
         };
         if let Some(old) = replaced {
             self.release_quietly(binding, object, old).await;
+        }
+        Ok(())
+    }
+
+    /// Publishes dirty bytes of an open before it drops write access; a detached or
+    /// delete-pending file has nothing to publish here.
+    async fn flush_open(
+        &self,
+        binding: &NfsMountBinding,
+        object: ObjectRef,
+        slot: &OpenSlot,
+    ) -> Result<(), NfsStat4> {
+        let Some(summary) = self.shared_of(binding, object, slot).await? else {
+            return Ok(());
+        };
+        if summary.dirty
+            && matches!(
+                summary.detached,
+                Some(DetachReason::LostLife | DetachReason::Displaced)
+            )
+        {
+            return Err(NfsStat4::Stale);
+        }
+        if !summary.dirty || summary.detached.is_some() || summary.delete_pending {
+            return Ok(());
+        }
+        let scope = bucket_scope(binding).map_err(status_of)?;
+        let read = LiveStageOperation::new(scope, object.object_id);
+        let stage = drive(read, &self.context).await.map_err(status_of)?;
+        let Some((input, put)) = self
+            .publication(binding, object, slot, (stage, Some(summary)))
+            .await?
+        else {
+            return Ok(());
+        };
+        let published = drive_owned(VfsPublishOperation::new(input, put), &self.context)
+            .await
+            .map_err(status_of)?;
+        let mut tables = self.tables.lock();
+        let tables = &mut *tables;
+        let opens = tables.opens.values_mut().chain(tables.created.values_mut());
+        for open in opens.filter(|open| open.instance_id == slot.instance_id) {
+            open.version_id = Some(published.version_id);
+            if let Some(life_id) = published.life_id {
+                open.identity = HandleIdentity::File(FileIdentity::Committed { life_id });
+            }
         }
         Ok(())
     }
