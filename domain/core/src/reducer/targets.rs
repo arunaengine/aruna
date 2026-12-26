@@ -91,6 +91,16 @@ impl AdminDocumentState {
 }
 
 impl AdminDocumentState {
+    /// The value of a setting. Of changes that did not know of each other the latest one counts, so
+    /// every node shows the same.
+    fn latest_value(&self, path: &str) -> Option<&str> {
+        if let Some(conflict) = self.conflicts.get(path) {
+            let latest = conflict.values.iter().max_by_key(|value| value.dot)?;
+            return latest.value.as_deref();
+        }
+        self.user_subject_ids.get(path)?.value.as_deref()
+    }
+
     /// The cutoffs a node's removal recorded, if the realm config removed it.
     pub fn publisher_cutoffs(&self, node_id: &NodeId) -> Option<Vec<PublisherCutoff>> {
         if !matches!(&self.target, AdminDocumentTarget::RealmConfig { .. }) {
@@ -107,9 +117,7 @@ impl AdminDocumentState {
             return None;
         }
 
-        self.user_subject_ids
-            .get(DISPLAY_NAME_PATH)
-            .and_then(|version| version.value.clone())
+        self.latest_value(DISPLAY_NAME_PATH).map(str::to_string)
     }
 
     pub fn materialized_group_realm(&self) -> Option<RealmId> {
@@ -139,9 +147,7 @@ impl AdminDocumentState {
             return None;
         }
 
-        self.user_subject_ids
-            .get(GROUP_POLICIES_PATH)
-            .and_then(|version| version.value.as_deref())
+        self.latest_value(GROUP_POLICIES_PATH)
             .and_then(policies_from_value)
     }
 
@@ -153,9 +159,7 @@ impl AdminDocumentState {
             return None;
         }
 
-        self.user_subject_ids
-            .get(GROUP_LOCATION_PATH)
-            .and_then(|version| version.value.as_deref())
+        self.latest_value(GROUP_LOCATION_PATH)
             .and_then(|value| serde_json::from_str(value).ok())
     }
 
@@ -253,9 +257,7 @@ impl AdminDocumentState {
             return None;
         }
 
-        self.user_subject_ids
-            .get(METADATA_REPLICATION_PATH)
-            .and_then(|version| version.value.as_deref())
+        self.latest_value(METADATA_REPLICATION_PATH)
             .and_then(decode_metadata_replication)
     }
 
@@ -264,9 +266,7 @@ impl AdminDocumentState {
             return None;
         }
 
-        self.user_subject_ids
-            .get(CONFIG_DISCOVERY_PATH)
-            .and_then(|version| version.value.as_deref())
+        self.latest_value(CONFIG_DISCOVERY_PATH)
             .and_then(decode_realm_discovery)
     }
 
@@ -275,9 +275,8 @@ impl AdminDocumentState {
             return None;
         }
 
-        self.user_subject_ids
-            .get(CONFIG_DESCRIPTION_PATH)
-            .and_then(|version| version.value.clone())
+        self.latest_value(CONFIG_DESCRIPTION_PATH)
+            .map(str::to_string)
     }
 
     pub fn materialized_realm_policies(&self) -> Option<Vec<crate::request_policy::RequestPolicy>> {
@@ -285,9 +284,7 @@ impl AdminDocumentState {
             return None;
         }
 
-        self.user_subject_ids
-            .get(CONFIG_POLICIES_PATH)
-            .and_then(|version| version.value.as_deref())
+        self.latest_value(CONFIG_POLICIES_PATH)
             .and_then(policies_from_value)
     }
 
@@ -297,9 +294,7 @@ impl AdminDocumentState {
             return None;
         }
 
-        self.user_subject_ids
-            .get(CONFIG_COMPUTE_PATH)
-            .and_then(|version| version.value.as_deref())
+        self.latest_value(CONFIG_COMPUTE_PATH)
             .and_then(compute_from_value)
     }
 
@@ -308,9 +303,7 @@ impl AdminDocumentState {
             return None;
         }
 
-        self.user_subject_ids
-            .get(CONFIG_FEDERATION_PATH)
-            .and_then(|version| version.value.as_deref())
+        self.latest_value(CONFIG_FEDERATION_PATH)
             .and_then(|value| serde_json::from_str(value).ok())
     }
 
@@ -320,9 +313,7 @@ impl AdminDocumentState {
             return None;
         }
 
-        self.user_subject_ids
-            .get(CONFIG_REPLICAS_PATH)
-            .and_then(|version| version.value.as_deref())
+        self.latest_value(CONFIG_REPLICAS_PATH)
             .and_then(|value| serde_json::from_str(value).ok())
     }
 
@@ -344,9 +335,7 @@ impl AdminDocumentState {
             return None;
         }
 
-        self.user_subject_ids
-            .get(CONFIG_PORTAL_PATH)
-            .and_then(|version| version.value.as_deref())
+        self.latest_value(CONFIG_PORTAL_PATH)
             .and_then(|value| serde_json::from_str(value).ok())
     }
 
@@ -363,9 +352,7 @@ impl AdminDocumentState {
             return None;
         }
 
-        self.user_subject_ids
-            .get(CONFIG_FEATURES_PATH)
-            .and_then(|version| version.value.as_deref())
+        self.latest_value(CONFIG_FEATURES_PATH)
             .and_then(|value| serde_json::from_str(value).ok())
     }
 
@@ -554,9 +541,7 @@ impl AdminDocumentState {
             return None;
         }
 
-        self.user_subject_ids
-            .get(CONFIG_QUOTA_PATH)
-            .and_then(|version| version.value.as_deref())
+        self.latest_value(CONFIG_QUOTA_PATH)
             .and_then(quota_from_value)
     }
 }

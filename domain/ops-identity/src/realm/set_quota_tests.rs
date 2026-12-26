@@ -488,7 +488,7 @@ fn quota_conflict_state(
 }
 
 #[test]
-fn conflicted_quota_skipped() {
+fn latest_quota_applied() {
     let realm_id = RealmId::from_bytes([9; 32]);
     let quota_a = QuotaConfig {
         default_quota_bytes: Some(1_000),
@@ -498,21 +498,10 @@ fn conflicted_quota_skipped() {
         default_quota_bytes: Some(2_000),
         ..QuotaConfig::default()
     };
-    let state = quota_conflict_state(realm_id, quota_a, quota_b);
-    assert!(state.conflicts.contains_key(CONFIG_QUOTA_PATH));
-    assert!(state.materialized_realm_quota().is_none());
-
-    let original = QuotaConfig {
-        default_quota_bytes: Some(42),
-        ..QuotaConfig::default()
-    };
+    let state = quota_conflict_state(realm_id, quota_a, quota_b.clone());
     let mut document = RealmConfigDocument::new(realm_id, Vec::new(), 3);
-    document.quota = original.clone();
     apply_reducer_quota(&mut document, &state);
-    assert_eq!(
-        document.quota, original,
-        "conflicted quota path must not clobber the stored quota"
-    );
+    assert_eq!(document.quota, quota_b);
 }
 
 #[test]

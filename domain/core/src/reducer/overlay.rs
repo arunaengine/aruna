@@ -5,10 +5,7 @@
 use std::collections::HashMap;
 
 use super::paths::{
-    CONFIG_COMPUTE_PATH, CONFIG_DESCRIPTION_PATH, CONFIG_DISCOVERY_PATH, CONFIG_FEATURES_PATH,
-    CONFIG_FEDERATION_PATH, CONFIG_POLICIES_PATH, CONFIG_PORTAL_PATH, CONFIG_QUOTA_PATH,
-    CONFIG_REPLICAS_PATH, DISPLAY_NAME_PATH, GROUP_OWNER_PATH, GROUP_POLICIES_PATH,
-    METADATA_REPLICATION_PATH, REALM_ID_PATH, USER_NAME_PATH, config_node_path, group_role_path,
+    GROUP_OWNER_PATH, REALM_ID_PATH, USER_NAME_PATH, config_node_path, group_role_path,
     group_user_path, parse_config_node, parse_config_oidc, parse_group_assignment,
     parse_group_role, parse_realm_assignment, realm_role_path, realm_user_path,
     user_attribute_path, user_subject_path,
@@ -30,9 +27,7 @@ use crate::user::validation::DEACTIVATED_ATTRIBUTE;
 use ulid::Ulid;
 
 pub fn overlay_group_state(group: &mut Group, reducer_state: &AdminDocumentState) {
-    if !reducer_state.conflicts.contains_key(DISPLAY_NAME_PATH)
-        && let Some(display_name) = reducer_state.materialized_group_name()
-    {
+    if let Some(display_name) = reducer_state.materialized_group_name() {
         group.display_name = display_name;
     }
 
@@ -75,65 +70,41 @@ pub fn overlay_realm_config(
     now_ms: u64,
     revocation_index: Option<&RevocationIndex>,
 ) {
-    if !reducer_state
-        .conflicts
-        .contains_key(METADATA_REPLICATION_PATH)
-        && let Some(metadata_replication) = reducer_state.materialized_metadata_replication()
-    {
+    if let Some(metadata_replication) = reducer_state.materialized_metadata_replication() {
         config.metadata_replication = metadata_replication;
     }
 
-    if !reducer_state.conflicts.contains_key(CONFIG_DISCOVERY_PATH)
-        && let Some(discovery) = reducer_state.materialized_realm_discovery()
-    {
+    if let Some(discovery) = reducer_state.materialized_realm_discovery() {
         config.discovery = discovery;
     }
 
-    if !reducer_state
-        .conflicts
-        .contains_key(CONFIG_DESCRIPTION_PATH)
-        && let Some(description) = reducer_state.materialized_realm_description()
-    {
+    if let Some(description) = reducer_state.materialized_realm_description() {
         config.description = description;
     }
 
-    if !reducer_state.conflicts.contains_key(CONFIG_QUOTA_PATH)
-        && let Some(quota) = reducer_state.materialized_realm_quota()
-    {
+    if let Some(quota) = reducer_state.materialized_realm_quota() {
         config.quota = quota;
     }
 
-    if !reducer_state.conflicts.contains_key(CONFIG_POLICIES_PATH)
-        && let Some(request_policies) = reducer_state.materialized_realm_policies()
-    {
+    if let Some(request_policies) = reducer_state.materialized_realm_policies() {
         config.request_policies = request_policies;
     }
 
-    if !reducer_state.conflicts.contains_key(CONFIG_COMPUTE_PATH)
-        && let Some(compute) = reducer_state.materialized_realm_compute()
-    {
+    if let Some(compute) = reducer_state.materialized_realm_compute() {
         config.compute = compute;
     }
 
-    if !reducer_state.conflicts.contains_key(CONFIG_FEDERATION_PATH)
-        && let Some(federation) = reducer_state.materialized_realm_federation()
-    {
+    if let Some(federation) = reducer_state.materialized_realm_federation() {
         config.federation = Some(federation);
     }
 
-    if !reducer_state.conflicts.contains_key(CONFIG_PORTAL_PATH)
-        && let Some(features) = reducer_state.materialized_realm_portal()
-    {
+    if let Some(features) = reducer_state.materialized_realm_portal() {
         config.portal_features = features;
     }
-    if !reducer_state.conflicts.contains_key(CONFIG_REPLICAS_PATH)
-        && let Some(replicas) = reducer_state.materialized_realm_replicas()
-    {
+    if let Some(replicas) = reducer_state.materialized_realm_replicas() {
         config.replica_quota = replicas;
     }
-    if !reducer_state.conflicts.contains_key(CONFIG_FEATURES_PATH)
-        && let Some(features) = reducer_state.materialized_realm_features()
-    {
+    if let Some(features) = reducer_state.materialized_realm_features() {
         config.features = features;
     }
     config.email = reducer_state.materialized_realm_email();
@@ -287,9 +258,7 @@ pub fn materialize_group_authorization(
             }
         }
         AdminDocumentOperation::GroupPoliciesSet { .. } => {
-            if !reducer_state.conflicts.contains_key(GROUP_POLICIES_PATH)
-                && let Some(policies) = reducer_state.materialized_group_policies()
-            {
+            if let Some(policies) = reducer_state.materialized_group_policies() {
                 auth_doc.policies = policies;
             }
         }
@@ -491,8 +460,7 @@ fn overlay_group_roles(group: &mut Group, reducer_state: &AdminDocumentState) {
 }
 
 fn group_metadata_conflicted(reducer_state: &AdminDocumentState) -> bool {
-    reducer_state.conflicts.contains_key(DISPLAY_NAME_PATH)
-        || reducer_state.conflicts.contains_key(REALM_ID_PATH)
+    reducer_state.conflicts.contains_key(REALM_ID_PATH)
         || reducer_state.conflicts.contains_key(GROUP_OWNER_PATH)
 }
 

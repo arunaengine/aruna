@@ -9,7 +9,6 @@ use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE, REALM_CONFIG_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::reducer::paths::DISPLAY_NAME_PATH;
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::rows::values;
 use aruna_core::storage_entries::{
@@ -439,12 +438,9 @@ fn admin_change(config: &UpdateGroupConfig) -> Result<AdminDocumentOperation, Up
     }
 }
 
-/// Keeps the stored name when the reducer withheld the field on a conflict, so
-/// a concurrent rename never blanks the group label (decision Q2).
+/// Shows the latest name, also when two administrators rename the group at the same moment.
 fn overlay_reducer_name(group: &mut Group, reducer_state: &AdminDocumentState) {
-    if !reducer_state.conflicts.contains_key(DISPLAY_NAME_PATH)
-        && let Some(display_name) = reducer_state.materialized_group_name()
-    {
+    if let Some(display_name) = reducer_state.materialized_group_name() {
         group.display_name = display_name;
     }
 }

@@ -14,7 +14,7 @@ use aruna_core::federation::{
 };
 use aruna_core::id_mint::IdMint;
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::reducer::paths::{CONFIG_DESCRIPTION_PATH, CONFIG_FEDERATION_PATH};
+use aruna_core::reducer::paths::CONFIG_FEDERATION_PATH;
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::storage_entries::{
     conflict_write_entries, reducer_state_entry, stale_conflict_deletes,
@@ -305,11 +305,7 @@ impl FederationWrite {
                 AdminDocumentOperation::ConfigDescriptionSet { description },
                 self.write.ids.mint_event(self.write.now_ms),
             )?);
-            if !reducer_state
-                .conflicts
-                .contains_key(CONFIG_DESCRIPTION_PATH)
-                && let Some(description) = reducer_state.materialized_realm_description()
-            {
+            if let Some(description) = reducer_state.materialized_realm_description() {
                 document.description = description;
             }
         }
@@ -534,9 +530,7 @@ pub(super) fn apply_reducer_federation(
     document: &mut RealmConfigDocument,
     reducer_state: &AdminDocumentState,
 ) {
-    if !reducer_state.conflicts.contains_key(CONFIG_FEDERATION_PATH)
-        && let Some(settings) = reducer_state.materialized_realm_federation()
-    {
+    if let Some(settings) = reducer_state.materialized_realm_federation() {
         document.federation = Some(settings);
     }
 }

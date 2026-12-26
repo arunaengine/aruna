@@ -25,7 +25,7 @@ use crate::user::id::UserId;
 use crate::user::profile::VISIBILITY_PREFIX;
 use crate::user::validation::DEACTIVATED_ATTRIBUTE;
 
-/// The settings of which a document keeps the value it had while two changes contradict.
+/// The values that have to be decided before a state is signed for a node that never saw its events.
 const KEPT_PATHS: [&str; 15] = [
     DISPLAY_NAME_PATH,
     REALM_ID_PATH,
@@ -45,8 +45,8 @@ const KEPT_PATHS: [&str; 15] = [
 ];
 
 impl AdminDocumentState {
-    /// A setting that two changes gave side by side. Each node shows the value it had before,
-    /// which this state does not hold; a change that saw both settles it.
+    /// A setting that two changes gave side by side; a change that saw both settles it. Nodes show
+    /// the latest of them, but nobody signs a state in which somebody may still want the other.
     pub fn undecided(&self) -> Option<&'static str> {
         (KEPT_PATHS.into_iter()).find(|path| self.conflicts.contains_key(*path))
     }

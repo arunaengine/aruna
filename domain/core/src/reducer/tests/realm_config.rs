@@ -286,7 +286,7 @@ fn concurrent_realm_independent() {
         methods: Vec::new(),
     };
     let first = set_realm_settings(1, 1, first_metadata, discovery.clone());
-    let second = set_realm_settings(2, 2, second_metadata, discovery.clone());
+    let second = set_realm_settings(2, 2, second_metadata.clone(), discovery.clone());
 
     let mut left = realm_config_state();
     left.apply(&first).unwrap();
@@ -297,8 +297,10 @@ fn concurrent_realm_independent() {
     right.apply(&first).unwrap();
 
     assert_eq!(left.conflicts, right.conflicts);
-    assert_eq!(left.materialized_metadata_replication(), None);
-    assert_eq!(right.materialized_metadata_replication(), None);
+    for state in [&left, &right] {
+        let shown = state.materialized_metadata_replication();
+        assert_eq!(shown.as_ref(), Some(&second_metadata));
+    }
     assert_eq!(left.materialized_realm_discovery(), Some(discovery.clone()));
     assert_eq!(right.materialized_realm_discovery(), Some(discovery));
 }
@@ -542,12 +544,13 @@ fn realm_config_replication() {
         .apply(&set_realm_settings(
             2,
             2,
-            second_metadata,
+            second_metadata.clone(),
             discovery.clone(),
         ))
         .unwrap();
 
-    assert_eq!(state.materialized_metadata_replication(), None);
+    let shown = state.materialized_metadata_replication();
+    assert_eq!(shown, Some(second_metadata));
     assert_eq!(state.materialized_realm_discovery(), Some(discovery));
     assert!(!state.conflicts.contains_key(CONFIG_DISCOVERY_PATH));
     let conflict = state
@@ -595,7 +598,7 @@ fn realm_settings_discovery() {
             2,
             2,
             metadata_replication.clone(),
-            second_discovery,
+            second_discovery.clone(),
         ))
         .unwrap();
 
@@ -603,7 +606,8 @@ fn realm_settings_discovery() {
         state.materialized_metadata_replication(),
         Some(metadata_replication)
     );
-    assert_eq!(state.materialized_realm_discovery(), None);
+    let shown = state.materialized_realm_discovery();
+    assert_eq!(shown, Some(second_discovery));
     assert!(!state.conflicts.contains_key(METADATA_REPLICATION_PATH));
     let conflict = state
         .conflicts
