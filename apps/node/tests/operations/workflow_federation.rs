@@ -606,6 +606,7 @@ fn align_task(task_id: u64) -> StartTask {
         },
         site: None,
         step_settings: None,
+        saved_results: Default::default(),
         network_allowed: false,
         secret_placeholders: Vec::new(),
     }

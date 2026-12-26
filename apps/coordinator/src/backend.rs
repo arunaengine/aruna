@@ -8,8 +8,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use aruna_workflow_contract::host::{
-    DirectInput, DirectoryFile, ExpectedOutput, STDOUT_FILE, SecretPlaceholder, StagedFile,
-    StartTask, TaskFinished, TaskFolders, TaskOutput, TaskResources,
+    DirectInput, DirectoryFile, ExpectedOutput, STDOUT_FILE, SavedResults, SecretPlaceholder,
+    StagedFile, StartTask, TaskFinished, TaskFolders, TaskOutput, TaskResources,
 };
 use aruna_workflow_contract::settings::ArunaStepSettings;
 use aruna_workflow_contract::{ContractError, HostRpcRequest, HostRpcResult, MAX_UPLOAD_BYTES};
@@ -19,7 +19,7 @@ use executor::{
     BoxFuture, CONTROL, CancellationToken, DynBackend, ExecutorError, Finished, Job, OrphansResult,
     Staged, Usage, WORK,
 };
-use task_model::EnvironmentValue;
+use task_model::{EnvironmentValue, KeptResults};
 use uwe::run::SECRET_NAMES;
 
 use crate::composed::{StepMatch, settings_for};
@@ -236,6 +236,11 @@ impl CoordinatorBackend {
                 .collect(),
             secret_placeholders,
             step_settings: settings,
+            saved_results: match job.placement.kept_results {
+                KeptResults::Use => SavedResults::Use,
+                KeptResults::Replace => SavedResults::Replace,
+                KeptResults::Ignore => SavedResults::Ignore,
+            },
         })
     }
 

@@ -19,6 +19,7 @@ use aruna_core::structs::identity::features::{Feature, FeatureMode};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, validate_portal_features};
 use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_core::types::Value;
+use serde::Serialize;
 use std::collections::BTreeMap;
 use thiserror::Error;
 
@@ -48,8 +49,8 @@ pub struct SetPortalConfig {
     pub expected_revision: Option<String>,
 }
 
-/// Digest of the explicitly stored policy, with features and group exceptions in key order.
-pub fn policy_revision(policy: &BTreeMap<Feature, FeatureMode>) -> Result<String, ConversionError> {
+/// Digest of a stored realm policy: the feature map, in key order, or the compute configuration.
+pub fn policy_revision(policy: &impl Serialize) -> Result<String, ConversionError> {
     let bytes = postcard::to_allocvec(policy)?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }

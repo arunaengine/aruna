@@ -88,6 +88,7 @@ pub struct RecoveryView {
     /// `met`, `degraded` or `unknown`.
     #[schema(value_type = String)]
     pub state: RecoveryState,
+    /// Vaults that open the key; accounts merged into one person share a vault and count once.
     pub ready_holders: Option<usize>,
     pub ready_with_recovery: Option<usize>,
 }
