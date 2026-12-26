@@ -355,8 +355,31 @@ def identities(graph, root, wanted):
     return mapping
 
 
-def apply(graph, root, base, new):
-    """Applies the values changed from base to new onto graph; without base, new values win."""
+# What only the live graph holds, since the crate in the repository leaves it out.
+STORED = {"contentUrl", "localPath", "https://w3id.org/ro/terms#localPath"}
+
+
+def edited(graph, known):
+    """The ids that graph changed since the known crates: a value of theirs or a reference to them."""
+    found, spelled = set(), lambda key: key if key in graph or "./" + key not in graph else "./" + key
+    crates = [{spelled(key): entity for key, entity in entities(crate).items()} for crate in known]
+    for key, entity in graph.items():
+        values = {(name, canon({**value, "@id": spelled(value["@id"])} if isinstance(value, dict)
+                               and isinstance(value.get("@id"), str) else value))
+                  for crate in crates for name, listing in properties(crate.get(key)).items()
+                  for value in listing}
+        for name, listing in properties(entity).items():
+            for value in listing:
+                if name not in STORED and (name, canon(value)) not in values:
+                    found.add(key)
+                    if isinstance(value, dict) and isinstance(value.get("@id"), str):
+                        found.add(value["@id"])
+    return found
+
+
+def apply(graph, root, base, new, stays=frozenset()):
+    """Applies the values changed from base to new onto graph; without base, new values win.
+    Entities in stays are not removed."""
     before, after = entities(base), entities(new)
     for source in (before, after):
         about = source.get("ro-crate-metadata.json", {}).get("about")
@@ -383,11 +406,12 @@ def apply(graph, root, base, new):
     for identifier in changed:
         target, current = mapping[identifier], after.get(identifier)
         if current is None:
-            if target != root and graph.pop(target, None) is not None:
+            if target != root and target not in stays and graph.pop(target, None) is not None:
                 removed.add(target)
             continue
-        entity = graph.setdefault(target, {"@id": target})
-        old, current = properties(before.get(identifier)), properties(current)
+        # An entity that the graph lost meanwhile comes back whole, not only its changed values.
+        old = properties(before.get(identifier)) if target in graph else {}
+        entity, current = graph.setdefault(target, {"@id": target}), properties(current)
         for name in sorted(set(old) | set(current)):
             key = next((key for key in entity if key != "@id" and term(key) == name), name)
             same = (lambda value: canon(term(value))) if name == "@type" else canon
@@ -397,8 +421,13 @@ def apply(graph, root, base, new):
             values = [local(value) for value in current.get(name, [])]
             if previous == {same(value) for value in values}:
                 continue
-            kept = [value for value in listed(entity.get(key)) if same(value) not in previous]
+            live = {same(value) for value in listed(entity.get(key))}
+            kept = [value for value in listed(entity.get(key)) if same(value) not in previous
+                    or isinstance(value, dict) and value.get("@id") in stays]
             for value in values:
+                # A value that the graph removed since the base does not come back.
+                if same(value) in previous and same(value) not in live:
+                    continue
                 if same(value) not in {same(item) for item in kept}:
                     kept.append(value)
             if kept:
@@ -427,9 +456,12 @@ def merge(request):
     TERMS.clear()
     TERMS.update({key: value for entry in listed((request["new"] or {}).get("@context"))
                   if isinstance(entry, dict) for key, value in entry.items() if isinstance(value, str)})
+    stays = set()
     if None not in (request.get("json_base"), request.get("json_new")):
-        apply(graph, root, json.loads(request["json_base"]), json.loads(request["json_new"]))
-    apply(graph, root, request.get("base"), request["new"])
+        pushed = [json.loads(request["json_base"]), json.loads(request["json_new"])]
+        stays = edited(graph, pushed)
+        apply(graph, root, *pushed, stays)
+    apply(graph, root, request.get("base"), request["new"], stays)
     # RO-Crate links every data entity from the root; Aruna exports only those files.
     parts = listed(graph[root].get("hasPart"))
     for identifier, entity in entities(request["new"]).items():
