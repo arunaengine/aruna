@@ -561,6 +561,7 @@ async fn checks_value_pins() {
     seed_object(&runs, "results", "reads.txt", reads_old).await;
     seed_object(&runs, "results", "extra.txt", extra_old).await;
     seed_object(&runs, "results", "shared.txt", shared_old).await;
+    seed_object(&runs, "results", "unused.txt", extra_old).await;
     seed_object(&runs, "results", "dir/a.txt", dir_ver).await;
 
     let mut request = runs.request(
@@ -570,6 +571,8 @@ async fn checks_value_pins() {
             "nested": {"extra": "s3://results/extra.txt"},
             "reads": "aruna://results/reads.txt",
             "same": "aruna://results/shared.txt",
+            // The input of this name replaces the value.
+            "shared": "aruna://results/unused.txt",
             "second": "s3://results/reads.txt",
         }),
     );
@@ -607,6 +610,7 @@ async fn checks_value_pins() {
     seed_object(&runs, "results", "reads.txt", reads_new).await;
     seed_object(&runs, "results", "extra.txt", extra_new).await;
     seed_object(&runs, "results", "shared.txt", shared_new).await;
+    seed_object(&runs, "results", "unused.txt", extra_new).await;
 
     let changes = drive(RunChangesOperation::new(&alice, here, run.run_id), context)
         .await

@@ -875,9 +875,8 @@ fn change_pins(record: &WorkflowRunRecord) -> Result<Vec<PinnedInput>, CatalogEr
             pins.push(pin);
         }
     }
-    if let Ok(values) = serde_json::from_str::<Value>(&record.values_json) {
-        value_pins(&values, "values", &mut pins);
-    }
+    // A named input replaces the value of its name.
+    value_pins(&super::run::run_inputs(record)?, "values", &mut pins);
     let mut seen = BTreeSet::new();
     pins.retain(|pin| {
         let holder = pin.source_node_id.unwrap_or(record.node_id);
