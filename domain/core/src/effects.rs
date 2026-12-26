@@ -1425,15 +1425,16 @@ pub struct PolicyFetchEffect {
 
 /// What a vault fetch asks the holders of one user's vault for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a wire query; boxing its large variant would allocate for every query"
-)]
 pub enum VaultQuery {
     /// The caller's own heads; each holder checks the forwarded token again.
     Heads { auth_token: Option<AuthToken> },
     /// Public key records, served to realm infrastructure nodes.
     Keys,
+    /// Heads after `after`, used when a full page was returned; appended for wire stability.
+    HeadsPage {
+        auth_token: Option<AuthToken>,
+        after: Ulid,
+    },
 }
 
 /// Fetch of one user's vault heads or key records from the holders the

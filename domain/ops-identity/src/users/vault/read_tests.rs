@@ -489,3 +489,130 @@ fn fallback_fetches_heads() {
         Err(ReadVaultError::Unavailable("down".to_string()))
     );
 }
+
+fn signed_head(seed: u8, id: u8, payload: Option<&str>) -> VaultRevision {
+    let secret = iroh::SecretKey::from_bytes(&[seed; 32]);
+    let mut head = VaultRevision {
+        realm_id: user(7).realm_id,
+        user_id: user(7),
+        revision_id: Ulid::from_bytes([id; 16]),
+        predecessors: Vec::new(),
+        payload: payload.map(str::to_string),
+        node_id: secret.public(),
+        placement: PlacementRef::NIL,
+        created_at_ms: 1,
+        signature: None,
+    };
+    head.signature = Some(secret.sign(&head.signing_bytes().unwrap()));
+    head
+}
+
+fn peer_answers(answers: Vec<PeerAnswer>) -> IoResult {
+    IoResult::Child(aruna_core::calls::ChildOutcome::new(Ok::<_, FetchError>(
+        answers,
+    )))
+}
+
+#[test]
+fn pages_remote_heads() {
+    // AllHeadsOperation pages remote holders via HeadsPage and rejects stalled cursors or silence.
+    let (config, holders) = realm();
+    let outsider = (1..=4)
+        .map(node)
+        .find(|node| !holders.contains(node))
+        .unwrap();
+    let mut operation = AllHeadsOperation::new(ReadVaultConfig {
+        node_id: outsider,
+        realm_id: user(7).realm_id,
+        user_id: user(7),
+        query: VaultQuery::Heads { auth_token: None },
+        deadline: Duration::from_secs(10),
+    });
+    assert!(matches!(operation.first(), Ok(Next::Call(IoCall::Read(_)))));
+    let turn = operation.next(IoResult::Values(vec![Some(config.clone())]));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+
+    let all: Vec<_> = (1..=33)
+        .map(|id| signed_head(2, id, Some(if id == 33 { "extra" } else { "same" })))
+        .collect();
+    let first = MetadataTransportMessage::FetchedVaultRecords {
+        result: Ok(VaultRecords::Heads(all[..MAX_VAULT_HEADS].to_vec())),
+    };
+    let empty = MetadataTransportMessage::FetchedVaultRecords {
+        result: Ok(VaultRecords::Heads(Vec::new())),
+    };
+    // Holder 0 returned a full page of 32 heads, so a second round asks for HeadsPage after #32.
+    let turn = operation.next(peer_answers(vec![
+        (holders[0], Ok(first.clone())),
+        (holders[1], Ok(empty.clone())),
+    ]));
+    let Ok(Next::Call(IoCall::Child(mut child))) = turn else {
+        panic!("expected second peer page");
+    };
+    let effects = child.start();
+    let Some(Effect::Group(group)) = effects.first() else {
+        panic!("expected fanout group");
+    };
+    assert_eq!(group.members.len(), 1);
+    let Effect::Net(aruna_core::effects::NetEffect::MetadataRequest(req)) = &group.members[0]
+    else {
+        panic!("expected metadata request");
+    };
+    assert_eq!(req.peer, holders[0]);
+    assert_eq!(
+        aruna_core::metadata::protocol::decode_message(&req.frame).unwrap(),
+        MetadataTransportMessage::FetchVaultRecords {
+            user_id: user(7),
+            query: VaultQuery::HeadsPage {
+                auth_token: None,
+                after: all[MAX_VAULT_HEADS - 1].revision_id,
+            },
+        }
+    );
+    let rest = MetadataTransportMessage::FetchedVaultRecords {
+        result: Ok(VaultRecords::Heads(all[MAX_VAULT_HEADS..].to_vec())),
+    };
+    let Ok(Next::Done(heads)) = operation.next(peer_answers(vec![(holders[0], Ok(rest))])) else {
+        panic!("expected all 33 heads");
+    };
+    assert_eq!(heads.len(), 33);
+    assert_eq!(heads[32].payload.as_deref(), Some("extra"));
+
+    // A non-advancing cursor is refused, and any silent holder aborts the read as unavailable.
+    let mut stalled = AllHeadsOperation::from_peers(
+        ReadVaultConfig {
+            node_id: outsider,
+            realm_id: user(7).realm_id,
+            user_id: user(7),
+            query: VaultQuery::Heads { auth_token: None },
+            deadline: Duration::from_secs(10),
+        },
+        vec![holders[0]],
+    );
+    assert!(matches!(stalled.first(), Ok(Next::Call(IoCall::Child(_)))));
+    assert!(matches!(
+        stalled.next(peer_answers(vec![(holders[0], Ok(first.clone()))])),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert_eq!(
+        stalled.next(peer_answers(vec![(holders[0], Ok(first))])),
+        Err(ReadVaultError::ForeignRecords)
+    );
+
+    let mut quiet = AllHeadsOperation::new(ReadVaultConfig {
+        node_id: outsider,
+        realm_id: user(7).realm_id,
+        user_id: user(7),
+        query: VaultQuery::Heads { auth_token: None },
+        deadline: Duration::from_secs(10),
+    });
+    quiet.first().unwrap();
+    quiet.next(IoResult::Values(vec![Some(config)])).unwrap();
+    assert!(matches!(
+        quiet.next(peer_answers(vec![
+            (holders[0], Ok(empty)),
+            (holders[1], Err("TimedOut".to_string())),
+        ])),
+        Err(ReadVaultError::Unavailable(_))
+    ));
+}
