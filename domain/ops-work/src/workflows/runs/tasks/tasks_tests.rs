@@ -2122,6 +2122,41 @@ fn adopts_retried_attempt() {
     assert_eq!(op2.request.name, "run-7-2");
 }
 
+// A task that has to run asks for no saved result, and one that must leave none saves none.
+#[test]
+fn skips_saved_results() {
+    let run = sample_run();
+    for saved_results in [SavedResults::Replace, SavedResults::Ignore] {
+        let request = StartTask {
+            saved_results,
+            ..start_task()
+        };
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(request.clone()));
+        task.first().expect("reads stored");
+        task.next(IoResult::Values(vec![None])).expect("queues");
+        assert_eq!(task.step, TaskStep::Queued);
+
+        let record = task.record(RunState::Succeeded);
+        let mut store = StoreCacheOperation::new(
+            &run,
+            (7, 1),
+            CacheEntry {
+                task_key: task.task_key.clone(),
+                outputs: Vec::new(),
+                stdout_tail: Vec::new(),
+                stderr_tail: Vec::new(),
+                deterministic: false,
+                has_secrets: false,
+            },
+        );
+        if saved_results == SavedResults::Ignore {
+            store = store.unsaved();
+        }
+        let kept = task.keep(record, TaskFinished::default());
+        assert_eq!(kept, Ok(Next::Call(IoCall::child(store))));
+    }
+}
+
 // A failed task that is tried again gets a job of its own, also when the engine tells of the new
 // attempt before it asks for the job.
 #[test]
@@ -2207,6 +2242,9 @@ fn skips_cut_stdout() {
         let foreign = false;
         let hit = Ok::<_, CatalogError>(Some(CacheHit { record, foreign }));
         task.next(child(hit)).expect("goes on");
+        if matches!(task.step, TaskStep::Reuse(_)) {
+            task.next(IoResult::Done).expect("answers");
+        }
         let case = (asks, tail.len(), kept);
         assert_eq!(
             matches!(task.step, TaskStep::Finished(_)),
@@ -2401,9 +2439,10 @@ fn recovers_pruned_job() {
             },
             foreign: false,
         };
-        let replaced = hit_op
+        hit_op
             .next(child(Ok::<_, CatalogError>(Some(hit))))
             .expect("reuses");
+        let replaced = hit_op.next(IoResult::Done).expect("replaces row");
         assert!(
             format!("{replaced:?}").contains("ReplaceTask"),
             "{replaced:?}"
