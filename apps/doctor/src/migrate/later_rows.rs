@@ -25,6 +25,7 @@ use aruna_core::structs::execution::workflow_run::RunState;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::transition::{EncryptionTransition, TransitionState};
+use aruna_core::structs::storage::vfs::{CLOSE_TAG, PendingCloseRecord, VfsRecord};
 use aruna_core::types::GroupId;
 use aruna_core::user::validation::MERGED_INTO_ATTRIBUTE;
 use aruna_ops_work::plugins::replay::{REPLAY_ROW, ReplayRow};
@@ -110,7 +111,11 @@ pub(super) fn tell_row(
                 kind == SourceKind::RunFinished && old.get(name, &finished_run_key(key))?.is_none();
             is_open.then(|| stops(UNSEEN_RUNS, &run_id))
         }
-        (names::NFS_STATE_KEYSPACE, _) => {
+        (names::NFS_STATE_KEYSPACE, tag) => {
+            // One that cannot be read may name a file as well.
+            if tag == Some(&CLOSE_TAG) {
+                PendingCloseRecord::from_bytes(value)?;
+            }
             holds_checkpoint(key, value).then(|| stops(OPEN_WRITES, &hex::encode(key)))
         }
         (names::REALM_CONFIG_KEYSPACE, _) => {

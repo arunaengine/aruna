@@ -27,7 +27,7 @@ use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
 use aruna_core::structs::identity::realm::TokenRevocation;
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::transition::{TransitionKind, TransitionTarget};
-use aruna_core::structs::storage::vfs::STAGE_TAG;
+use aruna_core::structs::storage::vfs::{CLOSE_TAG, STAGE_TAG};
 use aruna_core::user::id::UserId;
 use aruna_ops_work::plugins::replay::CoverageRow;
 use commonstorage::Database;
@@ -136,6 +136,7 @@ fn open_runs_stop() {
         assert_eq!(told(&old, name, b"", &other), []);
     }
     assert!(tell_row(&old, name, b"", b"odd").is_err());
+    assert!(tell_row(&old, names::NFS_STATE_KEYSPACE, &[CLOSE_TAG, 1], b"odd").is_err());
 }
 
 #[test]

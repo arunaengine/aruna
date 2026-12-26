@@ -132,7 +132,11 @@ pub async fn check_node(request: CheckRequest) -> Result<(), CliError> {
 
 fn write_result(request: CheckRequest) -> Result<(), BackupError> {
     let Some(output) = request.output.clone() else {
-        return Check::read(request)?.write(std::io::stdout().lock());
+        let check = Check::read(request)?;
+        if check.is_first() {
+            eprintln!("{FIRST_STEP}");
+        }
+        return check.write(std::io::stdout().lock());
     };
     // Told before the node is read, which may take long.
     if output.try_exists()? {
@@ -145,7 +149,7 @@ fn write_result(request: CheckRequest) -> Result<(), BackupError> {
     check_target_path(&folders, &output)?;
     let check = Check::read(request)?;
     let findings = check.findings();
-    let is_first = check.node.is_untouched() && check.node.release() == Release::Alpha232;
+    let is_first = check.is_first();
     let file = File::create_new(&output)?;
     check.write(BufWriter::new(&file))?;
     file.sync_all()?;
@@ -222,6 +226,11 @@ impl Check {
         }
         check.find_gaps();
         Ok(check)
+    }
+
+    /// Whether the first step of the migration has yet to change the folder of a later release.
+    fn is_first(&self) -> bool {
+        self.node.is_untouched() && self.node.release() == Release::Alpha232
     }
 
     /// Writes the result line by line, as [`Line`] describes it.
@@ -363,7 +372,9 @@ impl Check {
                 )),
             }
         }
-        if let Some(first) = first.as_ref().filter(|_| self.node.is_untouched()) {
+        // A secret or a setting that cannot be read would leave an older one in the result.
+        let is_loose = self.node.is_untouched() && !REGISTER_SPACES.contains(&name);
+        if let Some(first) = first.as_ref().filter(|_| is_loose) {
             let found = self.find(Weight::Unchecked, OTHER_ROWS, name, first);
             found.number = unreadable;
         } else if let Some(first) = first {
@@ -536,7 +547,9 @@ impl Check {
                     } => places.as_ref().is_some_and(Vec::is_empty) && contents.is_empty(),
                     _ => false,
                 };
-                if self.node.form() == Form::New && is_narrow && link.revoked_at.is_none() {
+                let is_told =
+                    self.node.form() == Form::New || self.node.release() != Release::Alpha159;
+                if is_told && is_narrow && link.revoked_at.is_none() {
                     let id = link.id.to_string();
                     self.find(Weight::Left, NARROW_LINKS, "this node", &id);
                 }
