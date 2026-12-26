@@ -299,9 +299,16 @@ fn unrelated_deny_stays() {
     let (survivor, merged) = (id(1), id(2));
     let data = paths("data", &[("/r/g/1/data/**", Permission::READ)], &[merged]);
     let other = paths("no-other", &[("/r/g/2/**", Permission::DENY)], &[merged]);
-    let roles = roles(vec![data.clone(), other]);
-    let plans = plan::hand_over(&[&roles], &[], survivor, merged).unwrap();
-    assert_eq!(plans[0].0, vec![data.role_id]);
+    let documents = roles(vec![data.clone(), other.clone()]);
+    let plans = plan::hand_over(&[&documents], &[], survivor, merged).unwrap();
+    // The deny stays with the older account, for a grant that may still arrive.
+    assert_eq!(plans[0], (vec![data.role_id], vec![data.role_id]));
+    let late = paths("late", &[("/r/g/2/**", Permission::READ)], &[merged]);
+    let mut expected = vec![other.role_id, late.role_id];
+    expected.sort();
+    let documents = roles(vec![other, late]);
+    let plans = plan::hand_over(&[&documents], &[], survivor, merged).unwrap();
+    assert_eq!(plans[0], (expected.clone(), expected));
 }
 
 #[test]

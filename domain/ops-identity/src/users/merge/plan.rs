@@ -32,7 +32,8 @@ pub(super) fn check_accounts(survivor: &User, merged: &User) -> Result<bool, Mer
     Ok(false)
 }
 
-/// Per document: the roles handed to the survivor, then all roles `merged` holds there.
+/// Per document: the roles handed to the survivor, then the roles `merged` loses there. It keeps a
+/// deny that limits nothing yet, as the grant for it may still arrive.
 type Handover = (Vec<RoleId>, Vec<RoleId>);
 
 /// The roles of `merged` per document and those handed to `survivor`, realm first: grants above
@@ -95,6 +96,8 @@ pub(super) fn hand_over(
             }
         }
         handed.sort();
+        let grants = |role_id: &RoleId| !grant_paths(&roles[role_id]).is_empty();
+        held.retain(|role_id| handed.contains(role_id) || grants(role_id));
     }
     let own_grants = held_grants(documents, others, survivor);
     for (roles, (handed, _)) in documents.iter().zip(&plans) {
