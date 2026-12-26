@@ -17,6 +17,7 @@ use url::Url;
 
 const JSONLD_BASE_IRI: &str = "https://craqle.invalid/";
 const SCHEMA_CONTENT_IRI: &str = "http://schema.org/contentUrl";
+const SCHEMA_TEXT_IRIS: [&str; 2] = ["http://schema.org/text", "https://schema.org/text"];
 
 #[derive(Debug, Error)]
 pub enum CrateValidationError {
@@ -30,6 +31,8 @@ pub enum CrateValidationError {
 pub struct ValidatedDocument {
     pub value: Value,
     pub file_ids: Vec<String>,
+    /// The files whose content is given as `text` in the document.
+    pub inline_ids: HashSet<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -57,10 +60,20 @@ pub fn validate_document(jsonld: &str) -> Result<ValidatedDocument, CrateValidat
         .map_err(|error| CrateValidationError::Invalid(error.to_string()))?;
     let keywords = JsonLdKeywords::new(&value);
     let canonical = craqle::validate_rocrate_jsonld(&normalized).map_err(map_validation_error)?;
-    let file_subjects = file_subjects(&canonical.nquads)?;
+    let (file_subjects, texts) = file_subjects(&canonical.nquads)?;
     let mut file_ids = Vec::new();
     collect_file_ids(&value, &file_subjects, &keywords, &mut file_ids)?;
-    Ok(ValidatedDocument { value, file_ids })
+    let mut inline_ids = HashSet::new();
+    for id in &file_ids {
+        if texts.contains(&expanded_id(id)?) {
+            inline_ids.insert(id.clone());
+        }
+    }
+    Ok(ValidatedDocument {
+        value,
+        file_ids,
+        inline_ids,
+    })
 }
 
 pub fn rewrite_document(
@@ -98,15 +111,18 @@ pub fn rewrite_document(
     Ok(RewriteOutcome { jsonld, warnings })
 }
 
-fn file_subjects(nquads: &str) -> Result<HashSet<String>, CrateValidationError> {
-    let mut subjects = HashSet::new();
+/// The subjects that are files, and those whose content is given as text.
+fn file_subjects(nquads: &str) -> Result<(HashSet<String>, HashSet<String>), CrateValidationError> {
+    let (mut files, mut texts) = (HashSet::new(), HashSet::new());
     for quad in NQuadsParser::new().for_slice(nquads) {
         let quad = quad.map_err(|error| CrateValidationError::Invalid(error.to_string()))?;
-        if quad.predicate.as_str() != RDF_TYPE_IRI
-            || !matches!(&quad.object, Term::NamedNode(node) if is_file_type(node.as_str()))
-        {
-            continue;
-        }
+        let file = quad.predicate.as_str() == RDF_TYPE_IRI
+            && matches!(&quad.object, Term::NamedNode(node) if is_file_type(node.as_str()));
+        let subjects = match SCHEMA_TEXT_IRIS.contains(&quad.predicate.as_str()) {
+            true => &mut texts,
+            false if file => &mut files,
+            false => continue,
+        };
         if let NamedOrBlankNode::NamedNode(subject) = quad.subject {
             let subject = subject.as_str();
             subjects.insert(
@@ -116,7 +132,7 @@ fn file_subjects(nquads: &str) -> Result<HashSet<String>, CrateValidationError> 
             );
         }
     }
-    Ok(subjects)
+    Ok((files, texts))
 }
 
 fn collect_file_ids(

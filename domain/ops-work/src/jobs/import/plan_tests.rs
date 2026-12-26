@@ -77,6 +77,39 @@ fn stored_plan_advances() {
     assert_eq!(done.checkpoint.metadata_json, None);
 }
 
+// A file whose content is given as text, such as the rules of a Profile, needs none in the archive.
+#[test]
+fn inline_file_planned() {
+    let planned = |file: serde_json::Value| {
+        let document = serde_json::json!({
+            "@context": "https://w3id.org/ro/crate/1.2/context",
+            "@graph": [
+                {"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+                    "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"}, "about": {"@id": "./"}},
+                {"@id": "./", "@type": ["Dataset", "http://www.w3.org/ns/dx/prof/Profile"],
+                    "name": "Rules", "description": "Rules", "datePublished": "2026-01-01",
+                    "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"},
+                    "hasPart": {"@id": "#shapes"}},
+                file,
+            ]
+        });
+        let inspection = ArchiveInspection {
+            entries: Vec::new(),
+            metadata_index: 0,
+            wrapper: None,
+            eln: false,
+        };
+        let planned = plan_entries(&run(), &inspection, &document.to_string(), (7, None));
+        planned.map(|(entries, jsonld)| (entries.len(), jsonld.contains("sh:NodeShape")))
+    };
+    let mut file = serde_json::json!({"@id": "#shapes", "@type": "File", "name": "Shapes",
+        "encodingFormat": "text/turtle", "text": "<urn:a> a sh:NodeShape ."});
+    assert_eq!(planned(file.clone()), Ok((0, true)));
+    file.as_object_mut().unwrap().remove("text");
+    let missing = "File entity `#shapes` has no archive payload".to_string();
+    assert_eq!(planned(file), Err(ImportFailure::Permanent(missing)));
+}
+
 // An import names the property names that it does not keep in its report before the plan is
 // stored, and refuses a crate with invalid values.
 #[test]
