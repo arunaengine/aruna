@@ -117,8 +117,8 @@ struct GraphInner {
     creates: crate::create_gate::CreateGate,
 }
 
-/// Stripes of the document write holds.
-const DOCUMENT_HOLDS: usize = 64;
+/// Stripes of the document write holds: a prime, as the ids of documents mostly end in zeros.
+const DOCUMENT_HOLDS: usize = 61;
 
 impl std::fmt::Debug for GraphHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -204,7 +204,7 @@ impl GraphHandle {
 
     /// Waits for the write hold of one document; the caller keeps it until it drops the guard.
     pub async fn hold_document(&self, document_id: ulid::Ulid) -> OwnedMutexGuard<()> {
-        let stripe = usize::from(document_id.to_bytes()[15]) % DOCUMENT_HOLDS;
+        let stripe = hold_stripe(document_id);
         self.inner.document_holds[stripe].clone().lock_owned().await
     }
 
@@ -410,6 +410,11 @@ impl GraphInner {
     }
 }
 
+/// The write hold of a document, from all bits of its id.
+fn hold_stripe(document_id: ulid::Ulid) -> usize {
+    (document_id.0 % DOCUMENT_HOLDS as u128) as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,6 +422,7 @@ mod tests {
     use aruna_core::errors::StorageError;
     use aruna_core::events::Event;
     use aruna_core::handle::TransactionOwner;
+    use aruna_core::structured_id::{BucketId, MetaResourceId, PlacementHandle, StructuredId};
     use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions};
     use craqle::CraqlePersistMode;
     use std::pin::Pin;
@@ -465,6 +471,24 @@ mod tests {
 
     fn memory_options() -> GraphOptions {
         GraphOptions::default().with_search_storage(MetadataSearchStorage::Memory)
+    }
+
+    // Writes to documents that are created one after another do not wait for each other.
+    #[test]
+    fn holds_spread() {
+        let handle = PlacementHandle::new(1).expect("a handle");
+        let stripes = (0..1_000_u64).map(|number| {
+            let bucket = BucketId::new((number % 64) as u16).expect("a bucket");
+            let id =
+                MetaResourceId::from_parts(1_700_000_000_000 + number * 300, handle, bucket, 0);
+            hold_stripe(id.expect("an id").as_ulid())
+        });
+        let mut used = [0; DOCUMENT_HOLDS];
+        stripes.for_each(|stripe| used[stripe] += 1);
+        assert!(
+            used.iter().all(|count| (1..100).contains(count)),
+            "{used:?}"
+        );
     }
 
     #[test]
