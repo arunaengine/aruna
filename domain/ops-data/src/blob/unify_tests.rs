@@ -1,6 +1,7 @@
 //! Tests duplicate file cleanup: paged previews, the kept file, queued releases and pins.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
+
 use super::*;
 use crate::blob::release::{ReleaseFile, ReleaseRenamedOperation};
 use crate::s3::bucket::rename::tests::{BUCKET, access, group, put, realm, rule, setup, store_job};
@@ -319,7 +320,8 @@ async fn unifies_twin_files() {
 }
 
 // The same content came back at the same path, as a newer version at the storage. The storage may
-// remove the older one on its own, so all versions read the newer one.
+// remove the older one on its own, so all versions read the newer one, and only the records of the
+// older one go.
 #[tokio::test]
 async fn keeps_newest_version() {
     let (_directory, context) = setup().await;
@@ -346,11 +348,12 @@ async fn keeps_newest_version() {
     let works: Vec<_> = works
         .map(|(_, value)| BlobCleanupWork::from_bytes(&value).unwrap())
         .collect();
+    // Without a backend version the release only frees the records.
     let released = BlobCleanupWork::ReleaseRenamed {
         location: old,
-        import_id: rule().import_id,
-        version_id: v1,
-        version: "p0".to_string(),
+        import_id: Ulid::nil(),
+        version_id: Ulid::nil(),
+        version: String::new(),
     };
     assert_eq!(works, [released]);
 }

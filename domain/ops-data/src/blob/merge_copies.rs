@@ -105,11 +105,8 @@ impl Operation for UnifyOperation {
             UnifyStep::Provider(rules) => self.provider_read(rules, result.value()?),
             // A storage may remove a version that is not the current one, and the others go now.
             UnifyStep::Current(rules, kept) => match current_version(result.event()?, &kept) {
-                Ok(true) => self.stage(rules, None),
-                Ok(false) => Ok(Next::Done(Unified::Changed)),
-                Err(label) => Err(MigrationError::Failed(format!(
-                    "could not look up the kept file: {label}"
-                ))),
+                true => self.stage(rules, None),
+                false => Ok(Next::Done(Unified::Changed)),
             },
             UnifyStep::Listing(rules) => {
                 let listing = kept_object(result.event()?);
@@ -526,7 +523,7 @@ impl UnifyStageOperation {
                 .find(|(ulid, ..)| *ulid == copy_ulid);
             let twin = twin.map(|(_, index, version)| (index.clone(), *version));
             let mut owner = None;
-            let mut foreign = false;
+            let (mut foreign, mut older) = (false, false);
             for rule in &self.rules {
                 let row = self.values.pop_front().flatten();
                 let row = row.as_deref().map(ImportedObject::from_bytes).transpose()?;
@@ -546,20 +543,18 @@ impl UnifyStageOperation {
                     && self.found.kept.contains(&row.version_id);
                 match keyed {
                     true if named => owner = owner.or(Some((rule.import_id, row.version_id))),
-                    true if kept => {
-                        let older = mine.first().map(|(id, _)| (rule.import_id, *id));
-                        owner = owner.or(older);
-                    }
+                    true if kept => older = true,
                     _ => foreign = true,
                 }
             }
             if foreign || (mine.is_empty() && twin.is_none()) {
                 continue;
             }
+            // Only the records of an older copy at the path of the kept file go, never a file there.
             let work = CopyWork {
                 at,
-                provider,
-                owner,
+                provider: provider.filter(|_| !older),
+                owner: owner.filter(|_| !older),
                 mine: mine.into(),
             };
             // A second copy goes with its row while its index row still names it; that row
@@ -698,14 +693,14 @@ fn kept_object(event: Event) -> KeptListing {
     }
 }
 
-/// Whether `kept` is the current backend version at the path of the kept file.
-fn current_version(event: Event, kept: &str) -> Result<bool, &'static str> {
+/// Whether `kept` is surely the current backend version at the path of the kept file. A storage
+/// that refuses the answer for one file does not hold up the others.
+fn current_version(event: Event, kept: &str) -> bool {
     match event.into_blob() {
-        Ok(BlobEvent::PlainStat { version, .. }) => Ok(version.as_deref() == Some(kept)),
+        Ok(BlobEvent::PlainStat { version, .. }) => version.as_deref() == Some(kept),
         // A node without blob storage deletes nothing either.
-        Ok(BlobEvent::Error(BlobError::HandleMissing)) => Ok(true),
-        Ok(other) => Err(other.label()),
-        Err(other) => Err(other.label()),
+        Ok(BlobEvent::Error(BlobError::HandleMissing)) => true,
+        _ => false,
     }
 }
 
@@ -927,17 +922,13 @@ mod tests {
         };
         let silent = BlobEvent::Error(BlobError::ReadError("silent".to_string()));
         for answer in [found(Some("v2")), found(None), silent] {
-            let failed = matches!(answer, BlobEvent::Error(_));
             let mut unify = UnifyOperation::new(("bucket", Ulid::nil()), duplicate(), None);
             unify.first().unwrap();
             let rules: Result<Vec<BackendImport>, ImportRowsError> = Ok(Vec::new());
             unify.next(child(rules)).unwrap();
             asks_provider(&mut unify);
             let ended = unify.next(IoResult::Event(Box::new(Event::blob(answer))));
-            match failed {
-                true => assert!(matches!(ended, Err(MigrationError::Failed(_)))),
-                false => assert_eq!(ended, Ok(Next::Done(Unified::Changed))),
-            }
+            assert_eq!(ended, Ok(Next::Done(Unified::Changed)));
         }
     }
 
