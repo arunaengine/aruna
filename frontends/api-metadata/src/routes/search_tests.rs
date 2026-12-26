@@ -792,6 +792,118 @@ async fn caps_report_truncation() {
 }
 
 #[tokio::test]
+async fn hides_trailing_group() {
+    // A hidden group matching after the last readable group must not set next_cursor.
+    let fx = setup().await;
+    let node_id = iroh::SecretKey::from_bytes(&[11u8; 32]).public();
+    let hidden_owner = UserId::local(Ulid::from_bytes([232u8; 16]), fx.realm_id);
+    let viewer = UserId::local(Ulid::from_bytes([233u8; 16]), fx.realm_id);
+    let hidden_actor = Actor {
+        node_id,
+        user_id: hidden_owner,
+        realm_id: fx.realm_id,
+    };
+    let viewer_actor = Actor {
+        node_id,
+        user_id: viewer,
+        realm_id: fx.realm_id,
+    };
+    seed_group(
+        &fx.state,
+        &viewer_actor,
+        fx.groups[0],
+        "alpha-visible",
+        Vec::new(),
+    )
+    .await;
+    seed_group(
+        &fx.state,
+        &hidden_actor,
+        fx.groups[1],
+        "alpha-hidden",
+        Vec::new(),
+    )
+    .await;
+
+    let viewer_auth = AuthContext {
+        user_id: viewer,
+        realm_id: fx.realm_id,
+        path_restrictions: None,
+        session: None,
+    };
+    let section = run_groups(&fx.state, &viewer_auth, true, "alpha", 1, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(section.hits.len(), 1);
+    assert_eq!(section.hits[0].group_id, fx.groups[0].to_string());
+    assert!(section.next_cursor.is_none());
+    assert!(!section.truncated);
+}
+
+#[tokio::test]
+async fn truncates_hidden_tail() {
+    // When the round cap stops after filling limit with hidden matches, report truncation.
+    let fx = setup().await;
+    let node_id = iroh::SecretKey::from_bytes(&[11u8; 32]).public();
+    let hidden_owner = UserId::local(Ulid::from_bytes([234u8; 16]), fx.realm_id);
+    let viewer = UserId::local(Ulid::from_bytes([235u8; 16]), fx.realm_id);
+    let hidden_actor = Actor {
+        node_id,
+        user_id: hidden_owner,
+        realm_id: fx.realm_id,
+    };
+    let viewer_actor = Actor {
+        node_id,
+        user_id: viewer,
+        realm_id: fx.realm_id,
+    };
+    seed_group(
+        &fx.state,
+        &viewer_actor,
+        fx.groups[0],
+        "alpha-visible",
+        Vec::new(),
+    )
+    .await;
+    seed_group(
+        &fx.state,
+        &hidden_actor,
+        fx.groups[1],
+        "alpha-hidden",
+        Vec::new(),
+    )
+    .await;
+    for index in 0..MAX_GROUP_ROUNDS as u8 {
+        let mut bytes = [16u8; 16];
+        bytes[15] = index;
+        seed_group(
+            &fx.state,
+            &hidden_actor,
+            Ulid::from_bytes(bytes),
+            &format!("alpha-tail-{index}"),
+            Vec::new(),
+        )
+        .await;
+    }
+
+    let viewer_auth = AuthContext {
+        user_id: viewer,
+        realm_id: fx.realm_id,
+        path_restrictions: None,
+        session: None,
+    };
+    let section = run_groups(&fx.state, &viewer_auth, true, "alpha", 1, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(section.hits.len(), 1);
+    assert_eq!(section.hits[0].group_id, fx.groups[0].to_string());
+    assert!(section.next_cursor.is_none());
+    assert!(section.truncated);
+}
+
+#[tokio::test]
 async fn pages_users() {
     let fx = setup().await;
     let first = search(

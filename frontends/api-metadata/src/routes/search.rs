@@ -1018,8 +1018,7 @@ async fn run_groups(
         .await
         .map_err(|err| ServerError::InternalError(err.into()))?;
         let raw_next = output.next_start_after;
-        let total = output.groups.len();
-        for (index, group) in output.groups.into_iter().enumerate() {
+        for group in output.groups {
             // Per-result visibility: only disclose a group the caller can read,
             // mirroring document search (READ on the group's data root).
             let path = format!("/{realm_id}/g/{}/data/**", group.group_id);
@@ -1027,24 +1026,21 @@ async fn run_groups(
                 .await
                 .is_ok()
             {
-                let group_id = group.group_id.to_string();
-                hits.push(GroupHit {
-                    group_id: group_id.clone(),
-                    display_name: group.display_name,
-                });
                 if hits.len() >= limit {
-                    let more = index + 1 < total || raw_next.is_some();
-                    next_cursor = more.then_some(group_id);
+                    next_cursor = hits.last().map(|hit| hit.group_id.clone());
                     break 'fill;
                 }
+                hits.push(GroupHit {
+                    group_id: group.group_id.to_string(),
+                    display_name: group.display_name,
+                });
             }
         }
         match raw_next {
             Some(key) => scan_cursor = Some(key),
             None => break 'fill,
         }
-        // The round cap stopped the scan while raw matches remain and the page
-        // is not yet full: report truncation instead of a false completion.
+        // The round cap stopped before deciding whether another visible group follows.
         if round + 1 == MAX_GROUP_ROUNDS {
             truncated = true;
         }
