@@ -14,7 +14,8 @@ use aruna_core::errors::SourceResolutionError;
 use aruna_core::events::Event;
 use aruna_core::events::StagingSourceEvent;
 use aruna_core::keyspaces::{
-    BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, SOURCE_INDEX_KEYSPACE,
+    BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, PENDING_LOCATION_KEYSPACE,
+    SOURCE_INDEX_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::rows::read_row;
@@ -363,14 +364,14 @@ impl ReadOriginOperation {
             let size = cached_metadata.content_length;
             return self.sized(Some(size));
         }
-        let Some(location) = version.location_key() else {
-            return self.sized(None);
+        // An encrypted upload that nobody read yet has its archive in rows of its own.
+        let read = match (version.location_key(), version.state.pending_archive()) {
+            (Some(location), _) => read_row(BLOB_LOCATIONS_KEYSPACE, location.to_bytes()),
+            (_, Some(archive)) => read_row(PENDING_LOCATION_KEYSPACE, archive.to_bytes()),
+            _ => return self.sized(None),
         };
         self.step = OriginStep::Size;
-        Ok(Next::Call(read_row(
-            BLOB_LOCATIONS_KEYSPACE,
-            location.to_bytes(),
-        )))
+        Ok(Next::Call(read))
     }
 
     /// Asks for the display name of every connector of the bucket's group that is here.

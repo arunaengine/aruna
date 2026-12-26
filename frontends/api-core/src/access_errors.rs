@@ -651,6 +651,9 @@ impl From<BootstrapFinalizeError> for ServerError {
             }
             BootstrapFinalizeError::ReservedNodeLabel(label) => ServerError::ReservedLabel(label),
             BootstrapFinalizeError::LongNodeLocation => ServerError::BadRequest,
+            BootstrapFinalizeError::InvalidNodeLabels(reason) => {
+                ServerError::BadRequestReason(reason)
+            }
             other => ServerError::InternalError(other.into()),
         }
     }

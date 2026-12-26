@@ -202,3 +202,21 @@ async fn nil_includes_key() {
         vec![("b".to_string(), id(3), true)]
     );
 }
+
+// A page that ended with the object of the listed folder itself goes on inside the folder.
+#[tokio::test]
+async fn prefix_marker_resumes() {
+    let (_dir, handle) = open();
+    install(&handle, set(), &[range(1, "", None)]).await;
+    version(&handle, "d/", 3, 1, true).await;
+    version(&handle, "d/x", 4, 1, true).await;
+    let mut next = input(10);
+    next.prefix = Some("d/".into());
+    next.delimiter = Some("/".into());
+    next.key_marker = Some("d/".into());
+    next.lower = "d/m".into();
+    assert_eq!(
+        listed(&list(&handle, next).await),
+        vec![("d/x".to_string(), id(4), true)]
+    );
+}

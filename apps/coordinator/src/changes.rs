@@ -512,6 +512,12 @@ pub fn replay_pages(
                     run = run.filter(|run| *run == start.id);
                     continue;
                 }
+                // The run it resumes may be deleted, or have its pages elsewhere.
+                if let Some(source) = &start.resumes
+                    && store.run(source).map_err(replay_error)?.is_none()
+                {
+                    start.resumes = None;
+                }
                 store
                     .begin_at(&RunStart::from(start.clone()), logged_time(run_start_json))
                     .map_err(replay_error)?;

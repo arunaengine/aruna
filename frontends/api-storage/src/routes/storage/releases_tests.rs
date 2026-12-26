@@ -554,6 +554,12 @@ async fn rename_keeps_pinned() {
         )
     };
 
+    // Under another key the crate would no longer hold the files of its release.
+    let moved = rename("db/", "archive/", "db/release.json").await;
+    assert!(matches!(moved, Err(ServerError::Conflict(_))), "{moved:?}");
+    assert_eq!(origin(&node, "db/a.fasta").await.releases.len(), 1);
+    assert_eq!(list(&node).await.releases.len(), 1);
+
     let refused = rename("db/", "moved/", "db/a.fasta").await;
     let Err(ServerError::Conflict(message)) = refused else {
         panic!("a pinned version keeps its key: {refused:?}");

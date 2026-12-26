@@ -201,3 +201,39 @@ fn failed_start_reported() {
         Err(MutatePlacementError::ConfigMissing)
     );
 }
+
+// A map from before a strategy cannot hold its activation, so a newer one comes first.
+#[test]
+fn late_strategy_freezes() {
+    let mut config = activated();
+    let mut late = config.strategies[0].clone();
+    late.strategy_id = Ulid::from_bytes([10; 16]);
+    config.strategies.push(late);
+    let mut operation = EnsureActivatedOperation::new(&actor());
+    operation.first().unwrap();
+    operation.next(read_answer(config)).unwrap();
+    assert_eq!(operation.stage, ActivateStage::Publish);
+    assert_eq!(operation.epoch, 2);
+}
+
+// A strategy that no node fits yet stops no node that joins.
+#[test]
+fn unfit_strategy_waits() {
+    use aruna_core::structs::placement::record::{AffinityEffect, AffinityRule, LabelMatch};
+
+    let mut config = config();
+    config.default_strategy_id = Some(config.strategies[0].strategy_id);
+    let mut spare = config.strategies[0].clone();
+    spare.strategy_id = Ulid::from_bytes([10; 16]);
+    spare.affinity.push(AffinityRule {
+        matcher: LabelMatch {
+            key: "site".into(),
+            value: "future".into(),
+        },
+        effect: AffinityEffect::Filter,
+    });
+    config.strategies.push(spare);
+    config.snapshot_candidate_map();
+    let answer = expanding().next(mutation_answer(config));
+    assert_eq!(answer, Ok(Next::Done(Vec::new())));
+}

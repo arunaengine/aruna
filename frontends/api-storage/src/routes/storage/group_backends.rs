@@ -685,9 +685,10 @@ pub async fn replace_group_backend(
 - Reads of the copies already on the backend keep working, and the record stays listed with
   `disabled` set.
 - Disabling an already disabled backend commits nothing and answers 204 again.
-- Under `retain` the copies and the registration stay indefinitely. Under `reclaim` unreferenced
-  copies are deleted once their grace has passed, and once nothing holds the backend any more a
-  background sweep deletes the record together with its credentials.
+- Under `retain` the copies stay indefinitely, and the registration with them. Under `reclaim`
+  unreferenced copies are deleted once their grace has passed. Once nothing holds the backend any
+  more, also when it never held anything, a background sweep deletes the record together with its
+  credentials.
 - Until that sweep runs the backend can be enabled again, and its progress can be followed through
   the reclaim status of the same backend."#,
     params(

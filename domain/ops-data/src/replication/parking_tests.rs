@@ -934,8 +934,8 @@ async fn retirement_wake_recovers() {
         });
         let mut interrupted = context.clone();
         interrupted.storage_handle = proxy;
-        let error = process_transitions(&interrupted).await.unwrap_err();
-        assert!(error.contains("injected retirement wake"));
+        let again = process_transitions(&interrupted).await;
+        assert_eq!(again, Ok(Some(std::time::Duration::from_secs(60))));
 
         let mut parked = 0;
         for (row, original) in &jobs {
@@ -995,8 +995,7 @@ async fn retirement_wake_recovers() {
 
         let mut unavailable = interrupted.clone();
         unavailable.task_handle = Some(aruna_scheduler::TaskHandle::inactive());
-        let error = process_transitions(&unavailable).await.unwrap_err();
-        assert!(error.contains("task scheduler unavailable"));
+        assert_eq!(process_transitions(&unavailable).await, again);
         drop(unavailable);
         for (space, expected) in [
             (TRANSITION_KEYSPACE, pending.to_bytes().unwrap()),

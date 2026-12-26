@@ -9,11 +9,11 @@ use aruna_core::rows::StagedCall;
 use aruna_core::structs::storage::abe::{AbeError, ObjectEnvelope};
 use aruna_core::structs::storage::abe_access::{KeyScope, MAX_WRITES};
 use aruna_core::structs::storage::blob::{BlobHeadKey, CurrentVersionPointer, VersionKey};
-use aruna_core::types::{Key, Value};
+use aruna_core::types::{Key, PageRows, Value};
 use std::collections::BTreeMap;
 use ulid::Ulid;
 
-/// Current objects one enumeration scans under its prefix.
+/// Current objects one page of an enumeration scans under its prefix.
 const HEADS: usize = 1024;
 
 impl KeyOperation {
@@ -23,21 +23,26 @@ impl KeyOperation {
         let Ok(start) = BlobHeadKey::object_prefix(&self.bucket, prefix) else {
             return self.fail(AbeError::Scope);
         };
+        self.listed.clear();
+        self.scan_heads(start.into(), None)
+    }
+
+    fn scan_heads(&mut self, prefix: Key, after: Option<Key>) -> KeyTurn {
         self.state = State::Heads;
+        self.heads = prefix.clone();
         let scan = IoCall::Page {
             space: BLOB_HEAD_KEYSPACE,
-            prefix: start.into(),
-            after: None,
-            limit: HEADS + 1,
+            prefix,
+            after,
+            limit: HEADS,
         };
         Ok(Next::Call(StagedCall::Outside(scan).into_call()))
     }
 
     /// Keeps the objects the recipient may read; more than one grant may name is refused.
-    pub(super) fn heads_read(&mut self, values: Vec<(Key, Value)>) -> KeyTurn {
-        let full = values.len() > HEADS;
+    pub(super) fn heads_read(&mut self, (values, next): PageRows) -> KeyTurn {
         let mut heads = Vec::new();
-        for (row, value) in values.into_iter().take(HEADS) {
+        for (row, value) in values {
             let head = BlobHeadKey::from_bytes(&row);
             let (Ok(head), Ok(pointer)) = (head, CurrentVersionPointer::from_bytes(&value)) else {
                 return self.fail(KeyError::Storage);
@@ -49,14 +54,17 @@ impl KeyOperation {
             Ok(readable) => readable,
             Err(error) => return self.fail(error),
         };
-        let heads: Vec<_> = (heads.into_iter().zip(readable))
-            .filter_map(|(head, ok)| ok.then_some(head))
-            .collect();
-        // A scan that did not reach the end may hide more readable files.
-        if heads.len() > MAX_WRITES || full {
-            let over = heads.len().saturating_sub(MAX_WRITES).max(1);
-            return self.fail(KeyError::Bound(over));
+        let readable = heads.into_iter().zip(readable);
+        self.listed
+            .extend(readable.filter_map(|(head, ok)| ok.then_some(head)));
+        if self.listed.len() > MAX_WRITES {
+            return self.fail(KeyError::Bound(self.listed.len() - MAX_WRITES));
         }
+        // Files that the recipient may not read can fill a whole page.
+        if next.is_some() {
+            return self.scan_heads(self.heads.clone(), next);
+        }
+        let heads = std::mem::take(&mut self.listed);
         let mut reads = Vec::new();
         for (key, version) in &heads {
             match VersionKey::new(&self.bucket, key, *version).to_bytes() {
@@ -268,6 +276,32 @@ mod tests {
             (operation.scopes.clone(), operation.groups.clone()),
             (vec![scope], vec![2])
         );
+    }
+
+    // Files that the recipient may not read do not count, however many come first.
+    #[test]
+    fn scans_every_page() {
+        let mut operation = listing();
+        operation.heads = Key::from(b"bucket".to_vec());
+        let hidden = (0..HEADS).map(|index| head(&format!("foo/private/{index:04}"), 1));
+        let page = IoResult::Page {
+            rows: hidden.collect(),
+            next: Some(Key::from(b"after".to_vec())),
+        };
+        let Ok(Next::Call(IoCall::Child(mut scan))) = operation.next(page) else {
+            panic!("the next page");
+        };
+        let start = scan.start();
+        assert!(matches!(
+            start.as_slice(),
+            [Effect::Storage(StorageEffect::Iter { prefix: Some(prefix), start: Some(_), .. })]
+                if prefix.as_ref() == b"bucket"
+        ));
+        let turn = operation.next(IoResult::Page {
+            rows: vec![head("foo/z", 2)],
+            next: None,
+        });
+        assert_eq!(read_keys(turn), 1);
     }
 
     #[test]

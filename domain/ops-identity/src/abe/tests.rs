@@ -512,6 +512,49 @@ fn merges_same_context() {
     assert_eq!(rows.count(), 2);
 }
 
+// Grants that the same transaction deletes leave room for the new one.
+#[test]
+fn counts_remaining_grants() {
+    let (mut operation, mut request) = merge_fixture("**");
+    operation.state = State::Issue;
+    let grant = IoResult::Event(Box::new(issued(&request, &[1, 2, 3])));
+    operation.next(grant).unwrap();
+    let mut rows = Vec::new();
+    for id in 1..=MAX_REQUESTS as u8 {
+        request.scope = KeyScope::Exact(format!("file-{id}"));
+        rows.push(held(&request, id + 30, &[3]));
+    }
+    let gone = (ABE_GRANT_KEYSPACE, rows[0].0.clone());
+    operation.deletes.push(gone);
+    let turn = operation.count_read(rows);
+    assert!(
+        matches!(turn, Ok(Next::Call(IoCall::Delete(_)))),
+        "{turn:?}"
+    );
+}
+
+// A rule for a folder on every node of the group gives the scope of the folder on this one.
+#[test]
+fn every_node_scoped() {
+    let (mut operation, _) = merge_fixture("**");
+    let node = operation.node.to_string();
+    let pattern = format!("{}/foo/**", operation.root().unwrap()).replace(&node, "*");
+    let role = CollectedRole {
+        role: Role {
+            role_id: Ulid::from_bytes([2; 16]),
+            name: "reader".into(),
+            permissions: [(pattern, Permission::READ)].into(),
+            assigned_users: [operation.auth.user_id].into(),
+        },
+        direct: true,
+        public: false,
+    };
+    let rules = PermissionRules::from_roles(vec![role], None).unwrap();
+    operation.snapshot.as_mut().unwrap().rules = rules;
+    let scope = KeyScope::Subtree("foo/".into());
+    assert_eq!(operation.member_scopes(), Ok(vec![scope]));
+}
+
 // A raise cannot store another grant for a full recipient, but leaves an open request.
 #[test]
 fn full_recipient_waits() {

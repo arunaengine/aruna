@@ -19,7 +19,7 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::encryption::{
     BucketHolder, BucketKeyError, BucketKeyRef, GrantState, SealedCopy,
 };
-use aruna_core::structs::storage::holders::{HolderState, KeyLookup, resolve_holders};
+use aruna_core::structs::storage::holders::{KeyLookup, resolve_holders};
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_core::user::id::UserId;
 use std::collections::{BTreeMap, BTreeSet};
@@ -128,15 +128,15 @@ impl SealMissingOperation {
         self.scan(SealStep::ReadGrants, BUCKET_HOLDER_KEYSPACE, prefix)
     }
 
-    /// Seals to every key of the holders that have no copy of this generation yet.
+    /// Seals to every key of the holders that has no copy of this generation yet.
     fn seal(&mut self, copies: Vec<SealedCopy>) -> Step {
         let creator = self.creator.unwrap_or_default();
         let (admins, lookups) = (&self.admins, &self.input.lookups);
-        let mut report = resolve_holders(creator, admins, &self.grants, lookups, &copies);
-        report
-            .holders
-            .retain(|holder| holder.state == HolderState::Pending);
-        let holders = copy_targets(&report, lookups);
+        let report = resolve_holders(creator, admins, &self.grants, lookups, &copies);
+        let mut holders = copy_targets(&report, lookups);
+        let keys: BTreeSet<_> =
+            (copies.iter().map(|copy| (copy.user_id, copy.key_record))).collect();
+        holders.retain(|target| !keys.contains(&(target.user_id, target.key_record)));
         if holders.is_empty() {
             return self.write(Vec::new());
         }

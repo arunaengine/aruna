@@ -785,8 +785,8 @@ impl<S: MarkerSource> MergedMarkersOperation<S> {
                 self.prefixes.push(prefix);
             }
         }
-        let greatest = keys.iter().chain(self.prefixes.last()).max().cloned();
-        self.last = greatest.or(self.last.take());
+        let names = keys.iter().chain(self.prefixes.last());
+        self.last = names.chain(&self.last).max().cloned();
         self.entries += keys.len();
         self.parts.push(part);
         if next.is_some() {

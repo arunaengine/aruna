@@ -9,7 +9,7 @@ use aruna_core::keyspaces::{
     BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, CONNECTOR_SECRET_KEYSPACE, GROUP_KEYSPACE,
     JOB_KEYSPACE, KEYSPACE_CATALOG, NODE_STATE_KEY, NODE_STATE_KEYSPACE, ONBOARDING_KEYSPACE,
     PENDING_LOCATION_KEYSPACE, REPLICATION_JOB_KEYSPACE, S3_BUCKET_KEYSPACE, S3_SESSION_KEYSPACE,
-    UPLOAD_KEYSPACE, USER_ACCESS_KEYSPACE, USER_KEYSPACE,
+    SYNC_OUTBOX_KEYSPACE, UPLOAD_KEYSPACE, USER_ACCESS_KEYSPACE, USER_KEYSPACE,
 };
 use aruna_core::onboarding::{OnboardingMode, OnboardingPurpose, OnboardingSecretRecord};
 use aruna_core::structs::execution::job::input::JobPayload;
@@ -733,4 +733,55 @@ fn hides_every_secret() {
     );
     drop(engine);
     assert!(stored_pairs(&path).len() > before.len());
+}
+
+// The outbox counts whole seconds, and every other time of these tables counts milliseconds.
+#[test]
+fn outbox_time_shown() {
+    use aruna_core::document::{
+        DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentSyncRevision,
+        DocumentTarget,
+    };
+    use aruna_core::structs::identity::realm::RealmId;
+    use aruna_core::structs::placement::record::PlacementRef;
+    use aruna_ops_identity::sync::outbox::record::new_identified_record;
+
+    let node = iroh::SecretKey::from_bytes(&[1; 32]).public();
+    let target = DocumentTarget::RealmConfig {
+        realm_id: RealmId::from_bytes([2; 32]),
+    };
+    let change = DocumentChange {
+        base: None,
+        current: DocumentSyncRevision {
+            generation: 1,
+            event_id: Ulid::nil(),
+            actor: node,
+            updated_at_ms: 1,
+        },
+        kind: DocumentChangeKind::Delete,
+        placement: PlacementRef::NIL,
+    };
+    let event = DocumentOutboxEvent::Delete { change };
+    let id = Ulid::from_parts(1_000, 1);
+    let record = new_identified_record(
+        id,
+        node,
+        target,
+        Vec::new(),
+        event,
+        PlacementRef::NIL,
+        false,
+    );
+    let (_temp, path) = sample_database();
+    let row = postcard::to_allocvec(&record).unwrap();
+    write_rows(
+        &path,
+        vec![(SYNC_OUTBOX_KEYSPACE.into(), b"row".to_vec(), row)],
+    );
+    let engine = open(&path).unwrap();
+    let shown = format!("SELECT updated_at FROM {SYNC_OUTBOX_KEYSPACE}");
+    assert_eq!(
+        cells(&engine.connection, &shown),
+        vec![vec![text("1970-01-01T00:00:01.000Z")]]
+    );
 }

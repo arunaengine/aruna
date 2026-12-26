@@ -58,6 +58,8 @@ pub struct Duplicate {
     pub key: String,
     pub keep: BackendLocation,
     pub copies: Vec<BackendLocation>,
+    /// The versions of the kept file.
+    pub(super) kept: Vec<Ulid>,
     /// The versions that read a copy now, with their stored rows.
     pub(super) versions: Vec<(Ulid, Vec<u8>)>,
     /// Copies no version reads, which only a row names, by location id with their index row
@@ -600,7 +602,11 @@ impl DuplicatesOperation {
         }
         let routing = self.routing.as_deref();
         let keep = kept_file(routing, (&self.bucket, &self.key), &files);
-        let (keep, _) = files.remove(keep);
+        let (keep, readers) = files.remove(keep);
+        let own = twins.iter().filter(|(file, ..)| file.ulid == keep.ulid);
+        let kept = (readers.iter().map(|(id, _)| *id))
+            .chain(own.map(|(.., version)| *version))
+            .collect();
         let versions = files
             .iter()
             .flat_map(|(_, readers)| readers.clone())
@@ -617,6 +623,7 @@ impl DuplicatesOperation {
             key: self.key.clone(),
             keep,
             copies,
+            kept,
             versions,
             twins,
         });
@@ -764,7 +771,7 @@ fn content_groups(versions: Vec<Reader>) -> Result<Groups, MigrationError> {
 
 /// The file a key keeps. A plain name is kept, one a version read before a second copy first; a
 /// file whose name carries the id of a version reading it goes. Without a plain name the newest
-/// stays.
+/// stays, and so it does of several backend versions at one path, as a storage may remove old ones.
 fn kept_file(
     routing: Option<&RoutingSnapshot>,
     (bucket, key): (&str, &str),
@@ -789,12 +796,12 @@ fn kept_file(
         .iter()
         .position(|file| plain(file) && !file.1.is_empty());
     let named = files.iter().position(current);
-    match read.or_else(|| files.iter().position(plain)).or(named) {
-        Some(at) => at,
-        None => (0..files.len())
-            .max_by_key(|at| newest(&files[*at]))
-            .unwrap_or_default(),
-    }
+    let first = read.or_else(|| files.iter().position(plain)).or(named);
+    let path = first.map(|at| files[at].0.backend_path.as_str());
+    (0..files.len())
+        .filter(|at| path.is_none_or(|path| files[*at].0.backend_path == path))
+        .max_by_key(|at| newest(&files[*at]))
+        .unwrap_or_default()
 }
 
 /// Whether a rule's write pattern gives `path` the version id `id`, or its file name has it

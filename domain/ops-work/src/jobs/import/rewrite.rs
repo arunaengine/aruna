@@ -7,7 +7,9 @@ use std::collections::{HashMap, HashSet};
 use aruna_core::crate_ids::encode_document;
 use aruna_core::metadata::MetadataValidationViolation;
 use aruna_core::rocrate_jsonld::{JsonLdKeywords, RDF_TYPE_IRI, is_file_type};
-use aruna_core::structs::storage::data::identity::{LOCAL_PATH_IRI, ensure_local_term};
+use aruna_core::structs::storage::data::identity::{
+    DataIdentity, LOCAL_PATH_IRI, ensure_local_term,
+};
 use craqle::{RoCrateError, UpdateError};
 use oxrdf::{NamedOrBlankNode, Term};
 use oxttl::NQuadsParser;
@@ -17,6 +19,9 @@ use url::Url;
 
 const JSONLD_BASE_IRI: &str = "https://craqle.invalid/";
 const SCHEMA_CONTENT_IRI: &str = "http://schema.org/contentUrl";
+/// The property that gives the content of a file in the document itself.
+pub(crate) const SCHEMA_TEXT_IRIS: [&str; 2] =
+    ["http://schema.org/text", "https://schema.org/text"];
 
 #[derive(Debug, Error)]
 pub enum CrateValidationError {
@@ -30,6 +35,8 @@ pub enum CrateValidationError {
 pub struct ValidatedDocument {
     pub value: Value,
     pub file_ids: Vec<String>,
+    /// The files whose content is given as `text` in the document.
+    pub inline_ids: HashSet<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -57,10 +64,20 @@ pub fn validate_document(jsonld: &str) -> Result<ValidatedDocument, CrateValidat
         .map_err(|error| CrateValidationError::Invalid(error.to_string()))?;
     let keywords = JsonLdKeywords::new(&value);
     let canonical = craqle::validate_rocrate_jsonld(&normalized).map_err(map_validation_error)?;
-    let file_subjects = file_subjects(&canonical.nquads)?;
+    let (file_subjects, texts) = file_subjects(&canonical.nquads)?;
     let mut file_ids = Vec::new();
     collect_file_ids(&value, &file_subjects, &keywords, &mut file_ids)?;
-    Ok(ValidatedDocument { value, file_ids })
+    let mut inline_ids = HashSet::new();
+    for id in &file_ids {
+        if texts.contains(&expanded_id(id)?) {
+            inline_ids.insert(id.clone());
+        }
+    }
+    Ok(ValidatedDocument {
+        value,
+        file_ids,
+        inline_ids,
+    })
 }
 
 pub fn rewrite_document(
@@ -98,15 +115,21 @@ pub fn rewrite_document(
     Ok(RewriteOutcome { jsonld, warnings })
 }
 
-fn file_subjects(nquads: &str) -> Result<HashSet<String>, CrateValidationError> {
-    let mut subjects = HashSet::new();
+/// The subjects that are files, and those whose content is only given as text.
+fn file_subjects(nquads: &str) -> Result<(HashSet<String>, HashSet<String>), CrateValidationError> {
+    let (mut files, mut texts, mut stored) = (HashSet::new(), HashSet::new(), HashSet::new());
     for quad in NQuadsParser::new().for_slice(nquads) {
         let quad = quad.map_err(|error| CrateValidationError::Invalid(error.to_string()))?;
-        if quad.predicate.as_str() != RDF_TYPE_IRI
-            || !matches!(&quad.object, Term::NamedNode(node) if is_file_type(node.as_str()))
-        {
-            continue;
-        }
+        let predicate = quad.predicate.as_str();
+        let content = [SCHEMA_CONTENT_IRI, "https://schema.org/contentUrl"].contains(&predicate);
+        let subjects = match &quad.object {
+            Term::NamedNode(node) if predicate == RDF_TYPE_IRI && is_file_type(node.as_str()) => {
+                &mut files
+            }
+            Term::Literal(_) if SCHEMA_TEXT_IRIS.contains(&predicate) => &mut texts,
+            object if content && names_object(object) => &mut stored,
+            _ => continue,
+        };
         if let NamedOrBlankNode::NamedNode(subject) = quad.subject {
             let subject = subject.as_str();
             subjects.insert(
@@ -116,7 +139,18 @@ fn file_subjects(nquads: &str) -> Result<HashSet<String>, CrateValidationError> 
             );
         }
     }
-    Ok(subjects)
+    texts.retain(|subject| !stored.contains(subject));
+    Ok((files, texts))
+}
+
+/// Whether a content URL names an Aruna object, which an export puts into the archive.
+fn names_object(url: &Term) -> bool {
+    let url = match url {
+        Term::NamedNode(node) => node.as_str(),
+        Term::Literal(value) => value.value(),
+        _ => return false,
+    };
+    DataIdentity::read(url, &[]).is_aruna()
 }
 
 fn collect_file_ids(

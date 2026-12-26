@@ -37,6 +37,8 @@ pub struct PlacementTimerOperation {
     facts: NodeFacts,
     memory: TimerMemory,
     stage: PlacementStage,
+    /// Whether this node's own placement was compared; a failure runs the timer again.
+    observed: bool,
 }
 
 impl PlacementTimerOperation {
@@ -48,6 +50,7 @@ impl PlacementTimerOperation {
             facts: input.facts.clone(),
             memory: input.memory.clone(),
             stage: PlacementStage::Observe,
+            observed: true,
         }
     }
 
@@ -91,6 +94,7 @@ impl Operation for PlacementTimerOperation {
                 let observed = result.child::<Option<SubjectScanResult>, SubjectScanError>()?;
                 if let Err(error) = observed {
                     warn!(%error, "Placement subject reconcile failed");
+                    self.observed = false;
                 }
                 self.stage = PlacementStage::Reconcile;
                 let (realm_id, node_id) = (self.realm_id, self.node_id);
@@ -101,7 +105,11 @@ impl Operation for PlacementTimerOperation {
                 let outcome = result.child::<PlacementReconcileOutcome, IoError>()?;
                 let failed = |_| PlacementReconcileOutcome::storage_failure();
                 let outcome = outcome.unwrap_or_else(failed);
-                Ok(Next::Done(self.plan(outcome)))
+                let mut plan = self.plan(outcome);
+                if !self.observed {
+                    plan.after = plan.after.or(Some(PLACEMENT_RETRY_AFTER));
+                }
+                Ok(Next::Done(plan))
             }
         }
     }
@@ -169,5 +177,22 @@ mod tests {
         let failed = IoResult::Child(aruna_core::calls::ChildOutcome::new(failed));
         let plan = TimerPlan::from(Some(PLACEMENT_RETRY_AFTER));
         assert_eq!(run.next(failed), Ok(Next::Done(plan)));
+    }
+
+    // A placement that could not be compared is looked at again, also when nothing else is due.
+    #[test]
+    fn observation_failure_retries() {
+        use aruna_core::calls::ChildOutcome;
+
+        let mut operation = timer(0);
+        operation.first().unwrap();
+        let failure = Err::<Option<SubjectScanResult>, _>(SubjectScanError::InvalidEvent("Scan"));
+        let observed = IoResult::Child(ChildOutcome::new(failure));
+        operation.next(observed).unwrap();
+        let clean = Ok::<_, IoError>(outcome(PlacementReconcileStatus::Clean, false));
+        let Ok(Next::Done(plan)) = operation.next(IoResult::Child(ChildOutcome::new(clean))) else {
+            panic!("expected the plan of the timer");
+        };
+        assert_eq!(plan.after, Some(PLACEMENT_RETRY_AFTER));
     }
 }

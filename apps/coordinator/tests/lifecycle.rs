@@ -190,6 +190,22 @@ async fn continues_resumed_run() {
         RunLogEntry::Change { .. } => None,
     });
     assert_eq!(begun, Some(json!("run-source")));
+
+    // Its own log is enough for its report, and for a further run once its source is deleted.
+    let own = log_pages(&again);
+    let (mut host, _) = FakeHost::greeted(CoordinatorMode::Report, "run-next").await;
+    let kind = PreflightKind::BuildReport {
+        run_id: "run-next".into(),
+        log_pages: own.clone(),
+    };
+    let report = host.preflight(kind).await;
+    let built =
+        matches!(&report, Ok(PreflightResult::BuildReport { html }) if html.contains("greet"));
+    assert!(built, "{report:?}");
+    let mut start = snakemake_start();
+    start.resume_lineage = Some("run-next".into());
+    start.prior_log_pages = own;
+    finished_run("run-third", start, MockNode::new(TaskMode::Succeed)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

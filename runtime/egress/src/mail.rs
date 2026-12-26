@@ -16,8 +16,10 @@ use lettre::transport::smtp::{SUBMISSION_PORT, SUBMISSIONS_PORT};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use ulid::Ulid;
 
-/// Time one SMTP exchange may take; the job runtime retries a timed out attempt.
-const SMTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time a connection to the server may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time a whole SMTP exchange may take; the job runtime retries a timed out attempt.
+const SMTP_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[async_trait::async_trait]
 pub trait MailSender: Send + Sync {
@@ -46,7 +48,7 @@ impl SmtpMailer {
                 .tls(Tls::Wrapper(smtp_trust(host, roots)?)),
             SmtpTls::Plain => builder,
         }
-        .timeout(Some(SMTP_TIMEOUT));
+        .timeout(Some(CONNECT_TIMEOUT));
         if let Some(port) = settings.port {
             builder = builder.port(port);
         }
@@ -76,11 +78,13 @@ impl MailSender for SmtpMailer {
             .header(ContentType::TEXT_PLAIN)
             .body(mail.body)
             .map_err(|_| OutboundError::Permanent("the mail could not be built".to_string()))?;
-        match self.transport.send(message).await {
-            Ok(_) => Ok(()),
+        // The transport limits only the connecting, not the wait for an answer.
+        match tokio::time::timeout(SMTP_TIMEOUT, self.transport.send(message)).await {
+            Ok(Ok(_)) => Ok(()),
             // Server answers may echo the recipient, so only the status class is kept.
-            Err(error) if error.is_permanent() => Err(OutboundError::Permanent(status(&error))),
-            Err(error) => Err(OutboundError::Retryable(status(&error))),
+            Ok(Err(error)) if error.is_permanent() => Err(OutboundError::Permanent(status(&error))),
+            Ok(Err(error)) => Err(OutboundError::Retryable(status(&error))),
+            Err(_) => Err(OutboundError::Retryable("SMTP timeout".to_string())),
         }
     }
 }
@@ -166,4 +170,32 @@ pub(crate) fn smtp_builder(roots: ExtraRoots) -> MailBuilder {
     Arc::new(
         move |settings| Ok(Arc::new(SmtpMailer::new(settings, &roots)?) as Arc<dyn MailSender>),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A server that accepts the connection and never answers ends the attempt.
+    #[tokio::test(start_paused = true)]
+    async fn silent_server_ends() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let settings = SmtpSettings {
+            host: "127.0.0.1".to_string(),
+            port: Some(listener.local_addr().unwrap().port()),
+            tls: SmtpTls::Plain,
+            username: None,
+            password: None,
+            from: "aruna@example.org".to_string(),
+        };
+        let mailer = SmtpMailer::new(&settings, &ExtraRoots::default()).unwrap();
+        let mail = OutgoingMail {
+            id: Ulid::nil(),
+            to: "ada@example.org".to_string(),
+            subject: "Subject".to_string(),
+            body: "Body".to_string(),
+        };
+        let sent = tokio::time::timeout(SMTP_TIMEOUT * 2, mailer.send(mail)).await;
+        assert!(matches!(sent, Ok(Err(OutboundError::Retryable(_)))));
+    }
 }

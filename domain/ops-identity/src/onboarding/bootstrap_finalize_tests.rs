@@ -858,3 +858,27 @@ async fn finalize_rejects_location() {
     )
     .await;
 }
+
+// A label that no placement could hold is refused before the secret is bound to the node.
+#[tokio::test]
+async fn oversized_label_refused() {
+    let fixture = setup_finalize_fixture().await;
+    let mut input = finalize_input(&fixture, fixture.joiner_node_id, 10);
+    input.node_labels.insert("zone".into(), "x".repeat(257));
+    let finalize = FinalizeBootstrapOperation::new(input);
+    let refused = drive(finalize, &fixture.context).await;
+    assert!(
+        matches!(refused, Err(BootstrapFinalizeError::InvalidNodeLabels(_))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        read_secret_state(&fixture.storage_handle, fixture.enrollment_id).await,
+        OnboardingSecretState::Available
+    );
+    assert_realm_excludes(
+        fixture.context.as_ref(),
+        fixture.realm_id,
+        fixture.joiner_node_id,
+    )
+    .await;
+}

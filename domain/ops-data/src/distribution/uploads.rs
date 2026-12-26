@@ -160,8 +160,10 @@ impl InventoryUploadsOperation {
         let set_id = self.input.set_id;
         let marker = self.input.key_marker.clone().filter(|key| !key.is_empty());
         if let Some(key) = marker {
-            let delimited = (self.input.delimiter.as_deref())
-                .is_some_and(|delimiter| !delimiter.is_empty() && key.ends_with(delimiter));
+            // The listed folder may have an object of its own name, which is no common prefix.
+            let delimited = self.input.prefix.as_ref() != Some(&key)
+                && (self.input.delimiter.as_deref())
+                    .is_some_and(|delimiter| !delimiter.is_empty() && key.ends_with(delimiter));
             let (position, after) = match self.input.upload_id_marker {
                 Some(id) if id.is_nil() => (bound_position(set_id, &key), false),
                 Some(id) => (upload_position(set_id, &key, id), true),

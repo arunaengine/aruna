@@ -744,6 +744,8 @@ impl BlobHandler {
             Err(err) => return BlobEvent::Error(BlobError::ConversionError(err)),
         };
         location.ulid = ulid;
+        // Without a hash the reservation counts as a running write until the bytes are here.
+        location.hashes.clear();
         // The sender's plain format describes its own copy; this node stores with its own setting.
         if !sealed {
             location.format = StoredFormat::default();

@@ -1403,7 +1403,7 @@ impl Operation for FinalizeRunOperation {
                 let left = |run: &WorkflowRunRecord| {
                     // The counts tell it without a read of every task; side rows are not in them.
                     let open = |step: &StepRecord| step.queued + step.running + step.cancelled > 0;
-                    run.state.is_terminal() && (run.attempts > 1 || run.steps.iter().any(open))
+                    !run.state.is_active() && (run.attempts > 1 || run.steps.iter().any(open))
                 };
                 let Some(run) = super::run_answer(result)?.filter(left) else {
                     return self.restore();
