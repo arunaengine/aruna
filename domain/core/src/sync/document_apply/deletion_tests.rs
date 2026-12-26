@@ -13,17 +13,21 @@ use super::followups::QueuedApply;
 use super::plan_tests::{Ran, Stored, accepted_create, followup_node, run};
 use crate::document::{DocumentEvent, DocumentTarget};
 use crate::keyspaces::{
-    DOCUMENT_INDEX_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
+    DOCUMENT_INDEX_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE,
+    GRAPH_LIFECYCLE_KEYSPACE,
 };
+use crate::metadata::deletion::{DeletionAuthor, SeenChanges, SeenDelete};
 use crate::metadata::{
     GraphLifecycleRecord, MetadataBatchSource, MetadataDeleteRecord, MetadataEventPayload,
     MetadataEventRecord, MetadataLifecycleRecord,
 };
 use crate::storage_entries::{
-    document_lifecycle_key, graph_lifecycle_key, lifecycle_revision_change, metadata_document_key,
-    registry_write_entries, shard_revision_read, shard_revision_value,
+    document_lifecycle_key, graph_lifecycle_key, hidden_record_entry, hidden_record_row,
+    lifecycle_revision_change, metadata_document_key, registry_write_entries, shard_revision_read,
+    shard_revision_value,
 };
 use crate::testing::batch_payload;
+use crate::user::id::UserId;
 
 /// One holder of the document: its rows, and the events that wait for the create.
 struct Holder {
@@ -44,11 +48,16 @@ impl Holder {
         let mut holder = Self::new();
         for event in events {
             holder.waiting.push_back(event.clone());
-            for _ in 0..holder.waiting.len() {
+            let mut idle = 0;
+            while idle < holder.waiting.len() {
                 let next = holder.waiting.pop_front().expect("an event waits");
-                if !holder.receive(&next) {
-                    holder.waiting.push_back(next);
-                }
+                idle = match holder.receive(&next) {
+                    true => 0,
+                    false => {
+                        holder.waiting.push_back(next);
+                        idle + 1
+                    }
+                };
             }
         }
         holder
@@ -103,23 +112,42 @@ impl Holder {
         outcome.notes.is_empty()
     }
 
-    /// Enters the document as the projection does, which leaves out one that is deleted.
+    /// Enters the newest change as the projection does: a hidden document aside, one that is gone
+    /// not at all.
     fn project(&mut self, event: &MetadataEventRecord) {
-        if self.is_deleted() {
-            return;
-        }
-        for (space, key, value) in registry_write_entries(&event.record).unwrap() {
+        let hidden = hidden_record_entry(&event.record).unwrap();
+        let rows = match self.mark() {
+            Some(mark) if mark.is_final() => Vec::new(),
+            Some(_) => vec![hidden],
+            None => registry_write_entries(&event.record).unwrap(),
+        };
+        for (space, key, value) in rows {
             self.stored.insert((space, key), value);
         }
     }
 
-    fn is_deleted(&self) -> bool {
+    fn mark(&self) -> Option<GraphLifecycleRecord> {
         let graph_iri = create().record.graph_iri;
         let row = (GRAPH_LIFECYCLE_KEYSPACE, graph_lifecycle_key(&graph_iri));
-        self.stored.get(&row).is_some_and(|row| {
-            let state: GraphLifecycleRecord = postcard::from_bytes(row).unwrap();
-            state.is_deleted()
-        })
+        let mark = self.stored.get(&row)?;
+        Some(postcard::from_bytes(mark).unwrap())
+    }
+
+    fn is_deleted(&self) -> bool {
+        self.mark().is_some()
+    }
+
+    /// The accepted events, by their keys in the log.
+    fn log(&self) -> Vec<Vec<u8>> {
+        let rows = self.stored.keys();
+        let log = rows.filter(|(space, _)| *space == EVENT_LOG_KEYSPACE);
+        log.map(|(_, key)| key.to_vec()).collect()
+    }
+
+    /// Whether the registry record lies aside, where only the document's return looks for it.
+    fn is_aside(&self) -> bool {
+        self.stored
+            .contains_key(&hidden_record_row(create().record.document_id))
     }
 
     fn is_listed(&self) -> bool {
@@ -182,6 +210,27 @@ fn old_deletion(at: u64) -> MetadataLifecycleRecord {
     }
 }
 
+/// A deletion whose author had seen `events`.
+fn deletion<'a>(
+    at: u64,
+    events: impl IntoIterator<Item = &'a MetadataEventRecord>,
+) -> MetadataLifecycleRecord {
+    let old = old_deletion(at);
+    let newest = old.deletion().expect("a deletion").clone();
+    let mut seen = SeenChanges::default();
+    events.into_iter().for_each(|event| seen.take(event));
+    let author = DeletionAuthor {
+        user_id: UserId::nil(realm()),
+        node_id: node(),
+    };
+    let delete = Box::new(SeenDelete {
+        authors: [(newest.event_id, author)].into(),
+        newest,
+        seen,
+    });
+    MetadataLifecycleRecord::DeleteSeen { delete }
+}
+
 fn upsert(event: MetadataEventRecord) -> MetadataLifecycleRecord {
     MetadataLifecycleRecord::for_event(event, None)
 }
@@ -219,6 +268,77 @@ fn old_deletion_final() {
         let holder = Holder::after(&order);
         assert!(holder.is_deleted() && !holder.is_listed(), "{order:?}");
         assert!(holder.waiting.is_empty(), "{order:?}");
+        assert_eq!(holder.compared(), expected, "{order:?}");
+    }
+}
+
+/// Delivers `events` in every order and expects each holder to end alike: hidden or not, with the
+/// same log, deletion and revision.
+fn agree(events: &[MetadataLifecycleRecord], is_kept: bool) {
+    let first = Holder::after(events);
+    for order in orders(events) {
+        let holder = Holder::after(&order);
+        assert_eq!(holder.is_deleted(), !is_kept, "{order:?}");
+        assert_eq!(holder.is_listed(), is_kept, "{order:?}");
+        assert_eq!(holder.is_aside(), !is_kept, "{order:?}");
+        assert!(holder.waiting.is_empty(), "{order:?}");
+        assert_eq!(holder.compared(), first.compared(), "{order:?}");
+        assert_eq!(holder.log(), first.log(), "{order:?}");
+    }
+}
+
+// Two deletions that each had seen one of two edits end the document together, in every order. One
+// alone leaves the other edit, which keeps the whole document.
+#[test]
+fn deletions_end_together() {
+    for public in [true, false] {
+        let mut create = create();
+        create.record.public = public;
+        let [one, other] = [(1, 20), (2, 30)].map(|(author, at)| {
+            let mut edit = edit(author, at);
+            edit.record.public = public;
+            edit
+        });
+        let first = deletion(40, [&create, &one]);
+        let second = deletion(50, [&create, &other]);
+        let changes = [create, one, other].map(upsert);
+        let [create, one, other] = &changes;
+        let with = |deletions: &[&MetadataLifecycleRecord]| {
+            let changes = [create, one, other]
+                .into_iter()
+                .chain(deletions.iter().copied());
+            changes.cloned().collect::<Vec<_>>()
+        };
+        agree(&with(&[&first, &second]), false);
+        agree(&with(&[&first]), true);
+        agree(&with(&[&second]), true);
+    }
+}
+
+// The newest event of a deletion does not decide: an edit with an older time that nobody had seen
+// keeps the document as well.
+#[test]
+fn older_edit_keeps() {
+    let (seen, unseen) = (edit(1, 30), edit(2, 20));
+    let delete = deletion(40, [&create(), &seen]);
+    let events = [upsert(create()), upsert(seen), upsert(unseen), delete];
+    agree(&events, true);
+}
+
+// A deletion without what was seen stays final beside one that names it, and beside any change.
+#[test]
+fn old_deletion_wins() {
+    let unseen = upsert(edit(1, 30));
+    let delete = deletion(25, [&create()]);
+    let events = [upsert(create()), unseen, delete, old_deletion(20)];
+    let expected = Holder::after(&events).compared();
+    for order in orders(&events) {
+        let holder = Holder::after(&order);
+        assert!(
+            holder.mark().is_some_and(|mark| mark.is_final()),
+            "{order:?}"
+        );
+        assert!(!holder.is_listed() && !holder.is_aside(), "{order:?}");
         assert_eq!(holder.compared(), expected, "{order:?}");
     }
 }

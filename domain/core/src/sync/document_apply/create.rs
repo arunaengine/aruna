@@ -13,7 +13,8 @@ use super::followups::{FollowUpNode, followup_id, followup_row, order_rows};
 use super::quarantine::quarantine_entries;
 use super::registry::{
     PidMappingPlan, Row, accepted_create, create_fence, delete_record, event_logged,
-    lifecycle_stale, placement_fence, same_create_event, validate_metadata_event, want_fences,
+    lifecycle_stale, placement_fence, return_entries, same_create_event, validate_metadata_event,
+    want_fences,
 };
 use super::{ApplyError, PlacementOutcome, Step, invalid};
 use crate::deferred_topics::DocumentSyncDependency;
@@ -253,7 +254,11 @@ impl RowPlan for CreateBatchPlan {
                 }
             };
             match verdict {
-                Verdict::Accept { with_revision } => {
+                Verdict::Accept {
+                    with_revision,
+                    returned,
+                } => {
+                    rows.stage(returned.deletes, returned.writes);
                     // Staged, so it meets the mapping events of this pass and never replaces a
                     // newer one.
                     if let Some(mapping) = &apply.mapping {
@@ -349,6 +354,8 @@ struct Candidate {
 enum Verdict {
     Accept {
         with_revision: bool,
+        /// The rows that bring the document back, if it was hidden without this change.
+        returned: Planned<()>,
     },
     Skip,
     /// The document is deleted for good. Only its newest revision may move on.
@@ -466,7 +473,10 @@ impl BatchRun {
                 "Rejecting replicated metadata update with mismatched accepted create",
             ));
         }
-        Ok(Verdict::Accept { with_revision })
+        Ok(Verdict::Accept {
+            with_revision,
+            returned: return_entries(rows, &apply.record)?,
+        })
     }
 }
 

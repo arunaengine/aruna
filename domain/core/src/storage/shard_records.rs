@@ -6,7 +6,7 @@
 use ulid::Ulid;
 
 use crate::document_apply::ApplyError;
-use crate::document_apply::registry::record_fenced;
+use crate::document_apply::registry::{record_fenced, record_hidden};
 use crate::errors::ConversionError;
 use crate::id::NodeId;
 use crate::keyspaces::{
@@ -20,8 +20,9 @@ use crate::placement::{bucket_membership, is_draining_holder, shard_subject_byte
 use crate::row_plan::{PlanRows, PlanStop, Planned, RowPlan};
 use crate::rows::HeldChange;
 use crate::storage_entries::{
-    event_log_prefix, logged_event_reads, logged_event_value, materialization_status_key,
-    metadata_document_key, metadata_registry_key, registry_delete_entries, registry_write_entries,
+    event_log_prefix, hidden_record_entry, logged_event_reads, logged_event_value,
+    materialization_status_key, metadata_document_key, metadata_registry_key,
+    registry_delete_entries, registry_write_entries,
 };
 use crate::structs::identity::realm::RealmConfigDocument;
 use crate::structs::placement::record::PlacementRef;
@@ -108,6 +109,11 @@ impl RowPlan for EnterRecordsPlan {
             };
             let record: MetadataRegistryRecord = decoded(&record)?;
             deletes.push((LEFT_RECORD_KEYSPACE, left));
+            // A hidden document returns with a change that no deletion had seen, not with its shard.
+            if record_hidden(rows, &record)? {
+                writes.push(hidden_record_entry(&record).map_err(invalid)?);
+                continue;
+            }
             let row = metadata_document_key(record.document_id);
             if rows.read(DOCUMENT_INDEX_KEYSPACE, row)?.is_some() || record_fenced(rows, &record)? {
                 continue;
