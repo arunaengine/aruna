@@ -179,6 +179,8 @@ pub fn copy_targets(
     report: &HolderReport,
     lookups: &BTreeMap<UserId, KeyLookup>,
 ) -> Vec<CopyTarget> {
+    // The accounts of one person can each name the same key.
+    let mut seen = BTreeSet::new();
     report
         .holders
         .iter()
@@ -187,6 +189,7 @@ pub fn copy_targets(
             _ => None,
         })
         .flatten()
+        .filter(|record| seen.insert((record.user_id, record.record_id)))
         .map(|record| CopyTarget {
             user_id: record.user_id,
             key_record: record.record_id,
@@ -332,6 +335,22 @@ mod tests {
         rows[3].1 = None;
         let missing = parse_authority(rows, realm_id, group_id);
         assert_eq!(missing, Err(SettingsError::MissingAuthority));
+    }
+
+    #[test]
+    fn shared_keys_once() {
+        // The older account was merged into the creator, so both answers name the creator's key.
+        let (creator, older) = (user(1), user(2));
+        let both = KeyLookup::Keys(vec![key(creator, 10), key(older, 12)]);
+        let lookups = BTreeMap::from([
+            (creator, KeyLookup::Keys(vec![key(creator, 10)])),
+            (older, KeyLookup::Merged(creator, Box::new(both))),
+        ]);
+        let admins = BTreeSet::from([older]);
+        let report = resolve_holders(creator, &admins, &[], &lookups, &[]);
+        let targets = copy_targets(&report, &lookups);
+        let owners: Vec<_> = targets.iter().map(|target| target.user_id).collect();
+        assert_eq!(owners, [creator, older]);
     }
 
     #[test]

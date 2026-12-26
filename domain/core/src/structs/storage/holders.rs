@@ -19,7 +19,8 @@ pub enum KeyLookup {
     Missing,
     /// No holder of the directory answered.
     Unavailable,
-    /// The answer for an account that was merged into this one, whose vault opens its copies.
+    /// The answer for an account that was merged into this one, whose vault opens its copies. It
+    /// also holds the keys of this one once the records of both name the merge.
     Merged(UserId, Box<KeyLookup>),
 }
 
@@ -200,7 +201,13 @@ pub fn resolve_holders(
     let holders: Vec<_> = eligible
         .into_iter()
         .map(|(user_id, (origin, grant))| {
-            let own = |copy: &&SealedCopy| copy.user_id == user_id;
+            // The copies of the primary count for a merged account, and alone once there are any.
+            let primary = person_of(lookups, user_id);
+            let owner = match copies.iter().any(|copy| copy.user_id == primary) {
+                true => primary,
+                false => user_id,
+            };
+            let own = |copy: &&SealedCopy| copy.user_id == owner;
             let ready = copies.iter().any(|copy| own(&copy));
             let lookup = lookups.get(&user_id).unwrap_or(&KeyLookup::Unavailable);
             let (state, has_recovery) = match lookup.answer() {
@@ -248,10 +255,7 @@ pub fn resolve_holders(
     // Whoever loses the vault of the primary account loses the copies of the merged ones with it.
     let mut vaults: BTreeMap<UserId, &HolderEntry> = BTreeMap::new();
     for holder in (holders.iter()).filter(|holder| holder.state == HolderState::Ready) {
-        let primary = match lookups.get(&holder.user_id) {
-            Some(KeyLookup::Merged(primary, _)) => *primary,
-            _ => holder.user_id,
-        };
+        let primary = person_of(lookups, holder.user_id);
         let counted = vaults.entry(primary).or_insert(holder);
         if holder.user_id == primary {
             *counted = holder;
@@ -276,6 +280,14 @@ pub fn resolve_holders(
             ready_holders,
             ready_with_recovery,
         },
+    }
+}
+
+/// The account that stands for the person behind `user_id`: the one it was merged into, or itself.
+pub fn person_of(lookups: &BTreeMap<UserId, KeyLookup>, user_id: UserId) -> UserId {
+    match lookups.get(&user_id) {
+        Some(KeyLookup::Merged(primary, _)) => *primary,
+        _ => user_id,
     }
 }
 
