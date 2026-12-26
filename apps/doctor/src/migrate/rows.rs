@@ -263,9 +263,9 @@ impl NewRows {
 /// the other numbers.
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub(super) struct RowCount {
-    name: String,
+    pub(super) name: String,
     read: u64,
-    kept: u64,
+    pub(super) kept: u64,
     /// Kept without a look at the value.
     unread: u64,
     rewritten: u64,

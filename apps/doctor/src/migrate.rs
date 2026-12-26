@@ -11,7 +11,7 @@ use crate::repair::node_state;
 use crate::storage::{STAGING_PREFIX, ensure_target_path};
 use admin_events::OpenChange;
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, NODE_STATE_KEYSPACE};
+use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, IMPORT_INTENT_KEYSPACE, NODE_STATE_KEYSPACE};
 use aruna_core::structs::identity::node_layout::MIGRATION_ROW;
 use commonstorage::backup::BackupError;
 use commonstorage::staging::Staging;
@@ -225,6 +225,16 @@ impl MigrateOutput {
         let unreadable = run.counts.iter().filter_map(RowCount::problem);
         self.problems.extend(unreadable);
         self.notes = run.notes;
+        let mut counts = run.counts.iter();
+        let intents = counts.find(|count| count.name == IMPORT_INTENT_KEYSPACE && count.kept > 0);
+        if let Some(intents) = intents {
+            // The old rows do not tell whether the upload was refused.
+            self.notes.push(format!(
+                "{} writes into linked folders ended without a version. The next import makes one \
+                 of those files that are there, as the old release does, also of a refused upload",
+                intents.kept
+            ));
+        }
         self.keyspaces = run.counts;
         self.written = run.new.finish()?;
         Ok(())

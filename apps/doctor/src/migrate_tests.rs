@@ -16,8 +16,8 @@ use aruna_core::admin_documents::{
     AdminDocumentClock, AdminDocumentDot, AdminDocumentOperation, AdminDocumentTarget,
 };
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, GROUP_DELETE_KEYSPACE, JOB_KEYSPACE, NODE_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE,
-    RECENT_INDEX_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    AUTH_KEYSPACE, GROUP_DELETE_KEYSPACE, IMPORT_INTENT_KEYSPACE, JOB_KEYSPACE,
+    NODE_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE, RECENT_INDEX_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
 use aruna_core::reducer::paths::GROUP_DELETED_PATH;
 use aruna_core::reducer::{AdminAttributeVersion, AdminDocumentState};
@@ -28,6 +28,8 @@ use aruna_core::structs::identity::group_delete::{
 };
 use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, MIGRATION_ROW, encode_layout};
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::storage::backend_import::{WriteIntent, WritePrecondition, intent_key};
+use aruna_core::structs::storage::blob::BackendRef;
 use aruna_core::user::id::UserId;
 use commonstorage::backup::BackupError;
 use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions};
@@ -244,6 +246,38 @@ fn keeps_named_rows() {
         assert_eq!(written, kept);
         assert!(!leftovers(old.from.parent().unwrap()));
     }
+}
+
+#[test]
+fn tells_open_uploads() {
+    let old = OldFolder::new(named_kind(), 1);
+    old.clear_steps();
+    let told = |output: &MigrateOutput| {
+        let mut notes = output.notes.iter();
+        notes.any(|note| note.starts_with("1 writes into linked folders ended without a version"))
+    };
+    assert!(!told(&old.run(true).unwrap()));
+    let intent = WriteIntent {
+        key: "report".to_string(),
+        version_id: Ulid::from_parts(200, 1),
+        backend: BackendRef::Group(Ulid::from_parts(1, 1)),
+        created_by: UserId::default(),
+        written: Some([9; 32]),
+        mover: None,
+        condition: WritePrecondition::default(),
+        refused: false,
+    };
+    let key = intent_key(Ulid::from_parts(2, 1), "raw/report", intent.version_id);
+    let value = intent.to_bytes().unwrap();
+    insert(
+        &open_database(&old.from),
+        IMPORT_INTENT_KEYSPACE,
+        &key,
+        &value,
+    );
+    let output = old.run(true).unwrap();
+    assert_eq!(output.problems, Vec::<String>::new());
+    assert!(told(&output));
 }
 
 #[test]
