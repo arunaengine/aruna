@@ -325,6 +325,10 @@ pub(crate) fn catalog_error(error: CatalogError) -> AppletError {
             AppletError::Conflict(reason)
         }
         error @ CatalogError::TableBucket(_) => AppletError::Conflict(error.to_string()),
+        // The reason names files that a visitor may not know.
+        CatalogError::StorageRules(_) => AppletError::Conflict(
+            "the storage rules of the files that this run reads do not allow it here".into(),
+        ),
         CatalogError::Unavailable(reason) => AppletError::Unavailable(reason),
         other => AppletError::Storage(other.to_string()),
     }
@@ -722,6 +726,7 @@ mod tests {
                 visitor: Some("ab".into()),
             }),
             session: None,
+            storage_rules: Vec::new(),
         };
         let r1 = Ulid::from_parts(10, 1);
         let r2 = Ulid::from_parts(20, 2);

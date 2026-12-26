@@ -73,6 +73,9 @@ pub enum CatalogError {
     /// A table bucket, whose files change only through its catalog, named as a run's output.
     #[error("{0} is a table bucket; its tables change through the Iceberg catalog")]
     TableBucket(String),
+    /// The storage rules of the files a run reads contradict each other or this node.
+    #[error("{0}")]
+    StorageRules(String),
 }
 
 impl CatalogError {
