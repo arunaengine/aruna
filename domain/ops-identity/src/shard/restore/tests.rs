@@ -762,6 +762,9 @@ fn sole_shard_prepared() {
         limits,
     });
     assert_eq!(IoCall::Effect(effect), shard_call(expected));
+    // A topic that cannot be read holds nothing up: the start goes on without it.
+    let turn = prepare.next(outcome(Err("unreadable topic")));
+    assert!(matches!(turn, Ok(Next::Done(_))), "{turn:?}");
 }
 
 // Without the limits a set would refuse for good what still counts, so none is installed.
