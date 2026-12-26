@@ -462,8 +462,15 @@ fn checksum_keeps_mirrors() {
     use aruna_core::structs::checksum::ChecksumAlgorithm;
     use aruna_core::structs::execution::source_access::{DigestOrigin, DigestScope, SourceDigest};
     use aruna_core::structs::storage::blob::{BlobVersion, BlobVersionState};
-    // A file from a table may have a size alone. One of another size is another file.
-    for (etag, size, kept) in [(true, 3, true), (false, 3, true), (false, 4, false)] {
+    // A file from a table may have a size alone. One of another size is another file, and one of
+    // the same size may be, once the connector names another server.
+    for (etag, size, moved, kept) in [
+        (true, 3, false, true),
+        (true, 3, true, true),
+        (false, 3, false, true),
+        (false, 4, false, false),
+        (false, 3, true, false),
+    ] {
         let mut file = entry("a");
         if !etag {
             (file.observation.etag, file.observation.last_modified) = (None, None);
@@ -485,7 +492,12 @@ fn checksum_keeps_mirrors() {
         };
         (file.observation.digests).insert(ChecksumAlgorithm::Sha256, digest);
         file.observation.content_length = size;
-        let mut operation = PageImportOperation::new(input(vec![file]));
+        let mut input = input(vec![file]);
+        if moved {
+            let endpoint = "http://127.0.0.1:10".to_string();
+            (input.connector.public_config).insert("endpoint".to_string(), endpoint);
+        }
+        let mut operation = PageImportOperation::new(input);
         let heads = vec![head(Ulid::from_parts(JOB_CREATED_MS - 1, 1))];
         let held = value(held.to_bytes().unwrap());
         let writes = run_to_writes(&mut operation, heads, Some(vec![held]));
@@ -495,7 +507,7 @@ fn checksum_keeps_mirrors() {
             panic!("expected a linked file");
         };
         let expected = Vec::from_iter(kept.then_some(further));
-        assert_eq!(source.mirrors, expected, "{etag} {size}");
+        assert_eq!(source.mirrors, expected, "{etag} {size} {moved}");
     }
 }
 
