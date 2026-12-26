@@ -5,13 +5,17 @@
 
 use super::admin_events::OpenChange;
 use super::compare::OpenShards;
+use super::kinds::{Kind, kind_in};
+use super::later_rows::{self, Told};
+use super::release::Release;
 use crate::migrate::refused;
 use crate::repair::node_layout::open_stopped;
 use crate::repair::node_state;
 use aruna_core::credential_encryption::{CredentialEncryptionKey, open_bytes, seal_bytes};
 use aruna_core::errors::ConversionError;
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, SYNC_SPACE_PREFIX};
+use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, REALM_CONFIG_KEYSPACE, SYNC_SPACE_PREFIX};
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::types::{Key, KeySpace, Value};
 use aruna_storage::storage::sealing::row_aad;
 use blake3::Hasher;
@@ -23,6 +27,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// One pass over the rows of the old node.
 pub(super) struct Run<'a> {
@@ -37,6 +42,8 @@ pub(super) struct Run<'a> {
     pub(super) notes: Vec<String>,
     /// Why the node cannot be migrated.
     pub(super) problems: Vec<String>,
+    /// What rows of the later release mean for the operator, by its text.
+    pub(super) told: BTreeMap<&'static str, Vec<Told>>,
 }
 
 impl<'a> Run<'a> {
@@ -49,6 +56,7 @@ impl<'a> Run<'a> {
             open_changes: Vec::new(),
             notes: Vec::new(),
             problems: Vec::new(),
+            told: BTreeMap::new(),
         }
     }
 
@@ -64,7 +72,14 @@ impl<'a> Run<'a> {
         for row in old.rows(name)? {
             let (key, value) = row?;
             count.read += 1;
-            match visit(&mut self.new, &key, &value) {
+            let told = later_rows::tell_row(old, name, &key, &value);
+            let fate = told.and_then(|told| {
+                for told in told {
+                    self.told.entry(told.what).or_default().push(told);
+                }
+                visit(&mut self.new, &key, &value)
+            });
+            match fate {
                 Ok(Fate::Kept) => count.kept += 1,
                 Ok(Fate::Unread) => count.unread += 1,
                 Ok(Fate::Rewritten) => count.rewritten += 1,
@@ -89,6 +104,9 @@ pub(super) struct OldNode {
     /// Opens the rows that the node seals at rest.
     row_key: CredentialEncryptionKey,
     pub(super) node: NodeId,
+    pub(super) release: Release,
+    pub(super) realm: RealmId,
+    config: OnceLock<RealmConfigDocument>,
 }
 
 impl OldNode {
@@ -109,7 +127,25 @@ impl OldNode {
             }),
             row_key: CredentialEncryptionKey::derive(&state.net_secret_key),
             node: SecretKey::from_bytes(&state.net_secret_key).public(),
+            release: Release::Alpha159,
+            realm: state.realm_id,
+            config: OnceLock::new(),
         })
+    }
+
+    pub(super) fn kind_of(&self, name: &str) -> Option<Kind> {
+        kind_in(self.release, name)
+    }
+
+    /// The settings of the realm, which are read once.
+    pub(super) fn config(&self) -> Result<&RealmConfigDocument, RowError> {
+        if let Some(config) = self.config.get() {
+            return Ok(config);
+        }
+        let stored = self.get(REALM_CONFIG_KEYSPACE, self.realm.as_bytes())?;
+        let stored = stored.ok_or_else(|| RowError::unreadable("the realm has no settings"))?;
+        let config = decode(&stored)?;
+        Ok(self.config.get_or_init(|| config))
     }
 
     /// The names of all keyspaces, those of the node database first.

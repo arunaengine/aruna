@@ -7,6 +7,7 @@
     reason = "the derive builds all commands in one function, which runs once"
 )]
 
+use crate::migrate::release::Release;
 use clap::{Parser, Subcommand, ValueEnum};
 use commonstorage::DatabaseKind;
 use std::path::PathBuf;
@@ -161,9 +162,9 @@ pub enum Commands {
         #[arg(long)]
         craqle_path: Option<PathBuf>,
     },
-    /// Bring a stopped node of release 3.0.0-alpha.159 into a new folder and compare every row. Run
-    /// `migrate` of the image built from a7e94a903a on the old folder first. The old folder keeps
-    /// its rows, but not the checksums of its files, since its database tidies them when opened.
+    /// Bring a stopped node of an old release into a new folder and compare every row. Run `migrate`
+    /// of the image built from a7e94a903a on the old folder first. The old folder keeps its rows, but
+    /// not the checksums of its files, since its database tidies them when opened.
     Migrate {
         /// Folder of the stopped node (`DATABASE_DIR`, formerly `STORAGE_PATH`).
         #[arg(long)]
@@ -183,13 +184,17 @@ pub enum Commands {
         /// differed.
         #[arg(long)]
         open_shards: Option<PathBuf>,
+        /// Release that wrote the data. The data shows the later one by itself, except for a server
+        /// that never started completely.
+        #[arg(long)]
+        release: Option<Release>,
         /// Read everything, write nothing and name each row that cannot be migrated.
         #[arg(long)]
         dry_run: bool,
     },
-    /// Read a stopped node of release 3.0.0-alpha.159 completely, before or after `migrate`, and
-    /// write what it holds into a file for `compare`. Refuses anything it does not know. It changes
-    /// no row, but the database can tidy its files when opened, such as its journal and lock.
+    /// Read a stopped node completely, before or after `migrate`, and write what it holds into a file
+    /// for `compare`. Refuses what it does not know, and tells what of release 3.0.0-alpha.232 stops
+    /// the migration or gets lost. It changes no row, but the database can tidy its files.
     Check {
         /// Folder of the stopped node (`DATABASE_DIR`, formerly `STORAGE_PATH`).
         #[arg(long)]
@@ -213,6 +218,9 @@ pub enum Commands {
         /// per terabyte at 150 MB/s.
         #[arg(long)]
         hash_files: bool,
+        /// Release that wrote the data, as for `migrate`.
+        #[arg(long)]
+        release: Option<Release>,
     },
     /// Compare the files that `check` wrote: of the nodes of one realm, or of one node before and
     /// after `migrate`. Ends with 0 only if nothing is missing and nothing differs, with 1 if
