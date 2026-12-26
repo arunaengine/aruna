@@ -124,3 +124,34 @@ fn silent_coordinator_incomplete() {
     let answer = remote.next(IoResult::Child(outcome));
     assert!(matches!(answer, Err(MergeError::Incomplete { .. })));
 }
+
+// An empty range after the last file does not move the marker of the page back.
+#[test]
+fn empty_range_keeps() {
+    let source = UploadSource {
+        from: caller(),
+        query: MarkerQuery {
+            bucket: "b".into(),
+            prefix: None,
+            delimiter: Some("/".into()),
+            key_marker: None,
+            id_marker: None,
+        },
+    };
+    let mut op = MergedMarkersOperation::new(source, 100);
+    op.prefixes.push("a/".into());
+    op.last = Some("b".into());
+    op.entries = 1;
+    op.visited = MAX_PAGE_RANGES;
+    op.ranges.push_back(range("z", None));
+    let empty = MarkerPart {
+        part: UploadsPart::Remote(Vec::new()),
+        keys: Vec::new(),
+        prefixes: Vec::new(),
+        next: None,
+    };
+    let Ok(Next::Done(page)) = op.part_listed(empty) else {
+        panic!("expected the range bound to end the page");
+    };
+    assert_eq!(page.next, Some(("b".into(), None)));
+}
