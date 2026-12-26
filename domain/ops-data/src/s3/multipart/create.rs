@@ -320,6 +320,12 @@ impl CreateMultipartOperation {
         self
     }
 
+    /// The bucket whose rules allowed this upload. It opens in no other one of the same name.
+    pub fn in_bucket(mut self, bucket: Option<BucketIdentity>) -> Self {
+        self.opened_in = bucket;
+        self
+    }
+
     fn call(&mut self, state: CreateMultipartState, call: IoCall) -> Turn {
         self.state = state;
         Ok(Next::Call(call))
@@ -568,7 +574,15 @@ impl CreateMultipartOperation {
 
     fn gate_bucket(&mut self, bucket: Option<BucketInfo>) -> Turn {
         self.stored_policies = GatedBucket::observe(bucket.as_ref()).policies;
-        self.opened_in = bucket.as_ref().map(BucketInfo::identity);
+        let found = bucket.as_ref().map(BucketInfo::identity);
+        if self
+            .opened_in
+            .as_ref()
+            .is_some_and(|allowed| found.as_ref() != Some(allowed))
+        {
+            return Err(PolicyGateError::Drift.into());
+        }
+        self.opened_in = found;
         self.binding = bucket
             .as_ref()
             .and_then(|bucket| bucket.distribution.clone());

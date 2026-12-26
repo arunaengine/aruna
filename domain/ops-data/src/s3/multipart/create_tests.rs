@@ -617,6 +617,14 @@ fn deleted_bucket_refused() {
             assert_eq!(aborted(&operation.abort()), Some(&upload));
         }
     }
+    // The bucket whose rules allowed the upload may also be gone before the first read.
+    let allowed = Some(bucket(1).identity());
+    for (found, opens) in [(stored(1), true), (None, false), (stored(2), false)] {
+        let operation = CreateMultipartOperation::new(input(snapshot()));
+        let mut operation = operation.in_bucket(allowed.clone());
+        operation.first().unwrap();
+        assert_eq!(operation.next(bucket_read(found, None)).is_ok(), opens);
+    }
 }
 
 #[test]
