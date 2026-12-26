@@ -23,6 +23,7 @@ fn cache_entry(key: &str, created_at_ms: u64, run_id: Ulid) -> WorkflowCacheReco
         producer_run_id: run_id,
         deterministic: true,
         has_secrets: false,
+        storage_rules: Vec::new(),
     }
 }
 

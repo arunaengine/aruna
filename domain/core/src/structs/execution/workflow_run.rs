@@ -360,6 +360,8 @@ pub struct WorkflowCacheRecord {
     /// No network, every input by content and a pinned image.
     pub deterministic: bool,
     pub has_secrets: bool,
+    /// The storage rules the outputs were written with.
+    pub storage_rules: Vec<PlacementPolicyRef>,
 }
 
 /// One object version a run names as its origin.
