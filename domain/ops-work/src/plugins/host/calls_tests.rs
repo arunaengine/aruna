@@ -31,6 +31,21 @@ fn kind_of<T: std::fmt::Debug>(result: Result<T, CallFailure>) -> ErrorKind {
     result.unwrap_err().error.kind
 }
 
+// A linked object has no copy here, but its source named the size.
+#[test]
+fn linked_object_size() {
+    let source = SourceMetadata {
+        content_length: 42,
+        content_type: None,
+        etag: None,
+        last_modified: None,
+        source_version: None,
+        digests: Default::default(),
+    };
+    assert_eq!(object_size(None, Some(source)), 42);
+    assert_eq!(object_size(None, None), 0);
+}
+
 fn data_path(install: &PluginInstall, rest: &str) -> String {
     let realm = install.account.realm_id;
     format!(
