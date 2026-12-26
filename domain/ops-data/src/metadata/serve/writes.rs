@@ -8,6 +8,7 @@ use aruna_core::id::NodeId;
 use aruna_core::metadata::api::UpdateDocumentMutation;
 use aruna_core::metadata::{AuthToken, MetadataEffect, MetadataError};
 use aruna_core::operation::Operation;
+use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -32,9 +33,11 @@ use crate::metadata::update_entry::UpdateEntryOperation;
 use aruna_core::metadata::protocol::MetadataTransportMessage as Message;
 use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::forward::authorize::{
-    ForwardAuthError, ForwardedCallerOperation, forward_auth_error, write_check,
+    AuthorizeCreateOperation, CreateScope, ForwardAuthError, ForwardedCallerOperation,
+    forward_auth_error, write_check,
 };
 use aruna_ops_identity::forward::transport::{forwarded_unavailable, reject};
+use aruna_ops_identity::realm::peer_trust::is_sync_eligible;
 
 type WriteTurn = Result<Next<Message>, IoError>;
 
@@ -291,11 +294,19 @@ impl WriteServeOperation {
                         "forwarded metadata create has an empty document path",
                     ));
                 }
-                let path = MetadataRegistryRecord::permission_path_for(
-                    &realm_id,
-                    group_id,
-                    &normalized,
-                    document_id,
+                // A server node vouches for its jobs and plugins, which may be limited to some
+                // paths. Everybody else needs the group's metadata too, as at the interfaces.
+                let scope = match self.job && is_sync_eligible(&config, self.peer) {
+                    true => CreateScope::Document,
+                    false => CreateScope::Group,
+                };
+                let Some(auth) = self.auth.as_ref() else {
+                    return self.unavailable();
+                };
+                let extras = PolicyRequestExtras::rest();
+                let (path, id) = (&normalized, document_id);
+                let check = AuthorizeCreateOperation::new(
+                    realm_id, auth, extras, group_id, path, id, scope,
                 );
                 let config = CreateDocumentConfig {
                     actor: self.actor(local)?,
@@ -306,7 +317,7 @@ impl WriteServeOperation {
                     payload,
                 };
                 self.create = Some((config, commit_message));
-                self.write_check(WriteStage::CreateCheck, &path)
+                self.call(WriteStage::CreateCheck, IoCall::child(check))
             }
             // Nobody checked a finished batch that comes this way; a device sends its own message.
             Some(Message::ForwardUpdateDocument {

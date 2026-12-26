@@ -491,7 +491,7 @@ impl McpServer {
                 .await
                 .map_err(update_error)?;
         if record.is_none() {
-            metadata_probe(self, &auth, "delete_dataset", extras).await?;
+            forwarded_probe(self, &auth, document_id, extras).await?;
         }
         let ctx = self.state.get_ctx();
         let local_node = ctx.net_handle.as_ref().map(|net| net.node_id());
@@ -704,7 +704,7 @@ impl McpServer {
                 .await
                 .map_err(update_error)?;
         if record.is_none() {
-            metadata_probe(self, &auth, "replace_dataset", extras).await?;
+            forwarded_probe(self, &auth, document_id, extras).await?;
         }
         crate::features::profile_write(&self.state, document_id)
             .await
@@ -952,6 +952,25 @@ async fn metadata_probe(
     super::authorize_self(&server.state, auth, Permission::READ, extras)
         .await
         .map_err(server_error)
+}
+
+/// The check of a write that a holder carries out for this node. The holder does not learn the
+/// name of the tool, so the policies of the group are asked here, for a document known here.
+async fn forwarded_probe(
+    server: &McpServer,
+    auth: &AuthContext,
+    document_id: Ulid,
+    extras: aruna_core::request_policy::PolicyRequestExtras,
+) -> Result<(), CallToolResult> {
+    let record = match crate::metadata::load_document_record(&server.state, document_id).await {
+        Ok(record) => record,
+        Err(ServerError::NotFound) => return metadata_probe(server, auth, "", extras).await,
+        Err(error) => return Err(update_error(error)),
+    };
+    let path = record.permission_path;
+    crate::auth::ensure_permission_with(&server.state, auth, path, Permission::WRITE, extras)
+        .await
+        .map_err(update_error)
 }
 
 fn metadata_group_path(server: &McpServer, group_id: Ulid) -> String {
