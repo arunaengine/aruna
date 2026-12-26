@@ -4,11 +4,11 @@
 
 use crate::error::CliError;
 use crate::info::{default_info_url, fetch_info_url, resolve_token};
-use aruna_core::alpn::Alpn;
+use aruna_core::alpn::{ADMISSION_CLOSE, Alpn};
 use aruna_core::dht_protocol::{DhtRequest, DhtResponse, decode_response, encode_request};
 use aruna_core::telemetry::duration_ms;
 use aruna_wire::info::{InfoResponse, NetworkServiceStatus, PeerConnectionInfo, ServiceStatus};
-use iroh::endpoint::presets;
+use iroh::endpoint::{Connection, ConnectionError, presets};
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, TransportAddr};
 use serde::Serialize;
 use std::future::Future;
@@ -234,6 +234,31 @@ async fn check_with_endpoint(
     checks.push(ok_step("iroh_connect", connect_started.elapsed()));
 
     let ping_started = Instant::now();
+    let answer = match dht_ping(&conn, timeout).await {
+        Ok(()) => "dht_ping",
+        // A node with a realm answers only members; its refusal shows as well that it is reached.
+        Err(_) if realm_refused(&conn) => "realm_admission",
+        Err(error) => return Err(error),
+    };
+    checks.push(ok_step(answer, ping_started.elapsed()));
+
+    let paths = path_statuses(&conn);
+    let selected_path = paths.iter().find(|path| path.selected).cloned();
+    let rtt_ms = selected_path.as_ref().and_then(|path| path.rtt_ms);
+    let active = ActiveIrohCheck {
+        doctor_node_id: endpoint.id().to_string(),
+        remote_id: conn.remote_id().to_string(),
+        negotiated_alpn: String::from_utf8_lossy(conn.alpn()).to_string(),
+        rtt_ms,
+        selected_path,
+        paths,
+    };
+    conn.close(0u8.into(), b"aruna-doctor iroh check complete");
+
+    Ok(active)
+}
+
+async fn dht_ping(conn: &Connection, timeout: Duration) -> Result<(), CliError> {
     let (mut send, mut recv) = with_timeout("open_dht_stream", timeout, conn.open_bi()).await?;
     let request =
         encode_request(&DhtRequest::Ping).map_err(|error| iroh_check_error("dht_ping", error))?;
@@ -263,22 +288,14 @@ async fn check_with_endpoint(
             format!("unexpected response: {response:?}"),
         ));
     }
-    checks.push(ok_step("dht_ping", ping_started.elapsed()));
+    Ok(())
+}
 
-    let paths = path_statuses(&conn);
-    let selected_path = paths.iter().find(|path| path.selected).cloned();
-    let rtt_ms = selected_path.as_ref().and_then(|path| path.rtt_ms);
-    let active = ActiveIrohCheck {
-        doctor_node_id: endpoint.id().to_string(),
-        remote_id: conn.remote_id().to_string(),
-        negotiated_alpn: String::from_utf8_lossy(conn.alpn()).to_string(),
-        rtt_ms,
-        selected_path,
-        paths,
-    };
-    conn.close(0u8.into(), b"aruna-doctor iroh check complete");
-
-    Ok(active)
+fn realm_refused(conn: &Connection) -> bool {
+    matches!(
+        conn.close_reason(),
+        Some(ConnectionError::ApplicationClosed(close)) if close.reason == ADMISSION_CLOSE.as_bytes()
+    )
 }
 
 fn target_relay_mode(endpoint_addr: &EndpointAddr) -> Result<RelayMode, CliError> {
@@ -336,7 +353,7 @@ fn reported_diagnostics(
     }
 }
 
-fn path_statuses(conn: &iroh::endpoint::Connection) -> Vec<IrohPathStatus> {
+fn path_statuses(conn: &Connection) -> Vec<IrohPathStatus> {
     let paths = conn.paths();
     paths
         .iter()
@@ -408,7 +425,7 @@ fn iroh_check_error(step: &'static str, message: impl std::fmt::Display) -> CliE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aruna_core::structs::identity::realm::RealmId;
+    use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
     use aruna_p2p::NetHandle;
     use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
     use aruna_storage::storage::memory::MemoryStorage;
@@ -565,6 +582,23 @@ mod tests {
         assert_eq!(active.negotiated_alpn, Alpn::Dht.to_string());
         assert!(checks.iter().any(|check| check.name == "iroh_connect"));
         assert!(checks.iter().any(|check| check.name == "dht_ping"));
+        target.shutdown().await;
+    }
+
+    // The refusal of a node that lets only members of its realm in shows that it is reached.
+    #[tokio::test]
+    async fn realm_refusal_passes() {
+        let (target, _dir) = test_net_handle().await;
+        let config = RealmConfigDocument::new(*target.realm_id(), Vec::new(), 1);
+        target.refresh_document_peers(&config).await.unwrap();
+        let mut checks = Vec::new();
+
+        let active = active_iroh_check(target.endpoint_addr(), Duration::from_secs(5), &mut checks)
+            .await
+            .unwrap();
+
+        assert_eq!(active.remote_id, target.node_id().to_string());
+        assert!(checks.iter().any(|check| check.name == "realm_admission"));
         target.shutdown().await;
     }
 
