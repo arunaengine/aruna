@@ -822,7 +822,8 @@ pub async fn update_sync(
     ensure_creator(&auth, &relationship)?;
     ensure_source_read(&state, &auth, &relationship).await?;
 
-    let was_enabled = relationship.state == SyncState::Enabled;
+    let before = relationship.state.clone();
+    let was_enabled = before == SyncState::Enabled;
     let mut changed = false;
     if let Some(requested) = request.reference_handling {
         let handling = ReferenceHandling::from(requested);
@@ -844,7 +845,8 @@ pub async fn update_sync(
         annotate(&state, &mut response).await?;
         return Ok(Json(response));
     }
-    if !was_enabled && relationship.state == SyncState::Enabled {
+    // A paused one counts like an enabled one, so it may not come back beside another either.
+    if !was_enabled && relationship.state != before {
         refuse_double(&state, &relationship).await?;
     }
     let source_group_id = bucket_info(

@@ -463,12 +463,14 @@ async fn replaced_stays_stopped() {
     new.state = SyncState::Enabled;
     store_link(&state, &new).await;
 
-    let request = UpdateSyncRequest {
-        reference_handling: None,
-        state: Some(ApiSyncState::Enabled),
-    };
-    let resumed = patch(&state, &auth, &old, request).await;
-    assert!(matches!(resumed, Err(ServerError::Conflict(_))));
+    for wanted in [ApiSyncState::Enabled, ApiSyncState::Paused] {
+        let request = UpdateSyncRequest {
+            reference_handling: None,
+            state: Some(wanted),
+        };
+        let resumed = patch(&state, &auth, &old, request).await;
+        assert!(matches!(resumed, Err(ServerError::Conflict(_))));
+    }
     let path = Path(old.id.to_string());
     let run = run_sync(State(state.clone()), UnrestrictedAuth(auth), path).await;
     assert!(matches!(run, Err(ServerError::Conflict(_))));
