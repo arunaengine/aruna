@@ -443,12 +443,20 @@ impl BatchRun {
         if delete_record(rows, document_id)?.is_some() {
             // The holders compare this revision, in whichever order the change and the deletion came.
             let with_revision = match &apply.lifecycle_revision {
-                Some(revision) => {
-                    !lifecycle_stale(rows, &apply.target, revision)?
-                        && placement_fence(rows, &apply.record.record)?
-                            == PlacementOutcome::Accepted(())
+                Some(revision) if !lifecycle_stale(rows, &apply.target, revision)? => {
+                    match placement_fence(rows, &apply.record.record)? {
+                        PlacementOutcome::Accepted(()) => true,
+                        PlacementOutcome::Deferred(dependency) => {
+                            return Ok(Verdict::Defer(
+                                Some(dependency),
+                                "Deferring a change of a deleted document until its placement \
+                                 strategy is available",
+                            ));
+                        }
+                        PlacementOutcome::Rejected => false,
+                    }
                 }
-                None => false,
+                _ => false,
             };
             return Ok(Verdict::Deleted { with_revision });
         }

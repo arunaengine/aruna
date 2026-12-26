@@ -16,7 +16,7 @@ use crate::document::{DocumentEvent, DocumentTarget};
 use crate::keyspaces::{
     DOCUMENT_INDEX_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE,
     GRAPH_LIFECYCLE_KEYSPACE, HIDDEN_RECORD_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE,
-    PATH_CLAIM_KEYSPACE,
+    PATH_CLAIM_KEYSPACE, REALM_CONFIG_KEYSPACE,
 };
 use crate::metadata::deletion::{SeenChanges, SeenDelete};
 use crate::metadata::{
@@ -321,6 +321,24 @@ fn old_deletion_final() {
         assert!(holder.waiting.is_empty(), "{order:?}");
         assert_eq!(holder.compared(), expected, "{order:?}");
     }
+}
+
+// The revision of a change after the deletion waits for the settings that place it, since the holders
+// compare it.
+#[test]
+fn deleted_revision_waits() {
+    let (deleted, late) = ([upsert(create()), old_deletion(20)], upsert(edit(1, 30)));
+    let mut holder = Holder::after(&deleted);
+    let settings = (
+        REALM_CONFIG_KEYSPACE,
+        Key::from(realm().as_bytes().to_vec()),
+    );
+    let row = holder.stored.remove(&settings).expect("the settings");
+    assert!(!holder.receive(&late));
+    holder.stored.insert(settings, row);
+    assert!(holder.receive(&late));
+    let expected = Holder::after(deleted.iter().chain([&late])).compared();
+    assert_eq!(holder.compared(), expected);
 }
 
 /// Delivers `events` in every order and expects each holder to end alike: hidden or not, with the
