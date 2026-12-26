@@ -575,8 +575,8 @@ impl RunTaskOperation {
         self.change(task, TaskStep::Finished(Box::new(finished)))
     }
 
-    /// Keeps the result of a successful attempt in the cache of its scope, with its outputs
-    /// pinned to the versions it wrote.
+    /// Keeps the result of a successful attempt until the workflow accepts or refuses it, with its
+    /// outputs pinned to the versions it wrote.
     fn keep(&mut self, task: WorkflowTaskRecord, finished: TaskFinished) -> TaskNext {
         let entry = CacheEntry {
             task_key: self.task_key.clone(),
@@ -586,7 +586,8 @@ impl RunTaskOperation {
             deterministic: deterministic(&self.request),
             has_secrets: !self.request.secret_placeholders.is_empty(),
         };
-        let mut store = StoreCacheOperation::new(&self.run, self.scope, entry);
+        let attempt = (self.task_id, self.request.attempt);
+        let mut store = StoreCacheOperation::new(&self.run, attempt, entry);
         if self.request.saved_results == SavedResults::Ignore {
             store = store.unsaved();
         }

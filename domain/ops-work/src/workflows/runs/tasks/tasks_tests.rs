@@ -2139,7 +2139,7 @@ fn skips_saved_results() {
         let record = task.record(RunState::Succeeded);
         let mut store = StoreCacheOperation::new(
             &run,
-            task.scope,
+            (7, 1),
             CacheEntry {
                 task_key: task.task_key.clone(),
                 outputs: Vec::new(),

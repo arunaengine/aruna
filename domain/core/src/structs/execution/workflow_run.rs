@@ -740,6 +740,18 @@ pub fn work_key(run_id: Ulid) -> Key {
     Key::from(key)
 }
 
+/// The row of a result that waits for the verdict of the workflow: run id, `b'v'`, the start of
+/// the run, the task number and the attempt.
+pub fn waiting_key(run_id: Ulid, start: u32, task_id: u64, attempt: u32) -> Key {
+    let mut key = Vec::with_capacity(33);
+    key.extend_from_slice(&run_id.to_bytes());
+    key.push(b'v');
+    key.extend_from_slice(&start.to_be_bytes());
+    key.extend_from_slice(&task_id.to_be_bytes());
+    key.extend_from_slice(&attempt.to_be_bytes());
+    Key::from(key)
+}
+
 /// The row of an idempotency key: the group, the caller, then the key with its length first.
 pub fn run_key_row(group_id: GroupId, created_by: UserId, key: &str) -> Key {
     let mut row = group_id.to_bytes().to_vec();
@@ -823,6 +835,11 @@ mod tests {
         assert!(!side_task_key(run, "", 2, 1).starts_with(side_task_prefix(run, "k")));
         assert!(work_key(run).starts_with(run_prefix(run)));
         assert!(!work_key(run).starts_with(side_prefix(run)));
+        let waiting = waiting_key(run, 2, 7, 1);
+        assert!(waiting.starts_with(run_prefix(run)));
+        assert_ne!(waiting, waiting_key(run, 1, 7, 2));
+        let page = page_key(run, u32::from_be_bytes([b'v', 0, 0, 0]));
+        assert!(![page, dir_page_key(run, 2, 7, 1, 0)].contains(&waiting));
     }
 
     #[test]
