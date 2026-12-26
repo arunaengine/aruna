@@ -351,16 +351,23 @@ impl Operation for DeleteMovedOperation {
         let mut current = result.values()?.into_iter();
         let config = current.next().flatten();
         let config = config.and_then(|value| RealmConfigDocument::from_bytes(&value).ok());
-        let holds = |person| {
-            let holder = config
-                .as_ref()
-                .map(|config| resolve_inbox_holder(person, config));
-            matches!(holder, Some(Ok(Some(holder))) if holder == self.holder)
+        // The rows of a person follow each other here as well.
+        let mut known = None;
+        let mut holds = |person| match known {
+            Some((last, holds)) if last == person => holds,
+            _ => {
+                let holder = config
+                    .as_ref()
+                    .map(|config| resolve_inbox_holder(&person, config));
+                let holds = matches!(holder, Some(Ok(Some(holder))) if holder == self.holder);
+                known = Some((person, holds));
+                holds
+            }
         };
         let mut deletes: Vec<(KeySpace, Key)> = Vec::new();
         for (row, stored) in self.rows.iter().zip(current) {
             match stored {
-                Some(bytes) if bytes == row.raw && holds(&row.record.recipient) => {
+                Some(bytes) if bytes == row.raw && holds(row.record.recipient) => {
                     deletes.extend(inbox_delete_entries(&row.record));
                 }
                 Some(_) => self.changed = true,
