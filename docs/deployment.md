@@ -713,8 +713,8 @@ deleted only after the backend's `reclaim_after_secs` (default 24 hours), or nev
    takes longer, raise `reclaim_after_secs`, or turn on versioning for those buckets: a delete by
    Aruna then only hides the object, and the S3 backup keeps it.
 
-The parts of an unfinished multipart upload are deleted as soon as its client ends it, without that
-delay. After a restore, clients start such uploads again.
+The parts of a multipart upload are deleted without that delay when its client replaces a part, or
+completes or aborts the upload. After a restore, clients start unfinished uploads again.
 
 The same order applies to `CONTENT_DIR`, as in the script above. After a restore, the node checks
 every bucket, and `GET /api/v1/data/buckets/{bucket}/storage/check` lists versions whose object is
@@ -911,8 +911,9 @@ restored `.env`.
 3. Move `/srv/aruna/data-restored` into `/srv/aruna/data` (keeping the old directory aside until
    verified) and start the node with `docker compose up -d`.
 4. On boot, Aruna runs a backing-file check across every bucket. Call
-   `GET /api/v1/data/buckets/{bucket}/storage/check` once it has finished. It lists each current
-   version whose object is missing; it does not look at older versions.
+   `GET /api/v1/data/buckets/{bucket}/storage/check` once it has finished. Page by page (`next`, then
+   `after`), it lists the current versions that you may read and whose object is missing. It does not
+   look at older versions, and `progress.failed` counts those that it could not check.
 5. A restored node launches and resubmits no compute: it keeps its start fence, advertises compute
    as draining and logs a warning at each start. An executor may have run a job after the backup,
    so its submitters first cancel each job that must not run again with
@@ -1154,10 +1155,11 @@ and header `x-aruna-bucket-locked: true`.
 
 An S3 credential can read encrypted buckets while they are locked. The client makes an X25519 key,
 keeps the private half as its token and passes the public one as `token_public_key` with
-`encrypted_buckets` to `POST /access/credentials`. The node never gets the token. S3 clients send its
-lowercase hex as `aws_session_token` (`~/.aws/credentials`); it does not work in presigned URLs. An
-unlocked or node managed bucket issues the keys for the token at once, and for a locked one a key
-holder issues what `key_requests` lists. Revoking the credential or a key rotation ends them.
+`encrypted_buckets` to `POST /access/credentials`. S3 clients send the lowercase hex of the token
+with each signed request, as `aws_session_token` (`~/.aws/credentials`); it does not work in
+presigned URLs, and the node stores only its public half. An unlocked or node managed bucket issues
+the keys for the token at once, and for a locked one a key holder issues what `key_requests` lists.
+Revoking the credential or a key rotation ends them.
 `GET /data/buckets/{bucket}/storage/encryption/tokens` lists the issued ones.
 
 Over S3, encrypted buckets report `AES256`, and `PutBucketEncryption` with `AES256` enables
