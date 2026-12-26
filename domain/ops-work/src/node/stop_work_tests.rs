@@ -61,7 +61,8 @@ async fn stops_persons_jobs() {
     let paused = (DEACTIVATED_ATTRIBUTE, STOPPED_BY_INSTALL);
     let service = (SERVICE_GROUP_ATTRIBUTE, group.as_str());
     let merged = (MERGED_INTO_ATTRIBUTE, other.as_str());
-    let accounts: [(Option<&[(&str, &str)]>, JobState); 6] = [
+    type Marks<'a> = Option<&'a [(&'a str, &'a str)]>;
+    let accounts: [(Marks, JobState); 6] = [
         (Some(&[OFF]), JobState::Cancelled),
         (Some(&[]), JobState::Queued),
         (Some(&[OFF, merged]), JobState::Queued),
