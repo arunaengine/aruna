@@ -235,6 +235,9 @@ pub const WORKFLOW_TASK_TAG: &str = "aruna-engine.org/workflow-task";
 pub const WORKFLOW_CONTROL_TAG: &str = "aruna-engine.org/workflow-control";
 /// The vault secret bindings of a workflow child job, as JSON; never carries secret values.
 pub const WORKFLOW_SECRETS_TAG: &str = "aruna-engine.org/workflow-secrets";
+/// The storage rules a workflow run holds when it submits a child job, as JSON; every file the
+/// job writes takes them over.
+pub const WORKFLOW_RULES_TAG: &str = "aruna-engine.org/workflow-rules";
 /// Marks an unprotected workflow child job so input staging refuses encrypted buckets.
 pub const WORKFLOW_UNPROTECTED_TAG: &str = "aruna-engine.org/workflow-unprotected";
 
@@ -263,6 +266,22 @@ pub fn parse_workflow_secrets(
         Some(text) => serde_json::from_str(text),
         None => Ok(BTreeMap::new()),
     }
+}
+
+/// Encodes the storage rules of a workflow run for `WORKFLOW_RULES_TAG`.
+pub fn encode_workflow_rules(rules: &[PlacementPolicyRef]) -> Result<String, serde_json::Error> {
+    serde_json::to_string(rules)
+}
+
+/// Decodes the storage rules a workflow child job got from its run; empty for any other job.
+pub fn parse_workflow_rules(
+    tags: &BTreeMap<String, String>,
+) -> Result<Vec<PlacementPolicyRef>, ConversionError> {
+    let Some(text) = tags.get(WORKFLOW_RULES_TAG) else {
+        return Ok(Vec::new());
+    };
+    let rules: Vec<PlacementPolicyRef> = serde_json::from_str(text)?;
+    Ok(PlacementPolicyRef::canonical_set(&rules)?)
 }
 
 /// The first tag of `tags` only the node sets: a plugin task or workflow tag.
