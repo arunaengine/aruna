@@ -1476,7 +1476,7 @@ pub enum MetadataEffect {
     },
     /// Stages `changes`, each a change of one graph or a question about it, in a new write
     /// transaction that the asking run then owns: its later storage calls join it, its outcome
-    /// commits it. Only its first storage call may be this one, answered with `GraphsStaged`.
+    /// commits it. Only its first storage call may be this one, and never in a group of calls.
     StageGraphs {
         changes: Vec<MetadataEffect>,
         /// Registry rows the run writes in the same transaction. They tell who may read the graphs
