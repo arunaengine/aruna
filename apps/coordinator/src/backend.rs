@@ -19,7 +19,7 @@ use executor::{
     BoxFuture, CONTROL, CancellationToken, DynBackend, ExecutorError, Finished, Job, OrphansResult,
     Staged, Usage, WORK,
 };
-use task_model::EnvironmentValue;
+use task_model::{EnvironmentValue, KeptResults};
 use uwe::run::SECRET_NAMES;
 
 use crate::composed::{StepMatch, settings_for};
@@ -236,7 +236,11 @@ impl CoordinatorBackend {
                 .collect(),
             secret_placeholders,
             step_settings: settings,
-            saved_results: SavedResults::Use,
+            saved_results: match job.placement.kept_results {
+                KeptResults::Use => SavedResults::Use,
+                KeptResults::Replace => SavedResults::Replace,
+                KeptResults::Ignore => SavedResults::Ignore,
+            },
         })
     }
 
