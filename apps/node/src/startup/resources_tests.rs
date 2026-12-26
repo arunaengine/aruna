@@ -5,19 +5,40 @@
 use super::*;
 use crate::shutdown::MIN_SHUTDOWN_GRACE;
 use crate::startup::layout::old_stores;
-use aruna_core::effects::StorageEffect;
+use aruna_core::admin_documents::AdminDocumentTarget;
+use aruna_core::document::{
+    DocumentChange, DocumentChangeKind, DocumentEffect, DocumentSyncPublish, DocumentSyncRevision,
+    DocumentTarget, shard_topic_id,
+};
+use aruna_core::document_apply::reconcile::ReconcileTopicsOperation;
+use aruna_core::effects::{Effect, NetEffect, StorageEffect};
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
-use aruna_core::keyspaces::USAGE_STATS_KEYSPACE;
+use aruna_core::handle::Handle;
+use aruna_core::keyspaces::{
+    DOCUMENT_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE, SYNC_QUARANTINE_KEYSPACE, USAGE_STATS_KEYSPACE,
+};
+use aruna_core::placement::transition::{TransitionRequest, plan_transition};
+use aruna_core::reducer::AdminDocumentState;
+use aruna_core::reducer::placement::overlay_placement;
+use aruna_core::storage_entries::reducer_state_key;
+use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::node_state::PersistedNodeState;
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
+use aruna_core::structs::placement::record::{PlacementRef, PlacementStrategy};
+use aruna_core::structs::placement::transition::{DrainLimit, ProofClaim, TransitionLimits};
 use aruna_core::structs::storage::usage::{UsageCounters, global_shard_keys};
+use aruna_core::structs::sync_quarantine::SyncQuarantineRecord;
+use aruna_core::user::id::UserId;
 use aruna_ops_work::node::counter_check::CounterCheckError;
-use aruna_runner::testing::test_context;
+use aruna_runner::testing::{local_net, test_context};
 use aruna_storage::storage::handle::StorageHandle;
+use aruna_storage::storage::memory::MemoryStorage;
 use commonstorage::{Database, DatabaseKind, OpenOptions};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
+use ulid::Ulid;
 
 fn open_storage(dir: &tempfile::TempDir) -> StorageHandle {
     aruna_storage::storage::worker::FjallStorage::open(dir.path().to_str().expect("utf8 path"))
@@ -700,4 +721,275 @@ async fn fence_retries_timeouts() {
     let raised = raise_fence(&context, node_id, realm_id).await;
     assert_eq!(raised, Err(IoError::Storage(StorageError::ChannelClosed)));
     assert_eq!(closed.get_errors(), 1, "only the first try ran");
+}
+
+// The node takes streams of its peers before the realm step of the start runs, which can wait for a
+// long replay. What a former holder wrote after its report is refused in that time too.
+#[tokio::test]
+async fn start_knows_limits() {
+    let temp = tempdir().expect("temp dir");
+    let (config, storage) = resolved_store(&temp).await;
+    let (realm_id, topic) = (config.realm_id, store_moved_shard(&config, &storage).await);
+    let started = acquire_resources(config, storage.clone(), TaskHandle::new(), |_| Ok(())).await;
+    let started = started.expect("the node starts");
+    let pass = ReconcileTopicsOperation::new(realm_id, vec![topic]);
+    drive(pass, &started.driver_ctx)
+        .await
+        .expect("the pass ends");
+    let page = storage.send_storage_effect(StorageEffect::Iter {
+        key_space: SYNC_QUARANTINE_KEYSPACE,
+        prefix: None,
+        start: None,
+        limit: 8,
+        txn_id: None,
+    });
+    let Event::Storage(StorageEvent::IterResult { values, .. }) = page.await else {
+        panic!("the refused changes read");
+    };
+    let refused: Vec<SyncQuarantineRecord> = (values.iter())
+        .map(|(_, value)| postcard::from_bytes(value).expect("the row decodes"))
+        .collect();
+    let reasons: Vec<_> = refused.iter().map(|row| row.reason.as_str()).collect();
+    assert_eq!(
+        reasons,
+        ["shard publisher is outside the current holder set"]
+    );
+    started.net_handle.shutdown().await;
+}
+
+// A server comes up all the same when the state with the reports cannot be read.
+#[tokio::test]
+async fn start_survives_state() {
+    let temp = tempdir().expect("temp dir");
+    let (config, storage) = resolved_store(&temp).await;
+    store_moved_shard(&config, &storage).await;
+    let realm_id = config.realm_id;
+    let key = reducer_state_key(&AdminDocumentTarget::RealmConfig { realm_id }).to_vec();
+    write_row(&storage, DOCUMENT_STATE_KEYSPACE, key, vec![0xff]).await;
+    let started = acquire_resources(config, storage, TaskHandle::new(), |_| Ok(())).await;
+    let started = started.expect("the node starts");
+    started.net_handle.shutdown().await;
+}
+
+/// The settings and the open store of a new node below `temp`.
+async fn resolved_store(temp: &tempfile::TempDir) -> (Config, StorageHandle) {
+    let mut settings = reopen_settings(temp.path().to_str().expect("utf8 path"));
+    settings.p2p_addr = "127.0.0.1:0".parse().expect("loopback address");
+    settings.ops_socket_addr = "127.0.0.1:0".parse().expect("loopback address");
+    resolve_settings(settings).await.expect("settings resolve")
+}
+
+async fn write_row(storage: &StorageHandle, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
+    let written = storage.send_storage_effect(StorageEffect::Write {
+        key_space,
+        key: key.into(),
+        value: value.into(),
+        txn_id: None,
+    });
+    let written = written.await;
+    assert!(matches!(
+        written,
+        Event::Storage(StorageEvent::WriteResult { .. })
+    ));
+}
+
+async fn open_net(secret: iroh::SecretKey, realm_id: RealmId, storage: StorageHandle) -> NetHandle {
+    let config = NetConfig {
+        secret_key: Some(secret),
+        realm_id,
+        ..local_net()
+    };
+    NetHandle::new(config, storage)
+        .await
+        .expect("the net opens")
+}
+
+/// The key of the node that gave its only shard to the starting node and reported.
+const FORMER: [u8; 32] = [5; 32];
+
+/// Stores a realm in which this node of `config` took the only shard over from [`FORMER`], whose
+/// report names no change at all, and leaves a change of that node unused in the log. Answers the
+/// topic of the shard.
+async fn store_moved_shard(config: &Config, storage: &StorageHandle) -> irokle::TopicId {
+    use aruna_core::admin_documents::AdminDocumentOperation as Op;
+    let (realm_id, former) = (config.realm_id, iroh::SecretKey::from_bytes(&FORMER));
+    let mut realm = RealmConfigDocument::new(realm_id, Vec::new(), 3);
+    let strategy_id = Ulid::from_bytes([9; 16]);
+    let strategy = PlacementStrategy {
+        strategy_id,
+        name: "default".to_string(),
+        replica_count: None,
+        distinct_locations: false,
+        affinity: Vec::new(),
+        shard_count: 1,
+    };
+    realm.strategies = vec![strategy.clone()];
+    realm.ensure_node(former.public(), RealmNodeKind::Server);
+    let first = realm.freeze_map(1);
+    realm.nodes.clear();
+    realm.ensure_node(config.node_id, RealmNodeKind::Management);
+    let second = realm.freeze_map(2);
+    realm.ensure_node(former.public(), RealmNodeKind::Server);
+
+    let topic = shard_topic_id(
+        realm_id,
+        &PlacementRef {
+            strategy_id,
+            shard: 0,
+        },
+    );
+    let own = open_net(config.net_secret_key.clone(), realm_id, storage.clone()).await;
+    own.ensure_sync_topics(&[topic], vec![former.public()])
+        .await
+        .unwrap();
+    let sender = open_net(former.clone(), realm_id, MemoryStorage::open()).await;
+    let bring = |from: &NetHandle, to: &NetHandle| {
+        let ops = irokle::oplog::topological(from.document_sync_node().storage(), &topic).unwrap();
+        let peer = irokle::PeerId::from_bytes(*from.node_id().as_bytes());
+        let data = irokle::sync::SyncData {
+            topic_id: topic,
+            ops,
+        };
+        (to.document_sync_node()
+            .receive_sync_data_from_evicting(peer, data))
+        .unwrap();
+    };
+    bring(&own, &sender);
+    let genesis = own.own_position(topic).unwrap().unwrap().genesis;
+    let last = irokle::ActorClock::new();
+    let limit = postcard::to_allocvec(&DrainLimit { genesis, last }).unwrap();
+
+    let target = AdminDocumentTarget::RealmConfig { realm_id };
+    let mut state = AdminDocumentState::new(target.clone());
+    let mut make = |realm: &mut RealmConfigDocument, node_id, op| {
+        let actor = Actor {
+            node_id,
+            user_id: UserId::nil(realm_id),
+            realm_id,
+        };
+        state.apply_operation(&actor, op, Ulid::generate()).unwrap();
+        overlay_placement(realm, &state, 0);
+    };
+    make(
+        &mut realm,
+        config.node_id,
+        Op::PlacementStrategyUpserted { strategy },
+    );
+    make(
+        &mut realm,
+        config.node_id,
+        Op::CandidateMapPublished { map: first },
+    );
+    let initialized = Op::ConfigActivationsInitialized {
+        strategy_id,
+        candidate_map_epoch: 1,
+    };
+    make(&mut realm, config.node_id, initialized);
+    make(
+        &mut realm,
+        config.node_id,
+        Op::CandidateMapPublished { map: second },
+    );
+    let request = TransitionRequest {
+        transition_id: Ulid::generate(),
+        strategy_id,
+        buckets: vec![0],
+        target_map_epoch: 2,
+        limits: TransitionLimits {
+            max_incomplete_buckets: 1,
+            grace_ms: 0,
+        },
+        created_by: config.node_id,
+        created_at_ms: 1,
+    };
+    let transition_id = request.transition_id;
+    let plan = plan_transition(&realm, request).unwrap();
+    make(
+        &mut realm,
+        config.node_id,
+        Op::ConfigTransitionStarted { plan },
+    );
+    let barrier = Op::TransitionBarrierReported {
+        transition_id,
+        bucket: 0,
+        reported_by: former.public(),
+        frontier: Vec::new(),
+    };
+    make(&mut realm, former.public(), barrier);
+    let claim = ProofClaim {
+        realm_id,
+        transition_id,
+        strategy_id,
+        bucket: 0,
+        old_activation_epoch: 1,
+        target_map_epoch: 2,
+        barrier_digest: realm.transition(&transition_id).unwrap().barrier_digest(0),
+        checkpoint_root: [7; 32],
+        holder: config.node_id,
+    };
+    let proof = claim.sign(&config.net_secret_key);
+    let proved = Op::TransitionProofSubmitted {
+        transition_id,
+        strategy_id,
+        proof,
+    };
+    make(&mut realm, config.node_id, proved);
+    let left = Op::TransitionDrainCounted {
+        transition_id,
+        bucket: 0,
+        reported_by: former.public(),
+        limit,
+    };
+    make(&mut realm, former.public(), left);
+
+    let document_id = Ulid::from_parts(1, 1);
+    let change = DocumentChange {
+        base: None,
+        current: DocumentSyncRevision {
+            generation: 1,
+            event_id: Ulid::from_parts(2, 1),
+            actor: former.public(),
+            updated_at_ms: 1,
+        },
+        kind: DocumentChangeKind::Delete,
+        placement: PlacementRef {
+            strategy_id,
+            shard: 0,
+        },
+    };
+    let late = DocumentSyncPublish::Delete {
+        event_id: change.current.event_id,
+        target: DocumentTarget::MetadataDocumentLifecycle { document_id },
+        change,
+        allow_genesis: false,
+    };
+    let publish = DocumentEffect::PublishDocuments {
+        documents: vec![late],
+        peers: Vec::new(),
+        expected: Vec::new(),
+        rows: Vec::new(),
+    };
+    sender
+        .send_effect(Effect::Net(NetEffect::DocumentSync(publish)))
+        .await;
+    bring(&sender, &own);
+    sender.shutdown().await;
+    own.shutdown().await;
+
+    let rows = [
+        (
+            REALM_CONFIG_KEYSPACE,
+            realm_id.as_bytes().to_vec(),
+            postcard::to_allocvec(&realm),
+        ),
+        (
+            DOCUMENT_STATE_KEYSPACE,
+            reducer_state_key(&target).to_vec(),
+            postcard::to_allocvec(&state),
+        ),
+    ];
+    for (key_space, key, value) in rows {
+        write_row(storage, key_space, key, value.unwrap()).await;
+    }
+    topic
 }
