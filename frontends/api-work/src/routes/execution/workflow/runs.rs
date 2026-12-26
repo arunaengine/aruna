@@ -237,6 +237,11 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
   it reuses only its own tasks, keeps the files of every task below its output prefix and
   never publishes its crate as a group document. An encrypting input needs an encrypting output
   bucket. The encryption of inputs held by other nodes is not known here and protects nothing.
+- The files a run writes take over the storage rules (placement policies) of all files the run
+  has read by then: of its inputs from the start on, and of a file it finds while it works from
+  that read on. A file whose rule leaves this node out is refused before its content is read.
+  The log and messages of a run, its result values and its provenance are not files and are not
+  covered.
 - The same `Idempotency-Key` header with the same request answers the run it started, never a
   second one; with another request it is a 409.
 - The run is queued as a job of this node and runs as its creator. Its progress follows on
@@ -249,6 +254,9 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
 - 403 without WRITE on the group's workflows or on the output, or without READ on an input.
 - 404 when the group or the version is not visible to the caller.
 - 409 with `table_bucket` when the output is a table bucket of the group.
+- 409 with `storage_rules` when the storage rules of the inputs contradict each other or this
+  node, which keeps the results. The message names the file, the rule and the node; write the
+  results to a bucket on a node that all rules allow, or start without that input.
 - 503 when this realm server holds no job family shard, so it cannot admit the run's tasks."#,
     params(("Idempotency-Key" = Option<String>, Header, description = "Starts the run once; 1 to 256 bytes")),
     request_body(content = WorkflowRunRequest, example = json!({
@@ -270,7 +278,7 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
         (status = 400, description = "An invalid request", body = ErrorResponse),
         (status = 403, description = "A missing permission", body = ErrorResponse),
         (status = 404, description = "The group or version is not visible", body = ErrorResponse),
-        (status = 409, description = "The key started another run, or the output is a table bucket", body = ErrorResponse),
+        (status = 409, description = "The key started another run, the output is a table bucket, or the storage rules of the inputs do not fit", body = ErrorResponse),
         (status = 503, description = "This node holds no job family shard", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -623,6 +631,7 @@ pub(super) async fn cancel(
   the run it resumes, and names it as `resumes`.
 - Its coordinator gets the run logs of the lineage, so tasks that finished there are reused
   instead of run again.
+- Its files take over the storage rules of all files that the run it resumes has read.
 - Admission checks the same rights as a new start.
 
 - A node that holds a copy of a run another node coordinates shows it with the notice
@@ -642,7 +651,7 @@ pub(super) async fn cancel(
 - 409 while the run is queued, planning, running or cancelling on this node, while the node
   that coordinates it still sends fresh heartbeats or this node started less than three
   minutes ago (the message names that node), or with `table_bucket` when the saved output is a
-  table bucket.
+  table bucket, or with `storage_rules` when these storage rules leave this node out.
 - 503 when this realm server holds no job family shard, so it cannot admit the run's tasks."#,
     params(("run_id" = String, Path, description = "Run id, as a 26-character ULID")),
     responses(
@@ -658,7 +667,7 @@ pub(super) async fn cancel(
         (status = 400, description = "The saved output bucket is missing or of another group", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's workflows", body = ErrorResponse),
         (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse),
-        (status = 409, description = "The run has not ended, or its output is a table bucket", body = ErrorResponse),
+        (status = 409, description = "The run has not ended, its output is a table bucket, or storage rules do not fit", body = ErrorResponse),
         (status = 503, description = "This node holds no job family shard", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -692,8 +701,8 @@ pub async fn resume_run(
 **Errors**
 - 400 when the saved output bucket is missing or belongs to another group.
 - 404 for an unknown run or one the caller cannot read.
-- 409 while the run is queued, planning, running or cancelling, or with `table_bucket` when the
-  saved output is a table bucket.
+- 409 while the run is queued, planning, running or cancelling, with `table_bucket` when the
+  saved output is a table bucket, or with `storage_rules` as for a new start.
 - 503 when this realm server holds no job family shard, so it cannot admit the run's tasks."#,
     params(("run_id" = String, Path, description = "Run id, as a 26-character ULID")),
     responses(
@@ -709,7 +718,7 @@ pub async fn resume_run(
         (status = 400, description = "The saved output bucket is missing or of another group", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's workflows", body = ErrorResponse),
         (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse),
-        (status = 409, description = "The run has not ended, or its output is a table bucket", body = ErrorResponse),
+        (status = 409, description = "The run has not ended, its output is a table bucket, or storage rules do not fit", body = ErrorResponse),
         (status = 503, description = "This node holds no job family shard", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
