@@ -378,3 +378,327 @@ fn datasets_stay_private() {
     }
 }
 
+/// The first row of the keyspace `name` on the packed node.
+fn first_row(folder: &OldFolder, name: &str) -> (Vec<u8>, Vec<u8>) {
+    let rows = node_rows(&folder.from).into_iter();
+    let mut rows = rows.filter(|((space, _), _)| space == name);
+    let ((_, key), value) = rows.next().unwrap();
+    (key, value)
+}
+
+fn first_job(folder: &OldFolder) -> JobRecord {
+    decode(&first_row(folder, names::JOB_KEYSPACE).1).unwrap()
+}
+
+fn execution() -> ExecutionSpec {
+    ExecutionSpec {
+        group_id: GROUP,
+        name: None,
+        description: None,
+        tags: Default::default(),
+        image: "alpine".to_string(),
+        entrypoint: None,
+        command: Vec::new(),
+        workdir: None,
+        env: Default::default(),
+        resources: Default::default(),
+        executor_constraint: None,
+        inputs: Vec::new(),
+        file_outputs: Vec::new(),
+        workspace_outputs: Vec::new(),
+        output_prefixes: Vec::new(),
+        collision_policy: Default::default(),
+        backend: None,
+        target_node_id: None,
+        table_job: None,
+    }
+}
+
+/// The first program deletes these jobs with their history and the receipts of their commits.
+#[test]
+fn compute_losses_told() {
+    let folder = OldFolder::new(named_kind(), 1);
+    let mut job = first_job(&folder);
+    let key = job_record_key(job.job_id);
+    let (commit, for_job) = (names::JOB_COMMIT_KEYSPACE, job.job_id);
+    let mut store = |payload, state| {
+        (job.payload, job.state) = (payload, state);
+        let value = job.to_bytes().unwrap();
+        insert(
+            &open_database(&folder.from),
+            names::JOB_KEYSPACE,
+            &key,
+            &value,
+        );
+        value
+    };
+    let copy = store(JobPayload::WriteRunCrate { for_job }, JobState::Queued);
+    let old = open_later(&folder);
+    assert_eq!(told(&old, names::JOB_KEYSPACE, &key, &copy), []);
+    assert_eq!(told(&old, commit, &key, b""), []);
+    drop(old);
+    let running = store(JobPayload::Execution(execution()), JobState::Running);
+    let old = open_later(&folder);
+    assert_eq!(
+        told(&old, names::JOB_KEYSPACE, &key, &running),
+        [(OPEN_JOBS, false)]
+    );
+    assert_eq!(told(&old, commit, &key, b""), [(OLD_RECEIPTS, false)]);
+    drop(old);
+    let ended = store(JobPayload::Execution(execution()), JobState::Failed);
+    let old = open_later(&folder);
+    assert_eq!(told(&old, names::JOB_KEYSPACE, &key, &ended), []);
+    // The description comes first among the records of a job, and only that names it.
+    let family = |variant: u32| {
+        let head = (RealmId([3; 32]), variant, SubmissionId([4; 32]), job.job_id);
+        let head = postcard::to_allocvec(&head).unwrap();
+        told(&old, names::FAMILY_RECORD_KEYSPACE, b"", &head)
+    };
+    assert_eq!(family(0), [(OLD_JOBS, false)]);
+    assert_eq!(family(1), []);
+    let mut task = work(WorkKind::Recipe, WorkState::Dispatched, false, false);
+    let name = names::PLUGIN_WORK_KEYSPACE;
+    let told_of = |task: &WorkRow| {
+        told(
+            &old,
+            name,
+            &[WORK_ROW],
+            &postcard::to_allocvec(task).unwrap(),
+        )
+    };
+    assert_eq!(told_of(&task), [(OLD_TASKS, false)]);
+    task.state = WorkState::Settled;
+    assert_eq!(told_of(&task), []);
+}
+
+fn plugin_install(install_id: Ulid) -> PluginInstall {
+    PluginInstall {
+        install_id,
+        group_id: GROUP,
+        plugin: "copier".to_string(),
+        version: "1.0.0".to_string(),
+        digest: "digest".to_string(),
+        state: InstallState::Active,
+        paused: false,
+        settings: "{}".to_string(),
+        grants: Default::default(),
+        account: user(),
+        role_id: Ulid::from_parts(1, 9),
+        receiver: node(1),
+        granted_by: user(),
+        request: String::new(),
+        revision: 4,
+        active_since_ms: None,
+        failed: None,
+        prerequisites: Vec::new(),
+        activated_by: None,
+        widened: None,
+        secrets: Default::default(),
+        requested_by: None,
+        requested_at_ms: None,
+    }
+}
+
+/// What the new release reads in another way than the old one, though the row stays the same.
+#[test]
+fn other_meanings_told() {
+    let folder = OldFolder::new(named_kind(), 1);
+    let (key, link) = first_row(&folder, names::SHARE_LINK_KEYSPACE);
+    let known = open_later(&folder).open_sealed(names::SHARE_LINK_KEYSPACE, &key, &link);
+    let known = read_link(&known.unwrap()).unwrap();
+    let (user_key, value) = first_row(&folder, names::USER_KEYSPACE);
+    for (cutoff, is_ended) in [(known.created_at, false), (known.created_at + 1, true)] {
+        cut_off(
+            &folder,
+            known.created_by,
+            cutoff,
+            user_cutoff_expiry(cutoff),
+        );
+        let old = open_later(&folder);
+        let expected = is_ended.then_some((ENDED_LINKS, false));
+        let found = told(&old, names::SHARE_LINK_KEYSPACE, &key, &link);
+        assert_eq!(found, Vec::from_iter(expected));
+    }
+
+    let mut merged: User = decode(&value).unwrap();
+    let install = Ulid::from_parts(4, 4);
+    let mut config = folder.open().config().unwrap().clone();
+    config.installs.push(plugin_install(install));
+    let row = postcard::to_allocvec(&config).unwrap();
+    let main = open_database(&folder.from);
+    insert(
+        &main,
+        names::REALM_CONFIG_KEYSPACE,
+        config.realm_id.as_bytes(),
+        &row,
+    );
+    drop(main);
+    let old = open_later(&folder);
+    assert_eq!(told(&old, names::USER_KEYSPACE, &user_key, &value), []);
+    let into = (MERGED_INTO_ATTRIBUTE.to_string(), user().to_string());
+    merged.attributes.extend([into]);
+    let row = postcard::to_allocvec(&merged).unwrap();
+    assert_eq!(
+        told(&old, names::USER_KEYSPACE, &user_key, &row),
+        [(MERGED_USERS, false)]
+    );
+
+    let replay_key = [&[REPLAY_ROW][..], &install.to_bytes()].concat();
+    for (revision, expected) in [(4, None), (3, Some((OLD_REPLAYS, false)))] {
+        let next = CoverageRow {
+            revision,
+            ..CoverageRow::default()
+        };
+        let replay = ReplayRow {
+            group_id: GROUP,
+            account: user(),
+            next,
+            old: Default::default(),
+            after: Vec::new(),
+            until: Vec::new(),
+        };
+        let row = postcard::to_allocvec(&replay).unwrap();
+        let found = told(&old, names::PLUGIN_REPLAYS_KEYSPACE, &replay_key, &row);
+        assert_eq!(found, Vec::from_iter(expected));
+    }
+
+    let target = TransitionTarget {
+        compression: Compression::Off,
+        plan: None,
+    };
+    let mut change = EncryptionTransition::new(TransitionKind::Decrypt, None, target, 1, 1);
+    for (state, expected) in [
+        (TransitionState::Running, Some((OPEN_KEYS, false))),
+        (TransitionState::Finished, None),
+    ] {
+        change.state = state;
+        let row = postcard::to_allocvec(&change).unwrap();
+        let found = told(&old, names::TRANSITION_KEYSPACE, b"bucket", &row);
+        assert_eq!(found, Vec::from_iter(expected));
+    }
+}
+
+/// What `check` tells of `folder` on its own.
+fn checked(folder: &OldFolder) -> String {
+    let request = CheckRequest {
+        database_path: folder.from.clone(),
+        ..CheckRequest::default()
+    };
+    let mut result = Vec::new();
+    Check::read(request).unwrap().write(&mut result).unwrap();
+    String::from_utf8(result).unwrap()
+}
+
+/// The first program deletes rows and changes the folder in place, so all of it has to be told
+/// before. A run or job that nobody can read stops the report.
+#[test]
+fn check_tells_beforehand() {
+    let folder = OldFolder::new(named_kind(), 1);
+    mark_later(&folder);
+    let job = first_job(&folder);
+    let main = open_database(&folder.from);
+    let layout = main.keyspace(names::NODE_STATE_KEYSPACE, Default::default());
+    layout.unwrap().remove(LAYOUT_ROW).unwrap();
+    let head = (RealmId([3; 32]), 0_u32, SubmissionId([4; 32]), job.job_id);
+    let head = postcard::to_allocvec(&head).unwrap();
+    insert(&main, names::FAMILY_RECORD_KEYSPACE, &[4; 64], &head);
+    let store = |main: &Database, node_id| {
+        let run = workflow_run(node_id, RunState::Running);
+        let mut row = run.to_bytes().unwrap();
+        row.pop();
+        insert(
+            main,
+            names::WORKFLOW_RUN_KEYSPACE,
+            &run.run_id.to_bytes(),
+            &row,
+        );
+    };
+    store(&main, node(8));
+    drop(main);
+    let found = checked(&folder);
+    assert!(found.contains(OLD_JOBS) && !found.contains(OPEN_RUNS));
+
+    let own = folder.open().node;
+    store(&open_database(&folder.from), own);
+    assert!(checked(&folder).contains(OPEN_RUNS));
+
+    insert(
+        &open_database(&folder.from),
+        names::WORKFLOW_RUN_KEYSPACE,
+        b"odd",
+        b"odd",
+    );
+    let request = CheckRequest {
+        database_path: folder.from.clone(),
+        ..CheckRequest::default()
+    };
+    let refused = Check::read(request).err().unwrap().to_string();
+    assert!(refused.contains(names::WORKFLOW_RUN_KEYSPACE), "{refused}");
+}
+
+/// The rows that only the later release has arrive as they are.
+#[test]
+fn later_rows_arrive() {
+    let folder = OldFolder::new(named_kind(), 1);
+    mark_later(&folder);
+    let main = open_database(&folder.from);
+    let later: Vec<_> = (names::KEYSPACE_CATALOG.iter())
+        .filter(|name| matches!(kind_in(Release::Alpha159, name), Some(Kind::Absent)))
+        .filter(|name| matches!(kind_in(Release::Alpha232, name), Some(Kind::Keep)))
+        .collect();
+    assert_eq!(later.len(), 52);
+    let mut expected = NodeRows::new();
+    let empty = OldFolder::new(named_kind(), 6);
+    let empty = open_later(&empty);
+    let is_known = |name: &str| !matches!(read_row(&empty, name, b"", b""), Ok(false));
+    let run = workflow_run(node(8), RunState::Succeeded)
+        .to_bytes()
+        .unwrap();
+    for name in later {
+        // Of these the form is known, and an odd row stops the run.
+        let value: &[u8] = match *name {
+            names::WORKFLOW_RUN_KEYSPACE => &run,
+            names::COUNT_QUEUE_KEYSPACE
+            | names::LINK_CHANGE_KEYSPACE
+            | names::RECEIPT_EXPIRY_KEYSPACE
+            | names::TABLE_GROUP_KEYSPACE => b"",
+            name if is_known(name) => continue,
+            _ => b"any form",
+        };
+        insert(&main, name, b"key", value);
+        expected.insert((name.to_string(), b"key".to_vec()), value.to_vec());
+    }
+    for name in [
+        names::PROVENANCE_SPOOL_KEYSPACE,
+        names::LAUNCH_CLOSURE_KEYSPACE,
+    ] {
+        insert(&main, name, b"key", b"value");
+    }
+    drop(main);
+    assert!(expected.len() > 30, "{}", expected.len());
+    let output = folder.run(false).unwrap();
+    assert_eq!(output.problems, Vec::<String>::new());
+    assert!(
+        output
+            .notes
+            .iter()
+            .any(|note| note.starts_with(&format!("2 {LEFT_ROWS}")))
+    );
+    let rows = node_rows(&folder.to);
+    for (row, value) in expected {
+        assert_eq!(rows.get(&row), Some(&value), "{}", row.0);
+    }
+    assert!(
+        !rows
+            .keys()
+            .any(|(name, _)| name == names::PROVENANCE_SPOOL_KEYSPACE)
+    );
+    insert(
+        &open_database(&folder.from),
+        names::OWNER_SECRETS_KEYSPACE,
+        b"odd",
+        b"odd",
+    );
+    std::fs::remove_dir_all(&folder.to).unwrap();
+    assert!(folder.run(true).unwrap().problems[0].contains(names::OWNER_SECRETS_KEYSPACE));
+}
