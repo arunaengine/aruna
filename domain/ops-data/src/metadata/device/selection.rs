@@ -33,12 +33,19 @@ fn reserved(result: IoResult) -> Result<bool, IoError> {
     Ok(result.child::<bool, IoError>()?.unwrap_or_default())
 }
 
+/// Whether the realm never filled the row, after a stop for example.
+fn is_unfilled(replica: &ReplicaRecord) -> bool {
+    replica.origin == ReplicaOrigin::Realm && replica.record.is_none()
+}
+
 /// What the pending call of a selection answers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SelectStep {
     Read,
     Refreshed,
     Reserve,
+    /// The row that was there already, now selected.
+    Kept,
     Filled,
     Final,
     Undo,
@@ -76,8 +83,8 @@ impl SelectDocumentOperation {
         Ok(Next::Call(refresh_call(self.ids, self.document_id)))
     }
 
-    fn read_final(&mut self) -> Selecting {
-        self.step = SelectStep::Final;
+    fn read(&mut self, then: SelectStep) -> Selecting {
+        self.step = then;
         Ok(Next::Call(IoCall::child(read_replica(self.document_id))))
     }
 
@@ -91,7 +98,7 @@ impl SelectDocumentOperation {
 
     fn filled(&mut self, outcome: RefreshOutcome) -> Selecting {
         let failure = match outcome {
-            RefreshOutcome::Installed => return self.read_final(),
+            RefreshOutcome::Installed => return self.read(SelectStep::Final),
             RefreshOutcome::Refused(SyncRefusal::NotFound) => SelectionError::NotFound,
             RefreshOutcome::Refused(refusal) => SelectionError::Refused(refusal_reason(&refusal)),
             RefreshOutcome::Unreachable => SelectionError::Unavailable,
@@ -113,36 +120,30 @@ impl Operation for SelectDocumentOperation {
 
     fn next(&mut self, result: IoResult) -> Selecting {
         match self.step {
-            SelectStep::Read => match replica_of(result)? {
-                // A stop or another selection may have left a reservation that was never filled.
-                Some(replica)
-                    if replica.selected
-                        && replica.origin == ReplicaOrigin::Realm
-                        && replica.record.is_none() =>
-                {
+            SelectStep::Read | SelectStep::Kept => match replica_of(result)? {
+                Some(replica) if replica.selected && is_unfilled(&replica) => {
                     self.reserved = replica;
                     self.refresh(SelectStep::Filled)
                 }
                 Some(replica) if replica.selected => self.refresh(SelectStep::Refreshed),
+                // The owner took the selection back meanwhile.
+                _ if self.step == SelectStep::Kept => Err(SelectionError::Unavailable),
                 _ => self.reserve(),
             },
             SelectStep::Refreshed => {
                 result.child::<RefreshOutcome, IoError>()??;
-                self.read_final()
+                self.read(SelectStep::Final)
             }
             SelectStep::Reserve => match result.child::<bool, IoError>()? {
                 Ok(true) => self.refresh(SelectStep::Filled),
-                // The row there may be an empty one that an online read has left.
-                Ok(false) => {
-                    self.step = SelectStep::Read;
-                    self.first()
-                }
+                Ok(false) => self.read(SelectStep::Kept),
                 Err(_) => Err(SelectionError::Unavailable),
             },
             SelectStep::Filled => self.filled(result.child::<RefreshOutcome, IoError>()??),
             SelectStep::Final => {
-                let replica = replica_of(result)?.ok_or(SelectionError::Unavailable)?;
-                Ok(Next::Done(replica))
+                let kept = |replica: &ReplicaRecord| replica.selected && !is_unfilled(replica);
+                let replica = replica_of(result)?.filter(kept);
+                Ok(Next::Done(replica.ok_or(SelectionError::Unavailable)?))
             }
             SelectStep::Undo => {
                 reserved(result)?;

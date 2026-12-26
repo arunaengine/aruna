@@ -55,6 +55,18 @@ fn selects_held_copy() {
     assert_eq!(done, Ok(Next::Done(held(true))));
 }
 
+// Who deselects while the row is marked keeps the last word, and nothing starts over.
+#[test]
+fn deselection_stays() {
+    for gone in [None, Some(replica(false))] {
+        let mut select = select();
+        select.first().unwrap();
+        select.next(child(Some(replica(false)))).unwrap();
+        select.next(child(false)).unwrap();
+        assert_eq!(select.next(child(gone)), Err(SelectionError::Unavailable));
+    }
+}
+
 // A stop can leave the empty row of an online read, which is no copy to select.
 #[tokio::test]
 async fn unfinished_read_undone() {
