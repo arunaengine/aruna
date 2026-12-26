@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::check::{Check, CheckRequest};
+use super::super::check::{Check, CheckRequest, ODD_HISTORY};
 use super::super::forms::read_row;
 use super::super::kinds::{Kind, kind_in};
 use super::super::release::tests::{cut_off, mark_later, open_later};
@@ -651,10 +651,12 @@ fn sent_notes_left() {
     assert!(folder.run(true).unwrap().problems[0].starts_with(refused));
     mark_later(&folder);
     assert_eq!(folder.run(true).unwrap().problems, Vec::<String>::new());
+    assert!(!checked(&folder).contains(ODD_HISTORY));
     // The form of this release has the place of the change too.
     note(&[1; 64], &[2; 36]);
     let refused = refused.replace('2', "1");
     assert!(folder.run(true).unwrap().problems[0].starts_with(&refused));
+    assert!(checked(&folder).contains(ODD_HISTORY));
 }
 
 /// The rows that only the later release has arrive as they are.

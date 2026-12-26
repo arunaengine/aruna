@@ -11,7 +11,7 @@ use crate::repair::topic_rows::cursor_key;
 use aruna_core::document::DocumentTarget;
 use aruna_core::document_apply::cursor::AppliedCursor;
 use aruna_core::keyspaces::{
-    APPLIED_OPS_KEYSPACE, CRAQLE_GRAPHS_KEYSPACE, SYNC_QUARANTINE_KEYSPACE,
+    APPLIED_OPS_KEYSPACE, CRAQLE_GRAPHS_KEYSPACE, SYNC_QUARANTINE_KEYSPACE, SYNC_SPACE_PREFIX,
 };
 use aruna_core::structs::sync_quarantine::{SyncQuarantineEvidence, SyncQuarantineFamily};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -40,28 +40,21 @@ const GRAPH_EVENTS: &str = "craqle.graph.v1";
 pub(super) fn leave_history(run: &mut Run<'_>, name: &str) -> Result<(), BackupError> {
     let (mut history, release) = (History::default(), run.old.release);
     run.each_row(name, |_, key, value| {
-        let is_known = match name {
-            RECORDS => return history.read(key, value).map(|()| Fate::Dropped),
-            APPLIED_OPS_KEYSPACE if key == DEFERRED_KEY => true,
-            APPLIED_OPS_KEYSPACE | FANOUT => {
-                (key.strip_prefix(CURSOR_PREFIX)).is_some_and(|topic| topic.len() == TopicId::LEN)
-            }
-            // A change of a topic and its operation, or a topic with the last number and operation.
-            PUBLISHED if release == Release::Alpha232 => {
-                matches!((key.len(), value.len()), (64, 32) | (32, 40))
-            }
-            _ => is_record(key),
-        };
-        match is_known {
-            true => Ok(Fate::Dropped),
-            false => Err(unknown_kind()),
-        }
+        let read = history.read_row(release, name, key, value);
+        read.map(|()| Fate::Dropped)
     })?;
     if name == RECORDS {
         let gaps = history.find_gaps(run.old)?;
         history.tell(gaps, run);
     }
     Ok(())
+}
+
+/// Whether [`leave_history`] knows the row, or never gets it.
+pub(super) fn is_left(release: Release, name: &str, key: &[u8], value: &[u8]) -> bool {
+    let is_history = name.starts_with(SYNC_SPACE_PREFIX) || name == APPLIED_OPS_KEYSPACE;
+    let mut history = History::default();
+    !is_history || history.read_row(release, name, key, value).is_ok()
 }
 
 /// Names each change that this node refused, since the new history does not hold it. One of rights
@@ -163,6 +156,31 @@ struct History {
 }
 
 impl History {
+    fn read_row(
+        &mut self,
+        release: Release,
+        name: &str,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), RowError> {
+        let is_known = match name {
+            RECORDS => return self.read(key, value),
+            APPLIED_OPS_KEYSPACE if key == DEFERRED_KEY => true,
+            APPLIED_OPS_KEYSPACE | FANOUT => {
+                (key.strip_prefix(CURSOR_PREFIX)).is_some_and(|topic| topic.len() == TopicId::LEN)
+            }
+            // A change of a topic and its operation, or a topic with the last number and operation.
+            PUBLISHED if release == Release::Alpha232 => {
+                matches!((key.len(), value.len()), (64, 32) | (32, 40))
+            }
+            _ => is_record(key),
+        };
+        match is_known {
+            true => Ok(()),
+            false => Err(unknown_kind()),
+        }
+    }
+
     fn read(&mut self, key: &[u8], value: &[u8]) -> Result<(), RowError> {
         if !is_record(key) {
             return Err(unknown_kind());

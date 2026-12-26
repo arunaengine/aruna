@@ -15,6 +15,7 @@ use super::later_rows::{Told, tell_row};
 use super::registers::{REGISTER_SPACES, RegisterWrite, counting_writes, writer_view};
 use super::release::Release;
 use super::rows::{OldNode, RowError, decode};
+use super::sync_store::is_left;
 use crate::bundle::{check_target_path, node_id};
 use crate::error::CliError;
 use crate::migrate::refused;
@@ -144,6 +145,7 @@ fn write_result(request: CheckRequest) -> Result<(), BackupError> {
     check_target_path(&folders, &output)?;
     let check = Check::read(request)?;
     let findings = check.findings();
+    let is_first = check.node.is_untouched() && check.node.release() == Release::Alpha232;
     let file = File::create_new(&output)?;
     check.write(BufWriter::new(&file))?;
     file.sync_all()?;
@@ -155,6 +157,9 @@ fn write_result(request: CheckRequest) -> Result<(), BackupError> {
     }
     if findings.iter().any(|finding| finding.what == OPEN_CHANGES) {
         println!("{SETTLE_PLACEMENT}");
+    }
+    if is_first {
+        println!("{DRY_RUN}");
     }
     println!(
         "{} holds the result. Put it beside the others with `compare`.",
@@ -1277,6 +1282,10 @@ pub(super) const NO_FACTS: &str = "no facts about the node itself (addresses, ex
                                    which its next start makes anew";
 /// Rows of a node without the first step, which brings them up to date.
 pub(super) const OTHER_ROWS: &str = "rows of an unknown form, which were not compared";
+pub(super) const ODD_HISTORY: &str =
+    "rows of the old history have an unknown form, which stops the migration";
+const DRY_RUN: &str = "The first step gives some rows another form. Only `migrate --dry-run` after it names every row \
+     that still stops the migration.";
 /// The finding that only the old release can solve.
 pub(super) const OPEN_CHANGES: &str = "unfinished move of shards";
 /// Without it nobody can announce the write to a node that joins later.
@@ -1345,7 +1354,17 @@ impl StoppedNode {
     /// What a row of an old node means for its migration.
     fn tell_row(&self, name: &str, key: &[u8], value: &[u8]) -> Result<Vec<Told>, RowError> {
         match self {
-            Self::Old(old, ..) => tell_row(old, name, key, value),
+            Self::Old(old, ..) => {
+                let mut told = tell_row(old, name, key, value)?;
+                if old.release == Release::Alpha232 && !is_left(old.release, name, key, value) {
+                    told.push(Told {
+                        what: ODD_HISTORY,
+                        stops: true,
+                        id: format!("{} in {name}", hex::encode(key)),
+                    });
+                }
+                Ok(told)
+            }
             Self::New(..) => Ok(Vec::new()),
         }
     }
