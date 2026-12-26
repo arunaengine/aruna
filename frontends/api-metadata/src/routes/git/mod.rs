@@ -13,10 +13,10 @@ pub(crate) mod versions;
 use crate::auth::UnrestrictedAuth;
 use crate::error::{ServerError, ServerResult};
 use crate::server::state::ServerState;
-use aruna_core::git::GitNode;
+use aruna_core::git::{GitNode, MAX_GIT_BYTES};
 use aruna_ops_data::git::{self};
 use aruna_runner::driver::{drive, node_routing};
-use axum::extract::{Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
@@ -37,6 +37,8 @@ pub fn git_node(state: &ServerState) -> GitNode {
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(push))
+        // The transport took in the same push, so the limit of a pack refuses it, with its reason.
+        .layer(DefaultBodyLimit::max(MAX_GIT_BYTES))
         .routes(routes!(locks::create, locks::list))
         .routes(routes!(locks::verify))
         .routes(routes!(locks::unlock))
