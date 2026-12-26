@@ -38,6 +38,18 @@ fn properties(entity: Option<&Map<String, Value>>) -> Properties {
         .collect()
 }
 
+/// Whether two entities hold the same values; the order within a property does not count.
+fn same_values(before: Option<&Map<String, Value>>, after: Option<&Map<String, Value>>) -> bool {
+    let (before, after) = (properties(before), properties(after));
+    let within = |left: &Properties, right: &Properties| {
+        left.iter().all(|(name, values)| {
+            let others = right.get(name).map_or(&[][..], Vec::as_slice);
+            values.iter().all(|value| others.contains(value))
+        })
+    };
+    before == after || (within(&before, &after) && within(&after, &before))
+}
+
 fn entities(document: Option<&Value>) -> BTreeMap<String, &Map<String, Value>> {
     let graph = document.and_then(|document| document["@graph"].as_array());
     graph
@@ -57,13 +69,15 @@ fn edited_since(
     local: impl Fn(&Value) -> Value,
 ) -> BTreeSet<String> {
     let id_of = |value: &Value| value["@id"].as_str().map(str::to_owned);
+    let bare = |id: &str| id.strip_prefix("./").unwrap_or(id).to_owned();
+    let names: BTreeMap<String, &String> = gone.iter().map(|(id, into)| (bare(id), into)).collect();
     let mut known = BTreeSet::new();
     for (from, entity) in old {
         for (name, values) in properties(Some(entity)) {
             let named = values.iter().filter_map(|value| value["@id"].as_str());
-            for into in named.filter_map(|id| gone.get(id)) {
+            for into in named.filter_map(|id| names.get(&bare(id))) {
                 let from = id_of(&local(&serde_json::json!({"@id": from})));
-                known.insert((from, name.clone(), into.clone()));
+                known.insert((from, name.clone(), (*into).clone()));
             }
         }
     }
@@ -176,7 +190,8 @@ pub fn merge(
     let mut removed = BTreeSet::new();
     for id in ids {
         let (before_entity, after_entity) = (old.get(id).copied(), changed.get(id).copied());
-        if id == CRATE_FILE || properties(before_entity) == properties(after_entity) {
+        let both = before_entity.is_some() && after_entity.is_some();
+        if id == CRATE_FILE || (both && same_values(before_entity, after_entity)) {
             continue;
         }
         let into = target(&nodes, id);
@@ -377,6 +392,29 @@ mod tests {
         let root = entity(&merged, "./").unwrap();
         assert_eq!(root["keywords"], json!(["b", "c"]));
         assert_eq!(entity(&merged, "#ada"), Some(&new["@graph"][2]));
+    }
+
+    #[test]
+    fn sorting_restores_nothing() {
+        // The portal removed a person whose emails the commit only sorts.
+        let person = |emails: Value| json!({"@id": "#ada", "@type": "Person", "email": emails});
+        let base = crate_with(json!([]), vec![person(json!(["b", "a"]))]);
+        let new = crate_with(json!([]), vec![person(json!(["a", "b"]))]);
+        let live = crate_with(json!([]), Vec::new());
+        let merged = merge(&live.to_string(), Some(&base), &new, None).unwrap();
+        assert_eq!(merged, None);
+    }
+
+    #[test]
+    fn both_spellings_match() {
+        // Storage gives the file and the mention of it one spelling, the commit had two.
+        let file = |id: &str| json!({"@id": id, "@type": "File"});
+        let live = crate_with(json!([{"@id": "./data/a.csv"}]), vec![file("./data/a.csv")]);
+        let base = crate_with(json!([{"@id": "./data/a.csv"}]), vec![file("data/a.csv")]);
+        let new = crate_with(json!([]), Vec::new());
+        let merged = merge(&live.to_string(), Some(&base), &new, None).unwrap();
+        let merged: Value = serde_json::from_str(&merged.unwrap()).unwrap();
+        assert_eq!(entity(&merged, "./data/a.csv"), None);
     }
 
     #[test]

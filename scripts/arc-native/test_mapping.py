@@ -418,6 +418,36 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(sorted(root["keywords"]), ["b", "c"])
         self.assertEqual(entities["#ada"], new["@graph"][3])
 
+    def test_edit_limits(self):
+        base = source()
+        base["@graph"][1].update({"creator": [{"@id": "#ada"}], "contributor": [{"@id": "#ada"}]})
+        base["@graph"].append({"@id": "#ada", "@type": "Person", "name": "Ada", "email": ["b", "a"]})
+
+        def merged(graph, new, pair):
+            metadata = {"json_base": json.dumps(base), "json_new": json.dumps(new)} if pair else {}
+            result = conversion.convert({"mode": "merge", "graph": json.dumps(graph), "base": base,
+                                         "new": new, **metadata})["jsonld"]
+            return {item["@id"]: item for item in json.loads(result or json.dumps(graph))["@graph"]}
+
+        for pair in (True, False):
+            # The portal removed the person; a push that only sorts the emails brings nobody back.
+            graph, new = json.loads(json.dumps(base)), json.loads(json.dumps(base))
+            del graph["@graph"][3], graph["@graph"][1]["creator"], graph["@graph"][1]["contributor"]
+            new["@graph"][3]["email"] = ["a", "b"]
+            self.assertNotIn("#ada", merged(graph, new, pair))
+            # The portal edited the person: a push that takes one role away does just that, and
+            # one that takes the person out leaves the edited person.
+            graph, new = json.loads(json.dumps(base)), json.loads(json.dumps(base))
+            graph["@graph"][3]["description"] = "Edited in the portal"
+            del new["@graph"][1]["creator"]
+            entities = merged(graph, new, pair)
+            self.assertNotIn("creator", entities["urn:aruna:source"])
+            self.assertEqual(entities["urn:aruna:source"]["contributor"], [{"@id": "#ada"}])
+            del new["@graph"][1]["contributor"], new["@graph"][3]
+            entities = merged(graph, new, pair)
+            self.assertEqual(entities["#ada"]["description"], "Edited in the portal")
+            self.assertEqual(entities["urn:aruna:source"]["contributor"], [{"@id": "#ada"}])
+
     def test_metadata_edits(self):
         graph = source()
         edited = source()

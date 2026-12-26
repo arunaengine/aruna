@@ -377,18 +377,21 @@ def edited(graph, known):
     return found
 
 
-def apply(graph, root, base, new, stays=frozenset()):
+def apply(graph, root, base, new, kept_ids=None):
     """Applies the values changed from base to new onto graph; without base, new values win.
-    Entities in stays are not removed."""
+    Entities in kept_ids are not removed; without it, those that differ from base."""
     before, after = entities(base), entities(new)
     for source in (before, after):
         about = source.get("ro-crate-metadata.json", {}).get("about")
         identifier = about.get("@id") if isinstance(about, dict) else about
         if isinstance(identifier, str) and identifier in source and identifier != "./":
             source["./"] = {**source.pop(identifier), "@id": "./"}
+    # The order within a property is no change.
+    held = lambda entity: entity and {key: {canon(value) for value in values}
+                                      for key, values in properties(entity).items()}
     changed = [identifier for identifier in sorted(set(before) | set(after))
                if identifier != "ro-crate-metadata.json"
-               and properties(before.get(identifier)) != properties(after.get(identifier))]
+               and held(before.get(identifier)) != held(after.get(identifier))]
     referenced = {value["@id"] for identifier in changed
                   for entity in (before.get(identifier), after.get(identifier))
                   for values in properties(entity).values() for value in values
@@ -402,6 +405,17 @@ def apply(graph, root, base, new, stays=frozenset()):
             return {**value, "@id": mapping.get(value["@id"], value["@id"])}
         return value
 
+    def differs(identifier):
+        """Whether the graph holds a value of a removed entity that base does not have."""
+        known = {(name, canon(term(local(value)) if name == "@type" else local(value)))
+                 for name, values in properties(before[identifier]).items() for value in values}
+        live = properties(graph.get(mapping[identifier]))
+        return any(name not in STORED and (name, canon(value)) not in known
+                   for name, values in live.items() for value in values)
+
+    gone = [identifier for identifier in changed if identifier not in after]
+    stays = {mapping[identifier] for identifier in gone
+             if (differs(identifier) if kept_ids is None else mapping[identifier] in kept_ids)}
     removed = set()
     for identifier in changed:
         target, current = mapping[identifier], after.get(identifier)
@@ -456,7 +470,7 @@ def merge(request):
     TERMS.clear()
     TERMS.update({key: value for entry in listed((request["new"] or {}).get("@context"))
                   if isinstance(entry, dict) for key, value in entry.items() if isinstance(value, str)})
-    stays = set()
+    stays = None
     if None not in (request.get("json_base"), request.get("json_new")):
         pushed = [json.loads(request["json_base"]), json.loads(request["json_new"])]
         stays = edited(graph, pushed)
