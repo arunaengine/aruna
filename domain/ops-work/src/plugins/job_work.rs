@@ -369,9 +369,13 @@ impl Operation for CancelWork {
 enum SettlePhase {
     Scan,
     Reconcile(Ulid, Ulid),
+    Drop,
     Record(Ulid, Ulid),
     Update,
 }
+
+/// When a reserved work without a job counts as left behind by a call that could not drop it.
+const RESERVED_LEFT_MS: u64 = 10 * 60 * 1000;
 
 /// Keeps the summary of every work whose job finished, so its status outlives the job record;
 /// a reserved work first takes the job its dedup key names. Answers how many settled.
@@ -439,8 +443,17 @@ impl Operation for SettleWork {
                     self.phase = SettlePhase::Record(install_id, work_id);
                     Ok(Next::Call(record_call(job)))
                 }
+                None if work_id.timestamp_ms().saturating_add(RESERVED_LEFT_MS) <= self.now_ms => {
+                    self.phase = SettlePhase::Drop;
+                    let drop = drop_reserved((install_id, work_id));
+                    Ok(Next::Call(IoCall::child(drop)))
+                }
                 None => self.advance(),
             },
+            SettlePhase::Drop => {
+                result.child::<bool, StoreError>()??;
+                self.advance()
+            }
             SettlePhase::Record(install_id, work_id) => {
                 let record = record_answer(result)?.map_err(StoreError::Message)?;
                 let Some(summary) = summary_of(record.as_ref()) else {

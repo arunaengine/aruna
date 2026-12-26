@@ -94,7 +94,8 @@ impl Operation for LocalObject {
         self.place = Some(place);
         Ok(Next::Call(mapped_child(read, move |info| match info {
             Ok(info) => Ok(info.group_id == group_id),
-            Err(GetBucketError::NotFound) => Ok(false),
+            // A record nobody can read will not get better with the next attempt.
+            Err(GetBucketError::NotFound | GetBucketError::ConversionError(_)) => Ok(false),
             Err(error) => Err(error.to_string()),
         })))
     }

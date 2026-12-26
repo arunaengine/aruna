@@ -273,6 +273,14 @@ mod operations {
         settle.first().unwrap();
         assert!(is_child(&settle.next(scanned(&[row()]))));
         assert_eq!(settle.next(reconciled(None)), Ok(Next::Done(0)));
+        // One that no call waits for any more goes, so it does not show as queued for good.
+        let late = row().work_id.timestamp_ms() + RESERVED_LEFT_MS;
+        let mut settle = SettleWork::new(late);
+        settle.first().unwrap();
+        assert!(is_child(&settle.next(scanned(&[row()]))));
+        assert!(is_child(&settle.next(reconciled(None))));
+        let dropped = child_result(Ok::<_, StoreError>(true));
+        assert_eq!(settle.next(dropped), Ok(Next::Done(0)));
     }
 
     fn deleted() -> IoResult {
