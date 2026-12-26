@@ -58,8 +58,8 @@ pub enum AppendVaultError {
     /// This node holds no replica of the user's vault; the caller forwards to `holders`.
     #[error("node holds no replica of the user's vault")]
     NotHolder { holders: Vec<NodeId> },
-    /// Local heads are empty; the caller must check `holders` before treating a delete as empty.
-    #[error("local vault is empty; check peer holders before deleting")]
+    /// Nothing is saved here; the caller must check `holders` before treating a delete as empty.
+    #[error("nothing is saved here; check peer holders before deleting")]
     CheckPeers { holders: Vec<NodeId> },
     #[error("a peer vault holder refused the caller")]
     PeerDenied,
@@ -228,7 +228,7 @@ impl AppendVaultOperation {
         }
     }
 
-    /// Retries a delete after peer holders were checked, retiring `observed` heads too.
+    /// Retries a delete after peer holders were checked, retiring exactly the `observed` heads.
     pub fn with_observed(config: AppendVaultConfig, observed: Vec<Ulid>) -> Self {
         Self {
             observed_heads: observed,
@@ -333,10 +333,13 @@ impl AppendVaultOperation {
 
     /// Chains delete markers so each names at most `MAX_PREDECESSORS` heads.
     fn delete_heads(&mut self, planned: Box<Planned>) -> AppendTurn {
-        if !self.observed_heads.is_empty() {
-            self.delete_heads.append(&mut self.observed_heads);
-            self.delete_live = true;
-        } else if self.delete_heads.is_empty() && !self.checked_peers {
+        if self.checked_peers {
+            // A save that arrived after the look at the peers stays.
+            self.delete_live = !self.observed_heads.is_empty();
+            self.delete_heads = std::mem::take(&mut self.observed_heads);
+            let markers = self.delete_markers.iter().map(|marker| marker.revision_id);
+            self.delete_heads.extend(markers);
+        } else if !self.delete_live {
             let holders: Vec<_> = planned
                 .holders
                 .iter()
@@ -791,7 +794,12 @@ mod tests {
         let (config, holders) = config_bytes();
         let mut operation = operation(holders[0], VaultChange::Delete);
         read_rows(&mut operation, config.clone()).unwrap();
-        // Only delete markers left: nothing to write.
+        // Only delete markers left: another holder may have a save that has not arrived here.
+        let turn = rows(&mut operation, vec![head(1, None)]);
+        assert!(matches!(turn, Err(AppendVaultError::CheckPeers { .. })));
+
+        let mut operation = AppendVaultOperation::with_observed(operation.config, Vec::new());
+        read_rows(&mut operation, config.clone()).unwrap();
         let turn = rows(&mut operation, vec![head(1, None)]);
         assert!(matches!(turn, Ok(Next::Done(VaultAppended::Heads(heads))) if heads.len() == 1));
 
@@ -974,7 +982,11 @@ mod tests {
             vec![saved, saved],
         );
         read_rows(&mut retry, config).unwrap();
-        let turn = rows(&mut retry, vec![head(4, Some("sealed"))]);
+        // A save that arrived meanwhile stays.
+        let turn = rows(
+            &mut retry,
+            vec![head(4, Some("sealed")), head(5, Some("later"))],
+        );
         assert_eq!(
             deleted(signed(&mut retry, turn)),
             vec![(VAULT_REVISION_KEYSPACE, user_record_key(user(), saved))]

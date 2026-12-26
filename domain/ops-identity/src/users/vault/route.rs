@@ -417,7 +417,7 @@ enum CheckedStage {
     Retry,
 }
 
-/// Runs a local vault append; when a delete sees an empty local store, checks peer holders
+/// Runs a local vault append; when a delete finds nothing saved here, checks peer holders
 /// before returning empty so a returning holder never drops heads a peer still serves.
 #[derive(Debug, PartialEq)]
 struct CheckedAppendOperation {
@@ -461,10 +461,9 @@ impl Operation for CheckedAppendOperation {
                         ReadVaultError::Denied => AppendVaultError::PeerDenied,
                         other => AppendVaultError::PeerUnavailable(other.to_string()),
                     })?;
-                if !heads.iter().any(|head| head.payload.is_some()) {
-                    return Ok(Next::Done(VaultAppended::Heads(Vec::new())));
-                }
-                let observed = heads.into_iter().map(|head| head.revision_id).collect();
+                let saved = heads.iter().any(|head| head.payload.is_some());
+                let observed = heads.into_iter().filter(|_| saved);
+                let observed = observed.map(|head| head.revision_id).collect();
                 self.stage = CheckedStage::Retry;
                 Ok(Next::Call(retry_append(&self.config, Some(observed))))
             }
