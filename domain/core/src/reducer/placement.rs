@@ -791,7 +791,7 @@ impl AdminDocumentState {
             let (mut epoch, mut left) = (1, BTreeMap::new());
             for (plan, transition) in bucket_chain(&transitions, strategy_id, shard) {
                 // Only the moves that made the current holders count, as for the activation.
-                if plan.predecessor_epoch != epoch || !transition.bucket_ready(shard) {
+                if plan.predecessor_epoch != epoch || transition.completion(shard).is_none() {
                     continue;
                 }
                 epoch += 1;
