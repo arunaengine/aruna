@@ -42,6 +42,15 @@ fn rows(values: Vec<(Key, Value)>) -> IoResult {
 /// admin role now and `marker` is what the holders were told before. Answers the decision.
 fn checked(admins: &[UserId], marker: Option<Vec<u8>>) -> (RecoveryNoticeOperation, Step) {
     let lookups = BTreeMap::from([(user(1), keys(user(1))), (user(2), keys(user(2)))]);
+    checked_with(admins, lookups, vec![copy(user(1)), copy(user(2))], marker)
+}
+
+fn checked_with(
+    admins: &[UserId],
+    lookups: BTreeMap<UserId, KeyLookup>,
+    copies: Vec<(Key, Value)>,
+    marker: Option<Vec<u8>>,
+) -> (RecoveryNoticeOperation, Step) {
     let mut operation = RecoveryNoticeOperation::new(RecoveryInput {
         bucket: "bucket".to_string(),
         group_id: Ulid::from_bytes([3; 16]),
@@ -73,7 +82,7 @@ fn checked(admins: &[UserId], marker: Option<Vec<u8>>) -> (RecoveryNoticeOperati
     let values = values.into_iter().map(|(_, value)| value).collect();
     let _ = operation.next(IoResult::Values(values));
     let _ = operation.next(rows(Vec::new()));
-    let _ = operation.next(rows(vec![copy(user(1)), copy(user(2))]));
+    let _ = operation.next(rows(copies));
     let turn = operation.next(IoResult::Values(vec![marker.map(Value::from)]));
     (operation, turn)
 }
@@ -119,4 +128,21 @@ fn revoked_admin_degrades() {
     let (_, turn) = checked(&[], Some(marker));
     let (recipients, _) = written(&turn);
     assert!(recipients.is_empty());
+}
+
+#[test]
+fn merged_holder_told() {
+    // A merged creator tells its primary account, never the deactivated old account.
+    let merged = KeyLookup::Merged(user(9), Box::new(keys(user(1))));
+    let lookups = BTreeMap::from([(user(1), merged.clone())]);
+    let (_, turn) = checked_with(&[], lookups, vec![copy(user(1))], None);
+    let (recipients, _) = written(&turn);
+    assert_eq!(recipients, [user(9)]);
+
+    // When the primary is also an admin on the same single vault, it is told once.
+    let lookups = BTreeMap::from([(user(1), merged), (user(9), keys(user(9)))]);
+    let copies = vec![copy(user(1)), copy(user(9))];
+    let (_, turn) = checked_with(&[user(9)], lookups, copies, None);
+    let (recipients, _) = written(&turn);
+    assert_eq!(recipients, [user(9)]);
 }
