@@ -233,26 +233,41 @@ fn links_readable_files() {
     assert_eq!(found[0].path.as_deref(), Some("data/a.csv"));
 }
 
-// The version behind an object name is no part of the file name in the repository.
+// The version behind an object name is no part of the file name in the repository, and two
+// versions of one object keep a name each, whatever their order.
 #[test]
 fn version_leaves_path() {
     let document = dataset();
     let place = DatasetLocation::default_for(document.group_id, document.document_id);
-    let (key, version) = (place.key("data/c.csv"), Ulid::from(3));
-    let id = format!("s3://{}/{key}?versionId={version}", place.bucket);
-    let graph = serde_json::json!({"@graph": [{"@id": id, "@type": "File"}]});
-    let mut links = linked(ids(), &document, &graph.to_string(), &auth());
-    links.first().unwrap();
-    links.next(location_answer()).unwrap();
-    let object = Box::new(Event::Child(ChildOutcome::new(Ok::<_, GitError>(object(
-        node(1),
-    )))));
-    let results = vec![GroupResult::Done(object)];
-    let Ok(Next::Done(found)) = links.next(IoResult::Group(GroupEvent::Finished { results }))
-    else {
-        panic!("expected the link");
-    };
-    assert_eq!(found[0].path.as_deref(), Some("data/c.csv"));
+    let name = format!("s3://{}/{}", place.bucket, place.key("data/c.csv"));
+    let version = |index: u128| format!("{name}?versionId={}", Ulid::from(index));
+    for (ids_named, plain) in [
+        (vec![version(3), version(4)], 0),
+        (vec![version(3), name.clone(), version(4)], 1),
+    ] {
+        let files: Vec<_> = (ids_named.iter())
+            .map(|id| serde_json::json!({"@id": id, "@type": "File"}))
+            .collect();
+        let graph = serde_json::json!({ "@graph": files });
+        let mut links = linked(ids(), &document, &graph.to_string(), &auth());
+        links.first().unwrap();
+        links.next(location_answer()).unwrap();
+        let results = (ids_named.iter())
+            .map(|_| ChildOutcome::new(Ok::<_, GitError>(object(node(1)))))
+            .map(|outcome| GroupResult::Done(Box::new(Event::Child(outcome))))
+            .collect();
+        let finished = IoResult::Group(GroupEvent::Finished { results });
+        let Ok(Next::Done(found)) = links.next(finished) else {
+            panic!("expected the links");
+        };
+        let paths: Vec<_> = found
+            .iter()
+            .map(|file| file.path.clone().unwrap())
+            .collect();
+        assert_eq!(paths[plain], "data/c.csv");
+        let distinct: std::collections::BTreeSet<_> = paths.iter().collect();
+        assert_eq!(distinct.len(), ids_named.len());
+    }
 }
 
 // No file is left out without a word: the snapshot refuses a dataset that is too large.

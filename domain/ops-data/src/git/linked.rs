@@ -2,8 +2,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
+use aruna_core::archive_path::synthesized_path;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::git::{LinkedObject, StoredObject};
 use aruna_core::id::NodeId;
@@ -189,6 +190,7 @@ impl LinkedOperation {
     /// Names the objects found. Independent lookups keep the entity order.
     fn finish(&mut self, results: Vec<Result<StoredObject, GitError>>) -> LinkedTurn {
         let mut linked = Vec::new();
+        let mut versioned = Vec::new();
         for (file, resolved) in std::mem::take(&mut self.files).into_iter().zip(results) {
             let object = match resolved {
                 Ok(object) => object,
@@ -201,16 +203,26 @@ impl LinkedOperation {
             let stored = file.identity.location.as_ref().zip(self.location.as_ref());
             let path = file.path.or_else(|| {
                 let (source, location) = stored?;
-                let (key, _) = split_version(&source.key)?;
-                location
-                    .path(&source.bucket, key)
-                    .and_then(|path| data_path(&path_id(path)))
+                let (key, version) = split_version(&source.key)?;
+                let path = data_path(&path_id(location.path(&source.bucket, key)?))?;
+                if version.is_none() {
+                    return Some(path);
+                }
+                versioned.push((linked.len(), path));
+                Some(synthesized_path(object.blake3, &file.id))
             });
             linked.push(LinkedObject {
                 entity: file.id,
                 path,
                 object,
             });
+        }
+        // A named version takes the plain name only while no other file has it.
+        let mut taken: HashSet<_> = linked.iter().filter_map(|file| file.path.clone()).collect();
+        for (at, path) in versioned {
+            if taken.insert(path.clone()) {
+                linked[at].path = Some(path);
+            }
         }
         let storage_key = |linked: &LinkedObject| aruna_core::archive_path::StorageKey {
             bucket: linked.object.bucket.clone(),
@@ -223,9 +235,11 @@ impl LinkedOperation {
         let layout = aruna_core::archive_path::KeyLayout::new(&sources);
         for linked in linked.iter_mut().filter(|linked| linked.path.is_none()) {
             let source = storage_key(linked);
-            linked.path = Some(layout.path(&source).unwrap_or_else(|| {
-                aruna_core::archive_path::synthesized_path(linked.object.blake3, &linked.entity)
-            }));
+            linked.path = Some(
+                layout
+                    .path(&source)
+                    .unwrap_or_else(|| synthesized_path(linked.object.blake3, &linked.entity)),
+            );
         }
         Ok(Next::Done(linked))
     }
