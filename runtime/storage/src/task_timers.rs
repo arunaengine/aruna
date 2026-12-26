@@ -116,6 +116,7 @@ fn timer_is_restored(effect: &TaskEffect) -> bool {
             | TaskKey::DrainRefreshQueue
             | TaskKey::DrainNotificationOutbox
             | TaskKey::PruneNotifications
+            | TaskKey::MoveInboxes
             | TaskKey::PublishNodeInfo
             | TaskKey::DrainJobQueue
             | TaskKey::PruneJobs
