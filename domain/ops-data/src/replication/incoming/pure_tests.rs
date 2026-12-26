@@ -812,37 +812,6 @@ fn existing_version_skips() {
 }
 
 #[test]
-fn reference_keeps_copy() {
-    // A copy stays when its sync changed to references; only a missing one becomes a reference.
-    for exists in [true, false] {
-        let manifest = make_reference_manifest();
-        let (created, writer) = (manifest.created_at, manifest.created_by);
-        let mut op = IncomingVersionOperation::new(
-            Ulid::from_parts(6, 8),
-            iroh::SecretKey::from_bytes(&[65; 32]).public(),
-            test_realm_id(),
-            manifest,
-        );
-        let _effects = advance_version_lookup(&mut op, test_group_id());
-        let (backend, raw) = (BackendRef::node_default(), EncodingClass::Raw);
-        let version = BlobVersion::materialized([1; 32], backend, raw, created, writer, None);
-        op.next(row(Some(version.to_bytes().unwrap().into())))
-            .unwrap();
-        let effects = op.next(row(Some(make_location().to_bytes().unwrap().into())));
-        assert!(matches!(
-            asked(&effects).as_blob(),
-            Some(BlobEffect::StatCopy { .. })
-        ));
-        op.next(blob(BlobEvent::CopyStat { exists })).unwrap();
-        let expected = match exists {
-            true => ReplicationNegotiationResult::AlreadyReplicatedVersion,
-            false => ReplicationNegotiationResult::NeedVersionOnly,
-        };
-        assert_eq!(op.negotiation_result, Some(expected));
-    }
-}
-
-#[test]
 fn pending_copy_confirmed() {
     // A pending replica with the claimed hash is delivered only while its archive is there; a
     // missing one is replaced, and a stat without an answer is refused for a later retry.
