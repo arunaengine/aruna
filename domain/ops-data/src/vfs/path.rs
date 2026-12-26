@@ -17,7 +17,7 @@ pub const SMB_NAME_MAX: usize = 255;
 pub const JOB_ROOT: u64 = 1;
 
 const SMB_FORBIDDEN: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
-const DEVICE_NAMES: &[&str] = &["CON", "PRN", "AUX", "NUL"];
+const DEVICE_NAMES: &[&str] = &["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"];
 const NUMBERED_DEVICES: &[&str] = &["COM", "LPT"];
 
 /// Whether a name is only looked up or is about to be created or renamed to.
@@ -31,7 +31,7 @@ pub enum NameUse {
 pub fn check_component(
     name: &str,
     protocol: VfsProtocol,
-    usage: NameUse,
+    _usage: NameUse,
     at_root: bool,
 ) -> Result<(), VfsError> {
     let dots = name == "." || name == "..";
@@ -45,24 +45,20 @@ pub fn check_component(
     match protocol {
         VfsProtocol::Nfs if name.len() > NFS_NAME_MAX => Err(VfsError::InvalidName),
         VfsProtocol::Nfs => Ok(()),
-        VfsProtocol::Smb => smb_component(name, usage),
+        VfsProtocol::Smb => smb_component(name),
     }
 }
 
 /// The SMB rules on top of the shared ones: UTF-16 length, prohibited characters, device
-/// names and, for a new name, no trailing dot or space.
-fn smb_component(name: &str, usage: NameUse) -> Result<(), VfsError> {
+/// names and no trailing dot or space.
+fn smb_component(name: &str) -> Result<(), VfsError> {
     if name.encode_utf16().count() > SMB_NAME_MAX || name.contains(SMB_FORBIDDEN) {
         return Err(VfsError::InvalidName);
     }
-    if device_name(name) {
+    if device_name(name) || name.ends_with('.') || name.ends_with(' ') {
         return Err(VfsError::InvalidName);
     }
-    let trailing = name.ends_with('.') || name.ends_with(' ');
-    match usage == NameUse::Create && trailing {
-        true => Err(VfsError::InvalidName),
-        false => Ok(()),
-    }
+    Ok(())
 }
 
 /// A Windows device name, bare or with an extension, in any case: `con`, `COM1.txt`.
