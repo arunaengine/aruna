@@ -473,7 +473,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Delete one metadata document, a dataset or a Profile, by its document ULID: its RO-Crate graph is tombstoned and it leaves listings, search and queries shortly after. Needs write permission on the document's group. The objects a dataset names stay in their buckets. This cannot be undone.",
+        description = "Delete one metadata document, a dataset or a Profile, by its document ULID: it leaves reads, listings, search and queries shortly after. The deletion covers the changes that the answering server knew. If another server had accepted a change it did not know, the dataset comes back with that change, and the user who deleted it gets a notification. There is no command to undo a deletion. Needs write permission on the document's group. The objects a dataset names stay in their buckets.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
