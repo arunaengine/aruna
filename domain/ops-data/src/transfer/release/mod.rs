@@ -302,6 +302,16 @@ impl ReleaseMembersOperation {
                 (None, _) => self.incomplete(),
             }
         }
+        // A range that was split is none of the set's any more.
+        let known = |id: &Ulid| {
+            snapshot
+                .config
+                .ranges
+                .iter()
+                .any(|range| range.range_id == *id)
+        };
+        let asked = self.config.ranges.iter().flatten();
+        self.refused.extend(asked.filter(|id| !known(id)));
         self.local = Some(local);
         self.read_rows(None)
     }

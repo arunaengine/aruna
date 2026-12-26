@@ -93,6 +93,7 @@ pub fn range_holders(snapshot: &DistributionSnapshot, key: &str) -> Vec<NodeId> 
     let ready = |member_id: &Ulid, strategies: &[DataStrategy]| {
         snapshot.member(*member_id).filter(|member| {
             member.state == MemberState::Ready
+                && !snapshot.filling(range.range_id, member.member_id)
                 && (strategies.is_empty() || strategies.contains(&member.strategy))
         })
     };
@@ -779,7 +780,9 @@ fn holds_every_range(snapshot: &DistributionSnapshot, local: NodeId) -> bool {
         .iter()
         .find(|member| member.node_id == local && member.state == MemberState::Ready);
     member.is_some_and(|member| {
-        snapshot.held_ranges(member.member_id).len() == snapshot.config.ranges.len()
+        let mut held = snapshot.held_ranges(member.member_id);
+        held.retain(|range| !snapshot.filling(range.range_id, member.member_id));
+        held.len() == snapshot.config.ranges.len()
     })
 }
 

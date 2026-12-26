@@ -633,6 +633,15 @@ fn dedups_bucket_reads() {
     assert_eq!(candidates.len(), 50);
     assert_eq!(candidates[0].hit.hit.group_id, group_a);
     assert_eq!(candidates[1].hit.hit.group_id, group_b);
+
+    // Rules that cannot be read end the page, which would look complete without the hit.
+    let mut check = HitCheck::default();
+    let hit = &candidates[0].hit;
+    assert!(matches!(check.begin(&req, hit), Ok(Checked::Call(_))));
+    let error = aruna_core::errors::StorageError::ReadError("read failed".into());
+    let failed = Err::<PermissionRules, _>(AuthorizationError::StorageError(error));
+    let answer = IoResult::Child(aruna_core::calls::ChildOutcome::new(failed));
+    assert!(check.answer(&req, hit, answer).is_err());
 }
 
 #[test]

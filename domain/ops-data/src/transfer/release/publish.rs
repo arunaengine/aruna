@@ -219,7 +219,7 @@ pub struct ReleaseFilesOperation {
     range: Option<KeyRange>,
     after: Option<String>,
     continuation: Option<ListContinuationToken>,
-    keys: VecDeque<String>,
+    keys: VecDeque<(String, Ulid)>,
     files: Vec<ReleaseFile>,
     more: Option<ListContinuationToken>,
     last: Option<String>,
@@ -245,7 +245,7 @@ impl Operation for ReleaseFilesOperation {
         self.last = (listed.objects.last()).map(|object| object.head.key.clone());
         self.more = listed.continuation_token;
         self.keys = (listed.objects.into_iter())
-            .map(|object| object.head.key)
+            .map(|object| (object.head.key, object.version_id))
             .collect();
         self.next_key()
     }
@@ -293,7 +293,7 @@ impl ReleaseFilesOperation {
     }
 
     fn next_key(&mut self) -> PublishTurn<FilesPage> {
-        while let Some(key) = self.keys.pop_front() {
+        while let Some((key, listed)) = self.keys.pop_front() {
             let outside = (self.range.as_ref()).is_some_and(|range| !range.contains(&key));
             if key == self.skip || outside {
                 continue;
@@ -302,7 +302,9 @@ impl ReleaseFilesOperation {
                 return Err(PublishError::Forbidden(UNREADABLE));
             }
             let scope = &self.scope;
-            let origin = ReadOriginOperation::new(scope.realm_id, &scope.bucket, &key, None);
+            // The listed version, as the file may be deleted meanwhile.
+            let listed = Some(listed);
+            let origin = ReadOriginOperation::new(scope.realm_id, &scope.bucket, &key, listed);
             self.current = Some(key);
             return Ok(Next::Call(IoCall::child(origin)));
         }
