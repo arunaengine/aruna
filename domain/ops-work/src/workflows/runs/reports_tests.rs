@@ -357,6 +357,47 @@ async fn failed_storing_told() {
     }
 }
 
+// A terminal run without a logged end is answered from its records, not replayed as running.
+#[tokio::test]
+async fn unended_terminal_report() {
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let alice = runs.fixture.alice.clone();
+    for state in [RunState::Cancelled, RunState::Failed] {
+        let request = runs.request(None, json!({"message": "Hola"}));
+        let run = runs.start(&alice, request).await.unwrap().record;
+        let finished = task(TaskState::Finished, Some(0));
+        drive(ApplyEventOperation::new(run.run_id, &finished), context)
+            .await
+            .unwrap();
+        let begin = RunLogEntry::Begin {
+            run_start_json: json!({"run": run.run_id.to_string()}),
+        };
+        let started = RunLogEntry::Change {
+            seq: 1,
+            change_json: json!({"change": "started"}),
+        };
+        for entry in [begin, started] {
+            drive(AppendLogOperation::new(run.run_id, entry), context)
+                .await
+                .unwrap();
+        }
+        let finish = FinishRunOperation::new(&run, state, Some("stopped".into()));
+        let run = drive(finish, context).await.unwrap();
+        runs.host.script(vec![answer(PreflightResult::BuildReport {
+            html: "<html>still-running</html>".into(),
+        })]);
+        let html = drive(RunReportOperation::new(&alice, run.run_id), context)
+            .await
+            .unwrap();
+        assert!(
+            html.contains(&format!("State: {}", state.as_str())),
+            "{html}"
+        );
+        assert!(runs.host.sessions().0.is_empty());
+    }
+}
+
 // A replica copy's pinned input held on this node is checked locally under this node's rights.
 #[tokio::test]
 async fn checks_here_pin() {

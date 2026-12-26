@@ -946,10 +946,11 @@ impl Operation for RunReportOperation {
             }
             ReportStep::Log(record) => {
                 let log_pages = pages_answer(result)?;
-                // The log ends before the results are stored, so it cannot tell that this failed.
-                let refused =
-                    record.state != RunState::Succeeded && logged_end(&log_pages) == Some(true);
-                if log_pages.is_empty() || refused {
+                let ended = logged_end(&log_pages);
+                // The log ends before results are stored, and a stopped coordinator logs no end.
+                let refused = record.state != RunState::Succeeded && ended == Some(true);
+                let cut = record.state.is_terminal() && ended.is_none();
+                if log_pages.is_empty() || refused || cut {
                     return self.tasks(record);
                 }
                 let kind = PreflightKind::BuildReport {
