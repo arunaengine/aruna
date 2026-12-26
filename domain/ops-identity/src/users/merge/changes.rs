@@ -36,7 +36,11 @@ impl MergeUsersOperation {
         &mut self,
         values: Vec<Option<Value>>,
     ) -> Result<Next<MergeOutcome>, MergeError> {
-        let secondary_ids = self.secondary_ids();
+        let secondary_ids = if self.repeated {
+            Vec::new()
+        } else {
+            self.secondary_ids()
+        };
         let mut documents = self.documents.take().ok_or(MergeError::NotFinished)?;
         let (group_states, rest) = values.split_at(self.groups.len().min(values.len()));
         let (secondaries, claims) = rest.split_at((secondary_ids.len() * 3).min(rest.len()));
@@ -54,7 +58,7 @@ impl MergeUsersOperation {
                 revision: revision.clone(),
             });
         }
-        let mut outcome = self.empty_outcome(false);
+        let mut outcome = self.empty_outcome(self.repeated);
         // Realm and group roles are decided together, since a realm deny also limits group paths.
         let none = HashMap::new();
         let realm_roles = documents
@@ -67,14 +71,22 @@ impl MergeUsersOperation {
         let others: Vec<_> = self.survivor_groups.iter().collect();
         let mut plans = plan::hand_over(&all_roles, &others, self.survivor_id(), self.merged_id())?;
         let realm_plan = plans.remove(0);
-        let subjects = documents.merged.subject_ids.clone();
-        let (claims, linked) = claims.split_at((subjects.len() * 2).min(claims.len()));
-        self.stage_users(&mut documents, &mut outcome, linked)?;
-        self.stage_claims(&subjects, claims)?;
+        if !self.repeated {
+            let subjects = documents.merged.subject_ids.clone();
+            let (claims, linked) = claims.split_at((subjects.len() * 2).min(claims.len()));
+            self.stage_users(&mut documents, &mut outcome, linked)?;
+            self.stage_claims(&subjects, claims)?;
+        }
         self.stage_realm(&mut documents, &mut outcome, realm_plan)?;
         self.stage_groups(group_states, &documents.config, &mut outcome, &plans)?;
-        self.stage_devices(&mut documents, &mut outcome)?;
+        if !self.repeated {
+            self.stage_devices(&mut documents, &mut outcome)?;
+        }
+        self.roles_changed = !self.batch.writes.is_empty();
         self.outcome = Some(outcome);
+        if self.batch.writes.is_empty() {
+            return self.after_write();
+        }
         self.state = MergeState::Write;
         Ok(Next::Call(IoCall::Write(std::mem::take(
             &mut self.batch.writes,
