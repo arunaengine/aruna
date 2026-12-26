@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::errors::ConversionError;
 use aruna_core::events::Event;
@@ -50,7 +50,7 @@ type EntryTurn = Result<Next<MetadataRegistryRecord>, UpdateDocumentError>;
 /// until that holds every revision this node knows: it could not take back what is missing there.
 #[derive(Debug, PartialEq)]
 pub struct UpdateEntryOperation {
-    turn: TurnOperation,
+    turn: Option<TurnOperation>,
 }
 
 impl Operation for UpdateEntryOperation {
@@ -58,11 +58,14 @@ impl Operation for UpdateEntryOperation {
     type Error = UpdateDocumentError;
 
     fn stamp(&mut self, now_ms: u64) {
-        self.turn.until_ms = now_ms.saturating_add(TURN_LIMIT_MS);
+        if let Some(turn) = &mut self.turn {
+            turn.until_ms = now_ms.saturating_add(TURN_LIMIT_MS);
+        }
     }
 
     fn first(&mut self) -> EntryTurn {
-        Ok(Next::Call(IoCall::child(self.turn.fresh_copy())))
+        let turn = self.turn.take().ok_or(IoError::Unfinished)?;
+        Ok(Next::Call(IoCall::child(turn)))
     }
 
     fn next(&mut self, result: IoResult) -> EntryTurn {
@@ -76,20 +79,20 @@ impl UpdateEntryOperation {
     /// `local_node` is this node on the network, which a Profile fetch needs.
     pub fn new(operation: UpdateDocumentOperation, local_node: Option<NodeId>) -> Self {
         Self {
-            turn: TurnOperation {
+            turn: Some(TurnOperation {
                 operation,
                 local_node,
                 until_ms: 0,
                 now_ms: 0,
                 pause: FIRST_WAIT,
-            },
+            }),
         }
     }
 
     /// The change without its patience: a graph that is behind refuses it at once.
     #[cfg(test)]
     pub(super) fn impatient(self) -> TurnOperation {
-        self.turn
+        self.turn.expect("the change has not started")
     }
 }
 
@@ -112,10 +115,11 @@ impl Operation for TurnOperation {
         self.now_ms = now_ms;
     }
 
-    /// A checkpoint runs within a build, which the first in line may be waiting for.
+    /// Only for a change that waits for the graph. A checkpoint runs within a build, which the first
+    /// in line may be waiting for, and a planned batch would pass its check for a second copy early.
     fn hold_scope(&self) -> Option<HoldScope> {
         let config = &self.operation.config;
-        let queued = !matches!(config.mutation, UpdateDocumentMutation::Checkpoint);
+        let queued = plans_on_graph(&config.mutation);
         queued.then_some(HoldScope::DocumentTurn(config.document_id))
     }
 
@@ -138,15 +142,6 @@ impl Operation for TurnOperation {
             return Ok(Next::Call(IoCall::Delay(pause)));
         }
         updated.map(Next::Done)
-    }
-}
-
-impl TurnOperation {
-    fn fresh_copy(&self) -> Self {
-        Self {
-            operation: self.operation.fresh_copy(),
-            ..*self
-        }
     }
 }
 
@@ -775,11 +770,11 @@ mod tests {
                 "the arrival is noted before the line"
             );
             entry.stamp(5);
-            let mut turn = entry.turn.fresh_copy();
-            assert_eq!(
-                entry.first(),
-                Ok(Next::Call(IoCall::child(turn.fresh_copy())))
-            );
+            let started = entry.first();
+            assert!(matches!(started, Ok(Next::Call(IoCall::Child(_)))));
+            let entry = UpdateEntryOperation::new(planned(removal(), base), None);
+            let mut turn = entry.impatient();
+            turn.until_ms = 5 + TURN_LIMIT_MS;
             let line = Some(HoldScope::DocumentTurn(document()));
             assert_eq!(turn.hold_scope(), line);
             turn.stamp(4 + TURN_LIMIT_MS);
@@ -796,7 +791,7 @@ mod tests {
         }
         // A build waits for its checkpoint, so that one neither queues nor waits.
         let checkpoint = planned(UpdateDocumentMutation::Checkpoint, None);
-        let mut turn = UpdateEntryOperation::new(checkpoint, None).turn;
+        let mut turn = UpdateEntryOperation::new(checkpoint, None).impatient();
         turn.until_ms = TURN_LIMIT_MS;
         assert_eq!(turn.hold_scope(), None);
         turn.first().unwrap();
