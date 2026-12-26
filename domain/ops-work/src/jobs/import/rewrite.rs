@@ -17,7 +17,9 @@ use url::Url;
 
 const JSONLD_BASE_IRI: &str = "https://craqle.invalid/";
 const SCHEMA_CONTENT_IRI: &str = "http://schema.org/contentUrl";
-const SCHEMA_TEXT_IRIS: [&str; 2] = ["http://schema.org/text", "https://schema.org/text"];
+/// The property that gives the content of a file in the document itself.
+pub(crate) const SCHEMA_TEXT_IRIS: [&str; 2] =
+    ["http://schema.org/text", "https://schema.org/text"];
 
 #[derive(Debug, Error)]
 pub enum CrateValidationError {

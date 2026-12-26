@@ -26,6 +26,7 @@ use super::{
     PART_HTTPS_IRI, PATH_HTTP_IRI, ProbedEntry, REPORT_PATH, SCHEMA_ABOUT_IRI, SCHEMA_CONTENT_IRI,
     SCHEMA_ENCODING_IRI, SCHEMA_NAME_IRI, SCHEMA_PART_IRI, SCHEMA_SUBJECT_IRI, SUBJECT_HTTPS_IRI,
 };
+use crate::jobs::import::rewrite::SCHEMA_TEXT_IRIS;
 use aruna_core::jobs::JobRunOutcome;
 use aruna_core::rocrate_jsonld::{
     JsonLdKeywords, MEDIA_HTTPS_IRI, RDF_TYPE_IRI, SCHEMA_MEDIA_IRI, is_file_type,
@@ -172,6 +173,7 @@ pub fn recognize_entities(
     let mut files = BTreeSet::new();
     let mut content_urls = BTreeMap::<String, Vec<String>>::new();
     let mut local_paths = BTreeMap::<String, Vec<String>>::new();
+    let mut texts = BTreeSet::new();
     for quad in NQuadsParser::new().for_slice(nquads) {
         let quad = quad.map_err(|error| ExportFailure::Permanent(error.to_string()))?;
         let NamedOrBlankNode::NamedNode(subject) = quad.subject else {
@@ -198,6 +200,9 @@ pub fn recognize_entities(
                     local_paths.entry(subject).or_default().push(value);
                 }
             }
+            text if SCHEMA_TEXT_IRIS.contains(&text) => {
+                texts.insert(subject);
+            }
             _ => {}
         }
     }
@@ -209,6 +214,10 @@ pub fn recognize_entities(
         }
         let urls = content_urls.get(&subject).map_or(&[][..], Vec::as_slice);
         let identity = DataIdentity::read(&entity_id, urls);
+        // Its content is in the description, such as the rules of a Profile.
+        if texts.contains(&subject) && !identity.is_aruna() {
+            continue;
+        }
         let storage_key = identity
             .exact
             .as_ref()
