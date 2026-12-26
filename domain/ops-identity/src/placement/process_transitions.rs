@@ -44,7 +44,7 @@ use crate::realm::mutate_placement::{
 };
 use crate::shard::pull::PullTopicsOperation;
 use crate::shard::records::ShardRecordsOperation;
-use crate::shard::verify::ConvergeOperation;
+use crate::shard::verify::{ConvergeOperation, forget_verification};
 use crate::shard::{AssembleManifestOperation, ManifestError, shard_answer, shard_call};
 use crate::sync::document_outbox::OutboxTimerOperation;
 use crate::sync::outbox::record::outbox_stream_prefixes;
@@ -362,12 +362,18 @@ struct DrainStepOperation {
 enum DrainStage {
     Close,
     Topic,
+    Forget,
     Blocker,
 }
 
 impl Operation for DrainStepOperation {
     type Output = StepPlan;
     type Error = IoError;
+
+    /// Without the mark that goes here, a shard is only compared once more.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<StepPlan>, IoError> {
         let Some(closed) = self.closed else {
@@ -407,6 +413,15 @@ impl Operation for DrainStepOperation {
                         });
                     }
                 }
+                // Others may publish here and leave until this node holds the shard again.
+                self.stage = DrainStage::Forget;
+                Ok(Next::Call(forget_verification(
+                    self.realm_id,
+                    &self.placement,
+                )))
+            }
+            DrainStage::Forget => {
+                result.done()?;
                 Ok(self.blocker())
             }
             DrainStage::Blocker => {
