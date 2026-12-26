@@ -72,7 +72,7 @@ impl Scenario for Finalize {
         let mut request = runs.request(None, json!({"message": "Hola"}));
         request.provenance_crate = true;
         let started = runs.start(&runs.fixture.alice, request).await.unwrap();
-        let finish = FinishRunOperation::new(started.record.run_id, RunState::Succeeded, None);
+        let finish = FinishRunOperation::new(&started.record, RunState::Succeeded, None);
         drive(finish, context).await.unwrap();
     }
 

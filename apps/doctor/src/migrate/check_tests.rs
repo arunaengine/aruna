@@ -924,7 +924,7 @@ fn narrows_dataset_links() {
 
     let row = |id: Ulid| (space.to_string(), id.to_bytes().to_vec());
     let link = open(&id.to_bytes(), &rows[&row(id)]);
-    let opens = |group| opens_place(&link, group, ("data", "a.txt"), None, false);
+    let opens = |group| opens_place(&link, (group, true), ("data", "a.txt"), None, false);
     assert!(opens(link.group_id) && !opens(other));
     let expected = ShareLink {
         id,
