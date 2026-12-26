@@ -9,6 +9,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::compute::{Secret, SecretBytes};
 use aruna_core::document::DocumentTarget;
 use aruna_core::effects::{Effect, StorageEffect};
+use aruna_core::errors::AuthorizationError;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
@@ -29,6 +30,7 @@ use aruna_core::secrets::{
 };
 use aruna_core::structs::execution::job::input::TaskSecretBinding;
 use aruna_core::structs::execution::job::local::JobError;
+use aruna_core::structs::execution::workflow::workflow_permission_path;
 use aruna_core::structs::execution::workflow_run::{
     WorkflowRunAuth, WorkflowRunRecord, WorkflowSecretScope, run_key,
 };
@@ -84,6 +86,7 @@ impl Operation for ReleaseVaultSecrets {
             Step::Idle => Err(JobError::retryable(IoError::Unfinished.to_string())),
             Step::VerifyRun => self.run_record_read(result),
             Step::RunConfig => self.run_config_read(result),
+            Step::Creator => self.creator_checked(result),
             Step::PeerRun {
                 peer,
                 rest,
@@ -196,6 +199,27 @@ impl ReleaseVaultSecrets {
             transient,
         };
         Ok(Next::Call(peer_call(peer, frame, METADATA_IO_TIMEOUT)))
+    }
+
+    /// The creator of the run may have left the group since, so each job asks for the right again.
+    fn check_creator(&mut self) -> SecretNext {
+        self.step = Step::Creator;
+        let path = workflow_permission_path(self.run.realm_id, self.run.group_id);
+        Ok(Next::Call(IoCall::child(self.run.write_check(path))))
+    }
+
+    /// A node that does not hold the roles of the group yet decides nothing, so the job retries.
+    fn creator_checked(&mut self, result: IoResult) -> SecretNext {
+        let allowed = result
+            .child::<bool, AuthorizationError>()?
+            .map_err(|error| JobError::retryable(error.to_string()))?;
+        let refused = self.pending.last().filter(|_| !allowed);
+        let Some((_, binding)) = refused.cloned() else {
+            return self.next_secret();
+        };
+        let reason = "the creator of the run may no longer run workflows in the group";
+        let message = format!("secret `{}` refused: {reason}", binding.name);
+        self.refuse(&binding, None, "creator", message)
     }
 
     fn next_secret(&mut self) -> SecretNext {
@@ -375,7 +399,7 @@ impl ReleaseVaultSecrets {
                 JobError::permanent(format!("workflow run record is corrupt: {error}"))
             })?;
             self.verify_record(&record, false)?;
-            return self.next_secret();
+            return self.check_creator();
         }
         self.step = Step::RunConfig;
         let read = GetConfigOperation::new(self.run.realm_id);
@@ -425,7 +449,7 @@ impl ReleaseVaultSecrets {
                 result: Ok(Some(auth)),
             }) => {
                 self.verify_auth(&auth)?;
-                self.next_secret()
+                self.check_creator()
             }
             Ok(MetadataTransportMessage::WorkflowRunRead {
                 result: Ok(None) | Err(MetadataReadError::Forbidden),
@@ -640,6 +664,7 @@ enum Step {
     Idle,
     VerifyRun,
     RunConfig,
+    Creator,
     PeerRun {
         peer: NodeId,
         rest: Vec<NodeId>,
