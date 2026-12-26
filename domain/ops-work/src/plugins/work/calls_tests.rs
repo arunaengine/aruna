@@ -79,7 +79,7 @@ fn preparing_install_waits() {
     let mut decided = |state| {
         install.state = state;
         let admit = AdmitWork::new(&spec(&install), install.receiver);
-        let user = values_result(vec![Some(account.to_bytes(&actor).unwrap().into())]);
+        let user = values_result(vec![Some(account.to_bytes(&actor).unwrap())]);
         admit.decide(config_of(&install), row.clone(), user)
     };
     let held = decided(InstallState::Preparing).unwrap_err();

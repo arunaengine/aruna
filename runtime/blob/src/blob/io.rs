@@ -2476,7 +2476,7 @@ impl PartCheck {
 
 #[cfg(test)]
 mod tests {
-    use super::{HIDDEN_LIST_PAGE, PartCheck, backend_version, next_chunk, reader_at, take_page};
+    use super::{HIDDEN_LIST_PAGE, backend_version, next_chunk, reader_at, take_page};
     use aruna_core::errors::BlobError;
     use aruna_core::stream::BackendStream;
     use bytes::Bytes;
