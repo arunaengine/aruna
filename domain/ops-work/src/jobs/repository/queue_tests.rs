@@ -57,7 +57,8 @@ fn checked_holder(stored: &RepositoryLink) -> CheckLinkOperation {
     operation
         .next(IoResult::Values(vec![Some(link_bytes(stored))]))
         .unwrap();
-    operation.next(registry_answer()).unwrap();
+    let entry = Some(Value::from(vec![1]));
+    operation.next(IoResult::Values(vec![entry, None])).unwrap();
     operation
 }
 
@@ -226,7 +227,7 @@ fn deleted_dataset_unlinks() {
         .next(IoResult::Values(vec![Some(link_bytes(&link()))]))
         .unwrap();
     assert_eq!(
-        operation.next(no_record()),
+        operation.next(IoResult::Values(vec![None, None])),
         Ok(Next::Call(IoCall::child(ApplyChangeOperation::new(
             local_scope(),
             link(),
@@ -235,6 +236,21 @@ fn deleted_dataset_unlinks() {
     );
     let deleted = child::<Option<RepositoryLink>, LinkError>(Ok(None));
     assert_eq!(operation.next(deleted), Ok(Next::Done(None)));
+}
+
+// A hidden dataset may return, so its links and their tokens stay and nothing is pushed meanwhile.
+#[test]
+fn hidden_dataset_waits() {
+    let mut operation = check();
+    operation.first().unwrap();
+    operation
+        .next(IoResult::Values(vec![Some(link_bytes(&link()))]))
+        .unwrap();
+    let aside = Some(Value::from(vec![1]));
+    assert_eq!(
+        operation.next(IoResult::Values(vec![None, aside])),
+        Ok(Next::Done(Some(NOW_MS + REVIEW_POLL_MS)))
+    );
 }
 
 #[test]

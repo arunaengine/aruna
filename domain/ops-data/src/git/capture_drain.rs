@@ -175,7 +175,7 @@ impl CaptureDrainOperation {
             }
             self.known = None;
             self.step = CaptureStep::Record;
-            let read = DocumentRecordOperation::new(document_id);
+            let read = DocumentRecordOperation::new(document_id).or_hidden();
             return Ok(Next::Call(IoCall::child(read)));
         }
         self.page()
@@ -199,7 +199,8 @@ impl CaptureDrainOperation {
         Ok(Next::Call(IoCall::Delete(marks)))
     }
 
-    /// Snapshots the current mark's graph; a deleted document has no snapshot to take.
+    /// Snapshots the current mark's graph, also of a hidden document, whose history then misses
+    /// nothing when it returns; one that is gone has no snapshot to take.
     fn snapshot(&mut self) -> Turn {
         let (key, mark) = self.current.as_ref().ok_or(IoError::Unfinished)?;
         let Some((_, Some(record))) = &self.known else {
@@ -364,7 +365,7 @@ mod tests {
         drain.first().unwrap();
         let asked = drain.next(one(queued(0, "first")));
         assert_eq!(asked, Ok(Next::Call(configured_call(DOCUMENT))));
-        let record_read = IoCall::child(DocumentRecordOperation::new(DOCUMENT));
+        let record_read = IoCall::child(DocumentRecordOperation::new(DOCUMENT).or_hidden());
         let configured = git_answer(GitAnswer::Configured(false));
         assert_eq!(drain.next(configured), Ok(Next::Call(record_read)));
         assert_eq!(drain.storing, Some(true));
@@ -397,7 +398,7 @@ mod tests {
     /// event's failure never decides about this mark.
     fn snapshotting() -> CaptureDrainOperation {
         let mut drain = paging(true);
-        let record_read = IoCall::child(DocumentRecordOperation::new(DOCUMENT));
+        let record_read = IoCall::child(DocumentRecordOperation::new(DOCUMENT).or_hidden());
         let next = drain.next(one(queued(0, "first")));
         assert_eq!(next, Ok(Next::Call(record_read)));
         assert_eq!(drain.next(found()), snapshot_of("first"));
@@ -483,7 +484,7 @@ mod tests {
     fn preserves_every_revision() {
         let mut drain = paging(true);
         let rows = vec![queued(1, "first"), queued(2, "second"), queued(3, "third")];
-        let record_read = IoCall::child(DocumentRecordOperation::new(DOCUMENT));
+        let record_read = IoCall::child(DocumentRecordOperation::new(DOCUMENT).or_hidden());
         assert_eq!(drain.next(page(rows.clone())), Ok(Next::Call(record_read)));
         assert_eq!(drain.next(found()), snapshot_of("first"));
         assert_eq!(drain.next(done()), deleted(1));
