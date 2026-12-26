@@ -309,6 +309,14 @@ fn deleted_answer(effect: &MetadataEffect, graph_iri: &str) -> Option<MetadataEv
             graph_iri: graph_iri.clone(),
             contains: true,
         }),
+        // A read that a deletion overtakes finds nothing, as it would a moment later.
+        MetadataEffect::ExportRoCrate { .. }
+        | MetadataEffect::ExportRoCrateSummary { .. }
+        | MetadataEffect::ExportSummaryAt { .. }
+        | MetadataEffect::ExportRoCratePage { .. } => Some(MetadataEvent::Error {
+            graph_iri: Some(graph_iri.to_string()),
+            error: MetadataError::GraphNotFound,
+        }),
         _ if rejects_deleted(effect) => Some(MetadataEvent::Error {
             graph_iri: Some(graph_iri.to_string()),
             error: MetadataError::InvalidInput(format!("metadata graph `{graph_iri}` is deleted")),
@@ -326,11 +334,7 @@ fn rejects_deleted(effect: &MetadataEffect) -> bool {
             | MetadataEffect::SetGraphPolicy { .. }
             | MetadataEffect::AddGraphPeer { .. }
             | MetadataEffect::GetGraphPolicy { .. }
-            | MetadataEffect::ExportRoCrate { .. }
-            | MetadataEffect::ExportRoCrateSummary { .. }
-            | MetadataEffect::ExportSummaryAt { .. }
             | MetadataEffect::DescribeTitle { .. }
-            | MetadataEffect::ExportRoCratePage { .. }
             | MetadataEffect::PlanBatch { .. }
             | MetadataEffect::MergeBatch { .. }
     )
