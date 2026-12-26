@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_compute::registry::WorkspaceEndpoint;
+use aruna_core::compute::BackendError;
 use tracing::info;
 
 use super::settings::{compute_s3_endpoint, docker_workspace, session_s3_address};
@@ -34,8 +35,12 @@ pub(super) async fn build(
         docker_config.state_root = state_root.clone();
     }
     let session_s3 = session_s3_address(config.s3_address.as_deref(), &docker.session_subnet);
+    // Docker may still be starting: its missing socket is no wrong setting.
     let backend = aruna_compute::executor::docker::DockerBackend::with_config(docker_config)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| match error {
+            BackendError::Unavailable(message) => ComputeBuildError::Unavailable(message),
+            error => ComputeBuildError::Invalid(error.to_string()),
+        })?;
     aruna_compute::executor::ExecutorBackend::health(&backend)
         .await
         .map_err(|error| ComputeBuildError::Unavailable(error.to_string()))?;

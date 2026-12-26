@@ -11,7 +11,7 @@ use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::PENDING_PROJECTION_KEYSPACE;
 use aruna_core::metadata::AuthToken;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{HoldScope, Operation};
 use aruna_core::repository::remote::{
     NodeScope, RemoteAnswer, RemoteCall, RemoteFailure, StopReason,
 };
@@ -38,8 +38,8 @@ use crate::harvest::oai_pmh::parse::{
 };
 use crate::harvest::oai_pmh::request::{format_window, identify_url, list_records_url};
 use crate::harvest::repository::{
-    parse_provenance_read, parse_source_read, read_provenance_effect, read_source_effect,
-    write_provenance_effect, write_source_effect,
+    parse_provenance_read, parse_source_read, provenance_key, read_provenance_effect,
+    read_source_effect, write_provenance_effect, write_source_effect,
 };
 use crate::harvest::target_path::{HARVEST_PATH_BYTES, normalize_target_prefix};
 use crate::jobs::metadata_class::{MetadataFailure, classify_metadata};
@@ -552,6 +552,14 @@ type ApplyTurn = Turn<RecordApplied>;
 impl Operation for ApplyRecordOperation {
     type Output = RecordApplied;
     type Error = HarvestFailure;
+
+    /// Two connectors with one namespace may bring the same record at once.
+    fn hold_scope(&self) -> Option<HoldScope> {
+        let (source, identifier) = (&self.source, &self.record.header.identifier);
+        let key = provenance_key(source.group_id, &source.namespace, identifier);
+        let shard = blake3::hash(&key).as_bytes()[0] % 64;
+        Some(HoldScope::HarvestRecord(shard))
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

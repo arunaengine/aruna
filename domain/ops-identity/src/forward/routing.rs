@@ -149,7 +149,7 @@ impl ForwardHoldersOperation {
                 MetadataTransportMessage::ForwardUpdateDocument { .. }
             ),
             failures: Vec::new(),
-            not_found: usize::from(local_held),
+            not_found: usize::from(local_held && !local_capacity),
             capacity: usize::from(local_capacity && local_held),
         }
     }

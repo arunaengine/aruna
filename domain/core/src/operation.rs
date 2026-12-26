@@ -149,6 +149,9 @@ pub enum HoldScope {
     /// The admissions and reclaims of one distributed set on this node, so a range is never
     /// purged while the member takes it back.
     DistributionSet(ulid::Ulid),
+    /// Applying the harvested records of one of 64 shards, as two connectors may bring the same
+    /// record.
+    HarvestRecord(u8),
 }
 
 /// How the runner groups an operation's storage calls.
