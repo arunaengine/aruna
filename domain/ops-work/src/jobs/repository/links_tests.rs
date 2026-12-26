@@ -640,6 +640,30 @@ fn check_replaces_row() {
     assert!(deletes.iter().map(|row| row.0).eq([LINK_QUEUE_KEYSPACE]));
 }
 
+#[test]
+fn local_changed_reschedules() {
+    let mut stored = pulling();
+    stored.active_job = Some(job(1));
+    let pull = stored.pull_mut().unwrap();
+    pull.latest_remote_id = Some("v2".into());
+    pull.next_check_ms = NOW_MS + 10_000;
+    let mut op = operation(LinkChange::LocalChanged { job_id: job(1) });
+    let step = read(&mut op, Some(&stored));
+    let rows = written(&step);
+    assert_eq!(
+        keyspaces(&rows),
+        [REPOSITORY_LINK_KEYSPACE, LINK_QUEUE_KEYSPACE]
+    );
+    let entry: LinkQueueEntry = postcard::from_bytes(&rows[1].2).unwrap();
+    assert_eq!(entry.due_at_ms, NOW_MS + 10_000);
+    let step = commit(&mut op, step);
+    assert!(schedules(&step));
+    let saved = outcome(step).unwrap().unwrap();
+    assert_eq!(saved.status, LinkStatus::Enabled);
+    assert_eq!(saved.active_job, None);
+    assert_eq!(saved.pull_reason(), Some("local_changed"));
+}
+
 fn queue_entry(due_at_ms: u64) -> LinkQueueEntry {
     LinkQueueEntry {
         document_id: Ulid::from_bytes([4u8; 16]),
