@@ -222,6 +222,19 @@ fn sync_peers_rotate() {
     assert!(second.peers.iter().any(|peer| !first.peers.contains(peer)));
 }
 
+// A topic this node misses is asked at every peer in turn, as only one of them may hold it.
+#[tokio::test]
+async fn missing_topic_rotates() {
+    let root = TempDir::new().unwrap();
+    let service = open_restart_service(root.path(), "storage").await;
+    let peers: Vec<_> = (1..=9).map(node).collect();
+    let id = topic(77);
+    let first = service.sync_peer_selection(&peers, &id).unwrap();
+    service.advance_cursor(id, first.round).unwrap();
+    let second = service.sync_peer_selection(&peers, &id).unwrap();
+    assert_eq!(first.peers.union(&second.peers).count(), peers.len());
+}
+
 #[test]
 fn sync_topics_grouped() {
     let topics = [topic(1), topic(2), topic(3)];

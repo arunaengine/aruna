@@ -24,6 +24,9 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
+/// Counts the rounds of a topic that this node still misses, until its genesis arrives.
+const NO_GENESIS: ::irokle::OpId = ::irokle::OpId::from_bytes([0; 32]);
+
 impl DocumentSyncService {
     pub async fn sync_with_peers(
         &self,
@@ -168,9 +171,7 @@ impl DocumentSyncService {
     }
 
     fn next_sync_round(&self, topic_id: ::irokle::TopicId) -> Result<u64> {
-        let Some(genesis) = self.topic_genesis(topic_id)? else {
-            return Ok(0);
-        };
+        let genesis = self.topic_genesis(topic_id)?.unwrap_or(NO_GENESIS);
         current_cursor(&self.fanout_cursors, topic_id, genesis)
     }
 
@@ -179,9 +180,7 @@ impl DocumentSyncService {
         topic_id: ::irokle::TopicId,
         round: u64,
     ) -> Result<()> {
-        let Some(genesis) = self.topic_genesis(topic_id)? else {
-            return Ok(());
-        };
+        let genesis = self.topic_genesis(topic_id)?.unwrap_or(NO_GENESIS);
         advance_cursor(&self.fanout_cursors, topic_id, genesis, round)
     }
 
@@ -361,6 +360,8 @@ impl DocumentSyncService {
         }
         type SyncGroups =
             BTreeMap<BTreeSet<PeerId>, (PeerSelection, Vec<(::irokle::TopicId, u64)>)>;
+        // A group of nodes that fails must not keep the groups after it from their turn.
+        let mut failed = Ok(());
         for chunk in topic_ids.chunks(BATCH_TOPIC_LIMIT) {
             let mut groups: SyncGroups = BTreeMap::new();
             for topic_id in chunk.iter().copied() {
@@ -389,10 +390,10 @@ impl DocumentSyncService {
                     self.advance_cursor(topic_id, round)?;
                 }
                 self.flush_database()?;
-                result?;
+                failed = failed.and(result);
             }
         }
-        Ok(())
+        failed
     }
 
     async fn sync_topic_batch(
