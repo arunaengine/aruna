@@ -876,6 +876,7 @@ fn frames_match_routes() {
         }),
         applet: None,
         session: None,
+        storage_rules: Vec::new(),
     };
     let body = serde_json::to_value(WorkflowRunBody::from(&record)).unwrap();
     assert_eq!(run_json(&record), body);

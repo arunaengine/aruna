@@ -228,6 +228,7 @@ async fn releases_workflow_secrets() {
         automation: None,
         applet: None,
         session: None,
+        storage_rules: Vec::new(),
     };
     ctx.storage_handle
         .send_storage_effect(StorageEffect::Write {

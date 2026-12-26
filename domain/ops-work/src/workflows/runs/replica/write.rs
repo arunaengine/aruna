@@ -26,6 +26,7 @@ use aruna_workflow_contract::preflight::RunLogEntry;
 use byteview::ByteView;
 use ulid::Ulid;
 
+use super::super::rules::join_rules;
 use super::super::run_row;
 use super::{
     CLEANUP_ROWS, MAX_CHUNKS, MAX_PRIOR_TRANSFERS, STALE_STAGE_MS, chunk_target, keep_stored,
@@ -950,15 +951,23 @@ fn hold_once(slot: &mut Option<Vec<u8>>, bytes: Vec<u8>) -> Result<(), CatalogEr
     Ok(())
 }
 
-/// Writes `run` and its visitor index row unless the stored copy is newer.
+/// Writes `run` and its visitor index row unless the stored copy is newer. The storage rules of
+/// both copies stay either way, as a run never loses one.
 fn push_run(
     writes: &mut Vec<(&'static str, Key, ByteView)>,
     stored: Option<&WorkflowRunRecord>,
     run: &WorkflowRunRecord,
 ) -> Result<(), CatalogError> {
-    if stored.is_some_and(|old| keep_stored(old, run)) {
+    let known = stored.map_or(&[][..], |old| &old.storage_rules);
+    let storage_rules = join_rules(known, &run.storage_rules)?;
+    let newer = stored.filter(|old| keep_stored(old, run));
+    if newer.is_some_and(|old| old.storage_rules == storage_rules) {
         return Ok(());
     }
+    let run = &WorkflowRunRecord {
+        storage_rules,
+        ..newer.unwrap_or(run).clone()
+    };
     writes.push(run_row(run)?);
     if let Some(index_key) = run.visitor_index_key() {
         writes.push((APPLETS_KEYSPACE, index_key, ByteView::from(Vec::new())));

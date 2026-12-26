@@ -80,6 +80,7 @@ fn resolves_precaptured_link() {
         automation: None,
         applet: None,
         session: None,
+        storage_rules: Vec::new(),
     };
     let link_target = Target {
         bucket: "data".into(),
@@ -217,6 +218,7 @@ fn prefers_directory_pin() {
         automation: None,
         applet: None,
         session: None,
+        storage_rules: Vec::new(),
     };
     let child = Target {
         bucket: "data".into(),
@@ -332,6 +334,7 @@ fn base_run() -> WorkflowRunRecord {
         automation: None,
         applet: None,
         session: None,
+        storage_rules: Vec::new(),
     }
 }
 
