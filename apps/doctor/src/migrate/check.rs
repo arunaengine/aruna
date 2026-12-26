@@ -10,8 +10,12 @@ use super::compare::{
 };
 use super::decide::{KEPT_RUNS, hides_compute};
 use super::earlier_rows::{NARROW_LINKS, read_facts, read_link};
-use super::kinds::{Kind, kind_of};
+use super::kinds::{Kind, kind_in};
+use super::later_rows::{Told, tell_row};
+use super::registers::{REGISTER_SPACES, RegisterWrite, counting_writes, writer_view};
+use super::release::{Release, TAKEN};
 use super::rows::{OldNode, RowError, decode};
+use super::sync_store::is_left;
 use crate::bundle::{check_target_path, node_id};
 use crate::error::CliError;
 use crate::migrate::refused;
@@ -40,7 +44,7 @@ use aruna_core::structs::execution::notification_watch::parse_watch_key;
 use aruna_core::structs::identity::auth::Role;
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
-use aruna_core::structs::identity::node_layout::MIGRATION_ROW;
+use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, SOURCE_ROW};
 use aruna_core::structs::identity::node_state::PersistedNodeState;
 use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmConfigDocument};
 use aruna_core::structs::identity::user::User;
@@ -79,7 +83,7 @@ const PROGRESS_ROWS: u64 = 1_000_000;
 /// The kind of the keyspaces that the migration drops, joins or fills.
 pub(super) const CHANGED_KEYSPACE: &str = "keyspace of another form";
 /// The keyspaces whose rows get another form one by one, so that their number stays.
-const SAME_NUMBER: [&str; 7] = [
+const SAME_NUMBER: [&str; 9] = [
     names::NOTIFICATION_INBOX_KEYSPACE,
     names::NOTIFICATION_OUTBOX_KEYSPACE,
     names::OBJECT_METADATA_KEYSPACE,
@@ -87,6 +91,8 @@ const SAME_NUMBER: [&str; 7] = [
     names::STORAGE_BACKEND_KEYSPACE,
     names::BACKEND_INDEX_KEYSPACE,
     names::SCHEDULE_INDEX_KEYSPACE,
+    names::AUTOMATIONS_KEYSPACE,
+    names::AUTOMATION_RUNS_KEYSPACE,
 ];
 
 /// The keyspaces that keep their rows and get others from the event log: the checkpoints of edits
@@ -115,6 +121,8 @@ pub struct CheckRequest {
     pub files_at: Option<PathBuf>,
     /// Reads each stored file to compare its hash.
     pub hash_files: bool,
+    /// The release that wrote a node before its migration, unless its data shows it.
+    pub release: Option<Release>,
 }
 
 pub async fn check_node(request: CheckRequest) -> Result<(), CliError> {
@@ -124,7 +132,11 @@ pub async fn check_node(request: CheckRequest) -> Result<(), CliError> {
 
 fn write_result(request: CheckRequest) -> Result<(), BackupError> {
     let Some(output) = request.output.clone() else {
-        return Check::read(request)?.write(std::io::stdout().lock());
+        let check = Check::read(request)?;
+        if check.is_first() {
+            eprintln!("{FIRST_STEP}");
+        }
+        return check.write(std::io::stdout().lock());
     };
     // Told before the node is read, which may take long.
     if output.try_exists()? {
@@ -137,6 +149,7 @@ fn write_result(request: CheckRequest) -> Result<(), BackupError> {
     check_target_path(&folders, &output)?;
     let check = Check::read(request)?;
     let findings = check.findings();
+    let is_first = check.is_first();
     let file = File::create_new(&output)?;
     check.write(BufWriter::new(&file))?;
     file.sync_all()?;
@@ -148,6 +161,9 @@ fn write_result(request: CheckRequest) -> Result<(), BackupError> {
     }
     if findings.iter().any(|finding| finding.what == OPEN_CHANGES) {
         println!("{SETTLE_PLACEMENT}");
+    }
+    if is_first {
+        println!("{FIRST_STEP}");
     }
     println!(
         "{} holds the result. Put it beside the others with `compare`.",
@@ -176,6 +192,8 @@ pub(super) struct Check {
     copies: Vec<u64>,
     lost_copies: Vec<u64>,
     versions: Vec<u64>,
+    /// The writes of secrets and notification settings, with their keys.
+    registers: Vec<RegisterWrite>,
     /// Whether the folder of a storage is there.
     folders: BTreeMap<PathBuf, bool>,
     problems: Vec<String>,
@@ -195,10 +213,11 @@ impl Check {
         for name in names {
             check.read_keyspace(&name)?;
         }
+        check.add_registers()?;
         if !check.problems.is_empty() {
             let problems = check.problems.join("\n- ");
             return Err(refused(format!(
-                "this node cannot be checked:\n- {problems}"
+                "this node cannot be checked. {TAKEN} What stands in the way:\n- {problems}"
             )));
         }
         let own = *check.node.id();
@@ -207,6 +226,11 @@ impl Check {
         }
         check.find_gaps();
         Ok(check)
+    }
+
+    /// Whether the first step of the migration has yet to change the folder of a later release.
+    fn is_first(&self) -> bool {
+        self.node.is_untouched() && self.node.release() == Release::Alpha232
     }
 
     /// Writes the result line by line, as [`Line`] describes it.
@@ -303,6 +327,7 @@ impl Check {
             copies: Vec::new(),
             lost_copies: Vec::new(),
             versions: Vec::new(),
+            registers: Vec::new(),
             folders: BTreeMap::new(),
             problems: Vec::new(),
         })
@@ -311,7 +336,8 @@ impl Check {
     fn read_keyspace(&mut self, name: &str) -> Result<(), BackupError> {
         // The graph store of this release makes keyspaces of its own, which no old node has.
         let is_own = self.node.form() == Form::New && name.starts_with(names::GRAPH_SPACE_PREFIX);
-        let Some(kind) = kind_of(name).or(is_own.then_some(Kind::Absent)) else {
+        let known = kind_in(self.node.release(), name);
+        let Some(kind) = known.or(is_own.then_some(Kind::Absent)) else {
             if self.node.is_untouched() {
                 self.find(Weight::Unchecked, OTHER_ROWS, name, "any of them");
                 return Ok(());
@@ -336,8 +362,19 @@ impl Check {
                     first.get_or_insert_with(|| format!("{}: {error}", hex::encode(&key)));
                 }
             }
+            match node.tell_row(name, &key, &value) {
+                Ok(told) => told.iter().for_each(|told| self.find_told(told)),
+                Err(RowError::Stopped(error)) => return Err(error),
+                // What stops the migration or gets lost has to be told completely.
+                Err(RowError::Unreadable(error)) => self.problems.push(format!(
+                    "the row {} of the keyspace {name} cannot be read: {error}",
+                    hex::encode(&key)
+                )),
+            }
         }
-        if let Some(first) = first.as_ref().filter(|_| self.node.is_untouched()) {
+        // A secret or a setting that cannot be read would leave an older one in the result.
+        let is_loose = self.node.is_untouched() && !REGISTER_SPACES.contains(&name);
+        if let Some(first) = first.as_ref().filter(|_| is_loose) {
             let found = self.find(Weight::Unchecked, OTHER_ROWS, name, first);
             found.number = unreadable;
         } else if let Some(first) = first {
@@ -486,6 +523,8 @@ impl Check {
                 let step = String::from_utf8_lossy(value);
                 self.find(Weight::Left, NOT_READY, "this node", &step);
             }
+            // Only the migrated node has it.
+            names::NODE_STATE_KEYSPACE if key == SOURCE_ROW => {}
             // Before the first step they have an even older form. Those of others stay behind.
             names::NODE_INFO_KEYSPACE if !self.node.is_untouched() && key == self.node.id() => {
                 let facts = match self.node.form() {
@@ -508,7 +547,9 @@ impl Check {
                     } => places.as_ref().is_some_and(Vec::is_empty) && contents.is_empty(),
                     _ => false,
                 };
-                if self.node.form() == Form::New && is_narrow && link.revoked_at.is_none() {
+                let is_told =
+                    self.node.form() == Form::New || self.node.release() != Release::Alpha159;
+                if is_told && is_narrow && link.revoked_at.is_none() {
                     let id = link.id.to_string();
                     self.find(Weight::Left, NARROW_LINKS, "this node", &id);
                 }
@@ -528,6 +569,15 @@ impl Check {
             names::BLOB_HEAD_KEYSPACE => {
                 let head = decode_short(value, 1, self.node.is_untouched())?;
                 return self.add_head(key, &head);
+            }
+            _ if REGISTER_SPACES.contains(&name) => {
+                let (node, realm_id) = (self.node.clone(), self.config.realm_id);
+                let write = RegisterWrite::read(realm_id, (name, value), |key| {
+                    let row = node.get(names::SYNC_REVISION_KEYSPACE, key)?;
+                    Ok(row.map(|row| row.to_vec()))
+                });
+                self.registers.push(write?);
+                self.add_other(name, kind, key, value);
             }
             names::CRAQLE_GRAPHS_KEYSPACE => return self.add_graph(key, value),
             names::CRAQLE_QUADS_KEYSPACE => {
@@ -555,8 +605,14 @@ impl Check {
         let mut settings = lasting(&self.config);
         let held = self.entry("realm settings", "all", Place::Everywhere);
         held.number(FLOOR, settings.revocation_floor);
-        // `decide` adds this one policy, so it is a fact of its own.
-        if hides_compute(&settings) && settings.features.get(&Feature::Runs) == Some(&KEPT_RUNS) {
+        // `decide` adds this one policy to the settings of the earlier release, so it is a fact of
+        // its own.
+        let is_earlier = self.node.release() == Release::Alpha159;
+        let held = self.entry("realm settings", "all", Place::Everywhere);
+        if is_earlier
+            && hides_compute(&settings)
+            && settings.features.get(&Feature::Runs) == Some(&KEPT_RUNS)
+        {
             settings.features.remove(&Feature::Runs);
             held.count(RUNS, b"", b"");
         }
@@ -583,10 +639,13 @@ impl Check {
             found.number = shards;
         }
         for token in self.config.revoked_tokens.clone() {
-            // The migration lets each entry end a week later, as this release reads it.
-            let ends = match self.node.form() {
-                Form::Old => token.expires_at.saturating_add(LASTING_GRANT_SECS),
-                Form::New => token.expires_at,
+            // The migration lets each entry of the earlier release end a week later, as this one
+            // reads it.
+            let ends = match (self.node.form(), self.node.release()) {
+                (Form::Old, Release::Alpha159) => {
+                    token.expires_at.saturating_add(LASTING_GRANT_SECS)
+                }
+                _ => token.expires_at,
             };
             let id = token.token_hash.get(..16).unwrap_or(&token.token_hash);
             let held = self.entry("revoked token", id, Place::Everywhere);
@@ -1012,6 +1071,41 @@ impl Check {
         self.entries.get_mut(&("document", document))
     }
 
+    /// Adds the writes of secrets and notification settings that count here. Every node has to hold
+    /// the same ones, and only the author of each can announce it.
+    fn add_registers(&mut self) -> Result<(), BackupError> {
+        let realm_id = self.config.realm_id;
+        let state = reducer_state_key(&AdminDocumentTarget::RealmConfig { realm_id });
+        let state = self.node.get(names::DOCUMENT_STATE_KEYSPACE, &state)?;
+        let state = state.and_then(|state| decode::<AdminDocumentState>(&state).ok());
+        let view = state.as_ref().map(writer_view).unwrap_or_default();
+        let writes = std::mem::take(&mut self.registers);
+        for write in counting_writes(&writes, &view).into_values().flatten() {
+            let (kind, id) = match &write.target {
+                DocumentTarget::OwnerSecret { part, .. } => {
+                    ("secret", format!("{} ({part:?})", write.name))
+                }
+                _ => ("notification setting", write.name.clone()),
+            };
+            let held = self.entry(kind, &id, Place::Everywhere);
+            held.count("content", &write.target.storage_key(), &write.hash);
+            match &write.change {
+                Some(change) => held.write_author(&change.current),
+                None => drop(self.find(Weight::Lost, NO_REVISION, kind, &id)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds what a row means for the migration, before it starts.
+    fn find_told(&mut self, told: &Told) {
+        let weight = match told.stops {
+            true => Weight::Lost,
+            false => Weight::Left,
+        };
+        self.find(weight, told.what, "this node", &told.id);
+    }
+
     /// Counts a row that no other question is about.
     fn add_other(&mut self, name: &str, kind: Kind, key: &[u8], value: &[u8]) {
         if self.node.form() == Form::New && names::RETIRED_KEYSPACES.contains(&name) {
@@ -1205,17 +1299,25 @@ pub(super) const NO_FACTS: &str = "no facts about the node itself (addresses, ex
                                    which its next start makes anew";
 /// Rows of a node without the first step, which brings them up to date.
 pub(super) const OTHER_ROWS: &str = "rows of an unknown form, which were not compared";
+pub(super) const ODD_HISTORY: &str =
+    "rows of the old history have an unknown form, which stops the migration";
+const FIRST_STEP: &str = "The first step changes this folder, and the old release cannot read all of it \
+     afterwards. Only a copy from before that step is a way back.\nThe step gives some rows \
+     another form. Only `migrate --dry-run` after it names every row that still stops the migration.";
 /// The finding that only the old release can solve.
 pub(super) const OPEN_CHANGES: &str = "unfinished move of shards";
+/// Without it nobody can announce the write to a node that joins later.
+const NO_REVISION: &str = "writes without a revision";
 /// The findings that the option for another folder can solve.
 pub(super) const NO_FILE: &str = "stored copies without their file";
 pub(super) const NO_FOLDER: &str = "stored copies whose folder is not there, so none was checked";
 
 /// The databases of a stopped node, open only for reads and locked meanwhile.
 enum StoppedNode {
-    /// Release 3.0.0-alpha.159, and whether the first step of its migration never ran.
+    /// A node before its migration, and whether the first step never ran.
     Old(Box<OldNode>, [u8; 32], bool),
-    New(Database, Snapshot, [u8; 32]),
+    /// A migrated node, and the release it comes from.
+    New(Database, Snapshot, [u8; 32], Release),
 }
 
 type NodeRows<'a> = Box<dyn Iterator<Item = Result<(ByteView, ByteView), BackupError>> + 'a>;
@@ -1228,7 +1330,12 @@ impl StoppedNode {
         let names = main.keyspace_names()?;
         if (names.iter()).any(|name| name.starts_with(names::GRAPH_SPACE_PREFIX)) {
             let (node, snapshot) = (node_id(&main)?, main.snapshot());
-            return Ok(Self::New(main, snapshot, node));
+            let rows = main.existing_keyspace(names::NODE_STATE_KEYSPACE)?;
+            let source = rows
+                .map(|rows| snapshot.get(&rows, SOURCE_ROW))
+                .transpose()?;
+            let release = Release::noted(source.flatten().as_deref())?;
+            return Ok(Self::New(main, snapshot, node, release));
         }
         let is_untouched = stored_layout(&main)?.is_none();
         if !is_untouched {
@@ -1237,7 +1344,8 @@ impl StoppedNode {
         let node = node_id(&main)?;
         let craqle = (request.craqle_path.clone()).unwrap_or_else(|| root.join("craqle"));
         let sync = (request.sync_path.clone()).unwrap_or_else(|| root.join("document-sync"));
-        let old = OldNode::open(main, &sync, &craqle.join("store"))?;
+        let mut old = OldNode::open(main, &sync, &craqle.join("store"))?;
+        old.release = Release::of(&old, request.release)?;
         Ok(Self::Old(Box::new(old), node, is_untouched))
     }
 
@@ -1250,7 +1358,32 @@ impl StoppedNode {
 
     fn id(&self) -> &[u8; 32] {
         match self {
-            Self::Old(_, node, _) | Self::New(_, _, node) => node,
+            Self::Old(_, node, _) | Self::New(_, _, node, _) => node,
+        }
+    }
+
+    fn release(&self) -> Release {
+        match self {
+            Self::Old(old, ..) => old.release,
+            Self::New(.., release) => *release,
+        }
+    }
+
+    /// What a row of an old node means for its migration.
+    fn tell_row(&self, name: &str, key: &[u8], value: &[u8]) -> Result<Vec<Told>, RowError> {
+        match self {
+            Self::Old(old, ..) => {
+                let mut told = tell_row(old, name, key, value)?;
+                if old.release == Release::Alpha232 && !is_left(old.release, name, key, value) {
+                    told.push(Told {
+                        what: ODD_HISTORY,
+                        stops: true,
+                        id: format!("{} in {name}", hex::encode(key)),
+                    });
+                }
+                Ok(told)
+            }
+            Self::New(..) => Ok(Vec::new()),
         }
     }
 
@@ -1268,7 +1401,7 @@ impl StoppedNode {
     fn get(&self, name: &str, key: &[u8]) -> Result<Option<ByteView>, BackupError> {
         match self {
             Self::Old(old, ..) => old.get(name, key),
-            Self::New(database, snapshot, _) => match database.existing_keyspace(name)? {
+            Self::New(database, snapshot, ..) => match database.existing_keyspace(name)? {
                 Some(rows) => Ok(snapshot.get(&rows, key)?),
                 None => Ok(None),
             },
@@ -1279,7 +1412,7 @@ impl StoppedNode {
     fn rows<'a>(&'a self, name: &'a str) -> Result<NodeRows<'a>, BackupError> {
         Ok(match self {
             Self::Old(old, ..) => Box::new(old.rows(name)?),
-            Self::New(database, snapshot, _) => {
+            Self::New(database, snapshot, ..) => {
                 let rows = database.existing_keyspace(name)?;
                 let rows = rows.map(|rows| snapshot.iter(&rows));
                 Box::new((rows.into_iter().flatten()).map(|row| Ok(row.into_inner()?)))

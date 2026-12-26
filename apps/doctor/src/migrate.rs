@@ -1,4 +1,4 @@
-//! Brings a stopped node of release 3.0.0-alpha.159 into a new folder in the form of this release.
+//! Brings a stopped node of release 3.0.0-alpha.159 or 3.0.0-alpha.232 into a new folder.
 //! The old folder keeps its rows, and the new one appears once each of its rows was compared.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
@@ -12,14 +12,15 @@ use crate::storage::{STAGING_PREFIX, ensure_target_path};
 use admin_events::OpenChange;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, IMPORT_INTENT_KEYSPACE, NODE_STATE_KEYSPACE};
-use aruna_core::structs::identity::node_layout::MIGRATION_ROW;
+use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, SOURCE_ROW};
 use commonstorage::backup::BackupError;
 use commonstorage::staging::Staging;
 use commonstorage::{Database, DatabaseKind, Durability, KeyspaceOptions, OpenOptions};
 use compare::{OpenShards, read_shards};
 use irokle::DatabaseStorage;
 use irokle::storage::StoragePressure;
-use kinds::{Entry, Kind, graph_entry, kind_of, node_entry};
+use kinds::{Entry, Kind, graph_entry, node_entry};
+use release::{Release, TAKEN};
 use rows::{Fate, NewRows, OldNode, RowCount, Run, Written, count_written};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -39,9 +40,14 @@ mod graphs;
 mod holder_tests;
 mod join;
 mod kinds;
+mod later_rows;
 #[cfg(test)]
 mod peer_tests;
 mod postings;
+#[cfg(test)]
+mod realm_tests;
+mod registers;
+pub mod release;
 mod rows;
 mod sync_store;
 pub mod take;
@@ -87,14 +93,17 @@ pub struct MigrateOutput {
     problems: Vec<String>,
 }
 
-pub async fn migrate_node(request: MigrateRequest) -> Result<(), CliError> {
-    let migrate = move || migrate(&request, free_space);
+/// Migrates a node of the release `named`, or of the one that its data shows.
+pub async fn migrate_node(request: MigrateRequest, named: Option<Release>) -> Result<(), CliError> {
+    let migrate = move || migrate_from(&request, named, free_space);
     let output = tokio::task::spawn_blocking(migrate).await??;
     println!("{}", serde_json::to_string_pretty(&output)?);
     if !output.problems.is_empty() {
         let problems = output.problems.join("\n- ");
-        let message =
-            format!("this node cannot be migrated, and nothing was written:\n- {problems}");
+        let message = format!(
+            "this node cannot be migrated, and nothing was written. {TAKEN} What stands in the \
+             way:\n- {problems}"
+        );
         return Err(refused(message).into());
     }
     let Some(to) = &output.to else {
@@ -119,8 +128,9 @@ pub async fn migrate_node(request: MigrateRequest) -> Result<(), CliError> {
     Ok(())
 }
 
-fn migrate(
+fn migrate_from(
     request: &MigrateRequest,
+    named: Option<Release>,
     free: impl Fn(&Path) -> Result<u64, BackupError>,
 ) -> Result<MigrateOutput, BackupError> {
     let from = &request.from;
@@ -145,9 +155,11 @@ fn migrate(
         _ => None,
     };
     let kind = main.kind();
-    let old = OldNode::open(main, &sync, &craqle.join("store"))?;
+    let mut old = OldNode::open(main, &sync, &craqle.join("store"))?;
+    old.release = Release::of(&old, named)?;
     let mut problems = Vec::new();
-    let content = check_entries(from, |name| node_entry(name, kind), &mut problems)?;
+    let entry_of = |name: &str| node_entry(name, kind).or(old.release.left_entry(name));
+    let content = check_entries(from, entry_of, &mut problems)?;
     check_entries(&craqle, graph_entry, &mut problems)?;
     for folder in [&sync, &craqle.join("store")] {
         let entry = |name: &str| kind.owns_file(name).then_some(Entry::Database);
@@ -220,6 +232,17 @@ impl MigrateOutput {
         // The node does not start with this row, which goes once the realm has decided.
         let open = serde_json::to_vec(&run.open_changes).map_err(std::io::Error::from)?;
         run.new.write(NODE_STATE_KEYSPACE, MIGRATION_ROW, &open)?;
+        if old.release == Release::Alpha232 {
+            let release = old.release.to_string();
+            let row = release.as_bytes();
+            run.new.write(NODE_STATE_KEYSPACE, SOURCE_ROW, row)?;
+            let note = format!(
+                "this node comes from release {}, or {release}",
+                Release::Alpha231
+            );
+            run.notes.push(note);
+        }
+        later_rows::report_told(&mut run);
         self.open_changes = std::mem::take(&mut run.open_changes);
         self.problems.append(&mut run.problems);
         if run.unseen > 0 {
@@ -253,7 +276,7 @@ impl MigrateOutput {
 fn move_rows(run: &mut Run<'_>) -> Result<(), BackupError> {
     for name in run.old.names()? {
         let old = run.old;
-        match kind_of(&name) {
+        match old.kind_of(&name) {
             Some(Kind::Keep | Kind::Rights) => run.each_row(&name, |new, key, value| {
                 let is_known = forms::read_row(old, &name, key, value)?;
                 new.write(&name, key, value)?;
@@ -290,11 +313,12 @@ fn check_form(main: &Database, from: &Path) -> Result<(), BackupError> {
 /// Looks for keyspaces that nobody named, and for rows that no old server can have.
 fn check_kinds(old: &OldNode, problems: &mut Vec<String>) -> Result<(), BackupError> {
     for name in old.names()? {
-        match kind_of(&name) {
+        match old.kind_of(&name) {
             Some(Kind::Keep | Kind::Rights | Kind::Step(_) | Kind::Drop) => {}
             Some(Kind::Absent) if !old.holds_rows(&name)? => {}
             Some(Kind::Absent) => problems.push(format!(
-                "the keyspace {name} holds rows, which no server of release 3.0.0-alpha.159 has"
+                "the keyspace {name} holds rows, which no server of release {} has",
+                old.release
             )),
             None => problems.push(format!("this command does not know the keyspace {name}")),
         }
@@ -370,6 +394,14 @@ fn create_target(folder: &Path, kind: DatabaseKind) -> Result<Database, BackupEr
         rows.clear()?;
     }
     Ok(target)
+}
+
+#[cfg(test)]
+fn migrate(
+    request: &MigrateRequest,
+    free: impl Fn(&Path) -> Result<u64, BackupError>,
+) -> Result<MigrateOutput, BackupError> {
+    migrate_from(request, None, free)
 }
 
 #[cfg(test)]

@@ -226,17 +226,18 @@ async fn run_command() -> Result<(), CliError> {
             craqle_path,
             sync_path,
             open_shards,
+            release,
             dry_run,
         } => {
-            migrate_node(MigrateRequest {
+            let request = MigrateRequest {
                 from,
                 to,
                 craqle_path,
                 sync_path,
                 open_shards,
                 dry_run,
-            })
-            .await?
+            };
+            migrate_node(request, release).await?
         }
         Commands::Check {
             database_path,
@@ -245,6 +246,7 @@ async fn run_command() -> Result<(), CliError> {
             output,
             files_at,
             hash_files,
+            release,
         } => {
             check_node(CheckRequest {
                 database_path,
@@ -253,6 +255,7 @@ async fn run_command() -> Result<(), CliError> {
                 output,
                 files_at,
                 hash_files,
+                release,
             })
             .await?
         }

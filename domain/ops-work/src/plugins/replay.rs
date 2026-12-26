@@ -33,7 +33,7 @@ use super::rows::{
 use aruna_ops_identity::realm::mutate_placement::node_kind;
 
 pub(crate) const COVERAGE_ROW: u8 = b'c';
-const REPLAY_ROW: u8 = b'r';
+pub const REPLAY_ROW: u8 = b'r';
 
 type Coverage = BTreeMap<TriggerKind, BTreeSet<String>>;
 

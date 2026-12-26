@@ -1,11 +1,13 @@
-//! Names every kind of data that a stopped node of release 3.0.0-alpha.159 can hold, and what the
-//! migration does with it. Whatever has no name here stops the migration.
+//! Names every kind of data that a stopped node of release 3.0.0-alpha.159 or 3.0.0-alpha.232 can
+//! hold, and what the migration does with it. Whatever has no name here stops the migration.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::release::Release;
 use super::rows::Run;
 use super::{
-    admin_events, announce, documents, earlier_rows, events, graphs, postings, sync_store,
+    admin_events, announce, documents, earlier_rows, events, graphs, later_rows, postings,
+    sync_store,
 };
 use aruna_core::git;
 use aruna_core::keyspaces as names;
@@ -33,9 +35,14 @@ pub(super) enum Kind {
     Absent,
 }
 
-/// The kind of the rows in the keyspace `name`. The names of the two databases beside that of the
-/// node begin with the prefix their rows have in one database.
-pub(super) fn kind_of(name: &str) -> Option<Kind> {
+/// The kind of the rows in the keyspace `name` of a node of `release`. The names of the two databases
+/// beside that of the node begin with the prefix their rows have in one database.
+pub(super) fn kind_in(release: Release, name: &str) -> Option<Kind> {
+    // The earlier release did not have such rows.
+    let later = |kind| match release {
+        Release::Alpha159 => Kind::Absent,
+        Release::Alpha231 | Release::Alpha232 => kind,
+    };
     if name == names::CRAQLE_ROWS_KEYSPACE {
         return Some(Kind::Absent);
     }
@@ -78,6 +85,12 @@ pub(super) fn kind_of(name: &str) -> Option<Kind> {
         names::SCHEDULE_INDEX_KEYSPACE => Kind::Step(earlier_rows::split_queue),
         names::SHARE_LINK_KEYSPACE => Kind::Step(earlier_rows::renew_links),
         names::NODE_INFO_KEYSPACE => Kind::Step(earlier_rows::renew_facts),
+        // The later release lets a revocation end as this one does.
+        names::REALM_CONFIG_KEYSPACE | names::DOCUMENT_STATE_KEYSPACE
+            if release == Release::Alpha232 =>
+        {
+            Kind::Rights
+        }
         // The rest of both is left to the decision over the rights of the realm.
         names::REALM_CONFIG_KEYSPACE => Kind::Step(earlier_rows::renew_config),
         names::DOCUMENT_STATE_KEYSPACE => Kind::Step(earlier_rows::renew_state),
@@ -339,19 +352,19 @@ pub(super) fn kind_of(name: &str) -> Option<Kind> {
         | policies::BULK_RUN_KEYSPACE
         | policies::POLICY_MUTATION_KEYSPACE => Kind::Keep,
         names::AUTOMATIONS_KEYSPACE
-        | names::AUTOMATION_RUNS_KEYSPACE
-        | names::AUTOMATION_INTENTS_KEYSPACE
-        | names::AUTOMATION_CREATES_KEYSPACE
-        | names::PROVENANCE_SPOOL_KEYSPACE
-        | names::LEFT_RECORD_KEYSPACE
-        | names::HIDDEN_RECORD_KEYSPACE
-        | names::GROUP_UPDATED_KEYSPACE
-        | names::RECENT_INDEX_KEYSPACE
-        | names::PATH_CLAIM_KEYSPACE
-        | names::MATERIALIZATION_CAPTURE_KEYSPACE
-        | names::CAPTURE_SEQUENCE_KEYSPACE
+        | names::AUTOMATION_RUNS_KEYSPACE => {
+            later(Kind::Step(later_rows::keep_private))
+        }
+        names::PLUGIN_WORK_KEYSPACE => later(Kind::Step(later_rows::mark_work)),
+        // Work on the old history, answers about deleted compute jobs, and parts of a download.
+        names::PROVENANCE_SPOOL_KEYSPACE
         | names::APPLIED_SYNC_KEYSPACE
         | names::APPLIED_ORDER_KEYSPACE
+        | names::LAUNCH_CLOSURE_KEYSPACE => later(Kind::Drop),
+        names::AUTOMATION_INTENTS_KEYSPACE
+        | names::AUTOMATION_CREATES_KEYSPACE
+        | names::MATERIALIZATION_CAPTURE_KEYSPACE
+        | names::CAPTURE_SEQUENCE_KEYSPACE
         | names::ADMIN_AUDIT_KEYSPACE
         | names::CHAT_TOTAL_KEYSPACE
         | names::COVERAGE_COUNT_KEYSPACE
@@ -369,12 +382,8 @@ pub(super) fn kind_of(name: &str) -> Option<Kind> {
         | names::WEBHOOK_SETTINGS_KEYSPACE
         | names::OWNER_SECRETS_KEYSPACE
         | names::WATCH_OUTBOX_KEYSPACE
-        | names::FILE_PROOF_KEYSPACE
-        | names::IMPORT_COUNT_KEYSPACE
-        | names::BUCKET_OVERFLOW_KEYSPACE
         | names::LINK_CHANGE_KEYSPACE
         | names::SUBMISSION_CLOSURE_KEYSPACE
-        | names::LAUNCH_CLOSURE_KEYSPACE
         | names::NODE_SECRETS_KEYSPACE
         | names::PLUGIN_ARTIFACT_KEYSPACE
         | names::EVENT_JOURNAL_KEYSPACE
@@ -389,7 +398,6 @@ pub(super) fn kind_of(name: &str) -> Option<Kind> {
         | names::PLUGIN_STATE_KEYSPACE
         | names::PLUGIN_CREATES_KEYSPACE
         | names::PLUGIN_HOOKS_KEYSPACE
-        | names::PLUGIN_WORK_KEYSPACE
         | names::NFS_STATE_KEYSPACE
         | names::VFS_WATCH_KEYSPACE
         | names::WORKFLOW_KEYSPACE
@@ -403,9 +411,17 @@ pub(super) fn kind_of(name: &str) -> Option<Kind> {
         | names::RUN_IDEMPOTENCY_KEYSPACE
         | names::WORKFLOW_CACHE_KEYSPACE
         | names::WORKFLOW_CRATE_KEYSPACE
-        | names::RUN_DELIVERY_KEYSPACE
         | names::APPLETS_KEYSPACE
-        | names::APPLET_HOSTS_KEYSPACE => Kind::Absent,
+        | names::APPLET_HOSTS_KEYSPACE => later(Kind::Keep),
+        names::LEFT_RECORD_KEYSPACE
+        | names::HIDDEN_RECORD_KEYSPACE
+        | names::GROUP_UPDATED_KEYSPACE
+        | names::RECENT_INDEX_KEYSPACE
+        | names::PATH_CLAIM_KEYSPACE
+        | names::FILE_PROOF_KEYSPACE
+        | names::IMPORT_COUNT_KEYSPACE
+        | names::BUCKET_OVERFLOW_KEYSPACE
+        | names::RUN_DELIVERY_KEYSPACE => Kind::Absent,
         _ => return None,
     })
 }
@@ -471,6 +487,12 @@ const GRAPH_KEYSPACES: &[&str] = &[
     "qv3_spog",
     "qv3_term_to_query",
 ];
+
+/// The kind of the rows in the keyspace `name` of release 3.0.0-alpha.159.
+#[cfg(test)]
+pub(super) fn kind_of(name: &str) -> Option<Kind> {
+    kind_in(Release::Alpha159, name)
+}
 
 #[cfg(test)]
 mod tests {

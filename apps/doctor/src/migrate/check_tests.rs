@@ -974,6 +974,17 @@ fn narrows_dataset_links() {
         insert(&open_database(&node.old.from), space, &key, &link);
     }
 
+    // A later release is told of them before its first step changes the folder.
+    for (release, is_told) in [(None, false), (Some(Release::Alpha232), true)] {
+        let request = CheckRequest {
+            release,
+            ..node.request(&node.old.from)
+        };
+        let found = Check::read(request).unwrap().findings();
+        let narrow = found.iter().any(|found| found.what == NARROW_LINKS);
+        assert_eq!(narrow, is_told, "{release:?}");
+    }
+
     let (rows, notes, found) = whole_way(node);
 
     let row = |id: Ulid| (space.to_string(), id.to_bytes().to_vec());

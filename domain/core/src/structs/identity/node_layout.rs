@@ -13,6 +13,10 @@ pub const LAYOUT_ROW: &[u8] = b"layout_number";
 /// over its rights, users and settings. Its value names what is open.
 pub const MIGRATION_ROW: &[u8] = b"open_migration";
 
+/// The row of the node state keyspace that names the release `aruna-doctor migrate` took the data
+/// from. A node of the first release that it takes has none.
+pub const SOURCE_ROW: &[u8] = b"migrated_from";
+
 /// Exit status of a node that refused its database for another layout number, so a supervisor
 /// tells "use the release that wrote the data" apart from a crash (1).
 pub const REFUSED_EXIT_CODE: i32 = 81;

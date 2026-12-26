@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::admin_events::OpenChange;
+use super::registers::{REGISTER_SPACES, RegisterWrite};
+use super::release::Release;
 use super::rows::{RowError, decode};
 use crate::bundle::{check_target_path, node_id};
 use crate::error::CliError;
@@ -14,15 +16,15 @@ use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTa
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE,
-    REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE, USER_KEYSPACE, VAULT_RETIRED_KEYSPACE,
-    VAULT_REVISION_KEYSPACE,
+    REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE, USER_KEYSPACE,
+    VAULT_RETIRED_KEYSPACE, VAULT_REVISION_KEYSPACE,
 };
 use aruna_core::reducer::{AdminDocumentState, decode_reducer_state};
 use aruna_core::storage_entries::reducer_state_key;
 use aruna_core::structs::execution::notification_watch::parse_watch_key;
 use aruna_core::structs::identity::auth::Role;
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
-use aruna_core::structs::identity::node_layout::MIGRATION_ROW;
+use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, SOURCE_ROW};
 use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmId};
 use aruna_core::sync_checks::check_vault_record;
 use aruna_core::types::GroupId;
@@ -38,6 +40,8 @@ use ulid::Ulid;
 
 /// The first bytes of a file with the states of one node.
 const STATES_FORM: &[u8] = b"aruna-node-states-v1\n";
+/// The first bytes of a file that names its release and also holds writes of secrets and settings.
+const LATER_FORM: &[u8] = b"aruna-node-states-v2\n";
 /// The bytes of the checksum at the end of a file.
 const SUM_BYTES: usize = blake3::OUT_LEN;
 
@@ -67,7 +71,7 @@ pub(super) struct NodeStates {
 pub async fn export_states(request: ExportRequest) -> Result<(), CliError> {
     let output = request.output.display().to_string();
     let run = move || export(&request);
-    let states = tokio::task::spawn_blocking(run).await??;
+    let NodeFile { states, .. } = tokio::task::spawn_blocking(run).await??;
     println!(
         "{output} holds {} documents of node {}. It holds personal data and sealed secrets, so keep \
          it as safe as the node itself. `realm decide` reads the files of all nodes of the realm.",
@@ -77,12 +81,82 @@ pub async fn export_states(request: ExportRequest) -> Result<(), CliError> {
     Ok(())
 }
 
-fn export(request: &ExportRequest) -> Result<NodeStates, BackupError> {
+fn export(request: &ExportRequest) -> Result<NodeFile, BackupError> {
     check_target_path(&[&request.database_path], &request.output)?;
     let options = OpenOptions::new().read_only(true);
-    let states = NodeStates::read(&open_stopped(&request.database_path, options)?)?;
-    states.write(&request.output)?;
-    Ok(states)
+    let file = NodeFile::read(&open_stopped(&request.database_path, options)?)?;
+    file.write(&request.output)?;
+    Ok(file)
+}
+
+/// The file of one node.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct NodeFile {
+    pub(super) states: NodeStates,
+    /// Nothing for a node of the first release that `migrate` takes, which had no such writes.
+    pub(super) later: Option<LaterFacts>,
+}
+
+/// What a node of a later release holds beyond that.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct LaterFacts {
+    pub(super) release: Release,
+    /// All writes of secrets and notification settings.
+    pub(super) writes: Vec<RegisterWrite>,
+}
+
+impl NodeFile {
+    pub(super) fn read(node: &Database) -> Result<Self, BackupError> {
+        let states = NodeStates::read(node)?;
+        let get = |name: &str, key: &[u8]| -> Result<Option<Vec<u8>>, BackupError> {
+            let rows = node.existing_keyspace(name)?;
+            let row = rows
+                .map(|rows| node.snapshot().get(&rows, key))
+                .transpose()?;
+            Ok(row.flatten().map(|row| row.to_vec()))
+        };
+        let release = Release::noted(get(NODE_STATE_KEYSPACE, SOURCE_ROW)?.as_deref())?;
+        if release == Release::Alpha159 {
+            let later = None;
+            return Ok(Self { states, later });
+        }
+        let mut writes = Vec::new();
+        for space in REGISTER_SPACES {
+            for (_, value) in rows_of(node, space)? {
+                let revision = |key: &[u8]| get(SYNC_REVISION_KEYSPACE, key);
+                let write = RegisterWrite::read(states.realm_id, (space, &value), revision);
+                writes.push(write.map_err(unreadable)?);
+            }
+        }
+        let later = Some(LaterFacts { release, writes });
+        Ok(Self { states, later })
+    }
+
+    pub(super) fn write(&self, path: &Path) -> Result<(), BackupError> {
+        match &self.later {
+            Some(later) => write_checked(path, LATER_FORM, &(&self.states, later)),
+            None => self.states.write(path),
+        }
+    }
+
+    pub(super) fn open(path: &Path) -> Result<Self, BackupError> {
+        if !std::fs::read(path)?.starts_with(LATER_FORM) {
+            let (states, later) = (NodeStates::open(path)?, None);
+            return Ok(Self { states, later });
+        }
+        let (states, later): (_, LaterFacts) = read_checked(path, LATER_FORM)?;
+        let later = Some(later);
+        Ok(Self { states, later })
+    }
+
+    /// Names all that this node held, so that `realm take` sees whether it still holds the same.
+    pub(super) fn sum(&self) -> Result<[u8; 32], BackupError> {
+        let Some(later) = &self.later else {
+            return self.states.sum();
+        };
+        let bytes = postcard::to_allocvec(&(&self.states, later)).map_err(std::io::Error::other)?;
+        Ok(*blake3::hash(&bytes).as_bytes())
+    }
 }
 
 impl NodeStates {
