@@ -99,8 +99,8 @@ fn moved_dataset_fails() {
 #[test]
 fn edited_dataset_finishes() {
     let mut update = updating(UpdateStep::Current);
-    let file = format!("arn:aruna:a@{}", entry("a").version_id);
-    let edited = format!(r#"{{"@id": "{file}", "https://schema.org/name": "Edited"}}"#);
+    let file = entry_location(&update.run.spec, &entry("a")).to_url();
+    let edited = format!(r#"{{"@id": "ni:///1", "https://schema.org/contentUrl": "{file}"}}"#);
     let answer = child(Ok::<_, TransferError>((edited, Ulid::from_parts(2, 2))));
     let Ok(Next::Done(checkpoint)) = update.next(answer) else {
         panic!("a rollback would delete the files");

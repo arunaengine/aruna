@@ -335,7 +335,7 @@ enum UpdateStep {
 pub(super) struct UpdateDatasetOperation {
     run: ImportRun,
     checkpoint: ImportCheckpoint,
-    /// The versions of the files this pull wrote.
+    /// The addresses of the files this pull wrote. No file was there before.
     written: Vec<String>,
     base: Option<Ulid>,
     step: UpdateStep,
@@ -343,14 +343,13 @@ pub(super) struct UpdateDatasetOperation {
 
 impl UpdateDatasetOperation {
     pub(super) fn new(run: ImportRun, checkpoint: ImportCheckpoint, plan: &ImportPlan) -> Self {
-        let written = plan
-            .entries
-            .iter()
-            .map(|entry| entry.version_id.to_string());
+        let written = (plan.entries.iter())
+            .map(|entry| serde_json::json!(entry_location(&run.spec, entry).to_url()).to_string())
+            .collect();
         Self {
             run,
             checkpoint,
-            written: written.collect(),
+            written,
             base: None,
             step: UpdateStep::Running,
         }
@@ -433,7 +432,7 @@ impl Operation for UpdateDatasetOperation {
                     // One that names a file of this pull took the update before a later edit. It
                     // keeps the files, and the older revision tells the link of that edit.
                     if let Some(base) = self.base
-                        && self.written.iter().any(|version| current.contains(version))
+                        && self.written.iter().any(|file| current.contains(file))
                     {
                         return Ok(self.finish(base));
                     }
