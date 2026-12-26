@@ -9,6 +9,7 @@ use aruna_core::events::{BlobEvent, Event};
 use aruna_core::jobs::{ByteStream, JobEffect, JobEvent};
 use aruna_core::operation::Operation;
 use aruna_core::repository::RepositoryPull;
+use aruna_core::structs::execution::harvest::RepositoryConnectorKind;
 use aruna_core::structs::execution::job::input::{
     ImportRoCrateSource, RoCrateMediaType, RoCrateUploadRecord,
 };
@@ -28,7 +29,7 @@ use crate::harvest::read_connector::ConnectorView;
 use crate::jobs::export::snapshot::CrateJsonOperation;
 use crate::jobs::repository::connector::ConnectorViewOperation;
 use crate::jobs::repository::invenio::import::{AcquireOperation, AcquireRequest, Acquired};
-use crate::jobs::repository::pull::PullProgress;
+use crate::jobs::repository::pull::{PullProgress, PullRunningOperation};
 use crate::jobs::repository::{Action, TransferError, ensure_supported};
 use aruna_core::job_request::UploadClaimError;
 use aruna_ops_data::s3::object::get::{
@@ -110,6 +111,7 @@ impl Operation for AcquireSourceOperation {
     fn next(&mut self, result: IoResult) -> Turn {
         match std::mem::replace(&mut self.step, Step::Spool) {
             Step::Connector => self.connector_read(result),
+            Step::Running(kind) => self.pull_running(result, kind),
             Step::Current(kind) => self.current_crate_read(result, kind),
             Step::Repository => self.repository_acquired(result),
             Step::Claim => self.upload_claimed(result),
@@ -188,27 +190,41 @@ impl AcquireSourceOperation {
         if pull.is_some() {
             ensure_supported(kind, Action::Pull).map_err(transfer_failure)?;
         }
-        // A pull update merges into the dataset's current crate.
-        if matches!(pull, Some(RepositoryPull::Update { .. })) {
-            self.step = Step::Current(kind);
-            let read = CrateJsonOperation::new(
-                self.run.local_node,
-                spec.auth_context.clone(),
-                spec.document_id,
-                spec.limits.metadata_bytes,
-            );
-            return Ok(Next::Call(IoCall::child(read)));
+        // A pull update confirms its link holds this job before reading the current crate.
+        if let Some((link_id, _)) = pull.as_ref().and_then(RepositoryPull::update_link) {
+            self.step = Step::Running(kind);
+            let running = PullRunningOperation::new(self.run.job_id, spec.document_id, link_id);
+            return Ok(Next::Call(IoCall::child(running)));
         }
         self.acquire(kind, None)
     }
 
-    fn current_crate_read(
-        &mut self,
-        result: IoResult,
-        kind: aruna_core::structs::execution::harvest::RepositoryConnectorKind,
-    ) -> Turn {
+    fn pull_running(&mut self, result: IoResult, kind: RepositoryConnectorKind) -> Turn {
+        (result.child::<(), TransferError>()?).map_err(transfer_failure)?;
+        let spec = &self.run.spec;
+        self.step = Step::Current(kind);
+        let read = CrateJsonOperation::new(
+            self.run.local_node,
+            spec.auth_context.clone(),
+            spec.document_id,
+            spec.limits.metadata_bytes,
+        );
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn current_crate_read(&mut self, result: IoResult, kind: RepositoryConnectorKind) -> Turn {
         let current =
             (result.child::<(String, Ulid), TransferError>()?).map_err(transfer_failure)?;
+        if let ImportRoCrateSource::Repository {
+            pull: Some(RepositoryPull::AutoUpdate { expected, .. }),
+            ..
+        } = &self.run.spec.source
+            && current.1 != *expected
+        {
+            return Err(ImportFailure::Permanent(
+                "the dataset changed locally since the last pull".to_string(),
+            ));
+        }
         self.acquire(kind, Some(current))
     }
 
@@ -345,6 +361,7 @@ impl AcquireSourceOperation {
 #[derive(Debug, PartialEq)]
 enum Step {
     Connector,
+    Running(RepositoryConnectorKind),
     Current(aruna_core::structs::execution::harvest::RepositoryConnectorKind),
     Repository,
     Claim,
