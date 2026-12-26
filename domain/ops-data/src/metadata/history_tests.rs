@@ -319,7 +319,7 @@ impl Holder {
             mutation,
             expected_revision: None,
         });
-        let entry = UpdateEntryOperation::new(update, Some(self.node_id));
+        let entry = UpdateEntryOperation::new(update, Some(self.node_id)).impatient();
         match drive(Ahead(entry, 0), &self.context).await {
             Ok(_) => true,
             Err(

@@ -127,6 +127,8 @@ pub enum HoldScope {
     PluginInstall(ulid::Ulid),
     /// This node's writes to one metadata document, so its actor's dots stay in order.
     DocumentWrite(ulid::Ulid),
+    /// The line of changes to one metadata document on this node, each served in the order it came.
+    DocumentTurn(ulid::Ulid),
     /// Drawing placement handles on this node, so two draws never overlap.
     PlacementHandles,
     /// Provisioning placement bindings on this node. A run holding it may draw a handle.
