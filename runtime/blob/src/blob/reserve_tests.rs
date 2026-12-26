@@ -121,7 +121,9 @@ async fn serve(
         return refuse(StatusCode::NOT_FOUND, "NoSuchKey");
     }
     let copied = copied.flatten();
-    if fake.refused == Some((method.clone(), key.clone())) {
+    // An abort of an upload is no deletion of the object at its path.
+    let deletes = method != Method::DELETE || param("uploadId").is_none();
+    if deletes && fake.refused == Some((method.clone(), key.clone())) {
         return refuse(StatusCode::FORBIDDEN, "InvalidObjectState");
     }
     let head = method == Method::HEAD;
@@ -439,6 +441,58 @@ async fn reservation_drops_uploads() {
 }
 
 #[tokio::test]
+async fn refused_delete_aborts() {
+    // The parts of an abandoned write go also while the provider refuses to delete its object.
+    let (_context, handler, resolved, fake) = tenant().await;
+    let mut location = source(&handler, &resolved, b"data").await;
+    location.storage_bucket = "tenant".to_string();
+    location.hashes.clear();
+    handler.finalize_reservation(&location).await.unwrap();
+    let native = handler.native_for(&location).unwrap().unwrap();
+    let path = handler.object_path(&location).unwrap();
+    native.create(&path).await.unwrap();
+
+    fake.lock().unwrap().refused = Some((Method::DELETE, format!("tenant/{path}")));
+    let failed = handler.reconcile_reservation(location.clone()).await;
+    assert!(failed.is_err(), "{failed:?}");
+    assert!(fake.lock().unwrap().uploads.is_empty());
+    assert_eq!(handler.marker_matches(&location).await.unwrap(), Some(true));
+}
+
+#[tokio::test]
+async fn rollback_ends_upload() {
+    // A failed write left parts and no object: its rollback ends the upload before the row goes.
+    let (_context, handler, resolved, fake) = tenant().await;
+    let mut location = source(&handler, &resolved, b"data").await;
+    location.storage_bucket = "tenant".to_string();
+    location.format = StoredFormat::default();
+    location.hashes.clear();
+    handler.finalize_reservation(&location).await.unwrap();
+    let native = handler.native_for(&location).unwrap().unwrap();
+    let path = handler.object_path(&location).unwrap();
+    native.create(&path).await.unwrap();
+    fake.lock().unwrap().objects.clear();
+
+    let deleted = handler.delete_blob(location).await;
+    assert!(matches!(deleted, BlobEvent::DeleteFinished), "{deleted:?}");
+    assert!(fake.lock().unwrap().uploads.is_empty());
+}
+
+#[tokio::test]
+async fn aborted_upload_ends() {
+    // The provider dropped the parts, so a refused delete of the target does not fail the abort.
+    let (_context, handler, resolved, fake) = tenant().await;
+    let (mut upload, _) = opened(&handler, &resolved, "raw/a.bin").await;
+    upload.location.storage_bucket = "tenant".to_string();
+    upload.location.format = StoredFormat::default();
+    let path = handler.object_path(&upload.location).unwrap();
+    fake.lock().unwrap().refused = Some((Method::DELETE, format!("tenant/{path}")));
+    let aborted = handler.abort_upload(upload).await;
+    assert!(matches!(aborted, BlobEvent::UploadAborted), "{aborted:?}");
+    assert!(fake.lock().unwrap().uploads.is_empty());
+}
+
+#[tokio::test]
 async fn rename_keeps_taken() {
     // A taken new name is refused, though the storage ignores the copy's own conditions.
     let (_context, handler, resolved, fake) = tenant().await;
@@ -487,7 +541,7 @@ async fn rename_reuses_reservation() {
     assert_eq!(read_back(&handler, location).await, b"renamed bytes");
     // A non-empty file is never removed as a reservation.
     let backend = resolved.backend.clone();
-    let dropped = handler.drop_reservation(backend, "raw/a.bin".to_string(), version);
+    let dropped = handler.drop_reservation(backend, "raw/a.bin".to_string(), (version, false));
     assert!(matches!(dropped.await, BlobEvent::DeleteFinished));
     assert!(body(&fake, "tenant/raw/a.bin").is_some());
 }

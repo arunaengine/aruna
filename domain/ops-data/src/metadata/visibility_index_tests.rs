@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::metadata::repository::create_outbox_entries;
+use aruna_core::calls::ChildOutcome;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::id::NodeId;
@@ -364,6 +365,28 @@ async fn unbuilt_fails_closed() {
     ));
 }
 
+// Too many rows that opened together leave later rows unread, which may show an earlier date.
+#[test]
+fn spent_walk_early() {
+    let mut walk = EarliestVisibleOperation::new();
+    let mut turn = walk.first();
+    let opened = record(Ulid::nil(), Ulid::from_bytes([7; 16]), 900, true);
+    for changed_ms in 1..=EARLIEST_PAGES as u64 {
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        let key = index_key(1, changed_ms, opened.document_id);
+        let first = (changed_ms == 1).then(|| (key.clone(), opened.clone()));
+        let page = VisiblePage {
+            entries: first.into_iter().collect(),
+            next_after: Some(key),
+            more: true,
+            budget_hit: true,
+        };
+        let page = ChildOutcome::new(Ok::<_, VisibilityError>(page));
+        turn = walk.next(IoResult::Child(page));
+    }
+    assert_eq!(turn.ok(), Some(Next::Done(Some(EARLIEST_PAGES as u64))));
+}
+
 // Losing the realm policy state must not downgrade to serving the index.
 #[tokio::test]
 async fn loss_fails_closed() {
@@ -417,6 +440,30 @@ async fn earliest_from_index() {
     rebuild_index(&context).await.unwrap();
 
     assert_eq!(earliest_visible(&context).await.unwrap(), Some(400));
+}
+
+// An old document that opens late shows the time of its opening, which can be behind that of others.
+#[tokio::test]
+async fn earliest_after_opening() {
+    let (context, _dir) = context();
+    let group = Ulid::from_bytes([61; 16]);
+    seed_realm(&context, Vec::new()).await;
+    seed_group(&context, group, Vec::new()).await;
+    let old = record(group, Ulid::from_bytes([62; 16]), 10_000, true);
+    let later = record(group, Ulid::from_bytes([63; 16]), 20_000, true);
+    seed_record(&context, &later).await;
+    rebuild_index(&context).await.unwrap();
+    seed_record(&context, &old).await;
+    rebuild_index(&context).await.unwrap();
+
+    assert_eq!(earliest_visible(&context).await.unwrap(), Some(20_000));
+}
+
+// The state and all rows of a page are read in one snapshot, so a rebuild meanwhile ends no list.
+#[test]
+fn page_keeps_snapshot() {
+    let page = VisiblePageOperation::new((0, u64::MAX), None, 1);
+    assert_eq!(page.transaction(), TransactionMode::ReadSnapshot);
 }
 
 // A rebuild republishes into a new generation and drops the previous one, so

@@ -104,8 +104,8 @@ impl ReadAccess {
 }
 
 /// Collects the caller's read rules of every group of `records` in `realm_id` and the request
-/// policies of their scopes in one group of children. A group whose rules fail keeps none, so
-/// its records stay hidden; a policy load failure fails closed.
+/// policies of their scopes in one group of children. A group without usable rules keeps none, so
+/// its records stay hidden; rules or policies that could not be read fail the whole answer.
 #[derive(Debug, PartialEq)]
 pub struct ReadAccessOperation {
     realm_id: RealmId,
@@ -176,8 +176,14 @@ impl Operation for ReadAccessOperation {
         };
         let mut groups = HashMap::new();
         for (group_id, member) in self.rule_groups.iter().zip(results) {
-            if let Some(Ok::<PermissionRules, AuthorizationError>(rules)) = child_result(member) {
-                groups.insert(*group_id, rules);
+            match child_result::<PermissionRules, AuthorizationError>(member) {
+                Some(Ok(rules)) => {
+                    groups.insert(*group_id, rules);
+                }
+                None | Some(Err(AuthorizationError::StorageError(_))) => {
+                    return Err(MetadataApiError::ServiceUnavailable);
+                }
+                Some(Err(_)) => {}
             }
         }
         let permissions = match self.rules_auth() {
@@ -196,6 +202,7 @@ impl Operation for ReadAccessOperation {
 pub(crate) mod tests {
     use super::*;
     use crate::tests::calls::compiled;
+    use aruna_core::errors::StorageError;
     use aruna_core::structs::identity::auth::{Actor, Permission, Role};
     use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
     use aruna_core::structs::identity::realm::RealmConfigDocument;
@@ -330,6 +337,26 @@ pub(crate) mod tests {
             Err::<PolicyEvaluators, _>(PolicyEnforcementError::Unavailable("down".to_string()));
         let turn = access.next(finished(vec![done(failed)]));
         assert_eq!(turn, Err(MetadataApiError::ServiceUnavailable));
+    }
+
+    // Rules that could not be read are no refusal; a group without rules only hides its records.
+    #[test]
+    fn unread_rules_fail() {
+        let records = [record(true)];
+        let answer = |error: AuthorizationError| {
+            let mut access = ReadAccessOperation::new(realm(), Some(caller()), &records);
+            access.first().unwrap();
+            let policies = done(Ok::<_, PolicyEnforcementError>(evaluators(&records)));
+            let rules = done(Err::<PermissionRules, _>(error));
+            access.next(finished(vec![policies, rules]))
+        };
+        let down = StorageError::ReadError("down".to_string());
+        let failed = answer(AuthorizationError::StorageError(down));
+        assert_eq!(failed, Err(MetadataApiError::ServiceUnavailable));
+        assert!(matches!(
+            answer(AuthorizationError::DocNotFound),
+            Ok(Next::Done(_))
+        ));
     }
 
     fn grouped(seed: u64, path: &str) -> MetadataRegistryRecord {

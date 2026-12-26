@@ -256,6 +256,26 @@ async fn list_page(fixture: &Fixture, token: Option<&str>) -> Result<String, Oai
     .await
 }
 
+// The next page keeps the first day that was asked for, also behind a page without a record.
+#[tokio::test]
+async fn token_preserves_from() {
+    let fixture = fixture(RoCrateLimits::default()).await;
+    seed_records(&fixture, 513, true).await;
+    store_record(&fixture, &registry_record(&fixture, 513, true)).await;
+    drive(RebuildIndexOperation::new(), &fixture.ctx)
+        .await
+        .unwrap();
+
+    let mut params = list_params(None);
+    params.from = Some("1970-01-01T00:00:02Z".to_string());
+    let (state, ctx, realm) = (&fixture.state, &fixture.ctx, fixture.realm_id);
+    let first = list(state, ctx, realm, &params, false).await.unwrap();
+    assert_eq!(first.matches("<header>").count(), 0);
+    let token = token_from(&first).unwrap();
+    let rest = list_page(&fixture, Some(&token)).await.unwrap();
+    assert_eq!(rest.matches("<header>").count(), 1);
+}
+
 // a full page emits no resumption token
 #[tokio::test]
 async fn full_page_ends() {
@@ -795,9 +815,9 @@ fn identifier_round_trips() {
 #[test]
 fn token_round_trips() {
     let cursor = vec![1, 2, 3, 4];
-    let encoded = encode_token(42, cursor.clone());
+    let encoded = encode_token((7, 42), cursor.clone());
     let decoded = decode_token(&encoded).unwrap();
-    assert_eq!(decoded.until_ms, 42);
+    assert_eq!((decoded.from_ms, decoded.until_ms), (7, 42));
     assert_eq!(decoded.prefix, METADATA_PREFIX);
     assert_eq!(decoded.cursor, cursor);
     assert!(decode_token("!!!not base64!!!").is_none());
@@ -991,7 +1011,7 @@ fn omitted_until_freezes() {
 fn token_preserves_until() {
     let params = OaiParams {
         verb: Some("ListRecords".to_string()),
-        resumption_token: Some(encode_token(1_700_000_000_999, vec![1, 2, 3])),
+        resumption_token: Some(encode_token((0, 1_700_000_000_999), vec![1, 2, 3])),
         ..OaiParams::default()
     };
     let (_, until_ms, cursor) = resolve_window(&params).unwrap();
@@ -1231,7 +1251,7 @@ async fn skips_sole_last() {
     )
     .await
     .unwrap();
-    let token = encode_token(10_000, head.entries[0].0.as_ref().to_vec());
+    let token = encode_token((0, 10_000), head.entries[0].0.as_ref().to_vec());
     let tail = list_records(&fixture, Some(&token)).await.unwrap();
     assert_eq!(tail, "<ListRecords><resumptionToken /></ListRecords>");
 

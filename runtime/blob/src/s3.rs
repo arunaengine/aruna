@@ -373,8 +373,21 @@ impl NativeMultipart {
     /// exact object version, where the storage keeps versions. Elsewhere the reservation stays,
     /// as a foreign empty file has the same ETag.
     pub async fn unreserve(&self, path: &str, version: &str) -> Result<(), BlobError> {
+        self.unreserve_if(path, |found| found == version).await
+    }
+
+    /// The same for the reservation of `version` or an earlier one, once the file above it is
+    /// gone. Version ids sort by their time, and a later write already ended an earlier one.
+    pub async fn unreserve_older(&self, path: &str, version: &str) -> Result<(), BlobError> {
+        self.unreserve_if(path, |found| {
+            found.len() == version.len() && found <= version
+        })
+        .await
+    }
+
+    async fn unreserve_if(&self, path: &str, own: impl Fn(&str) -> bool) -> Result<(), BlobError> {
         let found = self.reservation(path).await?;
-        let found = found.filter(|found| found.version == version);
+        let found = found.filter(|found| own(&found.version));
         let Some(id) = found.and_then(|found| found.object_version) else {
             return Ok(());
         };
@@ -1189,6 +1202,27 @@ mod tests {
         let undeleted = BlobError::DeleteError("timed out deleting the reservation".into());
         assert_eq!(capped(native.unreserve("a", "v")).await, Err(undeleted));
         assert_eq!(methods(&mut received), ["HEAD", "DELETE"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn older_reservation_goes() {
+        // Below a deleted file lies the reservation of the write that first took the path.
+        let held = |method: &str| match method {
+            "HEAD" => Some(reply(200, Some("01B"))),
+            _ => Some(reply(204, None)),
+        };
+        for (version, methods_sent) in [
+            ("01A", vec!["HEAD"]),
+            ("01B", vec!["HEAD", "DELETE"]),
+            ("01C", vec!["HEAD", "DELETE"]),
+        ] {
+            let (native, mut received) = provider(held);
+            assert_eq!(capped(native.unreserve_older("a", version)).await, Ok(()));
+            assert_eq!(methods(&mut received), methods_sent, "{version}");
+        }
+        let (native, mut received) = provider(held);
+        assert_eq!(capped(native.unreserve("a", "01C")).await, Ok(()));
+        assert_eq!(methods(&mut received), ["HEAD"]);
     }
 
     async fn capped<F: Future>(call: F) -> F::Output {

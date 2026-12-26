@@ -23,6 +23,7 @@ use aruna_core::structs::storage::backend_import::{
 use aruna_core::structs::storage::blob::{BackendRef, BlobCleanupWork, VersionKey};
 use aruna_core::structs::storage::group_backend::{BUCKET_DELETING, BUCKET_STATE, GroupStorage};
 use aruna_core::structs::storage::overflow::{count_key, overflow_key};
+use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_ops_identity::groups::backends::{backend_key, record_writes};
 use aruna_ops_identity::groups::fence::group_fence_key;
@@ -66,12 +67,15 @@ pub struct RemoveImportOperation {
     /// The intent rows that go once their settlements are queued.
     pending: Vec<(&'static str, Key)>,
     claims_queued: bool,
+    /// The cleanup queue, where a purge planned the release of its files.
+    releases: PrefixPages,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RemoveState {
     DropRule,
     ReadMark,
+    Releases,
     Scan,
     Purge,
     QueueMoves,
@@ -102,9 +106,10 @@ impl Operation for RemoveImportOperation {
         match self.state {
             RemoveState::DropRule => {
                 self.bucket = Some(result.child::<String, ImportRuleError>()??);
-                self.scan()
+                self.next_releases()
             }
             RemoveState::ReadMark => self.mark_read(result.value()?),
+            RemoveState::Releases => self.releases_read(result),
             RemoveState::Scan => self.purge(result.page()?.0),
             RemoveState::Purge => {
                 result.done()?;
@@ -153,6 +158,7 @@ impl RemoveImportOperation {
             space: IMPORTED_OBJECT_KEYSPACE,
             pending: Vec::new(),
             claims_queued: false,
+            releases: PrefixPages::new(BLOB_CLEANUP_KEYSPACE, Key::from(Vec::new()), DELETE_PAGE),
         }
     }
 
@@ -176,7 +182,41 @@ impl RemoveImportOperation {
             self.cleanup = mark.cleanup;
             self.bucket = Some(mark.bucket);
         }
-        self.scan()
+        self.next_releases()
+    }
+
+    /// A purge releases its files after it ended and needs their rows for the ETag, so the rows
+    /// and the provider bucket wait until none of these releases is queued anymore.
+    fn releases_read(&mut self, result: IoResult) -> RemoveTurn {
+        let rows = self.releases.take(result)?;
+        // The queue itself drops a row that nobody can read.
+        let planned = |value: &Value| match BlobCleanupWork::from_bytes(value) {
+            Ok(BlobCleanupWork::ReleasePlanned { import_id, .. }) => import_id == self.import_id,
+            _ => false,
+        };
+        if !rows.iter().any(|(_, value)| planned(value)) {
+            return self.next_releases();
+        }
+        match self.group_id {
+            // The rule is gone; the schedule finishes its removal from the mark.
+            Some(_) => Ok(Next::Then {
+                output: (),
+                calls: vec![IoCall::task(TaskEffect::ShortenTimer {
+                    key: TaskKey::RunBackendImports,
+                    after: std::time::Duration::ZERO,
+                })],
+            }),
+            None => Err(ImportRuleError::Conflict(
+                "purged files of the rule are not released yet".to_string(),
+            )),
+        }
+    }
+
+    fn next_releases(&mut self) -> RemoveTurn {
+        match self.releases.done() {
+            true => self.scan(),
+            false => self.call(RemoveState::Releases, self.releases.call()),
+        }
     }
 
     /// The rule's delete claims and moved-row records go with it, through the cleanup queue.

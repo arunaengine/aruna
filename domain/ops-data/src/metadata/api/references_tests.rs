@@ -28,6 +28,37 @@ where
     IoResult::Child(ChildOutcome::new(result))
 }
 
+// A document whose rights could not be read fails the page; one that is refused only stays away.
+#[test]
+fn unread_rights_fail() {
+    let id = Ulid::from_parts(3, 3);
+    let iri = MetadataRegistryRecord::graph_iri_for(id);
+    let record = MetadataRegistryRecord {
+        realm_id: realm(),
+        group_id: Ulid::from_parts(2, 2),
+        document_id: id,
+        document_path: "notes".to_string(),
+        graph_iri: iri.clone(),
+        public: false,
+        permission_path: String::new(),
+        placement: aruna_core::structs::placement::record::PlacementRef::NIL,
+        holder_node_ids: Vec::new(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        establishing_event_id: id,
+        last_event_id: id,
+    };
+    let answer = |error| {
+        let mut entries = ReferenceEntriesOperation::graph((realm(), None), &iri);
+        entries.stage = EntryStage::Readable(record.clone());
+        entries.next(child(Err::<(), _>(error)))
+    };
+    let failed = answer(MetadataApiError::ServiceUnavailable);
+    assert_eq!(failed, Err(MetadataApiError::ServiceUnavailable));
+    let refused = answer(MetadataApiError::NotFound);
+    assert_eq!(refused, Ok(Next::Done(Vec::new())));
+}
+
 #[test]
 fn malformed_iri_refused() {
     let mut references = ReferencesOperation::new(realm(), request("not an iri"));

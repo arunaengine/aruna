@@ -490,7 +490,7 @@ async fn list(
     if let Some(cursor) = cursor {
         body.push_str(&format!(
             "<resumptionToken>{}</resumptionToken>",
-            escape_xml(&encode_token(until_ms, cursor.as_ref().to_vec()))
+            escape_xml(&encode_token((from_ms, until_ms), cursor.as_ref().to_vec()))
         ));
     } else if params.resumption_token.is_some() {
         // The final response of a token-driven sequence carries an empty token.
@@ -568,7 +568,7 @@ fn resolve_window(
                 )
             })?;
         return Ok((
-            0,
+            payload.from_ms,
             payload.until_ms,
             Some(aruna_core::types::Key::from(payload.cursor)),
         ));
@@ -877,13 +877,15 @@ fn escape_xml(value: &str) -> String {
 /// and the visibility-index cursor to resume after.
 #[derive(Serialize, Deserialize)]
 struct TokenPayload {
+    from_ms: u64,
     until_ms: u64,
     prefix: String,
     cursor: Vec<u8>,
 }
 
-fn encode_token(until_ms: u64, cursor: Vec<u8>) -> String {
+fn encode_token((from_ms, until_ms): (u64, u64), cursor: Vec<u8>) -> String {
     let payload = TokenPayload {
+        from_ms,
         until_ms,
         prefix: METADATA_PREFIX.to_string(),
         cursor,

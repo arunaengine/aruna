@@ -96,6 +96,19 @@ impl ReleaseFile {
         };
         Effect::blob(delete).into()
     }
+
+    /// Removes the empty reservation below the deleted version. Without backend versions the
+    /// delete leaves nothing at the path, and a folder has none.
+    fn reservation(&self) -> Option<BlobEffect> {
+        let path = self.location.backend_path.clone();
+        (!self.version.is_empty() && !path.ends_with('/')).then(|| BlobEffect::DropReservation {
+            backend: self.location.backend.clone(),
+            path,
+            // The newest of the two: an upload that was opened first may be completed last.
+            version_id: self.version_id.max(self.location.ulid),
+            older: true,
+        })
+    }
 }
 
 /// Deletes the old file of a rename at its recorded backend version, then the import row naming
@@ -549,6 +562,7 @@ enum ClaimedStep {
     Tombstone,
     TombstoneSynced,
     Dropped,
+    Freed,
     Cleared,
 }
 
@@ -629,6 +643,10 @@ impl Operation for ReleaseClaimedOperation {
                 true => self.clear_claim(),
                 false => Ok(Next::Done(Released::Retry)),
             },
+            ClaimedStep::Freed => {
+                result.event()?;
+                self.clear_claim()
+            }
             ClaimedStep::Cleared => {
                 result.done()?;
                 Ok(Next::Done(Released::Deleted))
@@ -721,7 +739,13 @@ impl ReleaseClaimedOperation {
                 let drop = SettleRowOperation::new(&self.file, observed.to_vec(), self.counted);
                 self.call(ClaimedStep::Dropped, IoCall::child(drop))
             }
-            None => self.clear_claim(),
+            // A write folder of its own has no rows.
+            None => match self.file.reservation() {
+                Some(reservation) => {
+                    self.call(ClaimedStep::Freed, Effect::blob(reservation).into())
+                }
+                None => self.clear_claim(),
+            },
         }
     }
 
@@ -1008,9 +1032,12 @@ impl PinnedOperation {
 
 /// Drops the row of a deleted file. A purged one keeps it while the provider shows another file
 /// at its path, such as an older backend version: an import would take that for a new file.
+/// The write's own empty reservation below the deleted version goes too, or the path stays taken.
 #[derive(Debug, PartialEq)]
 struct SettleRowOperation {
     stat: Option<BlobEffect>,
+    reservation: Option<BlobEffect>,
+    purged: bool,
     drop: Option<DropRowOperation>,
 }
 
@@ -1021,7 +1048,7 @@ impl Operation for SettleRowOperation {
     fn first(&mut self) -> Turn<bool> {
         match self.stat.take() {
             Some(stat) => Ok(Next::Call(Effect::blob(stat).into())),
-            None => self.drop_row(None),
+            None => self.free_path(),
         }
     }
 
@@ -1030,11 +1057,16 @@ impl Operation for SettleRowOperation {
             return Ok(Next::Done(result.child::<bool, MigrationError>()??));
         }
         match result.event()?.into_blob() {
-            Ok(BlobEvent::ExternalStat { location, .. }) => {
-                self.drop_row(location.map(|left| left.blob_size))
-            }
-            // Without an answer the release looks again later.
-            _ => Ok(Next::Done(false)),
+            Ok(BlobEvent::ExternalStat {
+                location: Some(left),
+                ..
+            }) => self.drop_row(Some(left.blob_size)),
+            Ok(BlobEvent::ExternalStat { .. }) => self.free_path(),
+            Ok(BlobEvent::DeleteFinished) => self.drop_row(None),
+            // Without an answer the release of a purged file looks again later. That of a renamed
+            // one does not come again, so its row goes.
+            _ if self.purged => Ok(Next::Done(false)),
+            _ => self.drop_row(None),
         }
     }
 }
@@ -1044,14 +1076,23 @@ impl SettleRowOperation {
         // Without backend versions the delete leaves nothing at the path. A folder also answers
         // for its children, so its row always goes.
         let folder = file.location.backend_path.ends_with('/');
-        let looks = file.purged && !file.version.is_empty() && !folder;
+        let versioned = !file.version.is_empty() && !folder;
         Self {
-            stat: looks.then(|| BlobEffect::StatExternal {
+            stat: (versioned && file.purged).then(|| BlobEffect::StatExternal {
                 resolved: ResolvedBackend::new(file.location.backend.clone(), None),
                 path: file.location.backend_path.clone(),
                 created_by: file.location.created_by,
             }),
+            reservation: file.reservation(),
+            purged: file.purged,
             drop: Some(DropRowOperation::new(file, observed, counted)),
+        }
+    }
+
+    fn free_path(&mut self) -> Turn<bool> {
+        match self.reservation.take() {
+            Some(reservation) => Ok(Next::Call(Effect::blob(reservation).into())),
+            None => self.drop_row(None),
         }
     }
 

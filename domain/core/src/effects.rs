@@ -529,10 +529,12 @@ pub enum BlobEffect {
     },
     /// Removes the empty object that holds `path` on `backend` for the write of `version_id`,
     /// never another object. Answers `DeleteFinished`, also when the path holds no such object.
+    /// With `older` one of an earlier write goes too, which lies below a file that is gone.
     DropReservation {
         backend: BackendRef,
         path: String,
         version_id: Ulid,
+        older: bool,
     },
     /// Deletes exactly backend `version` of a replaced tenant file at `location`; an empty one
     /// deletes it only while its size and full ETag equal `location` and `etag`. Answers
