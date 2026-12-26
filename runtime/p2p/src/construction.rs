@@ -13,7 +13,7 @@ use aruna_core::structs::execution::notification_watch::WatchInterestTable;
 use aruna_core::structs::info::NetworkDiagnosticsState;
 use aruna_core::user::id::UserId;
 use iroh::address_lookup::memory::MemoryLookup;
-use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
+use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
 use iroh::endpoint::{QuicTransportConfig, VarInt, presets};
 use iroh::tls::CaTlsConfig;
 use iroh::{Endpoint, RelayMap, RelayMode};
@@ -202,6 +202,9 @@ impl NetworkEndpoint {
                 }
                 DiscoveryMethod::N0Dns => {
                     endpoint_builder = endpoint_builder.address_lookup(PkarrPublisher::n0_dns());
+                    // A name server may remember for hours that a new node has no entry, the relay
+                    // that takes the entries does not.
+                    endpoint_builder = endpoint_builder.address_lookup(PkarrResolver::n0_dns());
                     endpoint_builder = endpoint_builder.address_lookup(DnsAddressLookup::n0_dns());
                 }
                 DiscoveryMethod::CustomDns(servers) => {
