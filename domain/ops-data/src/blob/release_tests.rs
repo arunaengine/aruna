@@ -4,7 +4,7 @@
 
 use super::*;
 use aruna_core::keyspaces::{
-    BLOB_CLEANUP_KEYSPACE, PATHS_INDEX_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
+    BLOB_CLEANUP_KEYSPACE, PATHS_INDEX_KEYSPACE, RENAMED_ROW_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
 };
 use aruna_core::structs::checksum::HASH_BLAKE3;
 use aruna_core::structs::identity::realm::RealmId;
@@ -190,6 +190,32 @@ fn changed_row_kept() {
 }
 
 #[test]
+fn replaced_version_goes() {
+    // A new file took the path before the release ran. The purged backend version still goes,
+    // without the row of the new one; without versions the file there is the new one and stays.
+    let row = ImportedObject::written(Ulid::from_parts(9, 9), "in/a.csv".to_string(), 3, None);
+    let row: Value = row.to_bytes().unwrap().into();
+    let read = |file: ReleaseFile| {
+        let mut release = ReleaseClaimedOperation::new(file.clone(), file.claim().unwrap());
+        let turn = release.row_read(Some(row.clone()));
+        (release.observed, turn)
+    };
+    let purged = ReleaseFile {
+        purged: true,
+        ..file()
+    };
+    let (observed, turn) = read(purged.clone());
+    assert!(observed.is_none() && matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    let unversioned = ReleaseFile {
+        version: String::new(),
+        ..purged
+    };
+    for kept in [unversioned, file()] {
+        assert_eq!(read(kept).1, Ok(Next::Done(Released::Kept)));
+    }
+}
+
+#[test]
 fn purged_row_waits() {
     // The row of a purged file waits for what the provider shows at its path.
     let purged = ReleaseFile {
@@ -334,11 +360,14 @@ async fn release(context: &DriverContext) -> bool {
 
 /// A version of the same bytes on the old file's storage, stored with `encoding`.
 async fn alias_version(context: &DriverContext, encoding: EncodingClass) {
+    alias_on(context, old().backend, encoding).await;
+}
+
+async fn alias_on(context: &DriverContext, backend: BackendRef, encoding: EncodingClass) {
     let successor = VersionKey::new("b", "in/a.csv", Ulid::from_parts(5, 5));
-    let location = old();
     let version = BlobVersion::materialized(
         [7u8; 32],
-        location.backend.clone(),
+        backend,
         encoding,
         SystemTime::UNIX_EPOCH,
         Default::default(),
@@ -414,13 +443,67 @@ async fn keeps_literal_alias() {
 }
 
 #[tokio::test]
-async fn keeps_shared_file() {
-    // Another rule on the same storage, as one sharing the folder, still lists the file.
-    let (_dir, context) = setup();
-    renamed_row(&context, IMPORT).await;
-    let other = Ulid::from_parts(8, 8);
-    let rule = BackendImport {
-        import_id: other,
+async fn keeps_shared_bucket() {
+    // Another storage record names the same provider bucket, below another root, and its import
+    // reads the same backend version. A copy of the bytes elsewhere holds nothing back.
+    for (version, kept) in [("v1", true), ("v7", false)] {
+        let (_dir, context) = setup();
+        let mut other = old();
+        other.backend = BackendRef::Group(Ulid::from_parts(8, 8));
+        (other.root, other.backend_path) = ("raw".to_string(), "a.csv".to_string());
+        other.ulid = Ulid::from_parts(8, 9);
+        other.format = StoredFormat::default();
+        alias_on(&context, other.backend.clone(), EncodingClass::Raw).await;
+        let key = other.location_key().unwrap().to_bytes().into();
+        let row = other.to_bytes().unwrap();
+        put(&context, BLOB_LOCATIONS_KEYSPACE, key, row).await;
+        let key = version_key(other.ulid).to_vec().into();
+        put(&context, BACKEND_VERSION_KEYSPACE, key, version.into()).await;
+        let read = ReferencedOperation::new(&file());
+        assert_eq!(drive(read, &context).await.unwrap(), kept, "{version}");
+        if kept {
+            continue;
+        }
+        // A second copy that the other import registered for its version may be read next.
+        let mut rule = shared_rule(Ulid::from_parts(8, 8));
+        (rule.backend_id, rule.bucket) = (Ulid::from_parts(8, 8), "b".to_string());
+        put(
+            &context,
+            BACKEND_IMPORT_KEYSPACE,
+            rule.key(),
+            rule.to_bytes().unwrap(),
+        )
+        .await;
+        let id = Ulid::from_parts(5, 5);
+        let row = ImportedObject::written(id, "in/a.csv".to_string(), 3, None);
+        let key = object_key(rule.import_id, "second.csv");
+        put(
+            &context,
+            IMPORTED_OBJECT_KEYSPACE,
+            key,
+            row.to_bytes().unwrap(),
+        )
+        .await;
+        (other.backend_path, other.ulid) = ("second.csv".to_string(), Ulid::from_parts(8, 10));
+        let object = VersionKey::object_prefix("b", "in/a.csv").unwrap();
+        let index = [&rule.import_id.to_bytes()[..], &object, b"second.csv"].concat();
+        put(
+            &context,
+            RENAMED_ROW_KEYSPACE,
+            index.into(),
+            other.to_bytes().unwrap(),
+        )
+        .await;
+        let key = version_key(other.ulid).to_vec().into();
+        put(&context, BACKEND_VERSION_KEYSPACE, key, b"v1".to_vec()).await;
+        let read = ReferencedOperation::new(&file());
+        assert!(drive(read, &context).await.unwrap());
+    }
+}
+
+fn shared_rule(import_id: Ulid) -> BackendImport {
+    BackendImport {
+        import_id,
         group_id: Ulid::from_parts(6, 6),
         backend_id: Ulid::from_parts(4, 4),
         backend_prefix: "raw/".to_string(),
@@ -435,7 +518,16 @@ async fn keeps_shared_file() {
         write_backend_id: None,
         write_prefix: None,
         write_pattern: "{dir}{name}".to_string(),
-    };
+    }
+}
+
+#[tokio::test]
+async fn keeps_shared_file() {
+    // Another rule on the same storage, as one sharing the folder, still lists the file.
+    let (_dir, context) = setup();
+    renamed_row(&context, IMPORT).await;
+    let other = Ulid::from_parts(8, 8);
+    let rule = shared_rule(other);
     put(
         &context,
         BACKEND_IMPORT_KEYSPACE,

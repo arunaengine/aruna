@@ -341,6 +341,24 @@ fn refuses_bad_providers() {
         )))
     ));
 
+    // One that is being removed is refused before a check that would make it again.
+    let leaving = storage_on(&[
+        ("endpoint", "https://s3.example.test"),
+        ("bucket_template", "team-a-{bucket}"),
+        ("bucket:team-a-x", "deleting"),
+    ]);
+    let (mut operation, _) =
+        Stepper::new(CreateBucketOperation::new("x".to_string(), info()).mapped());
+    operation.step(batch(vec![None, None]));
+    operation.step(batch(vec![Some(routing())]));
+    operation.step(batch(vec![Some(leaving), Some(group())]));
+    assert!(matches!(
+        operation.finish(),
+        Err(CreateBucketError::ProviderBucket(
+            ImportRuleError::Conflict(_)
+        ))
+    ));
+
     // A provider bucket another rule uses is never linked again.
     let (mut operation, _) =
         Stepper::new(CreateBucketOperation::new("x".to_string(), info()).mapped());

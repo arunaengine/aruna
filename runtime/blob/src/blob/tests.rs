@@ -1457,8 +1457,26 @@ async fn full_bucket_unselectable() {
 #[tokio::test]
 async fn backfills_free_index() {
     // A bucket with room but no free index row, as from before the index, gains its row when
-    // the handler starts, so the next write fills it instead of opening a new bucket.
+    // the handler starts, so the next write fills it instead of opening a new bucket. A row of a
+    // bucket that is full under the limit of today goes.
     let context = setup_blob_handle(5).await;
+    let mut full = BackendRef::node_default().key_bytes();
+    full.push(0);
+    full.extend_from_slice(&0u64.to_be_bytes());
+    full.extend_from_slice(b"aruna-test-full");
+    let event = context
+        .storage_handle
+        .send_storage_effect(StorageEffect::Write {
+            key_space: BUCKET_FREE_INDEX,
+            key: full.into(),
+            value: Vec::new().into(),
+            txn_id: None,
+        })
+        .await;
+    assert!(matches!(
+        event,
+        Event::Storage(StorageEvent::WriteResult { .. })
+    ));
     let mut key = BackendRef::node_default().key_bytes();
     key.push(0);
     key.extend_from_slice(b"aruna-test-old");

@@ -195,6 +195,7 @@ impl PutDefaultOperation {
         {
             return Err(linked_error(&bucket, rule));
         }
+        refuse_leaving(record, &bucket)?;
         Ok(Some(bucket))
     }
 
@@ -338,12 +339,8 @@ impl DefaultWrite {
         if !record.splits() && self.checked.is_some() {
             return Err(PutGroupError::Unexpected("Verify"));
         }
-        if let Some((bucket, _)) = self.checked.as_ref()
-            && record.bucket_state(bucket) == Some(BUCKET_DELETING)
-        {
-            return Err(PutGroupError::Conflict(format!(
-                "Bucket `{bucket}` is still being removed. Try again in a minute."
-            )));
+        if let Some((bucket, _)) = self.checked.as_ref() {
+            refuse_leaving(&record, bucket)?;
         }
         let own_only = record.splits() && self.checked.is_none();
         self.verified = Some(record);
@@ -494,6 +491,16 @@ fn owned(
         return Err(RoutingError::FolderTarget(backend_id).into());
     }
     Ok(record)
+}
+
+/// Refuses a bucket that is being removed, also before a check that would make it again.
+fn refuse_leaving(record: &GroupStorage, bucket: &str) -> Result<(), PutGroupError> {
+    match record.bucket_state(bucket) == Some(BUCKET_DELETING) {
+        true => Err(PutGroupError::Conflict(format!(
+            "Bucket `{bucket}` is still being removed. Try again in a minute."
+        ))),
+        false => Ok(()),
+    }
 }
 
 fn linked_error(bucket: &str, rule: &BackendImport) -> PutGroupError {
@@ -718,10 +725,14 @@ mod tests {
 
     #[test]
     fn refuses_leaving_bucket() {
-        // The pending removal would delete the empty default bucket.
+        // The pending removal would delete the empty default bucket, and the check of the bucket
+        // would make a deleted one again.
         let leaving = ("bucket:lab-raw", BUCKET_DELETING);
         let record = storage(&[("endpoint", "https://s3.lab"), leaving]);
-        let (mut operation, _) = read(Some("lab-raw"), record.clone(), Vec::new());
+        let (_, turn) = read(Some("lab-raw"), record.clone(), Vec::new());
+        assert!(matches!(turn, Err(PutGroupError::Conflict(_))));
+        let before = storage(&[("endpoint", "https://s3.lab")]);
+        let (mut operation, _) = read(Some("lab-raw"), before, Vec::new());
         operation
             .next(event(Event::blob(BlobEvent::BucketReady {
                 created: false,

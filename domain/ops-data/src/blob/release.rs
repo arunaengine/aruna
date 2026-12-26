@@ -29,6 +29,9 @@ use aruna_core::types::{Key, PageRows, Value};
 use tracing::warn;
 use ulid::Ulid;
 
+use crate::blob::import_rows::{
+    BackendRulesOperation, ImportRowsError, SecondCopiesOperation, SecondCopy,
+};
 use crate::blob::migration::shared::MigrationError;
 use crate::blob::reclaim::{ReclaimBlobError, ReclaimBlobOperation, ReclaimVerdict};
 use crate::s3::usage::LinkDelta;
@@ -676,14 +679,13 @@ impl ReleaseClaimedOperation {
 
     fn row_read(&mut self, observed: Option<Value>) -> Turn<Released> {
         let row = imported_row(&observed)?;
-        self.observed = observed;
+        let other = (row.as_ref()).is_some_and(|row| row.version_id != self.file.version_id);
         // Another write took the path, so the file there is not the renamed one.
-        if row
-            .as_ref()
-            .is_some_and(|row| row.version_id != self.file.version_id)
-        {
+        if other && (self.file.version.is_empty() || !self.file.purged) {
             return Ok(Next::Done(Released::Kept));
         }
+        // A purged one still goes by its exact version, and the row of the other write stays.
+        self.observed = observed.filter(|_| !other);
         self.etag = row.and_then(|row| row.etag);
         let referenced = ReferencedOperation::new(&self.file);
         self.call(ClaimedStep::Referenced, IoCall::child(referenced))
@@ -771,6 +773,8 @@ struct ReferencedOperation {
     start: Option<Key>,
     more: Option<Key>,
     aliases: VecDeque<HashIndex>,
+    /// The copies that a version on another storage record reads, or may read after a cleanup.
+    foreign: VecDeque<BackendLocation>,
     rules: PrefixPages,
     found_rules: VecDeque<Value>,
 }
@@ -778,9 +782,13 @@ struct ReferencedOperation {
 #[derive(Debug, PartialEq)]
 enum ReferenceStep {
     Aliases,
-    Version,
+    Version(HashIndex),
     Location,
     Provider,
+    ForeignLocation(HashIndex),
+    ForeignRules(HashIndex),
+    ForeignCopies,
+    ForeignProvider,
     Owners,
     Rules,
     RuleRow,
@@ -796,7 +804,7 @@ impl Operation for ReferencedOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Turn<bool> {
-        match self.step {
+        match std::mem::replace(&mut self.step, ReferenceStep::Aliases) {
             ReferenceStep::Aliases => {
                 let (rows, next) = iter_rows(result.event()?)?;
                 self.more = next;
@@ -805,12 +813,39 @@ impl Operation for ReferencedOperation {
                     .collect::<Result<_, _>>()?;
                 self.next_alias()
             }
-            ReferenceStep::Version => self.version_read(result.value()?),
+            ReferenceStep::Version(alias) => self.version_read(result.value()?, alias),
             ReferenceStep::Location => self.location_read(result.value()?),
             ReferenceStep::Provider => match other_version(result.value()?, &self.version)? {
                 true => self.next_alias(),
                 false => Ok(Next::Done(true)),
             },
+            ReferenceStep::ForeignLocation(alias) => {
+                let Some(value) = result.value()? else {
+                    return self.next_alias();
+                };
+                let other = BackendLocation::from_bytes(&value)?;
+                let rules = BackendRulesOperation::new(alias.group_id, other.backend.clone());
+                self.foreign.push_back(other);
+                self.call(ReferenceStep::ForeignRules(alias), IoCall::child(rules))
+            }
+            ReferenceStep::ForeignRules(alias) => {
+                let rules = result.child::<Vec<BackendImport>, ImportRowsError>()??;
+                let place = (alias.bucket.as_str(), alias.key.as_str());
+                let copies = SecondCopiesOperation::for_rules(&rules, place, &[alias.version_id])?;
+                self.call(ReferenceStep::ForeignCopies, IoCall::child(copies))
+            }
+            ReferenceStep::ForeignCopies => {
+                let copies = result.child::<Vec<SecondCopy>, ImportRowsError>()??;
+                self.foreign
+                    .extend(copies.into_iter().map(|(copy, ..)| copy));
+                self.next_foreign()
+            }
+            ReferenceStep::ForeignProvider => {
+                match result.value()?.as_deref() == Some(self.version.as_bytes()) {
+                    true => Ok(Next::Done(true)),
+                    false => self.next_foreign(),
+                }
+            }
             ReferenceStep::Owners => {
                 if !iter_rows(result.event()?)?.0.is_empty() {
                     return Ok(Next::Done(true));
@@ -841,6 +876,7 @@ impl ReferencedOperation {
             start: None,
             more: None,
             aliases: VecDeque::new(),
+            foreign: VecDeque::new(),
             rules: PrefixPages::new(BACKEND_IMPORT_KEYSPACE, Key::from(Vec::new()), RULE_PAGE),
             found_rules: VecDeque::new(),
         }
@@ -876,10 +912,10 @@ impl ReferencedOperation {
         };
         let version = VersionKey::new(&alias.bucket, &alias.key, alias.version_id);
         let read = read_row(BLOB_VERSIONS_KEYSPACE, version.to_bytes()?);
-        self.call(ReferenceStep::Version, read)
+        self.call(ReferenceStep::Version(alias), read)
     }
 
-    fn version_read(&mut self, value: Option<Value>) -> Turn<bool> {
+    fn version_read(&mut self, value: Option<Value>, alias: HashIndex) -> Turn<bool> {
         // A missing indexed version proves nothing, so the copy stays.
         let Some(value) = value else {
             return Ok(Next::Done(true));
@@ -891,11 +927,13 @@ impl ReferencedOperation {
         if other == *wanted {
             return Ok(Next::Done(true));
         }
-        if other.backend != wanted.backend {
-            return self.next_alias();
-        }
+        let step = match other.backend == wanted.backend {
+            true => ReferenceStep::Location,
+            false if self.version.is_empty() => return self.next_alias(),
+            false => ReferenceStep::ForeignLocation(alias),
+        };
         let read = read_row(BLOB_LOCATIONS_KEYSPACE, other.to_bytes());
-        self.call(ReferenceStep::Location, read)
+        self.call(step, read)
     }
 
     /// Another copy of the same bytes, such as a literal-name import, may read the same file:
@@ -910,6 +948,14 @@ impl ReferencedOperation {
         }
         let read = version_read(&other);
         self.call(ReferenceStep::Provider, read)
+    }
+
+    /// Two storage records may name one provider bucket, whose version ids are unique.
+    fn next_foreign(&mut self) -> Turn<bool> {
+        match self.foreign.pop_front() {
+            Some(copy) => self.call(ReferenceStep::ForeignProvider, version_read(&copy)),
+            None => self.next_alias(),
+        }
     }
 
     /// Another rule on the same storage, such as one sharing the folder, may have a row there.
