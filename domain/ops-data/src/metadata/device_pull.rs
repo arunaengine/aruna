@@ -64,6 +64,7 @@ use aruna_ops_identity::auth::request_authorization::{
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::forward::authorize::{ForwardAuthError, ForwardedCallerOperation};
 use aruna_ops_identity::groups::routing::{BucketRules, RoutingInputsError, SnapshotOperation};
+use aruna_ops_identity::placement::policy::gate::{GateContext, GateContextError, GateOperation};
 use aruna_ops_identity::realm::mutate_placement::node_kind;
 
 /// How long a forwarded listing waits for the holder of a range.
@@ -302,6 +303,7 @@ pub struct CommitPullOperation {
     bucket: BucketInfo,
     request: SyncPull,
     bytes_done: PullProgress,
+    now_ms: u64,
     stage: CommitStage,
 }
 
@@ -313,6 +315,7 @@ enum CommitStage {
     Read,
     Routing(Box<PullBody>),
     Quota(Box<PullBody>, RoutingSnapshot),
+    Gate(Box<PullBody>, RoutingSnapshot, Option<u64>),
     Written,
     /// A step failed; an overlapping pull of the same version may have committed first.
     Failed(SyncRefusal),
@@ -325,6 +328,10 @@ type CommitTurn = Result<Next<SyncPullAck>, PullError>;
 impl Operation for CommitPullOperation {
     type Output = SyncPullAck;
     type Error = PullError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
 
     fn first(&mut self) -> CommitTurn {
         self.stage = CommitStage::Replay;
@@ -422,7 +429,16 @@ impl Operation for CommitPullOperation {
                     }
                     Err(_) => None,
                 };
-                self.put(*blob, routing, quota)
+                self.stage = CommitStage::Gate(blob, routing, quota);
+                let gate = GateOperation::new(self.auth.realm_id, self.now_ms);
+                Ok(Next::Call(IoCall::child(gate)))
+            }
+            CommitStage::Gate(blob, routing, quota) => {
+                let gate = result.child::<Option<GateContext>, GateContextError>();
+                let Ok(Ok(gate)) = gate else {
+                    return self.failed(SyncRefusal::Unavailable);
+                };
+                self.put(*blob, (routing, gate), quota)
             }
             CommitStage::Written => {
                 let written = result.child::<PutObjectResult, PutObjectError>();
@@ -482,6 +498,7 @@ impl CommitPullOperation {
             bucket,
             request,
             bytes_done,
+            now_ms: 0,
             stage: CommitStage::Start,
         }
     }
@@ -537,7 +554,12 @@ impl CommitPullOperation {
         Ok(Next::Call(IoCall::child(read)))
     }
 
-    fn put(&mut self, blob: PullBody, routing: RoutingSnapshot, quota: Option<u64>) -> CommitTurn {
+    fn put(
+        &mut self,
+        blob: PullBody,
+        (routing, gate): (RoutingSnapshot, Option<GateContext>),
+        quota: Option<u64>,
+    ) -> CommitTurn {
         let (guards, receipts) = match pull_fence(&self.request) {
             Ok(fence) => fence,
             Err(refusal) => return self.failed(refusal),
@@ -570,6 +592,9 @@ impl CommitPullOperation {
         // A two-way upload never covers a head the device did not know when it planned it.
         if let Some(head) = request.expected_head {
             put = put.with_expected_head(Some(head).filter(|head| !head.is_nil()));
+        }
+        if let Some(gate) = gate {
+            put = put.with_gate(gate);
         }
         self.stage = CommitStage::Written;
         Ok(Next::Call(IoCall::child(put)))
