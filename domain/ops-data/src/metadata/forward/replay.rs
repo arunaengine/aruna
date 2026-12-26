@@ -8,14 +8,15 @@ use crate::metadata::create_document::resolve_metadata_id;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
+    DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE,
 };
-use aruna_core::metadata::MetadataEventRecord;
 use aruna_core::metadata::protocol::MetadataTransportMessage;
+use aruna_core::metadata::{GraphLifecycleRecord, MetadataEventRecord};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::holds_placement;
 use aruna_core::rows::{decode, read_row, values};
-use aruna_core::storage_entries::{create_event_key, metadata_document_key};
+use aruna_core::storage_entries::{create_event_key, graph_lifecycle_key, metadata_document_key};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
@@ -81,6 +82,15 @@ fn create_rows(document_id: Ulid) -> IoCall {
     IoCall::Read(vec![
         (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id)),
         (EVENT_LOG_KEYSPACE, create_event_key(document_id)),
+    ])
+}
+
+fn unprojected_rows(document_id: Ulid) -> IoCall {
+    let graph_iri = MetadataRegistryRecord::graph_iri_for(document_id);
+    IoCall::Read(vec![
+        (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id)),
+        (EVENT_LOG_KEYSPACE, create_event_key(document_id)),
+        (GRAPH_LIFECYCLE_KEYSPACE, graph_lifecycle_key(&graph_iri)),
     ])
 }
 
@@ -151,6 +161,8 @@ pub enum UnprojectedDocument {
     Pending,
     /// The create was accepted here and its row is gone: the acceptance survives the delete.
     Deleted,
+    /// Deleted, but a change that no deletion had seen may still bring it back.
+    Hidden,
     Unknown,
 }
 
@@ -186,11 +198,14 @@ impl Operation for UnprojectedOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<UnprojectedDocument>, IoError> {
         let Some(pending) = self.pending else {
             self.pending = Some(!result.page()?.0.is_empty());
-            return Ok(Next::Call(create_rows(self.document_id)));
+            return Ok(Next::Call(unprojected_rows(self.document_id)));
         };
-        let [record, accepted] = values::<2>(result)?;
+        let [record, accepted, mark] = values::<3>(result)?;
         let accepted = accepted.map(|bytes| decode::<MetadataEventRecord>(&bytes));
+        let mark = mark.map(|bytes| decode::<GraphLifecycleRecord>(&bytes));
+        let hidden = mark.transpose()?.is_some_and(|mark| !mark.is_final());
         Ok(Next::Done(match (record, accepted.transpose()?) {
+            _ if hidden => UnprojectedDocument::Hidden,
             (Some(record), _) => UnprojectedDocument::Landed(Box::new(decode(&record)?)),
             (None, _) if pending => UnprojectedDocument::Pending,
             (None, Some(_)) => UnprojectedDocument::Deleted,

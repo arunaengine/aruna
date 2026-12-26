@@ -123,21 +123,34 @@ fn deleted_needs_acceptance() {
     let accepted: Value = postcard::to_allocvec(&accepted).unwrap().into();
     let stored: Value = postcard::to_allocvec(&row).unwrap().into();
     let landed = UnprojectedDocument::Landed(Box::new(row));
-    for (rows, stored, accepted, expected) in [
-        (1, None, Some(&accepted), UnprojectedDocument::Pending),
-        (0, None, Some(&accepted), UnprojectedDocument::Deleted),
-        (0, None, None, UnprojectedDocument::Unknown),
-        (1, Some(&stored), Some(&accepted), landed.clone()),
-        (0, Some(&stored), Some(&accepted), landed),
+    let graph_iri = MetadataRegistryRecord::graph_iri_for(id);
+    let (realm_id, group_id) = (config.realm_id, Ulid::from_parts(1, 1));
+    let mark = GraphLifecycleRecord::deleted(graph_iri, realm_id, group_id, id, 1).hidden();
+    let mark: Value = postcard::to_allocvec(&mark).unwrap().into();
+    for (rows, stored, accepted, mark, expected) in [
+        (1, None, Some(&accepted), None, UnprojectedDocument::Pending),
+        (0, None, Some(&accepted), None, UnprojectedDocument::Deleted),
+        (0, None, None, None, UnprojectedDocument::Unknown),
+        (1, Some(&stored), Some(&accepted), None, landed.clone()),
+        (0, Some(&stored), Some(&accepted), None, landed),
+        // A hidden document goes on being projected, which must not tell that it is there.
+        (
+            1,
+            None,
+            Some(&accepted),
+            Some(&mark),
+            UnprojectedDocument::Hidden,
+        ),
+        (0, None, None, Some(&mark), UnprojectedDocument::Hidden),
     ] {
         let mut operation = UnprojectedOperation::new(id);
         assert_eq!(operation.transaction(), TransactionMode::ReadSnapshot);
         assert_eq!(operation.first(), Ok(Next::Call(pending_scan(id))));
         assert_eq!(
             operation.next(pending(rows)),
-            Ok(Next::Call(create_rows(id)))
+            Ok(Next::Call(unprojected_rows(id)))
         );
-        let read = IoResult::Values(vec![stored.cloned(), accepted.cloned()]);
+        let read = IoResult::Values(vec![stored.cloned(), accepted.cloned(), mark.cloned()]);
         assert_eq!(operation.next(read), Ok(Next::Done(expected)));
     }
 }

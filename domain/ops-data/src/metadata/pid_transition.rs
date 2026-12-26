@@ -6,8 +6,8 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{DOCUMENT_INDEX_KEYSPACE, METADATA_AUDIT_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::{decode, encoded_row, read_row};
-use aruna_core::storage_entries::metadata_document_key;
+use aruna_core::rows::{decode, encoded_row};
+use aruna_core::storage_entries::{hidden_record_row, metadata_document_key};
 use aruna_core::structs::persistent_id::{
     PersistentIdFailure, PersistentIdMapping, secondary_index_deletes,
 };
@@ -152,7 +152,12 @@ impl PidTransitionOperation {
     fn read_registry(&mut self) -> PidTurn {
         self.step = Step::Registry;
         let key = metadata_document_key(self.document_id);
-        Ok(Next::Call(read_row(DOCUMENT_INDEX_KEYSPACE, key)))
+        let mut rows = vec![(DOCUMENT_INDEX_KEYSPACE, key)];
+        // A mint ends while its document is hidden, or its job would wait for as long.
+        if let PidTransition::Mint { .. } = self.transition {
+            rows.push(hidden_record_row(self.document_id));
+        }
+        Ok(Next::Call(IoCall::Read(rows)))
     }
 
     /// Reads the fence, or goes on when the route has no fenced generation.
@@ -188,7 +193,7 @@ impl PidTransitionOperation {
     }
 
     fn registry_read(&mut self, result: IoResult) -> PidTurn {
-        let value = result.value()?;
+        let value = result.values()?.into_iter().flatten().next();
         if let PidTransition::Withdraw { .. } = self.transition {
             let value = value.ok_or(PersistentIdError::DocumentMissing)?;
             self.registry = Some(decode(&value)?);
@@ -376,9 +381,10 @@ mod call_tests {
         row(Some(mapping.to_bytes().unwrap().into()))
     }
 
-    fn registry_call() -> PidTurn {
-        let key = metadata_document_key(document());
-        Ok(Next::Call(read_row(DOCUMENT_INDEX_KEYSPACE, key)))
+    fn registry_call(mints: bool) -> PidTurn {
+        let mut rows = vec![(DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document()))];
+        rows.extend(mints.then(|| hidden_record_row(document())));
+        Ok(Next::Call(IoCall::Read(rows)))
     }
 
     fn writes(turn: PidTurn) -> Vec<TransitionEntry> {
@@ -398,7 +404,7 @@ mod call_tests {
         assert_eq!(operation.first(), Ok(Next::Call(mapping_call(document()))));
         assert_eq!(
             operation.next(stored(&mapping(document()))),
-            registry_call()
+            registry_call(true)
         );
         writes(operation.next(row(Some(vec![1].into()))));
         let Ok(Next::Done(outcome)) = operation.next(IoResult::Done) else {
@@ -445,7 +451,7 @@ mod call_tests {
     #[test]
     fn withdraw_writes_audit() {
         let mut operation = PidTransitionOperation::new(None, document(), withdraw());
-        assert_eq!(operation.first(), registry_call());
+        assert_eq!(operation.first(), registry_call(false));
         let registry = Some(record_bytes(document(), 10));
         assert_eq!(
             operation.next(row(registry)),
