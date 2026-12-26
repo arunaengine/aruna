@@ -140,10 +140,13 @@ fn empty_orphan_pass() {
 }
 
 /// A pass that found the open `family` twice and reads the account of its first one.
+/// The time of a pass that every server's accounts have reached.
+const SETTLED_MS: u64 = 1_000 + CLOCK_MARGIN_MS;
+
 fn account_read(family: &Family) -> CancelOrphans {
     let config = Arc::new(family.config.clone());
     let mut orphans = CancelOrphans::new(config, family.holder.public());
-    orphans.stamp(5);
+    orphans.stamp(SETTLED_MS);
     orphans.first().unwrap();
     let claim = JobFamilyRecord::Claim(family.claim(&family.spec()));
     let claim = family.sign(&family.holder, claim);
@@ -193,7 +196,7 @@ fn switched_off_cancelled() {
             family.job_id,
             token,
             serving,
-            5,
+            SETTLED_MS,
         ))
     };
     let off = [(DEACTIVATED_ATTRIBUTE, "true")];
@@ -208,6 +211,15 @@ fn switched_off_cancelled() {
     assert_eq!(orphans.next(account(&off)), Ok(Next::Call(cancel())));
     let cancelled = child_result(Ok::<_, JobRouteError>(Some(())));
     assert_eq!(orphans.next(cancelled), Ok(Next::Done(1)));
+}
+
+// A job that started a moment ago may come from a person who is active again.
+#[test]
+fn young_family_waits() {
+    let mut orphans = account_read(&Family::new([4; 32]));
+    orphans.stamp(SETTLED_MS - 1);
+    let next = orphans.next(account(&[(DEACTIVATED_ATTRIBUTE, "true")]));
+    assert!(matches!(next, Ok(Next::Call(IoCall::Page { .. }))));
 }
 
 // The families of every other account go on, also of one that this node cannot read or lacks.

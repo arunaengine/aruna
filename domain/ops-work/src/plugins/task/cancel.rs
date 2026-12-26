@@ -16,8 +16,8 @@ use aruna_core::placement::resolve_shard_holders;
 use aruna_core::plugin_installs::InstallState;
 use aruna_core::reducer::targets::InstallEntry;
 use aruna_core::structs::execution::job::family::{
-    CancelAuthority, JobFamilyId, JobFamilyRecord, JobRecordEnvelope, JobRecordKind,
-    LogicalJobSpec, LogicalJobState, SubmissionId,
+    CLOCK_MARGIN_MS, CancelAuthority, JobFamilyId, JobFamilyRecord, JobRecordEnvelope,
+    JobRecordKind, LogicalJobSpec, LogicalJobState, SubmissionId,
 };
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::tagged;
@@ -380,7 +380,9 @@ impl Operation for CancelOrphans {
                     Err(IoError::Codec(_)) => None,
                     user => user?,
                 };
-                if !user.is_some_and(|user| user.stops_work()) {
+                // A person who is active again may have started it before this node heard of that.
+                let settled = spec.created_at_ms.saturating_add(CLOCK_MARGIN_MS) <= self.now_ms;
+                if !(settled && user.is_some_and(|user| user.stops_work())) {
                     return self.next_family();
                 }
                 let auth = account_auth(spec.created_by);
