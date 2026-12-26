@@ -112,7 +112,12 @@ impl From<UpdateDocumentError> for ServerError {
             UpdateDocumentError::RevisionConflict { .. } | UpdateDocumentError::GraphChanged => {
                 ServerError::PreconditionFailed(error.to_string())
             }
-            UpdateDocumentError::GraphPending { .. } | UpdateDocumentError::PlacementFenced => {
+            // Nothing is stored yet, so a client can send the same change again.
+            UpdateDocumentError::GraphPending { .. } => {
+                let busy = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+                ServerError::Refused(busy, "dataset_busy", error.to_string())
+            }
+            UpdateDocumentError::PlacementFenced => {
                 ServerError::ServiceUnavailableReason(error.to_string())
             }
             UpdateDocumentError::StorageError(StorageError::TransactionConflict) => {

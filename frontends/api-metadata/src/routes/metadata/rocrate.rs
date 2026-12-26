@@ -592,7 +592,7 @@ as none."#,
         (status = 403, description = "Token belongs to another realm, or WRITE is denied on the document", body = ErrorResponse),
         (status = 404, description = "No holder knows this document", body = ErrorResponse),
         (status = 412, description = "A newer edit landed after `expected_revision`; nothing was written", body = ErrorResponse),
-        (status = 503, description = "Realm placement view unreadable, the document has no usable holder, the revision exceeds the stored-document limit, or no holder accepted the forwarded write; the write was not accepted and may be retried", body = ErrorResponse)
+        (status = 503, description = "With the code `dataset_busy`: other changes to this document took too long, and nothing of this one was stored. Otherwise: realm placement view unreadable, the document has no usable holder, the revision exceeds the stored-document limit, or no holder accepted the forwarded write; the write was not accepted and may be retried", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -713,7 +713,7 @@ caller's own token.
         (status = 401, description = "Missing or invalid bearer token, or a holder rejected the forwarded credential", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or WRITE is denied on the document", body = ErrorResponse),
         (status = 404, description = "No holder knows this document", body = ErrorResponse),
-        (status = 503, description = "Realm placement view unreadable, the document has no usable holder, the revision exceeds the stored-document limit, or no holder accepted the forwarded write; the write was not accepted and may be retried", body = ErrorResponse)
+        (status = 503, description = "With the code `dataset_busy`: other changes to this document took too long, and nothing of this one was stored. Otherwise: realm placement view unreadable, the document has no usable holder, the revision exceeds the stored-document limit, or no holder accepted the forwarded write; the write was not accepted and may be retried", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -818,7 +818,7 @@ caller's own token.
         (status = 403, description = "Token belongs to another realm, or WRITE is denied on the document", body = ErrorResponse),
         (status = 404, description = "No holder knows this document", body = ErrorResponse),
         (status = 412, description = "A newer edit landed after `expected_revision`; nothing was removed", body = ErrorResponse),
-        (status = 503, description = "Realm placement view unreadable, the document has no usable holder, the revision exceeds the stored-document limit, or no holder accepted the forwarded write; the removal was not accepted and may be retried", body = ErrorResponse)
+        (status = 503, description = "With the code `dataset_busy`: other changes to this document took too long, and nothing of this one was stored. Otherwise: realm placement view unreadable, the document has no usable holder, the revision exceeds the stored-document limit, or no holder accepted the forwarded write; the removal was not accepted and may be retried", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -927,7 +927,7 @@ caller's own token.
         (status = 401, description = "Missing or invalid bearer token, or a holder rejected the forwarded credential", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or WRITE is denied on the document", body = ErrorResponse),
         (status = 404, description = "No holder knows this document", body = ErrorResponse),
-        (status = 503, description = "Realm placement view unreadable, the document has no usable holder, the revision exceeds the stored-document limit, or no holder accepted the forwarded write; the write was not accepted and may be retried", body = ErrorResponse)
+        (status = 503, description = "With the code `dataset_busy`: other changes to this document took too long, and nothing of this one was stored. Otherwise: realm placement view unreadable, the document has no usable holder, the revision exceeds the stored-document limit, or no holder accepted the forwarded write; the write was not accepted and may be retried", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
