@@ -30,7 +30,6 @@ use aruna_ops_work::jobs::lifecycle::submit_external::ExternalSubmission;
 use aruna_runner::driver::drive;
 use irokle::net::IrohRuntimeConfig;
 use irokle::storage::Storage;
-use std::collections::BTreeMap;
 use std::time::Duration;
 use ulid::Ulid;
 
@@ -123,15 +122,15 @@ async fn outage_turnover_bounded() -> TestResult<()> {
     assert!(retained_departing_holder(&realm.config, &placement, dead));
     assert_eq!(sorted(realm.members(&placement)), joined(&second, dead));
     // Every node knows where the history of the live one ends, and that nothing ends the dead one's.
-    let ends = (realm.find(live).net.own_position(topic)?).expect("it still has the topic");
-    assert!(ends.last.iter().all(|(_, number)| *number > 0) && !ends.last.is_empty());
+    // The live one may have written nothing itself, and its last changes of members need no number.
+    let own = (realm.find(live).net.own_position(topic)?).expect("it still has the topic");
     for node in &realm.nodes {
         let read = ShardLimitsOperation::new(realm.realm_id);
         let limits = drive(read, node.context.as_ref()).await?;
-        assert_eq!(
-            limits.get(&topic),
-            Some(&BTreeMap::from([(live, ends.clone())]))
-        );
+        let ends = limits.get(&topic).expect("the report reached every node");
+        assert_eq!(ends.keys().collect::<Vec<_>>(), [&live]);
+        assert_eq!(ends[&live].genesis, genesis);
+        assert!(own.last.dominates(&ends[&live].last));
     }
     assert_topic_members(&realm, &second, topic, &joined(&second, dead)).await?;
 
