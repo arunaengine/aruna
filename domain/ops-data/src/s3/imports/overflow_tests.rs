@@ -599,6 +599,14 @@ async fn recount_keeps_additions() {
     // Without another change the count is exact, and a bucket without limits keeps none.
     assert_eq!(recount(&mut world).await, Some(4));
     assert_eq!(world.count(FIRST).await, Some(4));
+
+    // An upload that ends while the files are read counts once, wherever its name sorts.
+    let upload = [counts_row(FIRST, 5), file_row(FIRST, "lab/9")];
+    world.counting = upload
+        .map(|(space, key, value)| (space, key, Some(value)))
+        .into();
+    assert_eq!(recount(&mut world).await, Some(4));
+    assert_eq!(world.count(FIRST).await, Some(5));
     world.set(None).await.unwrap();
     let counted = recount(&mut world).await;
     assert_eq!((counted, world.count(FIRST).await), (None, None));

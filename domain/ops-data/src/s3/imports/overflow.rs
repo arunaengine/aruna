@@ -845,6 +845,40 @@ impl CountFiles {
     }
 }
 
+/// Reads the stored count of a link and counts its files in one snapshot, so a file that is
+/// written or deleted meanwhile is in both or in neither.
+#[derive(Debug, PartialEq)]
+struct ComparedCount {
+    import_id: Ulid,
+    before: Option<BucketCounters>,
+    files: CountFiles,
+}
+
+impl Operation for ComparedCount {
+    type Output = (BucketCounters, BucketCounters);
+    type Error = ImportRuleError;
+
+    fn first(&mut self) -> Turn<Self::Output> {
+        let key = count_key(self.import_id);
+        Ok(Next::Call(read_row(IMPORT_COUNT_KEYSPACE, key)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<Self::Output> {
+        let Some(before) = self.before else {
+            self.before = Some(counters(result.value()?)?);
+            return Ok(Next::Call(self.files.pages.call()));
+        };
+        Ok(match self.files.next(result)? {
+            Next::Done(counts) => Next::Done((before, counts)),
+            _ => Next::Call(self.files.pages.call()),
+        })
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
+}
+
 /// Counts the files of a link whose bucket has limits and corrects the stored count by the
 /// difference, so files added meanwhile stay in it. Outputs `None` without limits.
 #[derive(Debug, PartialEq)]
@@ -869,26 +903,26 @@ impl Operation for RecountOperation {
 
     fn first(&mut self) -> Turn<Option<BucketCounters>> {
         let limits = overflow_key(self.rule.group_id, &self.rule.bucket);
-        Ok(Next::Call(IoCall::Read(vec![
-            (BUCKET_OVERFLOW_KEYSPACE, limits),
-            (IMPORT_COUNT_KEYSPACE, count_key(self.rule.import_id)),
-        ])))
+        Ok(Next::Call(read_row(BUCKET_OVERFLOW_KEYSPACE, limits)))
     }
 
     fn next(&mut self, result: IoResult) -> Turn<Option<BucketCounters>> {
         match self.step {
             RecountStep::Read => {
-                let [row, before] = values::<2>(result)?;
-                if overflow_row(row)?.is_none_or(|row| row.limits.is_none()) {
+                if overflow_row(result.value()?)?.is_none_or(|row| row.limits.is_none()) {
                     return Ok(Next::Done(None));
                 }
-                self.before = counters(before)?;
                 self.step = RecountStep::Count;
-                let count = CountFiles::new(self.rule.import_id);
+                let count = ComparedCount {
+                    import_id: self.rule.import_id,
+                    before: None,
+                    files: CountFiles::new(self.rule.import_id),
+                };
                 Ok(Next::Call(IoCall::child(count)))
             }
             RecountStep::Count => {
-                self.counts = result.child::<BucketCounters, ImportRuleError>()??;
+                (self.before, self.counts) =
+                    result.child::<(BucketCounters, BucketCounters), ImportRuleError>()??;
                 self.step = RecountStep::Correct;
                 let correct = CorrectCount {
                     import_id: self.rule.import_id,

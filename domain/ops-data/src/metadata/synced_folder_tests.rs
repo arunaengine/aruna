@@ -77,6 +77,16 @@ async fn replayed(context: &DriverContext, request: &SyncPull) -> Option<SyncPul
     applied_version(context, request).await.map(replay_ack)
 }
 
+async fn bucket_access(
+    context: &DriverContext,
+    auth: &AuthContext,
+    place: (RealmId, GroupId, NodeId),
+    bucket: &str,
+) -> BucketAccess {
+    let access = BucketAccessOperation::new(auth, place, bucket);
+    drive(access, context).await.unwrap()
+}
+
 async fn set_heads(
     context: &DriverContext,
     (peer, auth): (NodeId, &AuthContext),
@@ -84,7 +94,9 @@ async fn set_heads(
     listing: SetListing,
 ) -> Result<SyncVersionPage, SyncRefusal> {
     let node = (peer, (peer, auth.realm_id));
-    let set = SetHeadsOperation::new(node, auth.clone(), binding.clone(), listing);
+    let place = (auth.realm_id, Ulid::from_bytes([6; 16]), peer);
+    let access = bucket_access(context, auth, place, &listing.bucket).await;
+    let set = SetHeadsOperation::new(node, (auth.clone(), access), binding.clone(), listing);
     drive(set, context).await.map_err(PullError::refusal)
 }
 
@@ -484,15 +496,41 @@ fn origin_names_device() {
     assert!(origin.bounded());
 }
 
-#[test]
-fn names_heads_relatively() {
-    // The device binds a prefix, so the answer is relative to that prefix.
-    let head = head_of(&version("notes/a/b.txt", true), "notes").expect("a head");
-    assert_eq!(head.relative, "a/b.txt");
-    assert_eq!(head.size, 7);
-    assert!(!head.deleted);
-    assert!(head_of(&version("notes/a/b.txt", false), "notes").is_none());
-    assert!(head_of(&version("other/b.txt", true), "notes").is_none());
+#[tokio::test]
+async fn names_heads_relatively() {
+    // The device binds a prefix, so the answer is relative to that prefix. A file below a folder
+    // that is closed for the owner is not named at all, as in a listing over S3.
+    let closed = "path.contains('/notes/closed/')";
+    let fixture = policy_fixture(Some(closed)).await;
+    let place = (fixture.auth.realm_id, fixture.group_id, fixture.node_id);
+    let access = bucket_access(&fixture.context, &fixture.auth, place, "lab").await;
+    let head = |key, latest| head_of(&version(key, latest), "notes", &access);
+    let named = head("notes/a/b.txt", true).expect("a head");
+    assert_eq!(named.relative, "a/b.txt");
+    assert_eq!(named.size, 7);
+    assert!(!named.deleted);
+    assert!(head("notes/a/b.txt", false).is_none());
+    assert!(head("other/b.txt", true).is_none());
+    assert!(head("notes/closed/b.txt", true).is_none());
+    // The next page starts after the last file that was named, as the device judges only up to it.
+    let after = |keys: &[&str]| {
+        let page = ListVersionsResult {
+            items: keys.iter().map(|key| version(key, true)).collect(),
+            common_prefixes: Vec::new(),
+            is_truncated: true,
+            next_key_marker: keys.last().map(ToString::to_string),
+            next_version_marker: Some(Ulid::nil()),
+        };
+        next_cursor(page, &access).map(|cursor| (cursor.key, cursor.version_id))
+    };
+    let (open, closed) = ("notes/a.txt".to_string(), "notes/closed/z".to_string());
+    let marker = Some(Ulid::nil());
+    assert_eq!(after(&[&open, "notes/b"]), Some(("notes/b".into(), marker)));
+    assert_eq!(
+        after(&[&open, "notes/closed/a", &closed]),
+        Some((open, None))
+    );
+    assert_eq!(after(&["notes/closed/a", &closed]), Some((closed, marker)));
 }
 
 #[test]

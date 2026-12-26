@@ -790,15 +790,59 @@ impl BlobHandler {
         }
     }
 
-    /// Adds the free index row of every provider bucket below its limit, as buckets from
-    /// before the index or from under a lower limit. Runs at startup before any write, so it
-    /// needs no transaction; rewriting an existing row changes nothing.
+    async fn clear_free_index(&self, backend: &BackendRef) -> Result<(), BlobError> {
+        let mut start = None;
+        loop {
+            let page = StorageEffect::Iter {
+                key_space: BUCKET_FREE_INDEX,
+                prefix: Some(stats_prefix(backend, None).into()),
+                start: start.take().map(IterStart::After),
+                limit: BACKFILL_PAGE,
+                txn_id: None,
+            };
+            let (rows, next) = match self.storage.send_effect(Effect::Storage(page)).await {
+                Event::Storage(StorageEvent::IterResult {
+                    values,
+                    next_start_after,
+                }) => (values, next_start_after),
+                _ => {
+                    let reason = "failed to read the bucket free index".to_string();
+                    return Err(BlobError::ReadError(reason));
+                }
+            };
+            if rows.is_empty() {
+                return Ok(());
+            }
+            let rows = rows.into_iter().map(|(key, _)| (BUCKET_FREE_INDEX, key));
+            let delete = StorageEffect::BatchDelete {
+                deletes: rows.collect(),
+                txn_id: None,
+            };
+            let event = self.storage.send_effect(Effect::Storage(delete)).await;
+            if !matches!(
+                event,
+                Event::Storage(StorageEvent::BatchDeleteResult { .. })
+            ) {
+                let reason = "failed to clear the bucket free index".to_string();
+                return Err(BlobError::WriteError(reason));
+            }
+            match next {
+                Some(key) => start = Some(key),
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// Writes the free index again, with a row of every provider bucket below its limit: the limit
+    /// or the prefix may have changed since the last start. Runs at startup before any write, so it
+    /// needs no transaction.
     pub(super) async fn backfill_free_index(&self) -> Result<(), BlobError> {
         for (name, entry) in self.registry.entries().filter(|(_, entry)| !entry.retired) {
+            let backend = BackendRef::Node(name.clone());
+            self.clear_free_index(&backend).await?;
             if entry.config.max_bucket_size.is_none() || fixed_bucket(&entry.config)?.is_some() {
                 continue;
             }
-            let backend = BackendRef::Node(name.clone());
             let name_at = stats_prefix(&backend, None).len();
             let prefix = stats_prefix(&backend, entry.config.bucket_prefix.as_deref());
             let mut start = None;

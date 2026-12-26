@@ -599,15 +599,89 @@ async fn profile_group_scope() {
     assert_eq!(unscoped["document_id"], ids[2]);
 }
 
+/// Gives the group of the fixture a policy that refuses every tool of an assistant.
+async fn deny_tools(fixture: &Fixture) {
+    use aruna_core::keyspaces::AUTH_KEYSPACE;
+    use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+    use aruna_core::structs::identity::group::GroupAuthorizationDocument;
+    let (user_id, realm_id) = (fixture.auth.user_id, fixture.auth.realm_id);
+    let group_id = fixture.group_id;
+    let mut group = GroupAuthorizationDocument::default_group_doc(user_id, realm_id, group_id);
+    group.policies = vec![RequestPolicy {
+        policy_id: Ulid::from_bytes([40; 16]),
+        name: "deny-tools".to_string(),
+        kind: PolicyKind::Deny,
+        when: None,
+        expression: "operation.startsWith(\"mcp:\")".to_string(),
+        enabled: true,
+    }];
+    let actor = Actor {
+        node_id: fixture.server.state.get_node_id(),
+        user_id,
+        realm_id,
+    };
+    let row = group.to_bytes(&actor).unwrap();
+    write_doc(
+        &fixture.server.state.get_ctx(),
+        AUTH_KEYSPACE,
+        group_id.to_bytes().into(),
+        row.into(),
+    )
+    .await;
+}
+
+// The policies of a group reach the tools that write a dataset which only other nodes hold.
+#[tokio::test]
+async fn forwarded_policy_stops() {
+    use aruna_core::structs::placement::record::NodePlacementEntry;
+    let fixture = fixture().await;
+    let id = seed_document(&fixture, "datasets/held-elsewhere").await;
+    let (server, realm_id) = (&fixture.server, fixture.auth.realm_id);
+    let (context, node_id) = (server.state.get_ctx(), server.state.get_node_id());
+    let config = aruna_ops_identity::document_repository::GetConfigOperation::new(realm_id);
+    let mut config = drive(config, &context).await.unwrap();
+    let other = iroh::SecretKey::from_bytes(&[12u8; 32]).public();
+    config.ensure_node(other, RealmNodeKind::Server);
+    config.placement_map = vec![NodePlacementEntry {
+        node_id,
+        location: String::new(),
+        weight: 0,
+        full: false,
+        draining: false,
+        labels: Default::default(),
+    }];
+    let actor = Actor {
+        node_id,
+        user_id: fixture.auth.user_id,
+        realm_id,
+    };
+    let row = config.to_bytes(&actor).unwrap();
+    let key = (*realm_id.as_bytes()).into();
+    write_doc(&context, REALM_CONFIG_KEYSPACE, key, row.into()).await;
+    let holds = crate::lookup::origin_holds(&server.state, id).await;
+    assert_eq!(holds, Some(false), "this node holds nothing now");
+    deny_tools(&fixture).await;
+    let parts = || Extension(parts_with(Some(fixture.auth.clone())));
+    let replace = ReplaceDatasetInput {
+        id: id.to_string(),
+        rocrate: JsonPayload(draft_crate("Replaced")),
+        public: None,
+    };
+    let replaced = server.replace_dataset(parts(), Parameters(replace)).await;
+    let refused = denied_body(replaced, "the policy refuses the tool");
+    assert_eq!(refused["code"], "Forbidden");
+    let input = Parameters(IdInput { id: id.to_string() });
+    let deleted = server.delete_dataset(parts(), input).await;
+    let refused = denied_body(deleted, "the policy refuses the tool");
+    assert_eq!(refused["code"], "Forbidden");
+}
+
 // The policies of a group reach the tools that name a job of the caller in it.
 #[tokio::test]
 async fn job_policy_stops() {
-    use aruna_core::keyspaces::AUTH_KEYSPACE;
-    use aruna_core::request_policy::{PolicyKind, RequestPolicy};
     use aruna_core::structs::execution::job::identity::JobId;
     use aruna_core::structs::execution::job::input::{ExecutionSpec, JobPayload};
     use aruna_core::structs::execution::job::local::JobRecord;
-    use aruna_core::structs::identity::group::GroupAuthorizationDocument;
     let fixture = fixture().await;
     let (state, group_id) = (fixture.server.state.clone(), fixture.group_id);
     let (context, node_id) = (state.get_ctx(), state.get_node_id());
@@ -658,29 +732,7 @@ async fn job_policy_stops() {
         [read.err().map(code), outputs.await.err().map(code)]
     };
     assert_eq!(answers().await, [None, None]);
-    let realm_id = fixture.auth.realm_id;
-    let mut group = GroupAuthorizationDocument::default_group_doc(user_id, realm_id, group_id);
-    group.policies = vec![RequestPolicy {
-        policy_id: Ulid::from_bytes([40; 16]),
-        name: "deny-tools".to_string(),
-        kind: PolicyKind::Deny,
-        when: None,
-        expression: "operation.startsWith(\"mcp:\")".to_string(),
-        enabled: true,
-    }];
-    let actor = Actor {
-        node_id,
-        user_id,
-        realm_id,
-    };
-    let row = group.to_bytes(&actor).unwrap();
-    write_doc(
-        &context,
-        AUTH_KEYSPACE,
-        group_id.to_bytes().into(),
-        row.into(),
-    )
-    .await;
+    deny_tools(&fixture).await;
     let refused = Some(json!("Forbidden"));
     assert_eq!(answers().await, [refused.clone(), refused]);
     // A job that is no session is not found by the tools of a session, whatever the policies say.

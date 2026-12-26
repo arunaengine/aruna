@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::BlobHandler;
+use super::io::backend_version;
 use super::registry::NodeBackend;
 use crate::opendal::build_group_service;
 use crate::s3::{self, BucketContent, check_keys};
@@ -246,18 +247,24 @@ impl BlobHandler {
             Err(error) => return BlobEvent::Error(error),
         };
         // A test object left behind proves that writes work, and another write may add a version.
-        if content == BucketContent::Nothing
-            && let Err(error) = write_probe(&operator, backend_id).await
-        {
-            let reason = probe_message("bucket", bucket, &error, false);
-            // An empty bucket of somebody else may refuse writes where the next name does not.
-            let foreign = unused && !created && error.kind() == ErrorKind::PermissionDenied;
-            return BlobEvent::Error(match foreign {
-                true => BlobError::MakeBucketError(reason),
-                false => BlobError::WriteError(reason),
-            });
-        }
-        match delete_probe(&operator, backend_id, "bucket", bucket).await {
+        let probed = match content {
+            BucketContent::Nothing => write_probe(&operator, backend_id).await.map(Some),
+            // A key that may not read it still deletes it, without its version.
+            _ => Ok(operator.stat(&probe_key(backend_id)).await.ok()),
+        };
+        let written = match probed {
+            Ok(written) => written,
+            Err(error) => {
+                let reason = probe_message("bucket", bucket, &error, false);
+                // An empty bucket of somebody else may refuse writes where the next name does not.
+                let foreign = unused && !created && error.kind() == ErrorKind::PermissionDenied;
+                return BlobEvent::Error(match foreign {
+                    true => BlobError::MakeBucketError(reason),
+                    false => BlobError::WriteError(reason),
+                });
+            }
+        };
+        match delete_probe(&operator, backend_id, written, ("bucket", bucket)).await {
             Ok(()) => BlobEvent::BucketReady {
                 created,
                 used: false,
@@ -645,12 +652,12 @@ async fn probe(
     label: &str,
     name: &str,
 ) -> Result<(), BlobError> {
-    if let Err(error) = write_probe(operator, backend_id).await {
-        return Err(BlobError::WriteError(probe_message(
+    match write_probe(operator, backend_id).await {
+        Ok(written) => delete_probe(operator, backend_id, Some(written), (label, name)).await,
+        Err(error) => Err(BlobError::WriteError(probe_message(
             label, name, &error, false,
-        )));
+        ))),
     }
-    delete_probe(operator, backend_id, label, name).await
 }
 
 /// One name per storage, so test objects that cannot be deleted never pile up.
@@ -658,22 +665,34 @@ fn probe_key(backend_id: Ulid) -> String {
     format!("{PROBE_PREFIX}/{backend_id}")
 }
 
-async fn write_probe(operator: &opendal::Operator, backend_id: Ulid) -> Result<(), opendal::Error> {
+async fn write_probe(
+    operator: &opendal::Operator,
+    backend_id: Ulid,
+) -> Result<opendal::Metadata, opendal::Error> {
     let probe = probe_key(backend_id);
-    let written = operator.write(&probe, b"aruna".to_vec()).await.map(drop);
+    let written = operator.write(&probe, b"aruna".to_vec()).await;
     if let Err(error) = &written {
         tracing::warn!(%backend_id, kind = ?error.kind(), "group backend test write failed");
     }
     written
 }
 
+/// Where the storage keeps versions the test object goes with its exact version, as a version left
+/// behind would keep the bucket from ever being deleted as an empty one.
 async fn delete_probe(
     operator: &opendal::Operator,
     backend_id: Ulid,
-    label: &str,
-    name: &str,
+    written: Option<opendal::Metadata>,
+    (label, name): (&str, &str),
 ) -> Result<(), BlobError> {
-    if let Err(error) = operator.delete(&probe_key(backend_id)).await {
+    let probe = probe_key(backend_id);
+    if let Some(version) = written.and_then(|written| backend_version(operator, &written))
+        && operator.info().capability().delete_with_version()
+        && operator.delete_with(&probe).version(&version).await.is_ok()
+    {
+        return Ok(());
+    }
+    if let Err(error) = operator.delete(&probe).await {
         tracing::warn!(%backend_id, kind = ?error.kind(), "group backend test delete failed");
         return Err(BlobError::DeleteError(probe_message(
             label, name, &error, true,

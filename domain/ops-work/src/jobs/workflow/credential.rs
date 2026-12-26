@@ -80,7 +80,7 @@ impl RunIdentity {
         }
     }
 
-    fn write_check(&self, path: String) -> CheckPermissionsOperation {
+    pub(super) fn write_check(&self, path: String) -> CheckPermissionsOperation {
         CheckPermissionsOperation::new(CheckPermissionsConfig {
             auth_context: AuthContext {
                 user_id: self.user_id,

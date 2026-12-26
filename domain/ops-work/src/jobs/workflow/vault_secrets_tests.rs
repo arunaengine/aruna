@@ -7,6 +7,8 @@ use aruna_core::node::vault::NodeVaultKey;
 use aruna_core::realm_vault::RealmKeys;
 use aruna_core::secrets::{ResponseExposure, SecretName, UseRule};
 use aruna_core::structs::execution::job::identity::JobId;
+use aruna_core::structs::execution::job::local::JobErrorKind;
+use aruna_core::user::id::UserId;
 use aruna_ops_identity::secrets::SecretChange;
 use aruna_ops_identity::secrets::node::{NodeChange, NodeSecretOperation};
 use aruna_ops_identity::secrets::owner::{OwnerChange, OwnerSecretOperation};
@@ -236,11 +238,37 @@ async fn releases_workflow_secrets() {
         })
         .await;
 
-    let released = drive(ReleaseVaultSecrets::new(run, run_id, bindings), ctx)
+    let released = drive(ReleaseVaultSecrets::new(run, run_id, bindings.clone()), ctx)
         .await
         .unwrap();
     assert_eq!(released["USER_TOKEN"].expose(), "user-secret-val");
     assert_eq!(released["NODE_TOKEN"].expose(), "node-secret-val");
+
+    // A creator who left the group since does not get the secret of the node any more, and a node
+    // that does not hold the roles of the group decides nothing.
+    let bound = BTreeMap::from([("NODE_TOKEN".to_string(), bindings["NODE_TOKEN"].clone())]);
+    let left = UserId::local(Ulid::from_bytes([99; 16]), realm_id);
+    let unheld = Ulid::from_bytes([77; 16]);
+    for (user_id, group_id, kind, text) in [
+        (left, group_id, JobErrorKind::Permanent, "may no longer run"),
+        (user_id, unheld, JobErrorKind::Retryable, "not found"),
+    ] {
+        let mut record = valid_record.clone();
+        (record.created_by, record.group_id) = (user_id, group_id);
+        let (key, row) = (run_key(run_id).to_vec(), record.to_bytes().unwrap());
+        fixture.write_row(WORKFLOW_RUN_KEYSPACE, key, row).await;
+        let run = RunIdentity {
+            user_id,
+            group_id,
+            ..run
+        };
+        let release = ReleaseVaultSecrets::new(run, run_id, bound.clone());
+        let err = drive(release, ctx).await.expect_err("no secret");
+        assert_eq!(err.kind, kind, "{err:?}");
+        assert!(err.message.contains(text), "{err:?}");
+    }
+    let (key, row) = (run_key(run_id).to_vec(), valid_record.to_bytes().unwrap());
+    fixture.write_row(WORKFLOW_RUN_KEYSPACE, key, row).await;
 
     let denied = BTreeMap::from([(
         "LOCKED".to_string(),
