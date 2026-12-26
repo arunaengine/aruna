@@ -631,4 +631,17 @@ fn metadata_prefixes_match() {
     assert!(!metadata_matches(&metadata, "sa", &[]));
     assert!(!metadata_matches(&metadata, "amd0", &[]));
     assert!(!metadata_matches(&metadata, "", &["taxid=56".to_string()]));
+    // A long word is searched by its start, not left out.
+    let (long, other) = ("x".repeat(60), "y".repeat(60));
+    let metadata = std::collections::HashMap::from([
+        (SEARCH_TEXT_KEY.to_string(), "name".to_string()),
+        ("name".to_string(), long.clone()),
+    ]);
+    for (word, found) in [
+        (long.as_str(), true),
+        ("xxx", true),
+        (other.as_str(), false),
+    ] {
+        assert_eq!(metadata_matches(&metadata, word, &[]), found, "{word}");
+    }
 }
