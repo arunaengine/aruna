@@ -413,9 +413,18 @@ def apply(graph, root, base, new, kept_ids=None):
         return any(name not in STORED and (name, canon(value)) not in known
                    for name, values in live.items() for value in values)
 
+    if kept_ids is None:
+        # A new link keeps the removed entity too; the parts of the root only list the files.
+        def links(source, name_of):
+            return {(name_of(key), name, name_of(value["@id"])) for key, entity in source.items()
+                    for name, values in properties(entity).items() if name not in STORED | {"hasPart"}
+                    for value in values if isinstance(value, dict) and isinstance(value.get("@id"), str)}
+        known = links(before, lambda key: mapping.get(key, root if key == "./" else key))
+        linked = {target for _, _, target in links(graph, lambda key: key) - known}
     gone = [identifier for identifier in changed if identifier not in after]
     stays = {mapping[identifier] for identifier in gone
-             if (differs(identifier) if kept_ids is None else mapping[identifier] in kept_ids)}
+             if (differs(identifier) or mapping[identifier] in linked if kept_ids is None
+                 else mapping[identifier] in kept_ids)}
     removed = set()
     for identifier in changed:
         target, current = mapping[identifier], after.get(identifier)

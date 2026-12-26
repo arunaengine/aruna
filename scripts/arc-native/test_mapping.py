@@ -447,6 +447,13 @@ class MappingTests(unittest.TestCase):
             entities = merged(graph, new, pair)
             self.assertEqual(entities["#ada"]["description"], "Edited in the portal")
             self.assertEqual(entities["urn:aruna:source"]["contributor"], [{"@id": "#ada"}])
+            # So does a role that the portal gave to a person who was not edited.
+            graph = json.loads(json.dumps(base))
+            self.assertNotIn("#ada", merged(graph, new, pair))
+            graph["@graph"][1]["editor"] = [{"@id": "#ada"}]
+            entities = merged(graph, new, pair)
+            self.assertIn("#ada", entities)
+            self.assertEqual(entities["urn:aruna:source"]["editor"], [{"@id": "#ada"}])
 
     def test_metadata_edits(self):
         graph = source()
