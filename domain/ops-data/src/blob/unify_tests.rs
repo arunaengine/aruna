@@ -318,6 +318,21 @@ async fn unifies_twin_files() {
     assert_eq!(page.keys, 0);
 }
 
+// The same content came back at the same path, as a newer version at the storage. The storage may
+// remove the older one on its own, so the newer one stays.
+#[tokio::test]
+async fn keeps_newest_version() {
+    let (_directory, context) = setup().await;
+    let old = file("raw/a.txt", Ulid::from_parts(10, 7), 1);
+    let new = file("raw/a.txt", Ulid::from_parts(11, 7), 1);
+    store(&context, "a.txt", Ulid::from_parts(10, 1), &old).await;
+    store(&context, "a.txt", Ulid::from_parts(11, 1), &new).await;
+    let access = load(&context).await;
+    let page = preview_page(&context, (BUCKET, ""), &access, (None, None, 100)).await;
+    let entry = page.unwrap().entries.remove(0);
+    assert_eq!((entry.keep.ulid, entry.copies), (new.ulid, vec![old]));
+}
+
 #[tokio::test]
 async fn pages_all_keys() {
     let (_directory, context) = setup().await;

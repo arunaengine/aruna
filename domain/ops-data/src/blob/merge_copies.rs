@@ -75,6 +75,7 @@ type KeptListing = Result<Option<ExternalObject>, &'static str>;
 enum UnifyStep {
     Rules,
     Provider(Vec<BackendImport>),
+    Present(Vec<BackendImport>),
     Listing(Vec<BackendImport>),
     Stage,
 }
@@ -102,6 +103,14 @@ impl Operation for UnifyOperation {
                 )))
             }
             UnifyStep::Provider(rules) => self.provider_read(rules, result.value()?),
+            // The storage may have removed that version, while the others get deleted now.
+            UnifyStep::Present(rules) => match kept_present(result.event()?) {
+                Ok(true) => self.stage(rules, None),
+                Ok(false) => Ok(Next::Done(Unified::Changed)),
+                Err(label) => Err(MigrationError::Failed(format!(
+                    "could not look up the kept file: {label}"
+                ))),
+            },
             UnifyStep::Listing(rules) => {
                 let listing = kept_object(result.event()?);
                 self.stage(rules, Some(listing))
@@ -136,16 +145,19 @@ impl UnifyOperation {
         self.found.as_ref().ok_or_else(missing)
     }
 
-    /// Lists outside the transaction, which rereads the backend version before it trusts this.
+    /// Asks outside the transaction, which rereads the backend version before it trusts this.
     fn provider_read(
         &mut self,
         rules: Vec<BackendImport>,
         provider: Option<Value>,
     ) -> Turn<Unified> {
-        if provider.is_some() {
-            return self.stage(rules, None);
-        }
         let keep = &self.found()?.keep;
+        if provider.is_some() {
+            let location = keep.clone();
+            let stat = IoCall::blob(BlobEffect::StatCopy { location });
+            self.step = UnifyStep::Present(rules);
+            return Ok(Next::Call(stat));
+        }
         let list = IoCall::blob(BlobEffect::ListExternal {
             backend: keep.backend.clone(),
             prefix: keep.backend_path.clone(),
@@ -673,6 +685,17 @@ fn kept_object(event: Event) -> KeptListing {
     }
 }
 
+/// Whether the kept file is still there at its backend version.
+fn kept_present(event: Event) -> Result<bool, &'static str> {
+    match event.into_blob() {
+        Ok(BlobEvent::CopyStat { exists }) => Ok(exists),
+        // A node without blob storage deletes nothing either.
+        Ok(BlobEvent::Error(BlobError::HandleMissing)) => Ok(true),
+        Ok(other) => Err(other.label()),
+        Err(other) => Err(other.label()),
+    }
+}
+
 /// The release of `copy` at its backend version, or of a file its version's id names, or else
 /// the drop of its location row, which leaves the file in place.
 fn release(
@@ -861,6 +884,36 @@ mod tests {
         assert_eq!(stage.next(claim), Ok(Next::Done(Unified::Kept)));
     }
 
+    /// Answers with a backend version of the kept file, which is looked up then.
+    fn asks_provider(unify: &mut UnifyOperation) {
+        let provider = IoResult::Values(vec![Some(Value::from(b"v1".to_vec()))]);
+        let location = location(1);
+        let stat = IoCall::blob(BlobEffect::StatCopy { location });
+        assert_eq!(unify.next(provider), Ok(Next::Call(stat)));
+    }
+
+    // A storage can remove old versions on its own. The kept file may be gone then, and the
+    // others hold the only bytes.
+    #[test]
+    fn gone_version_refused() {
+        let silent = BlobEvent::Error(BlobError::ReadError("silent".to_string()));
+        for (answer, kept) in [
+            (BlobEvent::CopyStat { exists: false }, true),
+            (silent, false),
+        ] {
+            let mut unify = UnifyOperation::new(("bucket", Ulid::nil()), duplicate(), None);
+            unify.first().unwrap();
+            let rules: Result<Vec<BackendImport>, ImportRowsError> = Ok(Vec::new());
+            unify.next(child(rules)).unwrap();
+            asks_provider(&mut unify);
+            let ended = unify.next(IoResult::Event(Box::new(Event::blob(answer))));
+            match kept {
+                true => assert_eq!(ended, Ok(Next::Done(Unified::Changed))),
+                false => assert!(matches!(ended, Err(MigrationError::Failed(_)))),
+            }
+        }
+    }
+
     #[test]
     fn conflict_means_changed() {
         let mut unify = UnifyOperation::new(("bucket", Ulid::nil()), duplicate(), None);
@@ -870,9 +923,10 @@ mod tests {
             unify.next(child(rules)),
             Ok(Next::Call(IoCall::Read(_)))
         ));
-        let provider = IoResult::Values(vec![Some(Value::from(b"v1".to_vec()))]);
+        asks_provider(&mut unify);
+        let present = Event::blob(BlobEvent::CopyStat { exists: true });
         assert!(matches!(
-            unify.next(provider),
+            unify.next(IoResult::Event(Box::new(present))),
             Ok(Next::Call(IoCall::Child(_)))
         ));
         let lost: Result<Unified, MigrationError> = Err(MigrationError::Io(IoError::Conflict));
