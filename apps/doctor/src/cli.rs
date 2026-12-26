@@ -162,9 +162,9 @@ pub enum Commands {
         #[arg(long)]
         craqle_path: Option<PathBuf>,
     },
-    /// Bring a stopped node of an old release into a new folder and compare every row. Run `migrate`
-    /// of the image built from a7e94a903a on the old folder first. The old folder keeps its rows, but
-    /// not the checksums of its files, since its database tidies them when opened.
+    /// Bring a stopped node of an old release into a new folder and compare every row. First run
+    /// `migrate` of the image built from a7e94a903a, which changes the old folder: keep a copy from
+    /// before it. This command changes no row there, but the database can tidy its files.
     Migrate {
         /// Folder of the stopped node (`DATABASE_DIR`, formerly `STORAGE_PATH`).
         #[arg(long)]

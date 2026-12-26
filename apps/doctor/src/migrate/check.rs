@@ -159,7 +159,7 @@ fn write_result(request: CheckRequest) -> Result<(), BackupError> {
         println!("{SETTLE_PLACEMENT}");
     }
     if is_first {
-        println!("{DRY_RUN}");
+        println!("{FIRST_STEP}");
     }
     println!(
         "{} holds the result. Put it beside the others with `compare`.",
@@ -1284,8 +1284,9 @@ pub(super) const NO_FACTS: &str = "no facts about the node itself (addresses, ex
 pub(super) const OTHER_ROWS: &str = "rows of an unknown form, which were not compared";
 pub(super) const ODD_HISTORY: &str =
     "rows of the old history have an unknown form, which stops the migration";
-const DRY_RUN: &str = "The first step gives some rows another form. Only `migrate --dry-run` after it names every row \
-     that still stops the migration.";
+const FIRST_STEP: &str = "The first step changes this folder, and release 3.0.0-alpha.232 cannot read all of it \
+     afterwards. Only a copy from before that step is a way back.\nThe step gives some rows \
+     another form. Only `migrate --dry-run` after it names every row that still stops the migration.";
 /// The finding that only the old release can solve.
 pub(super) const OPEN_CHANGES: &str = "unfinished move of shards";
 /// Without it nobody can announce the write to a node that joins later.
