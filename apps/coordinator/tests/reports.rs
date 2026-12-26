@@ -8,7 +8,7 @@ use aruna_workflow_contract::{ContractError, CoordinatorMode, PreflightKind, Pre
 use serde_json::Value;
 
 use crate::host::{FakeHost, MockNode, TaskMode};
-use crate::lifecycle::{finished_run, log_pages, snakemake_start};
+use crate::lifecycle::{code_start, finished_run, log_pages, snakemake_start};
 use crate::workflows::{SNAKEMAKE, source};
 
 /// The pages of a first run and of a second run that resumes it.
@@ -285,4 +285,104 @@ async fn refuses_broken_logs() {
         "{without_start:?}"
     );
     host.shutdown().await.expect("a clean end");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replays_logged_results() {
+    let mut node = MockNode::new(TaskMode::Succeed);
+    node.accepted_code = Some(1);
+    let first = finished_run("run-val-first", code_start(), node).await;
+    let with_results = log_pages(&first);
+    let has_results = with_results.iter().flat_map(|page| &page.entries).any(
+        |entry| matches!(entry, RunLogEntry::Change { change_json, .. } if is_results(change_json)),
+    );
+    assert!(has_results, "first run log holds results");
+
+    let without_results: Vec<RunLogPage> = with_results
+        .iter()
+        .map(|page| RunLogPage {
+            entries: page
+                .entries
+                .iter()
+                .filter(|entry| {
+                    !matches!(entry, RunLogEntry::Change { change_json, .. } if is_results(change_json))
+                })
+                .cloned()
+                .collect(),
+        })
+        .filter(|page| !page.entries.is_empty())
+        .collect();
+
+    let (mut host, _) = FakeHost::greeted(CoordinatorMode::Report, "run-val-first").await;
+    let time_with = host
+        .preflight(PreflightKind::ComputeTime {
+            run_id: "run-val-first".into(),
+            log_pages: with_results.clone(),
+        })
+        .await
+        .expect("time with results");
+    let time_without = host
+        .preflight(PreflightKind::ComputeTime {
+            run_id: "run-val-first".into(),
+            log_pages: without_results.clone(),
+        })
+        .await
+        .expect("time without results");
+    assert_eq!(time_with, time_without);
+
+    let changes_with = host
+        .preflight(PreflightKind::ComputeChanges {
+            run_id: "run-val-first".into(),
+            log_pages: with_results.clone(),
+        })
+        .await
+        .expect("changes with results");
+    let changes_without = host
+        .preflight(PreflightKind::ComputeChanges {
+            run_id: "run-val-first".into(),
+            log_pages: without_results.clone(),
+        })
+        .await
+        .expect("changes without results");
+    assert_eq!(changes_with, changes_without);
+
+    let report_json = |result: PreflightResult| -> Value {
+        let PreflightResult::BuildReport { html } = result else {
+            panic!("unexpected report result");
+        };
+        let start = html.find("id=\"report\">").expect("report json") + "id=\"report\">".len();
+        let rest = &html[start..];
+        let end = rest.find("</script>").expect("report end");
+        let mut data: Value = serde_json::from_str(&rest[..end]).expect("valid json");
+        data["written"] = Value::Null;
+        data
+    };
+    let report_with = host
+        .preflight(PreflightKind::BuildReport {
+            run_id: "run-val-first".into(),
+            log_pages: with_results.clone(),
+        })
+        .await
+        .expect("report with results");
+    let report_without = host
+        .preflight(PreflightKind::BuildReport {
+            run_id: "run-val-first".into(),
+            log_pages: without_results,
+        })
+        .await
+        .expect("report without results");
+    assert_eq!(report_json(report_with), report_json(report_without));
+    host.shutdown().await.expect("a clean end");
+
+    let mut start = code_start();
+    start.resume_lineage = Some("run-val-first".into());
+    start.prior_log_pages = with_results;
+    let mut second_node = MockNode::new(TaskMode::Succeed);
+    second_node.accepted_code = Some(1);
+    let _second = finished_run("run-val-second", start, second_node).await;
+}
+
+/// Whether a change of the run log holds the result values of the run.
+fn is_results(change: &Value) -> bool {
+    change["change"] == "outputs" && change["values"].is_object()
 }

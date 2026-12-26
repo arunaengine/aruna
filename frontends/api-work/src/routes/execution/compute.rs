@@ -15,6 +15,7 @@ use aruna_core::structs::placement::compute_config::{
 use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_ops_identity::document_repository::GetConfigOperation;
 use aruna_ops_identity::realm::set_compute::{SetComputeConfig, SetComputeOperation};
+use aruna_ops_identity::realm::set_portal::policy_revision;
 use aruna_ops_work::node::info::flows::{GroupDemandOperation, OperatorDrainOperation};
 use aruna_runner::driver::drive;
 use aruna_runner::driver::node_facts;
@@ -97,6 +98,25 @@ pub struct ComputeConfigBody {
     /// cell before the executing node ends it.
     #[serde(rename = "session_idle_after_ms")]
     pub session_idle_ms: u64,
+}
+
+/// The stored compute configuration and its revision.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct ComputeConfigView {
+    #[serde(flatten)]
+    pub config: ComputeConfigBody,
+    /// Digest of the stored configuration.
+    pub revision: String,
+}
+
+/// The configuration to store and the optional precondition for replacing it.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct ComputeConfigUpdate {
+    #[serde(flatten)]
+    pub config: ComputeConfigBody,
+    /// The revision returned when the caller read the configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
@@ -198,7 +218,8 @@ pub struct DrainResponse {
 - An unset quota dimension is unbounded, never zero, and a group entry replaces the realm default
   wholesale rather than merging with it."#,
     responses(
-        (status = 200, description = "The compute configuration this node holds", body = ComputeConfigBody, example = json!({
+        (status = 200, description = "The compute configuration this node holds", body = ComputeConfigView, example = json!({
+            "revision": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
             "links": [
                 {
                     "from": "eu-west",
@@ -234,12 +255,12 @@ pub struct DrainResponse {
 pub async fn get_compute_config(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-) -> ServerResult<Json<ComputeConfigBody>> {
+) -> ServerResult<Json<ComputeConfigView>> {
     let auth = require_config_admin(&state, auth, Permission::READ).await?;
     let config = drive(GetConfigOperation::new(auth.realm_id), &state.get_ctx())
         .await
         .map_err(ServerError::from)?;
-    Ok(Json(config_body(&config.compute)))
+    Ok(Json(config_view(&config.compute)?))
 }
 
 #[utoipa::path(
@@ -255,6 +276,8 @@ node serves the call and every other node relays it to one.
 **Behavior**
 - The body replaces the stored configuration wholesale rather than patching it: links and group
   quotas absent from it are dropped, so send the complete intended configuration.
+- Send the last read `revision` as `expected_revision` to reject stale changes with `409`.
+  Omitting it permits an unconditional replacement.
 - Link direction matters, because asymmetric uplinks between sites are the normal case.
 - Quotas bound new logical admissions only. Lowering one never cancels, pauses or reclaims work
   that is already admitted, queued, preparing or running.
@@ -274,9 +297,10 @@ node serves the call and every other node relays it to one.
 - `session_idle_after_ms` must be greater than zero: it is how long an interactive session job may
   stay without a queued or running cell before the executing node ends it."#,
     request_body(
-        content = ComputeConfigBody,
+        content = ComputeConfigUpdate,
         description = "The complete compute configuration to store",
         example = json!({
+            "expected_revision": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
             "links": [
                 {
                     "from": "eu-west",
@@ -310,7 +334,8 @@ node serves the call and every other node relays it to one.
         })
     ),
     responses(
-        (status = 200, description = "The compute configuration now stored in the realm configuration", body = ComputeConfigBody, example = json!({
+        (status = 200, description = "The compute configuration now stored in the realm configuration", body = ComputeConfigView, example = json!({
+            "revision": "5d1c0a6f9e1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5",
             "links": [
                 {
                     "from": "eu-west",
@@ -345,7 +370,7 @@ node serves the call and every other node relays it to one.
         (status = 400, description = "Malformed body, a malformed group id, a duplicate directed link or group entry, an empty or oversized location, a zero bandwidth, a zero witness delay, a zero catch-up wait, or a zero session idle timeout", body = ErrorResponse),
         (status = 403, description = "No WRITE on the realm configuration path, or a token of another realm", body = ErrorResponse),
         (status = 404, description = "This node holds no configuration document for its realm", body = ErrorResponse),
-        (status = 409, description = "Another update of the realm configuration won the race; the caller may retry with the same body", body = ErrorResponse),
+        (status = 409, description = "The configuration changed after the caller read `expected_revision`, so read it again; or another update of the realm configuration won the race, and the same body may be sent again", body = ErrorResponse),
         crate::openapi::RelayErrors
     ),
     security(("bearer_auth" = []))
@@ -353,22 +378,23 @@ node serves the call and every other node relays it to one.
 pub async fn put_compute_config(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    JsonBody(request): JsonBody<ComputeConfigBody>,
-) -> ServerResult<Json<ComputeConfigBody>> {
+    JsonBody(request): JsonBody<ComputeConfigUpdate>,
+) -> ServerResult<Json<ComputeConfigView>> {
     // Request policies live at this boundary; the operation only checks roles.
     let auth = require_config_admin(&state, auth, Permission::WRITE).await?;
-    let compute = compute_config(request)?;
+    let compute = compute_config(request.config)?;
     let stored = drive(
         SetComputeOperation::new(SetComputeConfig {
             actor: actor(&state, &auth),
             auth_context: auth,
             compute,
+            expected_revision: request.expected_revision,
         }),
         &state.get_ctx(),
     )
     .await
     .map_err(ServerError::from)?;
-    Ok(Json(config_body(&stored.compute)))
+    Ok(Json(config_view(&stored.compute)?))
 }
 
 #[utoipa::path(
@@ -659,6 +685,14 @@ async fn require_config_admin(
     Ok(auth)
 }
 
+fn config_view(compute: &RealmComputeConfig) -> ServerResult<ComputeConfigView> {
+    let revision = policy_revision(compute);
+    Ok(ComputeConfigView {
+        config: config_body(compute),
+        revision: revision.map_err(|error| ServerError::InternalError(error.into()))?,
+    })
+}
+
 fn config_body(compute: &RealmComputeConfig) -> ComputeConfigBody {
     ComputeConfigBody {
         links: compute
@@ -718,3 +752,47 @@ fn compute_config(body: ComputeConfigBody) -> ServerResult<RealmComputeConfig> {
 #[cfg(test)]
 #[path = "compute_tests.rs"]
 mod pure_tests;
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use crate::tests::realms::{admin_state, state_auth};
+    use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn stale_config_conflicts() {
+        // Two admins read the same settings, so the second save would undo the first unseen.
+        let (_dir, state, admin) = admin_state().await;
+        let caller = || RealmAuth(state_auth(&state, admin).expect("a signed-in caller"));
+        let read = async || {
+            let answer = get_compute_config(State(state.clone()), caller()).await;
+            serde_json::to_value(answer.unwrap().0).unwrap()
+        };
+        let save = async |mut body: Value, delay: u64, expected: Option<Value>| {
+            body["witness_base_delay_ms"] = json!(delay);
+            if let Some(expected) = expected {
+                body["expected_revision"] = expected;
+            }
+            let body = JsonBody(serde_json::from_value(body).unwrap());
+            let answer = put_compute_config(State(state.clone()), caller(), body).await;
+            answer.map(|Json(stored)| serde_json::to_value(stored).unwrap())
+        };
+
+        let both = read().await;
+        let revision = both["revision"].clone();
+        let first = save(both.clone(), 1_000, Some(revision.clone())).await;
+        let refused = save(both.clone(), 2_000, Some(revision.clone())).await;
+        assert!(
+            matches!(refused, Err(ServerError::Conflict(_))),
+            "{refused:?}"
+        );
+        let stored = read().await;
+        assert_eq!(first.unwrap(), stored);
+        assert_eq!(stored["witness_base_delay_ms"], 1_000);
+        assert_ne!(stored["revision"], revision);
+
+        // An older client sends back what it read, without an expectation, and saves as before.
+        let older = save(both, 3_000, None).await.unwrap();
+        assert_eq!(older["witness_base_delay_ms"], 3_000);
+    }
+}

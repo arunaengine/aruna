@@ -402,6 +402,8 @@ pub async fn list_runs(
 - Each step counts its tasks by state; a step with at most 25 tasks lists them.
 - `last_event_id` is the newest event the snapshot includes; the event stream continues after
   it.
+- `result_values` holds the non-file results of an ended run by name, and is omitted when there are
+  none.
 - A run the caller cannot read is not found."#,
     params(("run_id" = String, Path, description = "Run id, as a 26-character ULID")),
     responses(
@@ -412,7 +414,7 @@ pub async fn list_runs(
             "created_at": "2026-11-24T08:00:00+00:00", "finished_at": null,
             "created_by": "01K8W1A0000000000000000000", "error": null,
             "lineage": "01K8W2A0000000000000000000", "workflow_name": "hello", "local_only": false,
-            "protected": false, "writable": true,
+            "protected": false, "writable": true, "resumable": true,
             "steps": [{"step": "echo", "state": "running", "total": 2, "counts": {"queued": 0,
                 "running": 1, "succeeded": 1, "failed": 0, "cancelled": 0, "cached": 0},
                 "node_id": null, "mode": "compute_to_data", "tasks": [

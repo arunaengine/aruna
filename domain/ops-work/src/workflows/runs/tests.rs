@@ -5449,3 +5449,135 @@ async fn tool_policy_follow() {
         assert!(allowed.is_ok(), "{how:?}: {allowed:?}");
     }
 }
+
+#[test]
+fn snapshot_bounds_pages() {
+    use aruna_core::structs::execution::workflow_run::{LogHead, encode_page, head_key, page_key};
+    use aruna_core::structs::identity::auth::AuthContext;
+    use aruna_workflow_contract::preflight::RunLogPage;
+
+    let mut record = sample_run();
+    let run_id = record.run_id;
+    let auth = AuthContext::new(record.created_by, record.realm_id);
+    let access = crate::workflows::Access {
+        read: true,
+        write: true,
+    };
+    let head = |pages| {
+        let bytes = LogHead {
+            pages,
+            entries: 1,
+            begun: true,
+            last_seq: Some(u64::from(pages)),
+        }
+        .to_bytes()
+        .unwrap();
+        IoResult::Values(vec![Some(bytes.into())])
+    };
+    let page_val = |entries| {
+        let bytes = encode_page(&RunLogPage { entries }).unwrap();
+        IoResult::Values(vec![Some(bytes.into())])
+    };
+    let plain = |seq| RunLogEntry::Change {
+        seq,
+        change_json: json!({"change": "started"}),
+    };
+    let results = |seq, values| RunLogEntry::Change {
+        seq,
+        change_json: json!({"change": "outputs", "schema": {}, "values": values}),
+    };
+
+    // A running run does not touch the run log.
+    let mut running = RunSnapshotOperation::new(&auth, run_id);
+    assert!(matches!(running.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let done = running
+        .next(child::<_, CatalogError>(Ok((record.clone(), access))))
+        .unwrap();
+    let Next::Done(snap) = done else {
+        panic!("expected done for running run");
+    };
+    assert_eq!(snap.result_values, None);
+
+    // A caller who may not read the run gets NotFound before reading the log.
+    let mut denied = RunSnapshotOperation::new(&auth, run_id);
+    assert!(matches!(denied.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let err = denied.next(child::<(WorkflowRunRecord, crate::workflows::Access), _>(
+        Err(CatalogError::NotFound),
+    ));
+    assert_eq!(err, Err(CatalogError::NotFound));
+
+    // A succeeded run with 5 pages reads at most head + page 4 + page 3.
+    record.state = RunState::Succeeded;
+    let mut missing = RunSnapshotOperation::new(&auth, run_id);
+    assert!(matches!(missing.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let call = missing
+        .next(child::<_, CatalogError>(Ok((record.clone(), access))))
+        .unwrap();
+    assert_eq!(
+        call,
+        Next::Call(IoCall::Read(vec![(RUN_LOG_KEYSPACE, head_key(run_id))]))
+    );
+    let call = missing.next(head(5)).unwrap();
+    assert_eq!(
+        call,
+        Next::Call(IoCall::Read(vec![(RUN_LOG_KEYSPACE, page_key(run_id, 4))]))
+    );
+    let call = missing.next(page_val(vec![plain(5)])).unwrap();
+    assert_eq!(
+        call,
+        Next::Call(IoCall::Read(vec![(RUN_LOG_KEYSPACE, page_key(run_id, 3))]))
+    );
+    let Next::Done(snap) = missing.next(page_val(vec![plain(4)])).unwrap() else {
+        panic!("must stop after two pages");
+    };
+    assert_eq!(snap.result_values, None);
+
+    // Results on page 3 (the page before last) are found on the second page read.
+    let mut prev = RunSnapshotOperation::new(&auth, run_id);
+    prev.first().unwrap();
+    prev.next(child::<_, CatalogError>(Ok((record.clone(), access))))
+        .unwrap();
+    prev.next(head(5)).unwrap();
+    prev.next(page_val(vec![plain(5)])).unwrap();
+    let Next::Done(snap) = prev
+        .next(page_val(vec![results(4, json!({"code": 1}))]))
+        .unwrap()
+    else {
+        panic!("expected values from previous page");
+    };
+    assert_eq!(
+        snap.result_values.map(Value::Object),
+        Some(json!({"code": 1}))
+    );
+
+    // Results or a new Begin on the last page stop after one page read.
+    let mut hit = RunSnapshotOperation::new(&auth, run_id);
+    hit.first().unwrap();
+    hit.next(child::<_, CatalogError>(Ok((record.clone(), access))))
+        .unwrap();
+    hit.next(head(5)).unwrap();
+    let Next::Done(snap) = hit
+        .next(page_val(vec![results(5, json!({"code": 2}))]))
+        .unwrap()
+    else {
+        panic!("expected values from last page");
+    };
+    assert_eq!(
+        snap.result_values.map(Value::Object),
+        Some(json!({"code": 2}))
+    );
+
+    let mut fresh = RunSnapshotOperation::new(&auth, run_id);
+    fresh.first().unwrap();
+    fresh
+        .next(child::<_, CatalogError>(Ok((record, access))))
+        .unwrap();
+    fresh.next(head(5)).unwrap();
+    let begin = RunLogEntry::Begin {
+        run_start_json: json!({}),
+    };
+    let Next::Done(snap) = fresh.next(page_val(vec![begin, plain(5)])).unwrap() else {
+        panic!("must stop at Begin on last page");
+    };
+    assert_eq!(snap.result_values, None);
+}

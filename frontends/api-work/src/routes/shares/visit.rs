@@ -30,7 +30,8 @@ use aruna_ops_data::shares::lifecycle::{
 };
 use aruna_ops_data::shares::names::{ClaimNameOperation, ReleaseNameOperation};
 use aruna_ops_data::shares::rules::{
-    NodeScope, hidden_key, numbered_key, relative_path, scope_pattern, upload_key, visit_context,
+    NodeScope, hidden_key, numbered_key, opens_bucket, relative_path, scope_pattern, upload_key,
+    visit_context,
 };
 use aruna_ops_data::shares::store::{GetShareOperation, LinkedBucketOperation};
 use aruna_ops_data::transfer::read::GetRoutedOperation;
@@ -668,7 +669,7 @@ pub(crate) async fn visit_scope(
     let (info, known) = linked_bucket(state, link, bucket).await?;
     let nodes = NodeScope::of(&info, state.get_node_id());
     let pattern = scope_pattern(link, state.get_realm_id(), nodes).ok_or_else(unavailable)?;
-    if info.group_id != link.group_id || !known {
+    if !opens_bucket(link, (info.group_id, known)) {
         return Err(unavailable());
     }
     let auth = visit_context(link, state.get_realm_id(), pattern);

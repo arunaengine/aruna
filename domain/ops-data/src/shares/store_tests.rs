@@ -72,6 +72,63 @@ async fn lists_own_links() {
     assert_eq!(drive(foreign, &context).await.unwrap(), None);
 }
 
+#[test]
+fn buckets_read_once() {
+    // Four links name two buckets, so the list reads the two rows of each once. A bucket counts
+    // only for a link of its own group that was made after it.
+    let named = |id: u8, bucket: &str| ShareLink {
+        target: ShareTarget::Bucket {
+            bucket: bucket.into(),
+        },
+        ..link(3, id)
+    };
+    let foreign = ShareLink {
+        group_id: Ulid::from_bytes([9; 16]),
+        ..named(12, "data")
+    };
+    let dataset = ShareLink {
+        target: ShareTarget::Dataset {
+            document_id: Ulid::from_bytes([7; 16]),
+            places: None,
+            contents: Vec::new(),
+        },
+        ..link(3, 13)
+    };
+    let links = [
+        named(10, "data"),
+        named(11, "data"),
+        foreign,
+        named(12, "gone"),
+        dataset,
+    ];
+    let mut operation = LiveLinksOperation::new(&links);
+    let Ok(Next::Call(IoCall::Read(reads))) = operation.first() else {
+        panic!("expected one read");
+    };
+    assert_eq!(reads.len(), 4, "{reads:?}");
+    let info = BucketInfo {
+        group_id: link(3, 0).group_id,
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: link(3, 0).created_by,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    };
+    // The bucket was made between the first link and the second one.
+    let creation = Ulid::from_parts(links[1].id.timestamp_ms(), 0).to_bytes();
+    let rows = vec![
+        Some(info.to_bytes().unwrap().into()),
+        Some(creation.to_vec().into()),
+        None,
+        None,
+    ];
+    let live = operation.next(IoResult::Values(rows));
+    assert_eq!(live, Ok(Next::Done(vec![false, true, false, false, true])));
+}
+
 // A link whose row cannot be read is left out of the list, also of a page it would have filled, and
 // reads like a missing one.
 #[tokio::test]
