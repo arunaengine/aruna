@@ -251,6 +251,10 @@ pub fn provenance_decision(
     let id = prov.meta_resource_id;
     let stale = incoming.datestamp_ms <= prov.source_datestamp_ms;
     match prov.state {
+        // The create may have succeeded without an answer, so an older record changes nothing.
+        HarvestRecordState::PendingCreate if incoming.datestamp_ms < prov.source_datestamp_ms => {
+            ProvenanceDecision::Skip
+        }
         HarvestRecordState::PendingCreate if incoming.deleted => ProvenanceDecision::Tombstone {
             meta_resource_id: id,
         },
@@ -522,6 +526,14 @@ mod tests {
                 meta_resource_id: prov.meta_resource_id
             }
         );
+        for deleted in [false, true] {
+            let older = IncomingRecord {
+                datestamp_ms: 4,
+                deleted,
+            };
+            let decided = provenance_decision(Some(&prov), &older);
+            assert_eq!(decided, ProvenanceDecision::Skip);
+        }
     }
 
     // a deletion during a pending create tombstones the id
