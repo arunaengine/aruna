@@ -767,6 +767,21 @@ fn failed_delete_sorted() {
     assert!(error.message.starts_with("harvest apply: "));
 }
 
+// Sources of one namespace share the provenance and the document of a record, so an older answer
+// waits for a newer one and then finds its row.
+#[test]
+fn sources_take_turns() {
+    let first = apply(false);
+    let mut other = source();
+    (other.source_id, other.connector_id) = (Ulid::from_bytes([8; 16]), Ulid::from_bytes([9; 16]));
+    let second = ApplyRecordOperation::new(other, actor(), local(), oai_record("oai:1", true), 90);
+    assert!(matches!(
+        first.hold_scope(),
+        Some(HoldScope::HarvestRecord(0..64))
+    ));
+    assert_eq!(first.hold_scope(), second.hold_scope());
+}
+
 // Two harvests that both saw a record as new never mint two documents: the one whose row was
 // written meanwhile stops before it creates anything.
 #[test]

@@ -151,6 +151,9 @@ pub enum HoldScope {
     DistributionSet(ulid::Ulid),
     /// Publishing this node's usage snapshots, so an older reading never replaces a newer one.
     UsagePublish,
+    /// Applying the harvested records of one of 64 shards, so two sources of one record never
+    /// change its document at once.
+    HarvestRecord(u8),
 }
 
 /// How the runner groups an operation's storage calls.

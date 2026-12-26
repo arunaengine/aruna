@@ -13,7 +13,7 @@ use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{HARVEST_PROVENANCE_KEYSPACE, PENDING_PROJECTION_KEYSPACE};
 use aruna_core::metadata::AuthToken;
-use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::repository::remote::{
     NodeScope, RemoteAnswer, RemoteCall, RemoteFailure, StopReason,
 };
@@ -561,6 +561,14 @@ type ApplyTurn = Turn<RecordApplied>;
 impl Operation for ApplyRecordOperation {
     type Output = RecordApplied;
     type Error = HarvestFailure;
+
+    /// From the read of the provenance to its last write, also around the write of the document.
+    fn hold_scope(&self) -> Option<HoldScope> {
+        let (group_id, namespace) = (self.source.group_id, &self.source.namespace);
+        let key = provenance_key(group_id, namespace, &self.record.header.identifier);
+        let shard = blake3::hash(&key).as_bytes()[0] % 64;
+        Some(HoldScope::HarvestRecord(shard))
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
