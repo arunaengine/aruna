@@ -967,7 +967,14 @@ async fn forwarded_probe(
 ) -> Result<(), CallToolResult> {
     let record = match crate::metadata::load_document_record(&server.state, document_id).await {
         Ok(record) => record,
-        Err(ServerError::NotFound) => return metadata_probe(server, auth, "", extras).await,
+        // Only a device keeps no records. A holder that a server has asked may not have it yet.
+        Err(ServerError::NotFound) => {
+            let device = crate::lookup::user_origin(&server.state).await;
+            return match device.map_err(update_error)? {
+                true => metadata_probe(server, auth, "", extras).await,
+                false => Err(update_error(ServerError::NotFound)),
+            };
+        }
         Err(error) => return Err(update_error(error)),
     };
     let path = record.permission_path;

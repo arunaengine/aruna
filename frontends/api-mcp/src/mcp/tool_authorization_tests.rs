@@ -645,6 +645,15 @@ async fn forwarded_policy_stops() {
     let probed = super::forwarded_probe(server, &fixture.auth, id, extras).await;
     let refused = error_body(probed.expect_err("the policy refuses the tool"));
     assert_eq!(refused["code"], "Forbidden");
+    // A server does not go on without the record, since a holder may just not have it yet.
+    let absent = Ulid(id.0 ^ 1);
+    let arguments = IdInput {
+        id: absent.to_string(),
+    };
+    let extras = super::super::tool_extras("delete_dataset", &arguments).unwrap();
+    let probed = super::forwarded_probe(server, &fixture.auth, absent, extras).await;
+    let refused = error_body(probed.expect_err("a server needs the record"));
+    assert_eq!(refused["code"], "Not found");
     let config = aruna_ops_identity::document_repository::GetConfigOperation::new(realm_id);
     let mut config = drive(config, &context).await.unwrap();
     let other = iroh::SecretKey::from_bytes(&[12u8; 32]).public();
