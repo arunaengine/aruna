@@ -5,7 +5,9 @@
 
 use std::time::Duration;
 
-use aruna_core::structs::storage::vfs::{BucketScope, HandleIdentity, HandleKind, StageOwner};
+use aruna_core::structs::storage::vfs::{
+    BucketScope, FileIdentity, HandleIdentity, HandleKind, StageOwner,
+};
 use aruna_core::vfs_effects::{
     ByteLock, InstanceSummary, ReadLockCheck, ShareMode, VfsFailure, VfsProtocol,
 };
@@ -16,8 +18,8 @@ use aruna_ops_data::vfs::io::{
 use aruna_ops_data::vfs::path::marker_key;
 use aruna_ops_data::vfs::policy::{VfsAccess, VfsRequest};
 use aruna_ops_data::vfs::{
-    InstanceTarget, LookupInstanceOperation, VfsAccessContext, VfsError, VfsLockOperation,
-    VfsOpenOperation, VfsReadOperation, VfsWriteOperation, stage_scope,
+    AuthorizeVfsOperation, InstanceTarget, LookupInstanceOperation, VfsAccessContext, VfsError,
+    VfsLockOperation, VfsOpenOperation, VfsReadOperation, VfsWriteOperation, stage_scope,
 };
 use aruna_runner::driver::drive;
 use bytes::Bytes;
@@ -27,7 +29,6 @@ use super::names::{Resolution, cursor_of};
 use super::{ArunaSmbBackend, Entry, FileOpen, RootOpen, file_info, object_kind, vfs_failure};
 use crate::access::{
     DELETE, FILE_APPEND_DATA, FILE_EXECUTE, FILE_READ_DATA, FILE_WRITE_DATA, Rights, WriteMode,
-    append_allowed,
 };
 use crate::backend::{
     BackendError, BasicChange, CreateAction, DirectoryEntry, Disposition, FileInfo, ListPage,
@@ -119,7 +120,7 @@ impl ArunaSmbBackend {
         path: &str,
     ) -> Result<Lookup, BackendError> {
         let access_key = &scope.credential.access_key;
-        let incarnation = self.incarnation(access_key, bucket).await?;
+        let incarnation = self.incarnation(scope, bucket).await?;
         let context = self.context(access_key, bucket, incarnation);
         match self.resolve(&context, path).await? {
             Resolution::Found(found) => {
@@ -182,7 +183,7 @@ impl ArunaSmbBackend {
         request: OpenRequest,
     ) -> Result<OpenGrant, BackendError> {
         let access_key = scope.credential.access_key.clone();
-        let incarnation = self.incarnation(&access_key, bucket).await?;
+        let incarnation = self.incarnation(scope, bucket).await?;
         let context = self.context(&access_key, bucket, incarnation);
         let bucket_scope = BucketScope::new(bucket.to_string(), incarnation);
         // A close this backend still retries may hold the delete; finishing it frees the name,
@@ -243,6 +244,13 @@ impl ArunaSmbBackend {
             };
             match drive(VfsOpenOperation::new(input), &self.driver).await {
                 Ok(opened) => {
+                    // Another client may have made or saved the file since it was looked up.
+                    let saved = matches!(
+                        opened.identity,
+                        HandleIdentity::File(FileIdentity::Committed { .. })
+                    );
+                    let existed = existed || (file && (saved || !opened.created));
+                    let truncate = file && existed && request.disposition.truncates();
                     break (
                         key, kind, version_id, existed, open_id, write, truncate, opened,
                     );
@@ -382,29 +390,25 @@ impl ArunaSmbBackend {
     }
 
     /// A write at the shared end of file lands at the end under the file guard; an append-only
-    /// open may not name an offset below it.
+    /// open checks its explicit offset under that same guard.
     pub(super) async fn write_file(
         &self,
         open: &FileOpen,
         request: crate::backend::WriteRequest,
     ) -> Result<u32, BackendError> {
-        let (offset, append) = match (request.offset, request.mode) {
-            (None, _) => (0, true),
-            (Some(offset), WriteMode::Append) => {
-                let summary = self.summary(open).await?;
-                let size = summary.map_or(0, |summary| summary.logical_size);
-                if !append_allowed(offset, size) {
-                    return Err(BackendError::Denied);
-                }
-                (offset, true)
-            }
-            (Some(offset), WriteMode::Overwrite) => (offset, false),
-        };
         let data = request.data.to_vec();
-        let change = StageChange::Write {
-            offset,
-            data,
-            append,
+        let change = match (request.offset, request.mode) {
+            (None, _) => StageChange::Write {
+                offset: 0,
+                data,
+                append: true,
+            },
+            (Some(offset), WriteMode::Append) => StageChange::Append { offset, data },
+            (Some(offset), WriteMode::Overwrite) => StageChange::Write {
+                offset,
+                data,
+                append: false,
+            },
         };
         let written = self.change_stage(open, change).await?;
         if request.through || written.publish {
@@ -430,17 +434,35 @@ impl ArunaSmbBackend {
         _change: BasicChange,
     ) -> Result<(), BackendError> {
         let (open, _) = self.current(open).await?;
-        let head = VfsRequest::new(VfsAccess::Head, &open.bucket, Some(&open.key));
-        match self.allows(&self.open_context(&open), head).await? {
-            true => Ok(()),
-            false => Err(BackendError::Denied),
-        }
+        let target = match open.kind {
+            HandleKind::File => open.key.clone(),
+            HandleKind::Directory => marker_key(&open.key),
+        };
+        let put = VfsRequest::new(VfsAccess::Put, &open.bucket, Some(&target));
+        let check = AuthorizeVfsOperation::new(self.open_context(&open), put);
+        drive(check, &self.driver).await.map_err(vfs_failure)?;
+        Ok(())
+    }
+
+    pub(super) async fn touch_root(&self, open: &RootOpen) -> Result<(), BackendError> {
+        let context = self.context(&open.access_key, &open.bucket, open.incarnation);
+        let put = VfsRequest::new(VfsAccess::Put, &open.bucket, None);
+        let check = AuthorizeVfsOperation::new(context, put);
+        drive(check, &self.driver).await.map_err(vfs_failure)?;
+        Ok(())
     }
 
     pub(super) async fn file_status(&self, open: &FileOpen) -> Result<FileInfo, BackendError> {
         let (open, summary) = self.current(open).await?;
-        let head = VfsRequest::new(VfsAccess::Head, &open.bucket, Some(&open.key));
-        if !self.allows(&self.open_context(&open), head).await? {
+        let request = match open.kind {
+            HandleKind::File => VfsRequest::new(VfsAccess::Head, &open.bucket, Some(&open.key)),
+            HandleKind::Directory => {
+                let mut list = VfsRequest::new(VfsAccess::List, &open.bucket, None);
+                list.prefix = Some(marker_key(&open.key));
+                list
+            }
+        };
+        if !self.allows(&self.open_context(&open), request).await? {
             return Err(BackendError::Denied);
         }
         let summary = summary.ok_or(BackendError::NotFound)?;

@@ -253,6 +253,7 @@ impl SmbBackend for MockBackend {
                 read_only: false,
                 capacity: 1 << 40,
                 available: 1 << 39,
+                incarnation: None,
             }),
             ShareTarget::Bucket(_) => Err(BackendError::NotFound),
             ShareTarget::JobView(job) => {
@@ -261,6 +262,7 @@ impl SmbBackend for MockBackend {
                         read_only: true,
                         capacity: 1 << 30,
                         available: 0,
+                        incarnation: None,
                     })
                 } else {
                     Err(BackendError::Denied)
