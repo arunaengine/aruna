@@ -6,7 +6,7 @@ use super::*;
 use aruna_core::calls::ChildOutcome;
 use aruna_core::structs::storage::blob::BackendRef;
 use aruna_core::structs::storage::encryption::SealPlan;
-use aruna_core::structs::storage::format::Compression;
+use aruna_core::structs::storage::format::{Compression, EncodingClass};
 use aruna_core::structs::storage::format::{PithosLayout, StoredFormat};
 use aruna_core::structs::storage::transition::{TransitionKind, TransitionTarget};
 use aruna_runner::driver::{DriverContext, drive};
@@ -228,21 +228,79 @@ fn replaced_record_kept() {
     assert!(!stored.stored);
 }
 
+// An old copy is waited for while reclaim has it queued. One that reclaim keeps, for another
+// version or because its storage keeps all, no longer holds the change open.
 #[test]
-fn present_copy_kept() {
-    let key = Key::from(vec![0, 1]);
-    let mut forget = ForgetRemovedOperation::new(1, vec![key]);
-    assert!(matches!(
-        forget.first(),
-        Ok(Next::Call(IoCall::Page { .. }))
-    ));
-    let page = IoResult::Page {
-        rows: Vec::new(),
-        next: None,
-    };
-    assert!(matches!(forget.next(page), Ok(Next::Call(IoCall::Read(_)))));
-    let answer = IoResult::Values(vec![Some(Value::from(vec![1]))]);
-    assert_eq!(forget.next(answer), Ok(Next::Done(1)));
+fn queued_copy_awaited() {
+    let copy = BlobLocationKey::new([7; 32], EncodingClass::Raw, BackendRef::node_default());
+    let key = Key::from([&[0][..], &copy.to_bytes()].concat());
+    let row = || Some(Value::from(vec![1]));
+    for (rows, left) in [
+        (vec![row(), row()], 1),
+        (vec![row(), None], 0),
+        (vec![None, None], 0),
+    ] {
+        let mut forget = ForgetRemovedOperation::new(1, vec![key.clone()]);
+        forget.first().unwrap();
+        let page = IoResult::Page {
+            rows: Vec::new(),
+            next: None,
+        };
+        assert!(matches!(forget.next(page), Ok(Next::Call(IoCall::Read(_)))));
+        let turn = forget.next(IoResult::Values(rows));
+        if left > 0 {
+            assert_eq!(turn, Ok(Next::Done(left)));
+            continue;
+        }
+        let gone = vec![(TRANSITION_CLEANUP_KEYSPACE, key.clone())];
+        assert_eq!(turn, Ok(Next::Call(IoCall::Delete(gone))));
+        assert_eq!(forget.next(IoResult::Done), Ok(Next::Done(left)));
+    }
+}
+
+// A version that lost the record of its copy leaves its own bucket open and no other one waiting.
+#[tokio::test]
+async fn lost_record_blocks() {
+    let context = context();
+    let mut record = transition();
+    record.state = TransitionState::Cleanup;
+    let row = record.to_bytes().unwrap();
+    put(&context, TRANSITION_KEYSPACE, b"b".to_vec(), row).await;
+    put(
+        &context,
+        TRANSITION_QUEUE_KEYSPACE,
+        b"b".to_vec(),
+        Vec::new(),
+    )
+    .await;
+    let version = BlobVersion::materialized(
+        [7; 32],
+        BackendRef::node_default(),
+        EncodingClass::Raw,
+        std::time::UNIX_EPOCH,
+        Default::default(),
+        None,
+    );
+    let key = VersionKey::new("b", "k", Ulid::from_bytes([2; 16]));
+    let (key, row) = (key.to_bytes().unwrap(), version.to_bytes().unwrap());
+    put(&context, BLOB_VERSIONS_KEYSPACE, key, row).await;
+    let wait = settle(&context, "b", record).await;
+    assert_eq!(wait, Ok(Some(RECHECK)));
+    let stored = read_record(&context.storage_handle, "b").await;
+    let stored = stored.unwrap().unwrap();
+    assert_eq!(
+        (stored.state, stored.finished_at_ms),
+        (TransitionState::Blocked, None)
+    );
+
+    let mut queue = ProcessTransitionsOperation::new(None);
+    queue.step = QueueStep::Advance;
+    let failed = Err::<Option<Duration>, _>(MigrationError::Failed("one bucket".to_string()));
+    let turn = queue.next(IoResult::Child(ChildOutcome::new(failed)));
+    assert!(
+        matches!(turn, Ok(Next::Call(IoCall::Page { .. }))),
+        "{turn:?}"
+    );
 }
 
 #[test]

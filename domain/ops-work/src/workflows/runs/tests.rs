@@ -4913,11 +4913,12 @@ async fn end_stops_jobs() {
     use aruna_core::structs::execution::job::input::JobPayload;
     use aruna_core::structs::execution::job::local::{JobRecord, user_dedup_key};
 
-    use RunState::{Cancelled, Failed};
+    use RunState::{Cancelled, Failed, Unknown};
     let kinds = [
         (Stops::Running, Cancelled, [true, false, true]),
         (Stops::Running, Failed, [true, true, true]),
         (Stops::All, Cancelled, [true, true, true]),
+        (Stops::All, Unknown, [true, true, true]),
     ];
     // A first start has its tasks in the list, a further one has those of the first set aside.
     for ((stops, end, stopped), attempts) in
@@ -4977,7 +4978,8 @@ async fn end_stops_jobs() {
         }
         let tasks = drive(super::RunTasksOperation::new(run_id), context);
         let tasks = tasks.await.unwrap();
-        let ended = |task: &WorkflowTaskRecord| task.state == RunState::Cancelled;
+        // A run without a verdict leaves the states of its tasks as they are.
+        let ended = |task: &WorkflowTaskRecord| end == Unknown || task.state == Cancelled;
         assert!(tasks.len() == 3 && (attempts == 1 || tasks.iter().all(ended)));
     }
 }

@@ -352,12 +352,16 @@ fn change_run(
             events::push(record, "run", payload, writes)
         }
         RunChange::Delivered { file, origin } => {
+            let before = record.outputs.len();
             record.outputs.retain(|known| known.name != file.name);
             record.outputs.push(file);
+            // A run that goes on delivers its files again, which leaves their number as it is.
+            let count = record.outputs.len();
+            let again = count == before && count > events::TOLD_OUTPUTS;
             if record.origin.is_none() {
                 record.origin = origin;
             }
-            if record.state.is_active() && !events::tells_outputs(record.outputs.len()) {
+            if record.state.is_active() && (again || !events::tells_outputs(count)) {
                 return Ok(());
             }
             let payload = events::outputs_json(record);

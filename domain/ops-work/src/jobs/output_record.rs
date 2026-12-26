@@ -79,7 +79,10 @@ impl Operation for StoreOutputsOperation {
         match std::mem::replace(&mut self.step, OutputStep::Appended) {
             OutputStep::Chain => {
                 let chain = result.child::<Option<ExecutionChain>, LifecycleError>()?;
-                self.chained(chain.ok().flatten())
+                // Without its chain, the result of a distributed job would show nowhere.
+                self.chained(chain.map_err(|error| {
+                    JobError::retryable(format!("execution chain read failed: {error}"))
+                })?)
             }
             OutputStep::Stored => {
                 let read = result.child::<Option<JobRecordEnvelope>, JobMutationError>()?;
@@ -338,9 +341,10 @@ fn frame_digest(frame: &JobRecordFrame) -> Result<[u8; 32], JobError> {
 
 #[cfg(test)]
 mod tests {
+    use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::execution::job::identity::{JobId, JobState};
     use aruna_core::structs::execution::job::input::{ComputeResources, ExecutionSpec, JobPayload};
-    use aruna_core::structs::execution::job::local::{AttemptIntent, JobClaim};
+    use aruna_core::structs::execution::job::local::{AttemptIntent, JobClaim, JobErrorKind};
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::user::id::UserId;
     use aruna_storage::storage::handle::StorageHandle;
@@ -501,6 +505,14 @@ mod tests {
         .unwrap();
         let version_id = control.output_commits[0].version_id;
         let outputs = vec![output(control.execution_id, version_id)];
+
+        // A lookup that failed does not make it a local job: the result waits for the next try.
+        let serving = context.node_and_realm();
+        let mut store = StoreOutputsOperation::new(&record, &control, &outputs, serving, 3_000);
+        store.first().unwrap();
+        let unread = Err::<Option<ExecutionChain>, _>(LifecycleError::NotFinished);
+        let refused = store.next(IoResult::Child(ChildOutcome::new(unread)));
+        assert!(matches!(refused, Err(error) if error.kind == JobErrorKind::Retryable));
 
         let digest = store_outputs(&context, &record, &control, &outputs)
             .await

@@ -1,6 +1,7 @@
 //! Tests duplicate file cleanup: paged previews, the kept file, queued releases and pins.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
+
 use super::*;
 use crate::blob::release::{ReleaseFile, ReleaseRenamedOperation};
 use crate::s3::bucket::rename::tests::{BUCKET, access, group, put, realm, rule, setup, store_job};
@@ -316,6 +317,45 @@ async fn unifies_twin_files() {
         .await
         .unwrap();
     assert_eq!(page.keys, 0);
+}
+
+// The same content came back at the same path, as a newer version at the storage. The storage may
+// remove the older one on its own, so all versions read the newer one, and only the records of the
+// older one go.
+#[tokio::test]
+async fn keeps_newest_version() {
+    let (_directory, context) = setup().await;
+    let (v1, v2) = (Ulid::from_parts(10, 1), Ulid::from_parts(11, 1));
+    let old = file("raw/a.txt", Ulid::from_parts(10, 7), 1);
+    let new = file("raw/a.txt", Ulid::from_parts(11, 7), 1);
+    store(&context, "a.txt", v1, &old).await;
+    let provider = version_key_bytes(old.ulid);
+    put(&context, BACKEND_VERSION_KEYSPACE, provider, b"p0".to_vec()).await;
+    store(&context, "a.txt", v2, &new).await;
+    let access = load(&context).await;
+    let job = unifying(&context).await;
+    job_page(&context, (BUCKET, ""), &access, &job)
+        .await
+        .unwrap();
+    assert_eq!(job_row(&context).await.done, 1);
+    let moved = VersionKey::new(BUCKET, "a.txt", v1).to_bytes().unwrap();
+    let moved = read(&context, BLOB_VERSIONS_KEYSPACE, moved.into()).await;
+    let moved = BlobVersion::from_bytes(&moved.unwrap().unwrap()).unwrap();
+    assert_eq!(moved.location_key(), new.location_key().ok());
+    let (storage, space) = (&context.storage_handle, BLOB_CLEANUP_KEYSPACE);
+    let rows = iter_prefix_page(storage, space, None, None, 10, None).await;
+    let works = rows.unwrap().0.into_iter();
+    let works: Vec<_> = works
+        .map(|(_, value)| BlobCleanupWork::from_bytes(&value).unwrap())
+        .collect();
+    // Without a backend version the release only frees the records.
+    let released = BlobCleanupWork::ReleaseRenamed {
+        location: old,
+        import_id: Ulid::nil(),
+        version_id: Ulid::nil(),
+        version: String::new(),
+    };
+    assert_eq!(works, [released]);
 }
 
 #[tokio::test]

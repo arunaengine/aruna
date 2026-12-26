@@ -4,8 +4,8 @@
 
 use aruna_core::document::PendingShardPlacement;
 use aruna_core::keyspaces::{
-    BLOB_LOCATIONS_KEYSPACE, KEYSPACE_CATALOG, NODE_STATE_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
-    SYNC_PLACEMENT_KEYSPACE,
+    BLOB_LOCATIONS_KEYSPACE, KEYSPACE_CATALOG, NODE_STATE_KEYSPACE, PENDING_LOCATION_KEYSPACE,
+    STORAGE_BACKEND_KEYSPACE, SYNC_PLACEMENT_KEYSPACE,
 };
 use aruna_core::structs::placement::policy::attachment::{
     BULK_INTENT_KEYSPACE, BULK_RUN_KEYSPACE, POLICY_MUTATION_KEYSPACE,
@@ -15,7 +15,6 @@ use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
 use aruna_ops_identity::sync::shard_placement::decode_placement;
 use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, Readable};
 use std::collections::{BTreeSet, HashSet};
-use std::path::Path;
 use ulid::Ulid;
 
 use super::ExplorerError;
@@ -26,6 +25,7 @@ use super::present::{
     placement_topic_id,
 };
 use crate::error::CliError;
+use crate::repair::node_layout::open_database;
 
 pub async fn explore_keyspaces(database_path: String) -> Result<(), CliError> {
     let output = tokio::task::spawn_blocking({
@@ -120,7 +120,7 @@ pub async fn print_topic_placements(
 }
 
 fn list_keyspaces(database_path: &str) -> Result<KeyspacesOutput, ExplorerError> {
-    let db = OptimisticTxDatabase::builder(Path::new(database_path)).open()?;
+    let db = open_database(database_path)?;
     let mut keyspaces = db.list_keyspace_names();
     keyspaces.sort();
     let existing = keyspaces
@@ -163,7 +163,7 @@ fn list_entries(
     keyspace_name: &str,
     show_secrets: bool,
 ) -> Result<EntriesOutput, ExplorerError> {
-    let db = OptimisticTxDatabase::builder(Path::new(database_path)).open()?;
+    let db = open_database(database_path)?;
     let keyspace_names = db.list_keyspace_names();
     if !keyspace_names
         .iter()
@@ -229,7 +229,7 @@ fn location_scan(
     backends_path: Option<&str>,
 ) -> Result<LocationScanOutput, ExplorerError> {
     let nodes = known_node_backends(backends_path)?;
-    let db = OptimisticTxDatabase::builder(Path::new(database_path)).open()?;
+    let db = open_database(database_path)?;
     let keyspaces = db
         .list_keyspace_names()
         .iter()
@@ -239,8 +239,12 @@ fn location_scan(
 
     let mut scanned = 0;
     let mut unresolved = Vec::new();
-    if keyspaces.iter().any(|name| name == BLOB_LOCATIONS_KEYSPACE) {
-        let keyspace = db.keyspace(BLOB_LOCATIONS_KEYSPACE, KeyspaceCreateOptions::default)?;
+    // An encrypted upload that nobody read yet has its archive in the second one.
+    for name in [BLOB_LOCATIONS_KEYSPACE, PENDING_LOCATION_KEYSPACE] {
+        if !keyspaces.iter().any(|existing| existing == name) {
+            continue;
+        }
+        let keyspace = db.keyspace(name, KeyspaceCreateOptions::default)?;
         for entry in db.read_tx().iter(&keyspace) {
             let (_, value) = entry.into_inner()?;
             let location = BackendLocation::from_bytes(value.as_ref())
@@ -330,7 +334,7 @@ fn topic_placements_output(
 fn load_pending_placements(
     database_path: &str,
 ) -> Result<Vec<PendingShardPlacement>, ExplorerError> {
-    let db = OptimisticTxDatabase::builder(Path::new(database_path)).open()?;
+    let db = open_database(database_path)?;
     let keyspace_names = db.list_keyspace_names();
     if !keyspace_names
         .iter()
@@ -354,10 +358,11 @@ fn load_pending_placements(
 #[cfg(test)]
 mod tests {
     use super::super::present::{DecodedField, DecodedValue};
+    use super::load_pending_placements;
     use super::{list_entries, list_keyspaces, location_scan};
     use aruna_core::keyspaces::{
         BLOB_LOCATIONS_KEYSPACE, GROUP_KEYSPACE, KEYSPACE_CATALOG, NODE_STATE_KEYSPACE,
-        STORAGE_BACKEND_KEYSPACE,
+        PENDING_LOCATION_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
     };
     use aruna_core::structs::identity::auth::Actor;
     use aruna_core::structs::identity::group::Group;
@@ -440,6 +445,12 @@ mod tests {
                     .to_bytes()
                     .unwrap(),
             );
+            // The archive of an encrypted upload before its first read.
+            let pending = db
+                .keyspace(PENDING_LOCATION_KEYSPACE, KeyspaceCreateOptions::default)
+                .unwrap();
+            let archive = scan_location(BackendRef::Node("lost".to_string()));
+            txn.insert(pending, vec![5_u8; 32], archive.to_bytes().unwrap());
             txn.insert(group_backends, group_id.to_bytes().to_vec(), vec![0_u8]);
             let _ = txn.commit().unwrap();
         }
@@ -450,15 +461,25 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(output.scanned, 4);
+        assert_eq!(output.scanned, 5);
         let named = output
             .unresolved
             .into_iter()
             .map(|entry| entry.backend)
             .collect::<Vec<_>>();
-        assert_eq!(named.len(), 2);
-        assert!(named.iter().any(|name| name == "node:gone"));
+        assert_eq!(named.len(), 3);
+        for gone in ["node:gone", "node:lost"] {
+            assert!(named.iter().any(|name| name == gone), "{gone}");
+        }
     }
+    #[test]
+    fn creates_no_database() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().to_str().unwrap();
+        assert!(list_keyspaces(path).is_err() && load_pending_placements(path).is_err());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
     #[test]
     fn lists_sorted_keyspaces() {
         let temp = tempdir().unwrap();
@@ -595,6 +616,7 @@ mod tests {
     #[test]
     fn missing_keyspace_errors() {
         let temp = tempdir().unwrap();
+        drop(OptimisticTxDatabase::builder(temp.path()).open().unwrap());
         let error = list_entries(temp.path().to_str().unwrap(), "missing", false).unwrap_err();
         assert!(error.to_string().contains("keyspace not found"));
     }

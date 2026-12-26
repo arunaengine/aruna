@@ -335,15 +335,27 @@ enum UpdateStep {
 pub(super) struct UpdateDatasetOperation {
     run: ImportRun,
     checkpoint: ImportCheckpoint,
+    /// The addresses and versions of the files this pull wrote. No file was there before.
+    written: Vec<String>,
     base: Option<Ulid>,
     step: UpdateStep,
 }
 
 impl UpdateDatasetOperation {
-    pub(super) fn new(run: ImportRun, checkpoint: ImportCheckpoint) -> Self {
+    pub(super) fn new(run: ImportRun, checkpoint: ImportCheckpoint, plan: &ImportPlan) -> Self {
+        let written = (plan.entries.iter())
+            .flat_map(|entry| {
+                let address = entry_location(&run.spec, entry).to_url();
+                [
+                    serde_json::json!(address).to_string(),
+                    entry.version_id.to_string(),
+                ]
+            })
+            .collect();
         Self {
             run,
             checkpoint,
+            written,
             base: None,
             step: UpdateStep::Running,
         }
@@ -423,6 +435,13 @@ impl Operation for UpdateDatasetOperation {
                         .map(|value| value.digest)
                 };
                 if digest(&current).is_none() || digest(&current) != digest(&jsonld) {
+                    // One that names a file of this pull took the update before a later edit. It
+                    // keeps the files, and the older revision tells the link of that edit.
+                    if let Some(base) = self.base
+                        && self.written.iter().any(|file| current.contains(file))
+                    {
+                        return Ok(self.finish(base));
+                    }
                     return Err(ImportFailure::Permanent(
                         "the dataset changed while the pull ran; pull again".to_string(),
                     ));

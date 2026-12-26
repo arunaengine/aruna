@@ -75,6 +75,7 @@ type KeptListing = Result<Option<ExternalObject>, &'static str>;
 enum UnifyStep {
     Rules,
     Provider(Vec<BackendImport>),
+    Current(Vec<BackendImport>, String),
     Listing(Vec<BackendImport>),
     Stage,
 }
@@ -102,6 +103,11 @@ impl Operation for UnifyOperation {
                 )))
             }
             UnifyStep::Provider(rules) => self.provider_read(rules, result.value()?),
+            // A storage may remove a version that is not the current one, and the others go now.
+            UnifyStep::Current(rules, kept) => match current_version(result.event()?, &kept) {
+                true => self.stage(rules, None),
+                false => Ok(Next::Done(Unified::Changed)),
+            },
             UnifyStep::Listing(rules) => {
                 let listing = kept_object(result.event()?);
                 self.stage(rules, Some(listing))
@@ -136,16 +142,22 @@ impl UnifyOperation {
         self.found.as_ref().ok_or_else(missing)
     }
 
-    /// Lists outside the transaction, which rereads the backend version before it trusts this.
+    /// Asks outside the transaction, which rereads the backend version before it trusts this.
     fn provider_read(
         &mut self,
         rules: Vec<BackendImport>,
         provider: Option<Value>,
     ) -> Turn<Unified> {
-        if provider.is_some() {
-            return self.stage(rules, None);
-        }
         let keep = &self.found()?.keep;
+        if let Some(version) = provider {
+            let stat = IoCall::blob(BlobEffect::StatPlain {
+                backend: keep.backend.clone(),
+                path: keep.backend_path.clone(),
+            });
+            let version = String::from_utf8_lossy(&version).into_owned();
+            self.step = UnifyStep::Current(rules, version);
+            return Ok(Next::Call(stat));
+        }
         let list = IoCall::blob(BlobEffect::ListExternal {
             backend: keep.backend.clone(),
             prefix: keep.backend_path.clone(),
@@ -437,7 +449,9 @@ impl UnifyStageOperation {
         let mut recorded = None;
         for row in values.into_iter().flatten() {
             let row = ImportedObject::from_bytes(&row)?;
-            if row.key.as_deref() == Some(self.found.key.as_str()) {
+            // The row of a later file at the path says nothing about the bytes of the kept one.
+            let own = self.found.kept.contains(&row.version_id);
+            if own && row.key.as_deref() == Some(self.found.key.as_str()) {
                 recorded = row.etag;
             }
         }
@@ -509,7 +523,7 @@ impl UnifyStageOperation {
                 .find(|(ulid, ..)| *ulid == copy_ulid);
             let twin = twin.map(|(_, index, version)| (index.clone(), *version));
             let mut owner = None;
-            let mut foreign = false;
+            let (mut foreign, mut older) = (false, false);
             for rule in &self.rules {
                 let row = self.values.pop_front().flatten();
                 let row = row.as_deref().map(ImportedObject::from_bytes).transpose()?;
@@ -522,19 +536,25 @@ impl UnifyStageOperation {
                     None => mine.iter().any(|(id, _)| *id == row.version_id),
                 };
                 let key = &self.found.key;
-                let ours = row.key.as_deref().is_none_or(|row_key| row_key == key) && named;
-                match ours {
-                    true => owner = owner.or(Some((rule.import_id, row.version_id))),
-                    false => foreign = true,
+                let keyed = row.key.as_deref().is_none_or(|row_key| row_key == key);
+                // At the path of the kept file the row names its version, not the older copy.
+                let kept = provider.is_some()
+                    && self.found.copies[at].backend_path == self.found.keep.backend_path
+                    && self.found.kept.contains(&row.version_id);
+                match keyed {
+                    true if named => owner = owner.or(Some((rule.import_id, row.version_id))),
+                    true if kept => older = true,
+                    _ => foreign = true,
                 }
             }
             if foreign || (mine.is_empty() && twin.is_none()) {
                 continue;
             }
+            // Only the records of an older copy at the path of the kept file go, never a file there.
             let work = CopyWork {
                 at,
-                provider,
-                owner,
+                provider: provider.filter(|_| !older),
+                owner: owner.filter(|_| !older),
                 mine: mine.into(),
             };
             // A second copy goes with its row while its index row still names it; that row
@@ -673,6 +693,17 @@ fn kept_object(event: Event) -> KeptListing {
     }
 }
 
+/// Whether `kept` is surely the current backend version at the path of the kept file. A storage
+/// that refuses the answer for one file does not hold up the others.
+fn current_version(event: Event, kept: &str) -> bool {
+    match event.into_blob() {
+        Ok(BlobEvent::PlainStat { version, .. }) => version.as_deref() == Some(kept),
+        // A node without blob storage deletes nothing either.
+        Ok(BlobEvent::Error(BlobError::HandleMissing)) => true,
+        _ => false,
+    }
+}
+
 /// The release of `copy` at its backend version, or of a file its version's id names, or else
 /// the drop of its location row, which leaves the file in place.
 fn release(
@@ -728,6 +759,7 @@ mod tests {
             key: "key".to_string(),
             keep: location(1),
             copies: vec![location(2)],
+            kept: vec![Ulid::nil()],
             versions: Vec::new(),
             twins: Vec::new(),
         }
@@ -768,6 +800,11 @@ mod tests {
     /// A stage over a kept file without a backend version whose row recorded ETag `e1`, walked
     /// to its outcome; every call it makes is a storage read.
     fn walk_unversioned(listing: KeptListing) -> Turn<Unified> {
+        walk_recorded(listing, Ulid::nil())
+    }
+
+    /// The same with the version that the row at the path of the kept file names.
+    fn walk_recorded(listing: KeptListing, version: Ulid) -> Turn<Unified> {
         let mut stage =
             UnifyStageOperation::new("bucket", vec![rule()], duplicate(), None, Some(listing));
         let keep = Value::from(location(1).to_bytes().unwrap());
@@ -778,7 +815,7 @@ mod tests {
             assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))), "{turn:?}");
         }
         let etag = Some("\"e1\"".to_string());
-        let recorded = ImportedObject::written(Ulid::nil(), "key".to_string(), 10, etag);
+        let recorded = ImportedObject::written(version, "key".to_string(), 10, etag);
         let recorded = Value::from(recorded.to_bytes().unwrap());
         stage.next(IoResult::Values(vec![Some(recorded)]))
     }
@@ -794,6 +831,9 @@ mod tests {
         };
         let same = walk_unversioned(Ok(Some(object("e1"))));
         assert_eq!(same, Ok(Next::Done(Unified::Kept)));
+        // The row of a later file at the path does not prove the bytes of the kept one.
+        let later = walk_recorded(Ok(Some(object("e1"))), Ulid::from_bytes([5; 16]));
+        assert_eq!(later, Ok(Next::Done(Unified::Changed)));
         let other = walk_unversioned(Ok(Some(object("e2"))));
         assert_eq!(other, Ok(Next::Done(Unified::Changed)));
         assert_eq!(walk_unversioned(Ok(None)), Ok(Next::Done(Unified::Changed)));
@@ -861,6 +901,37 @@ mod tests {
         assert_eq!(stage.next(claim), Ok(Next::Done(Unified::Kept)));
     }
 
+    /// Answers with a backend version of the kept file, which is looked up then.
+    fn asks_provider(unify: &mut UnifyOperation) {
+        let provider = IoResult::Values(vec![Some(Value::from(b"v1".to_vec()))]);
+        let keep = location(1);
+        let stat = IoCall::blob(BlobEffect::StatPlain {
+            backend: keep.backend,
+            path: keep.backend_path,
+        });
+        assert_eq!(unify.next(provider), Ok(Next::Call(stat)));
+    }
+
+    // A storage can remove a version that is not the current one, and the others may hold the only
+    // bytes then.
+    #[test]
+    fn older_version_refused() {
+        let found = |version: Option<&str>| BlobEvent::PlainStat {
+            exists: version.is_some(),
+            version: version.map(str::to_string),
+        };
+        let silent = BlobEvent::Error(BlobError::ReadError("silent".to_string()));
+        for answer in [found(Some("v2")), found(None), silent] {
+            let mut unify = UnifyOperation::new(("bucket", Ulid::nil()), duplicate(), None);
+            unify.first().unwrap();
+            let rules: Result<Vec<BackendImport>, ImportRowsError> = Ok(Vec::new());
+            unify.next(child(rules)).unwrap();
+            asks_provider(&mut unify);
+            let ended = unify.next(IoResult::Event(Box::new(Event::blob(answer))));
+            assert_eq!(ended, Ok(Next::Done(Unified::Changed)));
+        }
+    }
+
     #[test]
     fn conflict_means_changed() {
         let mut unify = UnifyOperation::new(("bucket", Ulid::nil()), duplicate(), None);
@@ -870,9 +941,13 @@ mod tests {
             unify.next(child(rules)),
             Ok(Next::Call(IoCall::Read(_)))
         ));
-        let provider = IoResult::Values(vec![Some(Value::from(b"v1".to_vec()))]);
+        asks_provider(&mut unify);
+        let present = Event::blob(BlobEvent::PlainStat {
+            exists: true,
+            version: Some("v1".to_string()),
+        });
         assert!(matches!(
-            unify.next(provider),
+            unify.next(IoResult::Event(Box::new(present))),
             Ok(Next::Call(IoCall::Child(_)))
         ));
         let lost: Result<Unified, MigrationError> = Err(MigrationError::Io(IoError::Conflict));

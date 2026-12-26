@@ -93,6 +93,7 @@ pub fn range_holders(snapshot: &DistributionSnapshot, key: &str) -> Vec<NodeId> 
     let ready = |member_id: &Ulid, strategies: &[DataStrategy]| {
         snapshot.member(*member_id).filter(|member| {
             member.state == MemberState::Ready
+                && !snapshot.filling(range.range_id, member.member_id)
                 && (strategies.is_empty() || strategies.contains(&member.strategy))
         })
     };
@@ -145,14 +146,18 @@ impl Operation for KeyHoldersOperation {
 }
 
 /// Whom to ask for a version in `snapshot`, as groups of alternatives that each cover part of
-/// the set: the ready `all` coverage members, else each range's ready record holders, its
-/// coordinator first. `local` is never asked; an empty group is a range only it holds.
+/// the set: the ready `all` coverage members that fill no copy, else each range's ready record
+/// holders, its coordinator first. `local` is never asked; an empty group is a range only it holds.
 pub fn probe_targets(snapshot: &DistributionSnapshot, local: NodeId) -> Vec<Vec<NodeId>> {
     let full: Vec<NodeId> = (snapshot.config.members.iter())
         .filter(|member| {
             member.node_id != local
                 && member.state == MemberState::Ready
                 && member.coverage == MetadataCoverage::All
+        })
+        .filter(|member| {
+            let mut ranges = snapshot.config.ranges.iter();
+            !ranges.any(|range| snapshot.filling(range.range_id, member.member_id))
         })
         .map(|member| member.node_id)
         .collect();
@@ -779,7 +784,9 @@ fn holds_every_range(snapshot: &DistributionSnapshot, local: NodeId) -> bool {
         .iter()
         .find(|member| member.node_id == local && member.state == MemberState::Ready);
     member.is_some_and(|member| {
-        snapshot.held_ranges(member.member_id).len() == snapshot.config.ranges.len()
+        let mut held = snapshot.held_ranges(member.member_id);
+        held.retain(|range| !snapshot.filling(range.range_id, member.member_id));
+        held.len() == snapshot.config.ranges.len()
     })
 }
 

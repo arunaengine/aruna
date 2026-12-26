@@ -14,7 +14,7 @@ use aruna_runner::driver::{DriverContext, drive};
 
 /// Deletes the record and credentials of every disabled tenant backend that no
 /// longer holds anything. Runs after the reclaim sweep, which is what empties
-/// them; a backend on `retain` keeps its rows and so is never removed.
+/// them; a backend on `retain` keeps its copies, and so its record while it has any.
 pub(crate) async fn remove_drained_backends(context: &DriverContext) -> Result<usize, String> {
     let disabled = drive(DisabledScanOperation::default(), context)
         .await

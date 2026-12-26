@@ -129,29 +129,24 @@ fn unreadable_payload_refused() {
     assert!(is_close(&op.first()));
 }
 
+// The asker takes a miss as sure, so a failed read gives no answer.
 #[test]
-fn failed_lookup_answers() {
+fn failed_lookup_closes() {
+    use aruna_core::errors::StorageError;
+
+    let stream = Ulid::from_bytes([1; 16]);
     let lookup = SetLookup::Key {
-        set_id: Ulid::from_bytes([5; 16]),
-        version_id: Ulid::from_bytes([6; 16]),
+        set_id: Ulid::from_bytes([2; 16]),
+        version_id: Ulid::from_bytes([3; 16]),
     };
-    let mut op = AnswerLookupOperation::new(peer_stream().stream_id, lookup);
+    let mut op = AnswerLookupOperation::new(stream, lookup);
     op.first().unwrap();
-    let failed: Result<Option<String>, ResolveError> = Err(IoError::Unfinished.into());
-    let sent = op.next(IoResult::Child(ChildOutcome::new(failed))).unwrap();
-    let Next::Call(IoCall::Effect(effect)) = sent else {
-        panic!("the lookup answers");
-    };
-    let Ok(BlobEffect::SendMessage { payload, .. }) = (*effect).into_blob() else {
-        panic!("the lookup sends its answer");
-    };
+    let failed: Result<Option<String>, ResolveError> =
+        Err(ResolveError::Io(IoError::Storage(StorageError::Timeout)));
     assert_eq!(
-        VersionReplicationMessage::from_bytes(&payload).unwrap(),
-        VersionReplicationMessage::VersionKeyResponse(None)
+        op.next(IoResult::Child(ChildOutcome::new(failed))),
+        Ok(Next::Call(close_call(stream)))
     );
-    let stream_id = peer_stream().stream_id;
-    let event = Event::blob(BlobEvent::MessageSent { stream_id });
-    assert!(is_close(&op.next(IoResult::Event(Box::new(event)))));
 }
 
 #[test]

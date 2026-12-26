@@ -14,6 +14,7 @@ use aruna_core::metadata::api::{CreateDocumentPayload, RoCrateExportView, Update
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::data::identity::ObjectLocation;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use aruna_ops_data::device::replica_store::read_replica;
 use aruna_ops_data::metadata::api::document_query::DocumentQueryOperation;
 use aruna_ops_data::metadata::api::export_types::ExportMetadataRequest;
 use aruna_ops_data::metadata::api::read::query_metadata;
@@ -962,12 +963,28 @@ async fn forwarded_probe(
     document_id: Ulid,
     extras: aruna_core::request_policy::PolicyRequestExtras,
 ) -> Result<(), CallToolResult> {
-    let record = match crate::metadata::load_document_record(&server.state, document_id).await {
-        Ok(record) => record,
-        Err(ServerError::NotFound) => return metadata_probe(server, auth, "", extras).await,
+    let path = match crate::metadata::load_document_record(&server.state, document_id).await {
+        Ok(record) => record.permission_path,
+        // A computer keeps its copies apart from the records of a server.
+        Err(ServerError::NotFound) => {
+            let replica = drive(read_replica(document_id), server.state.get_ctx().as_ref()).await;
+            let Some(replica) = replica.ok().flatten() else {
+                return metadata_probe(server, auth, "", extras).await;
+            };
+            let (group_id, path) = (replica.group_id, &replica.document_path);
+            let realm_id = server.state.get_realm_id();
+            let path =
+                MetadataRegistryRecord::permission_path_for(&realm_id, group_id, path, document_id);
+            // It may not have the rights of the group yet; then the holder decides alone.
+            let write = Permission::WRITE;
+            let known = crate::auth::permission_granted(&server.state, auth, path.clone(), write);
+            if !known.await.map_err(update_error)? {
+                return metadata_probe(server, auth, "", extras).await;
+            }
+            path
+        }
         Err(error) => return Err(update_error(error)),
     };
-    let path = record.permission_path;
     crate::auth::ensure_permission_with(&server.state, auth, path, Permission::WRITE, extras)
         .await
         .map_err(update_error)
