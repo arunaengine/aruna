@@ -631,15 +631,14 @@ impl IncomingVersionOperation {
             Err(error) => return self.fail(error.into()),
         };
         self.replaced_logical_bytes = location.as_ref().map_or(0, |location| location.blob_size);
-        // The same content is already here only while the backend still has its copy. A reference to
-        // the same version never takes the place of a copy.
+        // The same content is already here only while the backend still has its copy.
         let incoming = self.manifest.blob.as_ref().map(|blob| &blob.hash);
         let stored = self
             .replaced_version
             .as_ref()
             .and_then(BlobVersion::blob_hash);
-        let same = self.is_reference_item() || (stored.is_some() && stored == incoming);
-        if let Some(location) = location.filter(|_| same) {
+        let same = stored.is_some() && stored == incoming;
+        if let Some(location) = location.filter(|_| same && !self.is_reference_item()) {
             let stat = BlobEffect::StatCopy { location };
             return self.blob(IncomingVersionState::StatReplacedCopy, stat);
         }
