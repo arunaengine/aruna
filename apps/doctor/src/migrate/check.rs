@@ -507,6 +507,8 @@ impl Check {
                 let step = String::from_utf8_lossy(value);
                 self.find(Weight::Left, NOT_READY, "this node", &step);
             }
+            // Only the migrated node has it.
+            names::NODE_STATE_KEYSPACE if key == SOURCE_ROW => {}
             // Before the first step they have an even older form. Those of others stay behind.
             names::NODE_INFO_KEYSPACE if !self.node.is_untouched() && key == self.node.id() => {
                 let facts = match self.node.form() {
