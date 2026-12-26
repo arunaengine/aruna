@@ -429,7 +429,13 @@ fn kept_start(run: &str, pages: &[RunLogPage]) -> usize {
                     {
                         done = usize::MAX;
                     }
-                    Some("finished") if change_json["retried"] != true => done += 1,
+                    // The tasks that a stop cut off are reported as finished, too.
+                    Some("finished")
+                        if change_json["retried"] != true
+                            && change_json["outcome"]["error"] != "cancelled" =>
+                    {
+                        done += 1;
+                    }
                     _ => {}
                 }
             }
@@ -565,19 +571,35 @@ fn replay_error(error: run_database::DatabaseError) -> ContractError {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use workflow_graph::TaskError;
 
     use super::*;
 
     fn page(entries: &[(&str, bool)]) -> RunLogPage {
         let entries = entries.iter().enumerate().map(|(seq, (kind, retried))| {
             let seq = seq as u64;
+            if let Some(end) = kind.strip_prefix("finished") {
+                let error = (end == " cancelled").then_some(TaskError::Cancelled);
+                let outcome = Box::new(Outcome {
+                    error,
+                    ..Outcome::default()
+                });
+                let (attempt, retried) = (1, *retried);
+                let change = LoggedChange::Finished {
+                    outcome,
+                    attempt,
+                    retried,
+                };
+                let change_json = serde_json::to_value(change).expect("JSON");
+                return RunLogEntry::Change { seq, change_json };
+            }
             match kind.strip_prefix("run-") {
                 Some(_) => RunLogEntry::Begin {
                     run_start_json: json!({ "id": kind }),
                 },
                 None => RunLogEntry::Change {
                     seq,
-                    change_json: json!({ "change": kind, "retried": retried, "stopped": retried }),
+                    change_json: json!({ "change": kind, "error": null, "stopped": retried }),
                 },
             }
         });
@@ -622,13 +644,15 @@ mod tests {
         let first = page(&[("run-1", false), done, ("finished", true), done]);
         let early = page(&[("run-1", false), ("finished", true)]);
         let stopped = page(&[("run-1", false), done, ("ended", true)]);
+        let cut = ("finished cancelled", false);
+        let cut_off = page(&[("run-1", false), done, cut, cut, ("ended", true)]);
         let ended = page(&[("run-1", false), done, ("ended", false)]);
         let kept = |last: &RunLogPage| {
             let pages = [source.clone(), first.clone(), last.clone()];
             assert_eq!(lineage_pages("run-1", &pages), &pages[..1]);
             kept_start("run-1", &pages)
         };
-        assert_eq!((kept(&early), kept(&stopped)), (1, 1));
+        assert_eq!((kept(&early), kept(&stopped), kept(&cut_off)), (1, 1, 1));
         assert_eq!((kept(&first), kept(&ended)), (2, 2));
     }
 }

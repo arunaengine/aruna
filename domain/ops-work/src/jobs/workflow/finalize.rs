@@ -10,7 +10,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::compute::effect::{ComputeAnswer, ComputeRequest};
 use aruna_core::compute::session::EndReason;
 use aruna_core::compute::{
-    AttemptPhase, AttemptStatus, BackendError, CancelEvidence, LogLimits, LogTails,
+    AttemptPhase, AttemptStatus, BackendError, CancelEvidence, LogLimits, LogTails, OOM_KILLED,
 };
 use aruna_core::events::Event;
 use aruna_core::jobs::JobEvent;
@@ -270,7 +270,14 @@ impl FinalizeOperation {
             }
             AttemptPhase::Failed { reason } => {
                 let error = JobError::permanent(format!("backend failure: {reason}"));
-                self.plan = VecDeque::from([Logs, End(Finish::Fail(error))]);
+                let end = End(Finish::Fail(error));
+                // The container ended, so its files can be read, with the code of such a kill.
+                self.plan = if reason == OOM_KILLED {
+                    self.exit_code = Some(137);
+                    VecDeque::from([PluginReport, Control, Collect, Logs, end])
+                } else {
+                    VecDeque::from([Logs, end])
+                };
             }
             // Infrastructure evidence proves nothing about the job: park it so the family may
             // still run it elsewhere instead of writing a terminal row.

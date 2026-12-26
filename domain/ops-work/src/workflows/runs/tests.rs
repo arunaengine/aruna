@@ -1586,7 +1586,7 @@ async fn retryable_end_undecided() {
     }
 }
 
-fn changed_task(record: &WorkflowRunRecord, state: RunState) -> WorkflowTaskRecord {
+pub(super) fn changed_task(record: &WorkflowRunRecord, state: RunState) -> WorkflowTaskRecord {
     super::run::changed_task(
         record.run_id,
         &TaskChange {
@@ -4901,8 +4901,9 @@ async fn late_start_ignored() {
     drive(end(&second), context).await.unwrap();
 }
 
-// The end of a run stops the jobs that nobody stopped before: those of tasks that still run, and
-// those of cancelled tasks too when no coordinator reported the end.
+// The end of a run stops the jobs that nobody stopped before: those of tasks that still run, those
+// whose task did not keep their id, and those of all cancelled tasks when the run failed or no
+// coordinator reported the end.
 #[tokio::test]
 async fn end_stops_jobs() {
     use super::run::{FinalizeRunOperation, Stops};
@@ -4910,15 +4911,18 @@ async fn end_stops_jobs() {
     use crate::jobs::store::row_calls::{insert_job, read_job_record};
     use aruna_core::structs::execution::job::identity::JobState;
     use aruna_core::structs::execution::job::input::JobPayload;
-    use aruna_core::structs::execution::job::local::JobRecord;
+    use aruna_core::structs::execution::job::local::{JobRecord, user_dedup_key};
 
+    use RunState::{Cancelled, Failed};
     let kinds = [
-        (Stops::None, [false, false]),
-        (Stops::Running, [true, false]),
-        (Stops::All, [true, true]),
+        (Stops::Running, Cancelled, [true, false, true]),
+        (Stops::Running, Failed, [true, true, true]),
+        (Stops::All, Cancelled, [true, true, true]),
     ];
     // A first start has its tasks in the list, a further one has those of the first set aside.
-    for ((stops, stopped), attempts) in kinds.into_iter().flat_map(|kind| [(kind, 1), (kind, 2)]) {
+    for ((stops, end, stopped), attempts) in
+        kinds.into_iter().flat_map(|kind| [(kind, 1), (kind, 2)])
+    {
         let runs = runs().await;
         let (context, node) = (&runs.fixture.context, runs.fixture.node);
         let run_id = runs.started().await.run_id;
@@ -4930,8 +4934,8 @@ async fn end_stops_jobs() {
         (record.local_only, record.attempts, record.state) = (true, attempts, RunState::Running);
         store(&record).await;
 
-        let jobs = [12, 13].map(|seed| JobId::from_bytes([seed; 16]));
-        let states = [RunState::Running, RunState::Cancelled];
+        let jobs = [12, 13, 14].map(|seed| JobId::from_bytes([seed; 16]));
+        let states = [RunState::Running, Cancelled, Cancelled];
         let mut changes = Vec::new();
         for (number, (job_id, state)) in jobs.into_iter().zip(states).enumerate() {
             let probe = JobPayload::Probe {
@@ -4942,12 +4946,15 @@ async fn end_stops_jobs() {
                 cleanup_marker: None,
             };
             let alice = runs.fixture.alice.user_id;
-            let job = JobRecord::new(job_id, probe, alice, node, 1, 1, None);
+            let (id, key) = (number as u64 + 1, format!("k{number}"));
+            let dedup = user_dedup_key(alice, &child_key(run_id, &key, id, 1));
+            let job = JobRecord::new(job_id, probe, alice, node, 1, 1, Some(dedup));
             drive(insert_job(&job), context).await.unwrap();
             let mut task = changed_task(&record, state);
-            (task.task_id, task.state) = (number as u64 + 1, state);
-            task.task_key = format!("k{number}/run-{number}-1");
-            task.child_job_id = Some(job_id);
+            (task.task_id, task.state) = (id, state);
+            task.task_key = format!("{key}/run-{id}-1");
+            // The last job was accepted, but its task did not keep the id.
+            task.child_job_id = (number < 2).then_some(job_id);
             changes.push(RunChange::Task(Box::new(task)));
         }
         drive(ChangeRunOperation::new(run_id, changes), context)
@@ -4958,21 +4965,62 @@ async fn end_stops_jobs() {
             let aside = SetAsideOperation::new(run_id, attempts);
             record = drive(aside, context).await.unwrap();
         }
-        record.state = RunState::Failed;
+        record.state = end;
         store(&record).await;
 
-        let end = FinalizeRunOperation::new(run_id, (node, record.realm_id)).stops(stops);
-        drive(end, context).await.unwrap();
+        let finalize = FinalizeRunOperation::new(run_id, (node, record.realm_id)).stops(stops);
+        drive(finalize, context).await.unwrap();
         for (job_id, stopped) in jobs.into_iter().zip(stopped) {
             let job = drive(read_job_record(job_id), context).await.unwrap();
             let ended = job.expect("the job").state == JobState::Cancelled;
-            assert_eq!(ended, stopped, "{stops:?} {attempts} {job_id}");
+            assert_eq!(ended, stopped, "{stops:?} {end:?} {attempts} {job_id}");
         }
         let tasks = drive(super::RunTasksOperation::new(run_id), context);
         let tasks = tasks.await.unwrap();
         let ended = |task: &WorkflowTaskRecord| task.state == RunState::Cancelled;
-        assert!(tasks.len() == 2 && (attempts == 1 || tasks.iter().all(ended)));
+        assert!(tasks.len() == 3 && (attempts == 1 || tasks.iter().all(ended)));
     }
+}
+
+// Cancelling a run whose coordinator is gone also stops a job that was accepted before its id
+// reached the task.
+#[tokio::test]
+async fn cancel_stops_lost() {
+    use crate::jobs::store::row_calls::{insert_job, read_job_record};
+    use aruna_core::structs::execution::job::identity::JobState;
+    use aruna_core::structs::execution::job::input::JobPayload;
+    use aruna_core::structs::execution::job::local::{JobRecord, user_dedup_key};
+
+    let runs = runs().await;
+    let (context, alice) = (&runs.fixture.context, runs.fixture.alice.clone());
+    let run_id = runs.started().await.run_id;
+    let mut record = stored_run(&runs, run_id).await;
+    (record.local_only, record.attempts, record.state) = (true, 1, RunState::Running);
+    let (key, row) = (run_key(run_id).to_vec(), record.to_bytes().unwrap());
+    write(context, WORKFLOW_RUN_KEYSPACE, key, row).await;
+    let probe = JobPayload::Probe {
+        steps: 1,
+        step_sleep_ms: 0,
+        fail_at: None,
+        panic_at: None,
+        cleanup_marker: None,
+    };
+    let job_id = JobId::from_bytes([12; 16]);
+    let dedup = user_dedup_key(alice.user_id, &child_key(run_id, "k0", 1, 1));
+    let node = runs.fixture.node;
+    let job = JobRecord::new(job_id, probe, alice.user_id, node, 1, 1, Some(dedup));
+    drive(insert_job(&job), context).await.unwrap();
+    let mut task = changed_task(&record, RunState::Queued);
+    (task.task_id, task.child_job_id) = (1, None);
+    task.task_key = "k0/run-1-1".into();
+    let change = ChangeRunOperation::new(run_id, vec![RunChange::Task(Box::new(task))]);
+    drive(change, context).await.unwrap();
+
+    let cancel = CancelRunOperation::new(&alice, run_id, runs.serving());
+    let cancelled = drive(cancel, context).await.unwrap();
+    assert_eq!(cancelled.state, RunState::Cancelled);
+    let job = drive(read_job_record(job_id), context).await.unwrap();
+    assert_eq!(job.expect("the job").state, JobState::Cancelled);
 }
 
 // Cancelling a continued run stops both current tasks and leftover side tasks (including a

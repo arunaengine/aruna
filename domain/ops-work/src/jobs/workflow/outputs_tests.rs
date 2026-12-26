@@ -11,7 +11,7 @@ use aruna_core::stream::BackendStream;
 use aruna_core::structs::execution::job::family::{JobFamilyRecord, OutputSet};
 use aruna_core::structs::execution::job::input::{
     InputMode, InputSelection, InputSource, OutputDestination, WORKFLOW_CONTROL_TAG,
-    run_area_bucket,
+    WORKFLOW_SECRETS_TAG, run_area_bucket,
 };
 use aruna_core::structs::execution::job::local::{JobErrorKind, OutputCommitIntent};
 use aruna_core::structs::execution::workflow_run::{CacheScope, RunState};
@@ -441,6 +441,10 @@ fn cut_result_opened() {
 /// The capture of a step whose control folder holds the files `control`, and its turn after that
 /// folder was listed.
 fn step_capture(control: &[&str]) -> (CaptureOutputsOperation, CaptureNext) {
+    tagged_capture(control, &[])
+}
+
+fn tagged_capture(control: &[&str], tags: &[&str]) -> (CaptureOutputsOperation, CaptureNext) {
     let folder = |name: &str| OutputSelection {
         path_prefix: Some(format!("/uwe/{name}")),
         ..output(&format!("/uwe/{name}/**"), node())
@@ -449,6 +453,8 @@ fn step_capture(control: &[&str]) -> (CaptureOutputsOperation, CaptureNext) {
     spec.file_outputs.push(folder("work"));
     let tag = "/uwe/control".to_string();
     spec.tags.insert(WORKFLOW_CONTROL_TAG.to_string(), tag);
+    let tags = tags.iter().map(|tag| (tag.to_string(), "{}".to_string()));
+    spec.tags.extend(tags);
     let mut capture = CaptureOutputsOperation::new(scope_of(spec, false));
     capture.first().unwrap();
     let listed = control.iter().map(|name| format!("/uwe/control/{name}"));
@@ -584,6 +590,22 @@ fn failed_step_kept() {
     let (mut capture, _) = step_capture(&["exit"]);
     let answer = compute(ComputeAnswer::Output(Err(lost.clone())));
     assert_eq!(capture.next(answer), Err(output_read_error(&lost)));
+}
+
+// The work folder of a step with secrets may hold their values, so only its results are saved.
+#[test]
+fn failed_secrets_dropped() {
+    for (code, saved) in [(Some("3\n"), 0), (Some("0\n"), 1), (None, 0)] {
+        let control = [if code.is_some() { "exit" } else { "stderr" }, "manifest"];
+        let (mut capture, _) = tagged_capture(&control, &[WORKFLOW_SECRETS_TAG]);
+        if let Some(code) = code {
+            answer_control(&mut capture, code).unwrap();
+        }
+        if saved > 0 {
+            answer_control(&mut capture, "file out.txt\n").unwrap();
+        }
+        assert_eq!(step_saves(&mut capture).len(), saved, "{code:?}");
+    }
 }
 
 // A result folder at an absolute path is copied below the control folder, before the logs in order.

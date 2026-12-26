@@ -10,7 +10,7 @@ use aruna_core::keyspaces::{
     WITNESS_DEADLINE_KEYSPACE,
 };
 use aruna_core::structs::execution::job::family::{
-    JobFamilyRecord, LogicalJobSpec, SubmissionClaim,
+    JobFamilyRecord, LogicalJobSpec, SubmissionClaim, SubmissionId,
 };
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::input::{
@@ -31,8 +31,9 @@ use crate::jobs::lifecycle::admit::{
     AdmissionCandidate, AdmitSubmissionConfig, AdmitSubmissionOperation,
 };
 use crate::jobs::lifecycle::alias::AliasFamilyOperation;
+use crate::jobs::lifecycle::submit_external::KeyedJobOperation;
 use crate::jobs::lifecycle::witness::arm::{WitnessDeadline, deadline_key};
-use crate::tests::records::{Family, REALM, context, node, payload, secret, user};
+use crate::tests::records::{Family, REALM, context, node, payload, secret, store_config, user};
 use aruna_core::job_request::{
     SubmissionRequest, SubmissionScope, SubmitJobError, store_workspace,
 };
@@ -330,6 +331,24 @@ async fn answers_by_alias() {
         family_status(&ctx, &stranger, family.job_id).await,
         Some(Err(crate::jobs::route::JobRouteError::NotFound))
     ));
+}
+
+// The key of a submission names its job when nobody kept the id, also under the variant of the key
+// that its family choice took.
+#[tokio::test]
+async fn finds_by_key() {
+    for submitted in ["task", "task/3"] {
+        let mut family = Family::new([1u8; 32]);
+        family.submission_id = SubmissionId::keyed(user(), submitted.as_bytes());
+        family.placement = (family.config.family_placement(family.submission_id)).expect("placed");
+        let (_dir, ctx) = context(&family.config, family.holder.public()).await;
+        store_config(&ctx.storage_handle, &family.config).await;
+        admit(&ctx, &family, family.job_id).await.expect("admitted");
+        for (key, expected) in [("task", Some(family.job_id)), ("other", None)] {
+            let find = KeyedJobOperation::new(REALM, user(), key.to_owned());
+            assert_eq!(drive(find, &ctx).await, Ok(expected), "{submitted} {key}");
+        }
+    }
 }
 
 #[test]

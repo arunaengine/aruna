@@ -20,6 +20,7 @@ use aruna_core::native_reference::{
 };
 use aruna_core::operation::{AfterConflict, HoldScope, Operation, TransactionMode};
 use aruna_core::repository::remote::NodeScope;
+use aruna_core::structs::execution::job::identity::JobState;
 use aruna_core::structs::execution::notification::NotificationTransportMessage;
 use aruna_core::structs::execution::notification_watch::WATCH_PUBLISH_DEBOUNCE;
 use aruna_core::structs::identity::realm::RealmId;
@@ -698,6 +699,10 @@ impl TimerRun for DrainJobsOperation {
         let handoff = TimerHandoff::StartJobs {
             claimed: drained.claimed,
             lost_attempts: drained.lost_attempts,
+            // A cancel ends the run of its job itself.
+            given_up: (drained.terminal.into_iter())
+                .filter(|job| job.state != JobState::Cancelled)
+                .collect(),
         };
         Ok(TimerPlan {
             after,

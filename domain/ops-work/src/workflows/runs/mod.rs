@@ -464,6 +464,8 @@ fn keep_known(task: &mut WorkflowTaskRecord, old: &WorkflowTaskRecord) {
     if task.attempt == old.attempt {
         // A retry keeps no job, outcome, output, log or child of an earlier attempt.
         take(&mut task.task_key, &old.task_key);
+        // The engine sees a saved result of the node as an ordinary end.
+        task.cached |= old.cached;
         task.started_at_ms = task.started_at_ms.or(old.started_at_ms);
         task.finished_at_ms = task.finished_at_ms.or(old.finished_at_ms);
         task.exit_code = task.exit_code.or(old.exit_code);

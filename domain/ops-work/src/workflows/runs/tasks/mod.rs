@@ -13,6 +13,7 @@ pub use aside::SetAsideOperation;
 pub(crate) use aside::{RestoreSideOperation, TakeSideOperation, decode_work};
 pub use control::{ControlFilesOperation, TAIL_BYTES};
 pub use pages::DirPageOperation;
+use spec::job_key;
 pub use spec::{child_key, task_key_of, task_number, task_spec};
 pub(crate) use spec::{
     image_digest, job_identity, job_origin, named_match, restarted_name, site_tags, split_restarts,
@@ -70,7 +71,9 @@ use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::types::Key;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
-use aruna_workflow_contract::host::{DirectoryFile, StartTask, TaskFinished, TaskOutput};
+use aruna_workflow_contract::host::{
+    DirectoryFile, STDOUT_FILE, StartTask, TaskFinished, TaskOutput, WRAPPER_ENDED,
+};
 use aruna_workflow_contract::{ContractError, HostRpcResult};
 use byteview::ByteView;
 use pages::{StoredDirPage, page_dir_files};
@@ -422,10 +425,29 @@ impl RunTaskOperation {
         self.change(task, TaskStep::Queued)
     }
 
+    /// Whether a later task may read what this one prints.
+    fn prints(&self) -> bool {
+        let mut expected = self.request.expected_outputs.iter();
+        expected.any(|output| output.pattern == STDOUT_FILE)
+    }
+
     fn found(&mut self, hit: Option<CacheHit>) -> TaskNext {
-        let Some(hit) = hit else {
+        let prints = self.prints();
+        let whole = |file: &RunFile| file.name == STDOUT_FILE;
+        // An older saved result has only the end of a long standard output.
+        let cut = |hit: &CacheHit| {
+            prints
+                && hit.record.stdout_tail.len() as u64 >= TAIL_BYTES
+                && !hit.record.outputs.iter().any(whole)
+        };
+        let Some(mut hit) = hit.filter(|hit| !cut(hit)) else {
             return self.queue();
         };
+        // One of a task that printed nothing has the log of the container in place of that.
+        let tail = &mut hit.record.stdout_tail;
+        if tail.trim_ascii_end().ends_with(WRAPPER_ENDED.as_bytes()) {
+            tail.clear();
+        }
         if !hit.foreign {
             let outputs = hit.record.outputs.clone();
             return self.reuse(&hit, outputs);
@@ -778,15 +800,9 @@ impl RunTaskOperation {
     }
 
     fn submit_spec(&mut self, spec: ExecutionSpec) -> TaskNext {
-        let (occurrence, attempt) = self
-            .key_origin
-            .unwrap_or((self.task_id, self.request.attempt));
-        let key = child_key(self.run.run_id, &self.task_key, occurrence, attempt);
-        let key = match split_restarts(&self.request.name).1 {
-            0 => key,
-            // A number alone is what a submission adds to reach a family that its node holds.
-            restarts => format!("{key}/restart/{restarts}"),
-        };
+        let origin = (self.key_origin).unwrap_or((self.task_id, self.request.attempt));
+        let name = &self.request.name;
+        let key = job_key(self.run.run_id, &self.task_key, origin, name);
         if self.run.local_only {
             let local = LocalRunOperation::new(
                 LocalExecutionConfig {
@@ -948,6 +964,11 @@ impl RunTaskOperation {
             return self.polled_local(job_id, result);
         }
         let view = match result.child::<Option<FamilyView>, JobRouteError>()? {
+            // Of a job that ended long ago not even the note of its removal is left.
+            Ok(None) if !self.pruned && self.ended_long_ago() => {
+                self.pruned = true;
+                return self.lookup();
+            }
             Ok(view) => view,
             // The run went on for longer than the realm keeps ended jobs.
             Err(JobRouteError::Pruned) if self.pruned => {
@@ -1000,6 +1021,15 @@ impl RunTaskOperation {
                 self.read_control(ChildSummary::from_projection(&projection))
             }
         }
+    }
+
+    /// Whether the last that is known of a job taken over from an earlier start is older than what
+    /// the realm keeps of ended jobs. A job that still runs has records.
+    fn ended_long_ago(&self) -> bool {
+        self.prior_times.is_some_and(|(started, ended)| {
+            let last = ended.or(started).unwrap_or(self.run.created_at_ms);
+            self.now_ms.saturating_sub(last) > RETENTION_MS
+        })
     }
 
     fn polled_local(&mut self, job_id: JobId, result: IoResult) -> TaskNext {
@@ -1291,8 +1321,11 @@ impl RunTaskOperation {
                 "the list of the step's results is longer than {CONTROL_LIMIT} bytes"
             ));
         }
-        // A file that the child stored and that is gone leaves open what the task made.
-        let gone = ["exit", "manifest", "usage"].into_iter().find(|name| {
+        // A file that the child stored and that is gone leaves open what the task made. The log of
+        // the container cannot stand in for what the task printed when the next one reads that.
+        let printed = self.prints().then_some("stdout");
+        let needed = ["exit", "manifest", "usage"].into_iter().chain(printed);
+        let gone = needed.into_iter().find(|name| {
             let path = format!("{control}/{name}");
             let mut stored = summary.outputs.iter().map(|file| &file.container_path);
             !files.contains_key(*name) && stored.any(|stored| *stored == path)
@@ -1333,10 +1366,14 @@ impl RunTaskOperation {
             task.finished_at_ms = Some(self.now_ms);
             task.stdout_tail = tail("stdout", summary.stdout.as_ref());
             task.stderr_tail = tail("stderr", summary.stderr.as_ref());
+            let mut codes = [exit_code, summary.exit_code].into_iter().flatten();
+            task.exit_code = codes.find(|code| *code != 0);
             let finished = TaskFinished {
-                exit_code: exit_code.filter(|code| *code != 0),
+                exit_code: task.exit_code,
                 error: Some(error),
                 retryable: false,
+                stdout_tail: task.stdout_tail.clone(),
+                stderr_tail: task.stderr_tail.clone(),
                 ..TaskFinished::default()
             };
             return self.change(task, TaskStep::Finished(Box::new(finished)));

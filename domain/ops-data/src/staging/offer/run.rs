@@ -12,6 +12,7 @@ use aruna_core::errors::StagingSourceError;
 #[cfg(test)]
 use aruna_core::events::Event;
 use aruna_core::events::StagingSourceEvent;
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, OFFERED_DIRECTORY_KEYSPACE, S3_BUCKET_KEYSPACE};
 use aruna_core::operation::Operation;
 use aruna_core::rows::{read_row, values};
@@ -20,9 +21,11 @@ use aruna_core::structs::execution::source_access::{
     ListCursor, ListRequest, ResolvedSourceAccess, SourceEntry,
 };
 use aruna_core::structs::execution::source_connector::SourceConnectorKind;
+use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{BlobHeadKey, BucketInfo};
 use aruna_core::structs::storage::format::Compression;
-use aruna_core::types::{Key, Value};
+use aruna_core::types::{GroupId, Key, Value};
+use aruna_core::user::id::UserId;
 use ulid::Ulid;
 
 use crate::s3::bucket::create::{CreateBucketError, CreateBucketOperation};
@@ -282,6 +285,24 @@ impl Operation for WithdrawOfferOperation {
             }
         }
     }
+}
+
+/// Gives the file at `path` of the offered directory `bucket` a new version with what its newest
+/// one recorded, so a realm that took that one before takes it again. Answers the version.
+pub(crate) fn renew_version(
+    bucket: &str,
+    (group_id, user_id): (GroupId, UserId),
+    (node_id, realm_id): (NodeId, RealmId),
+    path: &str,
+) -> IoCall {
+    let scope = ObservationScope {
+        bucket: bucket.to_string(),
+        group_id,
+        realm_id,
+        node_id,
+        user_id,
+    };
+    IoCall::child(ObserveFileOperation::renewed(scope, path))
 }
 
 /// Checks that `root` is a directory this node can read.

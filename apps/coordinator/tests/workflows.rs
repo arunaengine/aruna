@@ -320,6 +320,38 @@ outputs:
     from: second/shouted
 "#;
 
+pub const SHOUT_PROCESS: &str = r#"process SHOUT {
+    container 'debian:stable-slim'
+
+    input:
+    path text
+
+    output:
+    path 'upper.txt', emit: out
+
+    script:
+    "tr a-z A-Z < $text > upper.txt"
+}
+"#;
+
+pub const COMPOSED_NEXTFLOW: &str = r#"uwe_version: "1"
+name: shout
+inputs:
+  text:
+    type: file
+steps:
+  first:
+    tool: shout
+    in:
+      text: text
+    aruna:
+      resources:
+        cpus: 2
+outputs:
+  result:
+    from: first/out
+"#;
+
 pub const FIXTURES: [Fixture; 8] = [
     Fixture {
         name: "nextflow",
