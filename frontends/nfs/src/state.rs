@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::backend::{Caller, ObjectRef, OwnerKey};
+use crate::backend::{Caller, LockRange, ObjectRef, OwnerKey};
 use crate::types::{NfsStat4, Stateid, sequence_flag};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,7 +25,7 @@ pub enum StateKind {
     /// A lock owner's state on one file, made through the open stateid `open`.
     Lock {
         open: [u8; 12],
-        locked: bool,
+        ranges: Vec<(u128, u128)>,
     },
 }
 
@@ -222,7 +222,11 @@ impl StateTable {
     /// Whether any lock state made through the open `open` still holds a lock.
     pub fn has_locks(&self, open: &[u8; 12]) -> bool {
         self.entries.values().any(|entry| {
-            matches!(entry.kind, StateKind::Lock { open: through, locked: true } if through == *open)
+            matches!(
+                &entry.kind,
+                StateKind::Lock { open: through, ranges }
+                    if through == open && !ranges.is_empty()
+            )
         })
     }
 
@@ -266,7 +270,7 @@ impl StateTable {
                 caller,
                 kind: StateKind::Lock {
                     open,
-                    locked: false,
+                    ranges: Vec::new(),
                 },
                 revoked: None,
             },
@@ -274,16 +278,49 @@ impl StateTable {
         other
     }
 
-    /// Records whether a lock state holds locks after LOCK or LOCKU and advances its seqid.
-    pub fn mark_lock(&mut self, other: &[u8; 12], held: bool) -> Result<Stateid, NfsStat4> {
+    /// Records a locked range on `other` after LOCK and advances its seqid.
+    pub fn add_lock(&mut self, other: &[u8; 12], range: LockRange) -> Result<Stateid, NfsStat4> {
         let entry = self.entries.get_mut(other).ok_or(NfsStat4::BadStateid)?;
-        let StateKind::Lock { locked, .. } = &mut entry.kind else {
+        let StateKind::Lock { ranges, .. } = &mut entry.kind else {
             return Err(NfsStat4::BadStateid);
         };
-        *locked = held;
+        insert_range(ranges, range);
         entry.seqid = next_seqid(entry.seqid);
         Ok(Stateid {
             seqid: entry.seqid,
+            other: *other,
+        })
+    }
+
+    /// Cuts an unlocked range from this lock owner's states on the file and advances `other`.
+    pub fn drop_lock(
+        &mut self,
+        other: &[u8; 12],
+        range: LockRange,
+        remaining: bool,
+    ) -> Result<Stateid, NfsStat4> {
+        let (owner, object, seqid) = {
+            let entry = self.entries.get_mut(other).ok_or(NfsStat4::BadStateid)?;
+            if !matches!(entry.kind, StateKind::Lock { .. }) {
+                return Err(NfsStat4::BadStateid);
+            }
+            entry.seqid = next_seqid(entry.seqid);
+            (entry.owner.clone(), entry.object, entry.seqid)
+        };
+        for entry in self.entries.values_mut() {
+            if entry.revoked.is_some() || entry.owner != owner || entry.object != object {
+                continue;
+            }
+            if let StateKind::Lock { ranges, .. } = &mut entry.kind {
+                if remaining {
+                    remove_range(ranges, range);
+                } else {
+                    ranges.clear();
+                }
+            }
+        }
+        Ok(Stateid {
+            seqid,
             other: *other,
         })
     }
@@ -305,7 +342,7 @@ impl StateTable {
             .ok_or(NfsStat4::BadStateid)?;
         let removable = match (&entry.revoked, &entry.kind) {
             (Some(_), _) => true,
-            (None, StateKind::Lock { locked, .. }) => !*locked,
+            (None, StateKind::Lock { ranges, .. }) => ranges.is_empty(),
             (None, StateKind::Open { .. }) => false,
         };
         if !removable {
@@ -329,12 +366,14 @@ impl StateTable {
                 continue;
             }
             entry.revoked = Some(reason);
-            match entry.kind {
-                StateKind::Lock { locked: true, .. } => unlocks.push(Cleanup::Unlock {
-                    caller: entry.caller.clone(),
-                    object: entry.object,
-                    owner: entry.owner.clone(),
-                }),
+            match &entry.kind {
+                StateKind::Lock { ranges, .. } if !ranges.is_empty() => {
+                    unlocks.push(Cleanup::Unlock {
+                        caller: entry.caller.clone(),
+                        object: entry.object,
+                        owner: entry.owner.clone(),
+                    });
+                }
                 StateKind::Lock { .. } => {}
                 StateKind::Open { .. } => closes.push(Cleanup::Close {
                     caller: entry.caller.clone(),
@@ -391,6 +430,62 @@ impl StateTable {
         }
         flags
     }
+}
+
+fn insert_range(ranges: &mut Vec<(u128, u128)>, added: LockRange) {
+    let (mut start, mut end) = range_bounds(added);
+    if start >= end {
+        return;
+    }
+    let mut merged = Vec::with_capacity(ranges.len() + 1);
+    let mut placed = false;
+    for (cur_start, cur_end) in ranges.drain(..) {
+        if cur_end < start {
+            merged.push((cur_start, cur_end));
+        } else if end < cur_start {
+            if !placed {
+                merged.push((start, end));
+                placed = true;
+            }
+            merged.push((cur_start, cur_end));
+        } else {
+            start = start.min(cur_start);
+            end = end.max(cur_end);
+        }
+    }
+    if !placed {
+        merged.push((start, end));
+    }
+    *ranges = merged;
+}
+
+fn remove_range(ranges: &mut Vec<(u128, u128)>, removed: LockRange) {
+    let (cut_start, cut_end) = range_bounds(removed);
+    if cut_start >= cut_end {
+        return;
+    }
+    let mut kept = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges.drain(..) {
+        let before = end.min(cut_start);
+        if start < before {
+            kept.push((start, before));
+        }
+        let after = start.max(cut_end);
+        if after < end {
+            kept.push((after, end));
+        }
+    }
+    *ranges = kept;
+}
+
+/// Half-open byte bounds in `u128`, with `u64::MAX` length reaching past `u64::MAX`.
+fn range_bounds(range: LockRange) -> (u128, u128) {
+    let start = u128::from(range.offset);
+    let end = match range.length {
+        u64::MAX => u128::from(u64::MAX) + 1,
+        length => start + u128::from(length),
+    };
+    (start, end)
 }
 
 #[cfg(test)]

@@ -1601,3 +1601,86 @@ async fn refused_lock_clean() {
     let ops = harness.ops().putfh(&handle).close(&write_open);
     assert_eq!(harness.run(ops).await.status, NfsStat4::LocksHeld.code());
 }
+
+// One lock owner locking disjoint ranges through two opens can close the first after
+// unlocking its own range while the second open still blocks close.
+#[tokio::test]
+async fn close_unlocked_open() {
+    let mut harness = Harness::new().await;
+    let file = harness
+        .backend
+        .add_file(harness.fixture.export.mount_id, "data", b"0123456789");
+    let handle = harness.handle(&harness.fixture.export, file);
+    let open_one = {
+        let ops = harness
+            .ops()
+            .putfh(&harness.root())
+            .open(b"o1", "data", no_create);
+        let mut result = harness.run(ops).await;
+        assert_eq!(result.status, 0);
+        result.sequence();
+        assert_eq!(result.next(NfsOp4::Putfh), 0);
+        assert_eq!(result.next(NfsOp4::Open), 0);
+        result.open_result()
+    };
+    let open_two = {
+        let ops = harness
+            .ops()
+            .putfh(&harness.root())
+            .open(b"o2", "data", no_create);
+        let mut result = harness.run(ops).await;
+        assert_eq!(result.status, 0);
+        result.sequence();
+        assert_eq!(result.next(NfsOp4::Putfh), 0);
+        assert_eq!(result.next(NfsOp4::Open), 0);
+        result.open_result()
+    };
+    let lock_one = {
+        let ops = harness
+            .ops()
+            .putfh(&handle)
+            .lock(false, 10, &open_one, Some(b"l"));
+        let mut result = harness.run(ops).await;
+        assert_eq!(result.status, 0);
+        result.sequence();
+        assert_eq!(result.next(NfsOp4::Putfh), 0);
+        assert_eq!(result.next(NfsOp4::Lock), 0);
+        result.stateid()
+    };
+    let lock_two = {
+        let ops = harness.ops().putfh(&handle).op(NfsOp4::Lock, |w| {
+            w.put_u32(2);
+            w.put_bool(false);
+            w.put_u64(20);
+            w.put_u64(10);
+            w.put_bool(true);
+            w.put_u32(0);
+            put_id(w, &open_two);
+            w.put_u32(0);
+            w.put_u64(0);
+            w.put_opaque(b"l");
+        });
+        let mut result = harness.run(ops).await;
+        assert_eq!(result.status, 0);
+        result.sequence();
+        assert_eq!(result.next(NfsOp4::Putfh), 0);
+        assert_eq!(result.next(NfsOp4::Lock), 0);
+        result.stateid()
+    };
+    let ops = harness.ops().putfh(&handle).locku(&lock_one, 10);
+    assert_eq!(harness.run(ops).await.status, 0);
+    let ops = harness.ops().putfh(&handle).close(&open_one);
+    assert_eq!(harness.run(ops).await.status, 0);
+    let ops = harness.ops().putfh(&handle).close(&open_two);
+    assert_eq!(harness.run(ops).await.status, NfsStat4::LocksHeld.code());
+    let ops = harness.ops().putfh(&handle).op(NfsOp4::Locku, |w| {
+        w.put_u32(2);
+        w.put_u32(0);
+        put_id(w, &lock_two);
+        w.put_u64(20);
+        w.put_u64(10);
+    });
+    assert_eq!(harness.run(ops).await.status, 0);
+    let ops = harness.ops().putfh(&handle).close(&open_two);
+    assert_eq!(harness.run(ops).await.status, 0);
+}

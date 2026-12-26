@@ -408,12 +408,12 @@ impl<B: NfsBackend> Engine<B> {
                                 object,
                                 caller.clone(),
                             );
-                            Ok(tables.states.mark_lock(&lock_other, true)?)
+                            tables.states.add_lock(&lock_other, args.range)
                         }
                         Err(status) => Err(status),
                     }
                 }
-                Err(lock_other) => Ok(tables.states.mark_lock(&lock_other, true)?),
+                Err(lock_other) => tables.states.add_lock(&lock_other, args.range),
             }
         };
         let stateid = match stateid {
@@ -506,7 +506,11 @@ impl<B: NfsBackend> Engine<B> {
         let (caller, object) = object_target(ctx)?;
         let (other, owner, _) = self.lock_entry(ctx, stateid, object)?;
         let remaining = self.backend.unlock(&caller, object, &owner, range).await?;
-        let stateid = self.tables.lock().states.mark_lock(&other, remaining)?;
+        let stateid = self
+            .tables
+            .lock()
+            .states
+            .drop_lock(&other, range, remaining)?;
         ctx.grant.record(object, ReplayAccess::Head);
         ctx.current_stateid = Some(stateid);
         put_stateid(out, &stateid);
