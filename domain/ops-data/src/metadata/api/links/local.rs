@@ -190,7 +190,9 @@ impl LinksLocalOperation {
         } else {
             need
         };
-        let limit = batch.min(self.budget.rows).max(1);
+        // Each identifier behind this one keeps a row, as an unread one empties the page.
+        let free = self.budget.rows.saturating_sub(self.links.len());
+        let limit = batch.min(free).max(1);
         let after = self.cursors.get(&link).copied().or(self.request.after);
         let start = after.map(|id| IterStart::After(Key::from(posting_key(&link_key, id))));
         self.asked = Some(link);

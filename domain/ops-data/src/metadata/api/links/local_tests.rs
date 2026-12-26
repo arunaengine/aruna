@@ -292,6 +292,24 @@ fn skips_hidden_rows() {
 }
 
 #[test]
+fn rows_reach_all() {
+    // The first identifiers leave a row for each one behind them.
+    let queries = ["a/", "b/", "c/"].map(|prefix| LinkQuery::Exact(scope().link(prefix)));
+    let mut links = LinksLocalOperation::new(realm(), None, request(queries.to_vec()));
+    links.budget = LinkBudget { seeks: 10, rows: 4 };
+    let mut turn = links.first();
+    for (index, prefix) in ["a/", "b/", "c/"].into_iter().enumerate() {
+        let link = scope().link(prefix);
+        let limit = [2, 1, 1][index];
+        assert_eq!(turn, Ok(Next::Call(iter_call(link.key(), None, limit))));
+        let id = |low: usize| Ulid::from_bytes([(index * 4 + low) as u8 + 1; 16]);
+        let rows = (0..limit).map(|low| posting_row(&link, id(low))).collect();
+        turn = links.next(page(rows, true));
+    }
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Group(_)))));
+}
+
+#[test]
 fn budget_stops_hidden() {
     // Exhausting the row budget on hidden rows marks cut and returns the examined boundary.
     let link = scope().link("raw/");
