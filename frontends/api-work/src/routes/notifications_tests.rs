@@ -683,13 +683,13 @@ async fn remote_emits_capped() {
     assert_eq!(events.next().await, Some((100, false)));
 
     let extra = direct_record(user, 101);
-    seed_inbox(&state, &[extra.clone()]).await;
+    seed_inbox(&state, std::slice::from_ref(&extra)).await;
     let next = timeout(Duration::from_secs(10), events.next())
         .await
         .expect("poll emits when capped turns true");
     assert_eq!(next, Some((100, true)));
 
-    mark_read(
+    let marked = mark_read(
         State(state),
         UnrestrictedAuth(auth_for(user, realm)),
         JsonBody(MarkReadRequest {
@@ -697,8 +697,8 @@ async fn remote_emits_capped() {
             up_to_ms: None,
         }),
     )
-    .await
-    .expect("mark read succeeds");
+    .await;
+    assert!(marked.is_ok());
     let next = timeout(Duration::from_secs(10), events.next())
         .await
         .expect("poll emits when capped turns false");

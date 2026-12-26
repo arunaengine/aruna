@@ -265,8 +265,10 @@ fn watch_notice(recipient: UserId, created_at_ms: u64) -> NotificationRecord {
     let group_id = Ulid::from_parts(3, 3);
     let origin = node_id(9);
     let path = watch_resource_path(group_id, origin, "lab", "run.csv");
-    let mut binding = WatchAuthorizationBinding::default();
-    binding.watch_path_prefix = format!("s3/{group_id}/{origin}/lab/");
+    let binding = WatchAuthorizationBinding {
+        watch_path_prefix: format!("s3/{group_id}/{origin}/lab/"),
+        ..Default::default()
+    };
     let mut notice = NotificationRecord::new(
         Ulid::generate(),
         recipient,
