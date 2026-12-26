@@ -411,8 +411,9 @@ pub fn page_rows(
             EntryPlan::Register => {
                 let epoch = guards.epochs.get(index).copied().unwrap_or_default();
                 let ids = (mint.mint(now_ms), mint.mint(now_ms));
+                let mirrors = mirrors_of(input, entry, existing.as_ref());
                 let (rows, change, root) =
-                    register_rows(input, guards, (entry, epoch), head.as_ref(), ids)?;
+                    register_rows(input, guards, (entry, epoch, mirrors), head.as_ref(), ids)?;
                 writes.extend(rows);
                 roots.extend(root);
                 inventory.extend(change);
@@ -534,7 +535,11 @@ fn same_observation(
         .filter(|(_, digest)| digest.origin == DigestOrigin::Manifest)
         .all(|(algorithm, digest)| {
             let held = stored.digests.get(algorithm);
-            held.is_some_and(|held| (held.scope, &held.digest) == (digest.scope, &digest.digest))
+            // One from a listing is never checked against the bytes, so it does not count.
+            held.is_some_and(|held| {
+                held.origin != DigestOrigin::ListingEtag
+                    && (held.scope, &held.digest) == (digest.scope, &digest.digest)
+            })
         });
     if known && stored.compare(&entry.observation) == ObservationMatch::Same {
         return true;
@@ -554,10 +559,31 @@ fn same_observation(
         && first.is_some_and(|first| RootEntry::same_source(&first, &binding))
 }
 
+/// The further sources of an entry. An unchanged file keeps its own when the import names none.
+fn mirrors_of(
+    input: &PageImportInput,
+    entry: &PageEntry,
+    version: Option<&BlobVersion>,
+) -> Vec<SourceMirror> {
+    if entry.mirrors.is_empty()
+        && let Some(BlobVersionState::Reference {
+            source,
+            cached_metadata,
+            ..
+        }) = version.map(|version| &version.state)
+        && source.connector_id == Some(input.connector.connector_id)
+        && source.descriptor.source_path == entry.source_path
+        && cached_metadata.compare(&entry.observation) == ObservationMatch::Same
+    {
+        return source.mirrors.clone();
+    }
+    entry.mirrors.clone()
+}
+
 fn register_rows(
     input: &PageImportInput,
     guards: &PageGuards,
-    (entry, epoch): (&PageEntry, OriginalEpoch),
+    (entry, epoch, mirrors): (&PageEntry, OriginalEpoch, Vec<SourceMirror>),
     head: Option<&CurrentVersionPointer>,
     (fresh, life_id): (Ulid, Ulid),
 ) -> Result<EntryRows, PageImportError> {
@@ -570,7 +596,7 @@ fn register_rows(
         Some(input.node_id),
         Some(connector.connector_id),
     );
-    binding.mirrors = entry.mirrors.clone();
+    binding.mirrors = mirrors;
     let version_id = mint_version(fresh, guards.set_hint);
     let version = BlobVersion::reference(
         binding,
