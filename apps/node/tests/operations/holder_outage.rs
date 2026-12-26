@@ -22,6 +22,7 @@ use aruna_core::structured_id::StructuredId;
 use aruna_ops_data::metadata::create_document::mint_local_document;
 use aruna_ops_data::metadata::get_document::GetDocumentOperation;
 use aruna_ops_identity::realm::mutate_placement::RealmPlacementMutation;
+use aruna_ops_identity::shard::limits::ShardLimitsOperation;
 use aruna_ops_work::jobs::lifecycle::admit::here::AcceptedSubmission;
 use aruna_ops_work::jobs::lifecycle::cancel::CancelFamilyOperation;
 use aruna_ops_work::jobs::lifecycle::family_reads::FamilyStatusOperation;
@@ -29,6 +30,7 @@ use aruna_ops_work::jobs::lifecycle::submit_external::ExternalSubmission;
 use aruna_runner::driver::drive;
 use irokle::net::IrohRuntimeConfig;
 use irokle::storage::Storage;
+use std::collections::BTreeMap;
 use std::time::Duration;
 use ulid::Ulid;
 
@@ -120,6 +122,17 @@ async fn outage_turnover_bounded() -> TestResult<()> {
         .await?;
     assert!(retained_departing_holder(&realm.config, &placement, dead));
     assert_eq!(sorted(realm.members(&placement)), joined(&second, dead));
+    // Every node knows where the history of the live one ends, and that nothing ends the dead one's.
+    let ends = (realm.find(live).net.own_position(topic)?).expect("it still has the topic");
+    assert!(ends.last.iter().all(|(_, number)| *number > 0) && !ends.last.is_empty());
+    for node in &realm.nodes {
+        let read = ShardLimitsOperation::new(realm.realm_id);
+        let limits = drive(read, node.context.as_ref()).await?;
+        assert_eq!(
+            limits.get(&topic),
+            Some(&BTreeMap::from([(live, ends.clone())]))
+        );
+    }
     assert_topic_members(&realm, &second, topic, &joined(&second, dead)).await?;
 
     // The new holders serve the document on the same first operation, and they take writes.
