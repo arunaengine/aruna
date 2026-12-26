@@ -544,7 +544,12 @@ fn same_observation(
     if known && stored.compare(&entry.observation) == ObservationMatch::Same {
         return true;
     }
-    // A changed connector endpoint or root binds the file anew, so it is no longer unchanged.
+    stored == &entry.observation && same_place(input, entry, source)
+}
+
+/// Whether the entry still names the first source of a file. A changed connector endpoint or root
+/// binds the file anew.
+fn same_place(input: &PageImportInput, entry: &PageEntry, source: &VersionSourceBinding) -> bool {
     let connector = &input.connector;
     let binding = build_source_binding(
         StagingStrategy::Reference,
@@ -555,18 +560,18 @@ fn same_observation(
         Some(connector.connector_id),
     );
     let first = source.source_at(0);
-    stored == &entry.observation
-        && first.is_some_and(|first| RootEntry::same_source(&first, &binding))
+    first.is_some_and(|first| RootEntry::same_source(&first, &binding))
 }
 
-/// Whether two looks saw the same file: equal validators, or nothing else but new checksums.
-fn same_file(stored: &SourceMetadata, seen: &SourceMetadata) -> bool {
+/// Whether two looks saw the same file: equal validators, or nothing else but new checksums at
+/// the same place.
+fn same_file(stored: &SourceMetadata, seen: &SourceMetadata, placed: bool) -> bool {
     let mut plain = seen.clone();
     plain.digests = stored.digests.clone();
     match stored.compare(seen) {
         ObservationMatch::Same => true,
         ObservationMatch::Changed => false,
-        ObservationMatch::Unknown => *stored == plain,
+        ObservationMatch::Unknown => placed && *stored == plain,
     }
 }
 
@@ -584,7 +589,11 @@ fn mirrors_of(
         }) = version.map(|version| &version.state)
         && source.connector_id == Some(input.connector.connector_id)
         && source.descriptor.source_path == entry.source_path
-        && same_file(cached_metadata, &entry.observation)
+        && same_file(
+            cached_metadata,
+            &entry.observation,
+            same_place(input, entry, source),
+        )
     {
         return source.mirrors.clone();
     }
