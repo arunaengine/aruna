@@ -147,7 +147,8 @@ async fn broken_listing_refused() {
     let entry = "<ListBucketResult><Contents><Key>db/a</Key></Contents>";
     let endless = format!("{entry}<IsTruncated>true</IsTruncated></ListBucketResult>");
     let nameless = format!("{entry}<Contents><Size>3</Size></Contents></ListBucketResult>");
-    let prefix = format!("{entry}<CommonPrefixes></CommonPrefixes></ListBucketResult>");
+    let prefix =
+        format!("{entry}<CommonPrefixes><Prefix></Prefix></CommonPrefixes></ListBucketResult>");
     for (body, access) in [
         ("{}", bearer()),
         ("<html>back soon</html>", delegated()),

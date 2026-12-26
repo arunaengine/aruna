@@ -293,10 +293,11 @@ fn s3_page(body: &str) -> Option<RangePage> {
         return None;
     }
     // An entry without its name makes the whole page unusable, as it would be missed silently.
+    let name = |entry, field| xml_field(entry, field).filter(|name| !name.is_empty());
     let objects = (xml_elements(body, "Contents").into_iter())
         .map(|entry| {
             Some(RangeEntry {
-                key: xml_field(entry, "Key")?,
+                key: name(entry, "Key")?,
                 size: xml_field(entry, "Size").and_then(|size| size.parse().ok()),
                 last_modified: xml_field(entry, "LastModified"),
                 etag: xml_field(entry, "ETag"),
@@ -305,7 +306,7 @@ fn s3_page(body: &str) -> Option<RangePage> {
         })
         .collect::<Option<_>>()?;
     let prefixes = (xml_elements(body, "CommonPrefixes").into_iter())
-        .map(|entry| xml_field(entry, "Prefix"))
+        .map(|entry| name(entry, "Prefix"))
         .collect::<Option<_>>()?;
     Some(RangePage {
         objects,
