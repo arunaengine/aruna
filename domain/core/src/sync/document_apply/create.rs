@@ -13,8 +13,8 @@ use super::followups::{FollowUpNode, followup_id, followup_row, order_rows};
 use super::quarantine::quarantine_entries;
 use super::registry::{
     PidMappingPlan, Row, accepted_create, create_fence, delete_record, event_logged,
-    lifecycle_stale, placement_fence, returned_record, same_create_event, validate_metadata_event,
-    want_fences,
+    lifecycle_stale, placement_fence, record_hidden, returned_record, same_create_event,
+    validate_metadata_event, want_fences,
 };
 use super::{ApplyError, PlacementOutcome, Step, invalid};
 use crate::deferred_topics::DocumentSyncDependency;
@@ -22,7 +22,9 @@ use crate::document::{
     AppliedStep, DocumentChange, DocumentEvent, DocumentReconcileResult, DocumentTarget,
     order_counter_key,
 };
-use crate::keyspaces::{APPLIED_ORDER_KEYSPACE, EVENT_LOG_KEYSPACE, ID_MAPPING_KEYSPACE};
+use crate::keyspaces::{
+    APPLIED_ORDER_KEYSPACE, EVENT_LOG_KEYSPACE, ID_MAPPING_KEYSPACE, PATH_CLAIM_KEYSPACE,
+};
 use crate::metadata::MetadataEventRecord;
 use crate::row_plan::{NeedsRows, PlanRows, PlanStop, Planned, RowPlan};
 use crate::storage_entries::{
@@ -259,6 +261,7 @@ impl RowPlan for CreateBatchPlan {
                 Verdict::Accept {
                     with_revision,
                     returned,
+                    is_hidden,
                 } => {
                     let document_id = apply.record.record.document_id;
                     closed.extend(apply.record.closes().then_some(document_id));
@@ -276,7 +279,12 @@ impl RowPlan for CreateBatchPlan {
                             Err(stop) => return Err(stop),
                         }
                     }
-                    writes.extend(candidate.entries.iter().cloned());
+                    // The path of a hidden document is free until its record returns.
+                    let entries = candidate
+                        .entries
+                        .iter()
+                        .filter(|(space, ..)| !is_hidden || *space != PATH_CLAIM_KEYSPACE);
+                    writes.extend(entries.cloned());
                     // Staged as well, so an older change of this pass does not replace it.
                     if with_revision {
                         rows.stage(Vec::new(), candidate.revision.iter().cloned().collect());
@@ -367,6 +375,8 @@ enum Verdict {
         with_revision: bool,
         /// The record of a hidden document that this change brings back.
         returned: Planned<Option<MetadataRegistryRecord>>,
+        /// Whether the document stays hidden all the same.
+        is_hidden: bool,
     },
     Skip,
     /// The document is deleted for good. Only its newest revision may move on.
@@ -484,9 +494,11 @@ impl BatchRun {
                 "Rejecting replicated metadata update with mismatched accepted create",
             ));
         }
+        let returned = returned_record(rows, &apply.record)?;
         Ok(Verdict::Accept {
             with_revision,
-            returned: returned_record(rows, &apply.record)?,
+            is_hidden: returned.deletes.is_empty() && record_hidden(rows, &apply.record.record)?,
+            returned,
         })
     }
 }

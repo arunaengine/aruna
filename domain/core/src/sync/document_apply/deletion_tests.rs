@@ -14,7 +14,7 @@ use super::plan_tests::{Ran, Stored, accepted_create, followup_node, run};
 use crate::document::{DocumentEvent, DocumentTarget};
 use crate::keyspaces::{
     DOCUMENT_INDEX_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE,
-    GRAPH_LIFECYCLE_KEYSPACE,
+    GRAPH_LIFECYCLE_KEYSPACE, PATH_CLAIM_KEYSPACE,
 };
 use crate::metadata::deletion::{SeenChanges, SeenDelete};
 use crate::metadata::{
@@ -28,6 +28,7 @@ use crate::storage_entries::{
 };
 use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
 use crate::testing::batch_payload;
+use crate::types::{Key, KeySpace};
 
 /// One holder of the document: its rows, and the events that wait for the create.
 struct Holder {
@@ -315,6 +316,9 @@ fn agree(events: &[MetadataLifecycleRecord], is_kept: bool) {
         assert_eq!(holder.is_deleted(), !is_kept, "{order:?}");
         assert_eq!(holder.is_listed(), is_kept, "{order:?}");
         assert_eq!(holder.is_aside(), !is_kept, "{order:?}");
+        let claims = |(space, _): &&(KeySpace, Key)| *space == PATH_CLAIM_KEYSPACE;
+        let claims = holder.stored.keys().filter(claims).count();
+        assert_eq!(claims, usize::from(is_kept), "{order:?}");
         assert!(holder.waiting.is_empty(), "{order:?}");
         assert_eq!(holder.compared(), first.compared(), "{order:?}");
         assert_eq!(holder.log(), first.log(), "{order:?}");
