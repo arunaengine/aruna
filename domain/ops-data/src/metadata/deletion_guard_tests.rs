@@ -6,6 +6,7 @@ use super::*;
 use crate::metadata::visible_scope::call_tests::answer as metadata;
 use crate::tests::calls::{child, runs_child};
 use aruna_core::errors::StorageError;
+use ulid::Ulid;
 
 const GRAPH: &str = "urn:graph:guarded";
 
@@ -57,6 +58,22 @@ fn marked_graph_refused() {
         panic!("expected the refusal, got {refused:?}");
     };
     assert!(matches!(error, MetadataError::InvalidInput(_)));
+}
+
+// A list reads the summary of each dataset, and one that is deleted meanwhile must not fail it.
+#[test]
+fn overtaken_read_absent() {
+    let mut read = guard(MetadataEffect::ExportSummaryAt {
+        graph_iri: GRAPH.to_string(),
+        cursor: Ulid::from_bytes([1; 16]),
+    });
+    read.first().unwrap();
+    let absent = MetadataEvent::Error {
+        graph_iri: Some(GRAPH.to_string()),
+        error: MetadataError::GraphNotFound,
+    };
+    let marked = read.next(metadata(MetadataEvent::DeletionMark { deleted: true }));
+    assert_eq!(marked, Ok(Next::Done(absent)));
 }
 
 #[test]
