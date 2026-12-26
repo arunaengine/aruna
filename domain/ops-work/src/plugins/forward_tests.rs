@@ -394,7 +394,9 @@ fn expired_rows_counted() {
     let now = SEND_EXPIRY_MS + 10;
     let mut plan = ExpireRows {
         install_id: install,
+        after: None,
         now_ms: now,
+        next: None,
         phase: ExpirePhase::Reading,
     };
     assert!(matches!(
@@ -414,7 +416,7 @@ fn expired_rows_counted() {
     let deleted = delete_call(vec![(PLUGIN_OUTBOX_KEYSPACE, b"o".to_vec())]);
     assert_eq!(plan.next(IoResult::Done).unwrap(), Next::Call(deleted));
     let rest = vec![(b"k".to_vec(), kept)];
-    assert_eq!(plan.next(IoResult::Done).unwrap(), Next::Done(rest));
+    assert_eq!(plan.next(IoResult::Done).unwrap(), Next::Done((rest, None)));
 }
 
 #[test]
@@ -564,7 +566,7 @@ fn readable_row_joins() {
         Ok(Next::Call(IoCall::Child(_)))
     ));
     let row = forward_row(SourceKind::DataUploaded, "d".into(), "e".into());
-    let kept: Rows = vec![(b"k".to_vec(), encode(&row).unwrap())];
+    let kept: ExpirePage = (vec![(b"k".to_vec(), encode(&row).unwrap())], None);
     let check = collect.next(child_result(Ok::<_, StoreError>(kept)));
     assert!(matches!(check, Ok(Next::Call(IoCall::Child(_)))));
     let next = collect.next(child_result(Ok::<bool, StoreError>(false)));
@@ -575,6 +577,89 @@ fn readable_row_joins() {
         panic!("the gap scan ends the pass");
     };
     assert_eq!(batches[&receiver].open[0].0.0.events, [row]);
+}
+
+#[test]
+fn failed_check_skips() {
+    let mut config = bare_config();
+    let install = crate::plugins::work::tests::sample_install(Ulid::from_parts(1, 1));
+    let receiver = install.receiver;
+    config.installs.push(install.clone());
+    let mut collect = collecting(config);
+    let found = child_result(Ok::<_, StoreError>(Some(install.install_id)));
+    assert!(matches!(
+        collect.next(found),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let broken = dataset_row(SourceKind::DatasetUpdated);
+    let mut ready = forward_row(SourceKind::DataUploaded, "d".into(), "e".into());
+    ready.event.source = "s2".into();
+    let kept: ExpirePage = (
+        vec![
+            (b"k1".to_vec(), encode(&broken).unwrap()),
+            (b"k2".to_vec(), encode(&ready).unwrap()),
+        ],
+        None,
+    );
+    assert!(matches!(
+        collect.next(child_result(Ok::<_, StoreError>(kept))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let failed = StoreError::Message("graph error".into());
+    assert!(matches!(
+        collect.next(child_result(Err::<bool, _>(failed))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert!(matches!(
+        collect.next(child_result(Ok::<bool, StoreError>(false))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let none = child_result(Ok::<Option<Ulid>, StoreError>(None));
+    collect.next(none).unwrap();
+    let Next::Done(batches) = collect.next(page_result(Vec::new(), None)).unwrap() else {
+        panic!("the gap scan ends the pass");
+    };
+    assert_eq!(batches[&receiver].open[0].0.0.events, [ready]);
+}
+
+#[tokio::test]
+async fn unreadable_skip_ahead() {
+    let fixture = Fixture::new().await;
+    let install = installed(&fixture).await;
+    let now = unix_timestamp_millis();
+    for n in 0..BATCH {
+        let id = Ulid::from_parts(now, n as u128 + 1);
+        let event = SourceEvent {
+            resource: id.to_string(),
+            revision: id.to_string(),
+            journaled_ms: now + n as u64,
+            actor: None,
+            ..created(&install, &id.to_string()).0
+        };
+        journal(&fixture, &event).await;
+    }
+    let ready = (Ulid::generate(), Ulid::generate());
+    let event = SourceEvent {
+        resource: ready.0.to_string(),
+        revision: ready.1.to_string(),
+        journaled_ms: now + BATCH as u64 + 1,
+        actor: None,
+        ..created(&install, &ready.0.to_string()).0
+    };
+    journal(&fixture, &event).await;
+    materialization(&fixture, ready, State::Materialized).await;
+    let (local, config) = (fixture.actor.node_id, config(&fixture).await);
+    match_journal(&fixture.ctx, &config, local, (now, EVENTS_QUEUED))
+        .await
+        .unwrap();
+    let receiver = Receiver::default();
+    let (mut backoff, send) = (Backoff::default(), receiver.send(|_| Some(Outcome::Queued)));
+    let decided = send_outbox(&fixture.ctx, &config, now, &mut backoff, &send).await;
+    assert_eq!(decided, Ok(1));
+    let sent = receiver.got.lock().unwrap()[0].events.clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].event.resource, ready.0.to_string());
+    assert_eq!(forwarded(&fixture, &install).await.len(), BATCH);
 }
 
 mod operations {
