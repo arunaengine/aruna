@@ -1851,8 +1851,12 @@ fn retry_drops_child() {
     request.attempt = 2;
     let key = task_key_of(&request.task_key_seed);
     let scope = super::cache::task_scope(&run, &request);
-    let lookup = super::cache::LookupCacheOperation::new(&run, scope, &key)
-        .waiting(waiting_key(run.run_id, run.attempts, 7, 1), false);
+    let lookup = super::cache::LookupCacheOperation::new(&run, scope, &key).waiting(waiting_key(
+        run.run_id,
+        run.attempts,
+        7,
+        1,
+    ));
     let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(request));
     assert!(matches!(task.first(), Ok(Next::Call(IoCall::Read(_)))));
     let value = stored.to_bytes().unwrap();

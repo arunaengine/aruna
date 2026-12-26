@@ -400,18 +400,16 @@ impl RunTaskOperation {
     }
 
     /// Asks for a result that may answer the attempt. No verdict on the attempt before means that
-    /// only the way to its result failed, so its job need not run again.
+    /// only the way to its result failed; a retry that the workflow orders is a `Replace`.
     fn lookup(&mut self) -> TaskNext {
-        let (saved, attempt) = (self.request.saved_results, self.request.attempt);
-        let replaces = saved == SavedResults::Replace;
-        if saved == SavedResults::Ignore || (replaces && attempt <= 1) {
+        if self.request.saved_results != SavedResults::Use {
             return self.queue();
         }
-        let run = &self.run;
+        let (run, attempt) = (&self.run, self.request.attempt);
         let mut lookup = LookupCacheOperation::new(run, self.scope, &self.task_key);
         if attempt > 1 {
             let row = waiting_key(run.run_id, run.attempts, self.task_id, attempt - 1);
-            lookup = lookup.waiting(row, replaces);
+            lookup = lookup.waiting(row);
         }
         self.step = TaskStep::Lookup;
         Ok(Next::Call(IoCall::child(lookup)))

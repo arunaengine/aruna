@@ -466,14 +466,7 @@ async fn answers_unjudged_retry() {
         placeholder: "@@TOKEN@@".into(),
         env_name: None,
     });
-    let mut replace = pinned_task();
-    replace.saved_results = SavedResults::Replace;
-    let cases = [
-        (pinned_task(), true),
-        (replace, true),
-        (open, false),
-        (secret, false),
-    ];
+    let cases = [(pinned_task(), true), (open, false), (secret, false)];
     for (number, (mut request, shares)) in cases.into_iter().enumerate() {
         request.task_key_seed = number.to_string();
         let run = local_run(&runs).await;
@@ -499,16 +492,18 @@ async fn answers_unjudged_retry() {
 }
 
 // Only an unjudged result of the same start answers a second attempt. After a refused one, for a
-// task that leaves no result and in another start the task needs a job.
+// task that has to run and in another start the task needs a job.
 #[tokio::test]
 async fn reruns_judged_retry() {
     let runs = runs().await;
-    let mut ignore = pinned_task();
+    let [mut replace, mut ignore] = [pinned_task(), pinned_task()];
+    replace.saved_results = SavedResults::Replace;
     ignore.saved_results = SavedResults::Ignore;
     let mut answered = Vec::new();
     for (request, refused, start) in [
         (pinned_task(), false, 1),
         (pinned_task(), true, 1),
+        (replace, false, 1),
         (ignore, false, 1),
         (pinned_task(), false, 2),
     ] {
@@ -523,7 +518,7 @@ async fn reruns_judged_retry() {
         assert_eq!(finished.exit_code.is_none(), finished.error.is_some());
         answered.push(finished.exit_code == Some(0));
     }
-    assert_eq!(answered, [true, false, false, false]);
+    assert_eq!(answered, [true, false, false, false, false]);
 }
 
 // An accepted result with network, secrets or an unpinned image stays with its run, and so does

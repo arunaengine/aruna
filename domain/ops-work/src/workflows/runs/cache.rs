@@ -112,12 +112,8 @@ impl LookupCacheOperation {
         }
     }
 
-    /// Asks first for the result of an earlier attempt that still waits for its verdict at `row`,
-    /// and with `alone` for no other one.
-    pub fn waiting(mut self, row: Key, alone: bool) -> Self {
-        if alone {
-            self.pending.clear();
-        }
+    /// Asks first for the result of an earlier attempt that still waits for its verdict at `row`.
+    pub fn waiting(mut self, row: Key) -> Self {
         self.pending.push((RUN_LOG_KEYSPACE, row));
         self
     }
