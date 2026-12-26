@@ -165,6 +165,7 @@ impl ExportOperation {
         }
         let wait = FIRST_WAIT * 2u32.pow(self.waits);
         self.waits += 1;
+        self.render = None;
         self.stage = ExportStage::Wait;
         Ok(Next::Call(IoCall::Delay(wait)))
     }
@@ -977,6 +978,30 @@ mod call_tests {
             }
         }
         assert_eq!(turn, Err(MetadataApiError::ServiceUnavailable));
+
+        // A revision that landed during the render is read once more, and then answers.
+        let mut export = ExportOperation::new(realm(), request(RoCrateExportView::Summary));
+        export.first().unwrap();
+        for cursor in [5, 6] {
+            let found = || child(Ok::<_, LiveRecordsError>(Some(record(cursor))));
+            export.next(found()).unwrap();
+            export.next(child(Ok::<_, MetadataApiError>(()))).unwrap();
+            let built = || child(Ok::<_, StorageReadError>(true));
+            export.next(built()).unwrap();
+            let summary = answer(MetadataEvent::RoCrateSummaryResult {
+                graph_iri: record(cursor).graph_iri,
+                jsonld: "{}".to_string(),
+            });
+            export.next(summary).unwrap();
+            let newest = child(Ok::<_, LiveRecordsError>(Some(record(6))));
+            let turn = export.next(newest);
+            if cursor == 5 {
+                assert_eq!(turn, Ok(Next::Call(IoCall::Delay(FIRST_WAIT))));
+                export.next(IoResult::Woke).unwrap();
+            } else {
+                assert!(matches!(export.next(built()), Ok(Next::Then { .. })));
+            }
+        }
     }
 
     #[test]
