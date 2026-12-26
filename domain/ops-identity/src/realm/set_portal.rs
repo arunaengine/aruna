@@ -9,7 +9,6 @@ use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::id_mint::IdMint;
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::reducer::paths::{CONFIG_FEATURES_PATH, CONFIG_PORTAL_PATH};
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::storage_entries::{
     conflict_write_entries, reducer_state_entry, stale_conflict_deletes,
@@ -332,14 +331,10 @@ impl PortalWrite {
 /// Overlays the reducer's materialized portal features and feature policy onto the document,
 /// mirroring the replicated materialization in `net::document_sync`.
 fn apply_reducer_portal(document: &mut RealmConfigDocument, reducer_state: &AdminDocumentState) {
-    if !reducer_state.conflicts.contains_key(CONFIG_PORTAL_PATH)
-        && let Some(features) = reducer_state.materialized_realm_portal()
-    {
+    if let Some(features) = reducer_state.materialized_realm_portal() {
         document.portal_features = features;
     }
-    if !reducer_state.conflicts.contains_key(CONFIG_FEATURES_PATH)
-        && let Some(features) = reducer_state.materialized_realm_features()
-    {
+    if let Some(features) = reducer_state.materialized_realm_features() {
         document.features = features;
     }
 }

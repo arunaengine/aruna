@@ -8,7 +8,6 @@ use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::id_mint::IdMint;
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::reducer::paths::CONFIG_POLICIES_PATH;
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::request_policy::{RequestPolicy, policy_set_hash, validate_policy_set};
 use aruna_core::storage_entries::{
@@ -344,9 +343,7 @@ impl PoliciesWrite {
 /// Overlays the reducer's materialized policy set onto the config document,
 /// mirroring the replicated materialization in `net::irokle`.
 fn apply_reducer_policies(document: &mut RealmConfigDocument, reducer_state: &AdminDocumentState) {
-    if !reducer_state.conflicts.contains_key(CONFIG_POLICIES_PATH)
-        && let Some(policies) = reducer_state.materialized_realm_policies()
-    {
+    if let Some(policies) = reducer_state.materialized_realm_policies() {
         document.request_policies = policies;
     }
 }

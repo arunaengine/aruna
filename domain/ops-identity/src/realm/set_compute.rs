@@ -9,7 +9,6 @@ use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::id_mint::IdMint;
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::reducer::paths::CONFIG_COMPUTE_PATH;
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::storage_entries::{
     conflict_write_entries, reducer_state_entry, stale_conflict_deletes,
@@ -312,9 +311,7 @@ impl ComputeWrite {
 /// Overlays the reducer's materialized compute configuration onto the document,
 /// mirroring the replicated materialization in `net::irokle`.
 fn apply_reducer_compute(document: &mut RealmConfigDocument, reducer_state: &AdminDocumentState) {
-    if !reducer_state.conflicts.contains_key(CONFIG_COMPUTE_PATH)
-        && let Some(compute) = reducer_state.materialized_realm_compute()
-    {
+    if let Some(compute) = reducer_state.materialized_realm_compute() {
         document.compute = compute;
     }
 }

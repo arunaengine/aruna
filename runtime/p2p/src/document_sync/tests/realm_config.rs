@@ -2523,8 +2523,7 @@ async fn settings_conflict_withholds() {
     .expect("conflicting realm config settings op applies");
 
     let config = stored_realm_config(&storage, realm_id).await;
-    assert_eq!(config.metadata_replication, first_metadata);
-    assert_ne!(config.metadata_replication, second_metadata);
+    assert_eq!(config.metadata_replication, second_metadata);
     assert_eq!(config.discovery, discovery);
     let state_value = read_storage_value(
         &storage,
@@ -2535,7 +2534,8 @@ async fn settings_conflict_withholds() {
     .expect("reducer state exists");
     let reducer_state: AdminDocumentState =
         postcard::from_bytes(&state_value).expect("reducer state decodes");
-    assert_eq!(reducer_state.materialized_metadata_replication(), None);
+    let shown = reducer_state.materialized_metadata_replication();
+    assert_eq!(shown, Some(second_metadata));
     assert!(
         read_storage_value(
             &storage,
@@ -2607,7 +2607,7 @@ async fn retries_config_conflict() {
         .await
         .expect("reducer state reads")
         .expect("reducer state exists");
-    assert!(matches!(config.description.as_str(), "first" | "second"));
+    assert_eq!(config.description, "second");
     let path = CONFIG_DESCRIPTION_PATH;
     assert!(state.conflicts.contains_key(path));
     assert_eq!(
