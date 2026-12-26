@@ -354,8 +354,13 @@ impl RowMapper {
                 .iter()
                 .map(|name| name.to_ascii_lowercase())
                 .collect();
-            if !lower.is_empty() {
-                selections.push((key.to_string(), lower.join(",")));
+            let joined = lower.join(",");
+            if joined.len() > MAX_METADATA_VALUE {
+                let reason = format!("the names of the `{key}` columns are too long together");
+                return Err(TableError::Mapping(reason));
+            }
+            if !joined.is_empty() {
+                selections.push((key.to_string(), joined));
             }
         }
         if kept.len() + selections.len() > MAX_METADATA_ENTRIES {
@@ -448,6 +453,9 @@ impl RowMapper {
         {
             return RowOutcome::Failed(reason);
         }
+        if self.kind == RowKind::Record && size.is_none() {
+            return RowOutcome::Failed("a record needs its size".to_string());
+        }
         if source_path.is_empty() && size != Some(0) {
             return RowOutcome::Failed("a record without a source must be empty".to_string());
         }
@@ -499,6 +507,10 @@ impl RowMapper {
         let modified = match self.modified.and_then(value) {
             None => None,
             Some(time) => match chrono::DateTime::parse_from_rfc3339(time) {
+                // A stored version holds no earlier time.
+                Ok(early) if early.timestamp() < 0 => {
+                    return Err(format!("modified `{time}` is before 1970"));
+                }
                 Ok(time) => Some(SystemTime::from(time)),
                 Err(_) if chrono::NaiveDate::parse_from_str(time, "%Y-%m-%d").is_ok() => None,
                 Err(_) => return Err(format!("modified `{time}` is no RFC 3339 time or date")),
