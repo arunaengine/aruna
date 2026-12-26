@@ -120,12 +120,20 @@ impl Operation for VfsOpenOperation {
     type Error = VfsError;
 
     fn first(&mut self) -> OpenTurn {
-        let access = match self.input.write || self.input.create {
-            true => VfsAccess::Put,
-            false => VfsAccess::Head,
-        };
         let bucket = self.bucket();
-        let request = VfsRequest::new(access, &bucket, Some(&self.input.key));
+        let target = match self.input.kind {
+            HandleKind::File => self.input.key.clone(),
+            HandleKind::Directory => marker_key(&self.input.key),
+        };
+        let request = match (self.input.kind, self.input.write || self.input.create) {
+            (HandleKind::Directory, false) => {
+                let mut list = VfsRequest::new(VfsAccess::List, &bucket, None);
+                list.prefix = Some(target);
+                list
+            }
+            (_, true) => VfsRequest::new(VfsAccess::Put, &bucket, Some(&target)),
+            (HandleKind::File, false) => VfsRequest::new(VfsAccess::Head, &bucket, Some(&target)),
+        };
         let call = authorize_call(&self.input.context, request);
         self.call(OpenStep::Authorize, call)
     }
@@ -364,12 +372,14 @@ impl VfsOpenOperation {
             (Projected::Directory, HandleKind::File) => Err(VfsError::IsDirectory),
             (Projected::File, HandleKind::Directory) => Err(VfsError::NotDirectory),
             (Projected::Directory, HandleKind::Directory) => {
-                if let Some(life_id) = self.witness.marker {
-                    let witness = DirectoryWitness::Marker { life_id };
-                    self.identity = Some(HandleIdentity::Directory(witness));
-                    return self.open_instance();
-                }
                 self.witness.unpublished.sort();
+                if let Some(life_id) = self.witness.marker {
+                    self.canonical = Some(DirectoryWitness::Marker { life_id });
+                    let marker = marker_key(&self.input.key);
+                    let request = VfsRequest::new(VfsAccess::Head, &self.bucket(), Some(&marker));
+                    let call = authorize_call(&self.input.context, request);
+                    return self.call(OpenStep::Witness, call);
+                }
                 self.canonical = select_witness(&self.witness);
                 self.next_witness()
             }

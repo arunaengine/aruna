@@ -522,7 +522,7 @@ impl Applet {
             .as_ref()
             .is_some_and(|pending| pending.version == version)
         {
-            self.pending = None;
+            self.reject()?;
         }
         Ok(())
     }

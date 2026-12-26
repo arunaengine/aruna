@@ -38,6 +38,18 @@ fn properties(entity: Option<&Map<String, Value>>) -> Properties {
         .collect()
 }
 
+/// Whether two entities hold the same values; the order within a property does not count.
+fn same_values(before: Option<&Map<String, Value>>, after: Option<&Map<String, Value>>) -> bool {
+    let (before, after) = (properties(before), properties(after));
+    let within = |left: &Properties, right: &Properties| {
+        left.iter().all(|(name, values)| {
+            let others = right.get(name).map_or(&[][..], Vec::as_slice);
+            values.iter().all(|value| others.contains(value))
+        })
+    };
+    before == after || (within(&before, &after) && within(&after, &before))
+}
+
 fn entities(document: Option<&Value>) -> BTreeMap<String, &Map<String, Value>> {
     let graph = document.and_then(|document| document["@graph"].as_array());
     graph
@@ -48,8 +60,57 @@ fn entities(document: Option<&Value>) -> BTreeMap<String, &Map<String, Value>> {
         .collect()
 }
 
-/// Applies `base` to `new` changes onto `graph`, matching ids, `./`, or stored paths via
-/// `localPath` or `contentUrl` in `location`. Without `base`, new values replace the graph's.
+/// The live ids in `gone`, by their id in `old`, that the graph changed since `old`: it holds a
+/// value of them, or a reference to them, that `old` did not have.
+fn edited_since(
+    nodes: &[Map<String, Value>],
+    old: &BTreeMap<String, &Map<String, Value>>,
+    gone: &BTreeMap<&str, String>,
+    local: impl Fn(&Value) -> Value,
+) -> BTreeSet<String> {
+    let id_of = |value: &Value| value["@id"].as_str().map(str::to_owned);
+    let bare = |id: &str| id.strip_prefix("./").unwrap_or(id).to_owned();
+    let names: BTreeMap<String, &String> = gone.iter().map(|(id, into)| (bare(id), into)).collect();
+    let mut known = BTreeSet::new();
+    for (from, entity) in old {
+        for (name, values) in properties(Some(entity)) {
+            let named = values.iter().filter_map(|value| value["@id"].as_str());
+            for into in named.filter_map(|id| names.get(&bare(id))) {
+                let from = id_of(&local(&serde_json::json!({"@id": from})));
+                known.insert((from, name.clone(), (*into).clone()));
+            }
+        }
+    }
+    let live: BTreeSet<&String> = gone.values().collect();
+    let mut edited = BTreeSet::new();
+    for node in nodes {
+        let from = node.get("@id").and_then(Value::as_str);
+        for (name, values) in properties(Some(node)) {
+            for into in values.iter().filter_map(id_of) {
+                let reference = (from.map(str::to_owned), name.clone(), into);
+                if live.contains(&reference.2) && !known.contains(&reference) {
+                    edited.insert(reference.2);
+                }
+            }
+        }
+        // The names that only the live graph has, since a commit leaves them out.
+        let stored = [CONTENT_URL, LOCAL_PATH, LOCAL_PATH_IRI];
+        for (id, into) in gone.iter().filter(|(_, into)| from == Some(into.as_str())) {
+            let was = properties(old.get(*id).copied());
+            let changed = properties(Some(node)).iter().any(|(name, values)| {
+                let was: Vec<Value> = was.get(name).into_iter().flatten().map(&local).collect();
+                !stored.contains(&name.as_str()) && values.iter().any(|value| !was.contains(value))
+            });
+            if changed {
+                edited.insert(into.clone());
+            }
+        }
+    }
+    edited
+}
+
+/// Applies `base` to `new` changes onto `graph`, matching ids, `./`, or stored paths in `location`.
+/// Without `base`, new values replace the graph's; what the graph changed since `base` stays.
 /// Returns merged JSON-LD, or `None` if unchanged.
 pub fn merge(
     graph: &str,
@@ -112,16 +173,31 @@ pub fn merge(
             .or_else(|| stored(nodes, id))
             .unwrap_or_else(|| id.to_owned())
     };
+    let local = |nodes: &[Map<String, Value>], value: &Value| match value["@id"].as_str() {
+        Some(reference) if value.is_object() => {
+            let mut value = value.clone();
+            value["@id"] = Value::String(target(nodes, reference));
+            value
+        }
+        _ => value.clone(),
+    };
+    let gone: BTreeMap<&str, String> = (old.keys())
+        .filter(|id| !changed.contains_key(*id))
+        .map(|id| (id.as_str(), target(&nodes, id)))
+        .collect();
+    let stays = edited_since(&nodes, &old, &gone, |value| local(&nodes, value));
     let ids: BTreeSet<&String> = old.keys().chain(changed.keys()).collect();
     let mut removed = BTreeSet::new();
     for id in ids {
         let (before_entity, after_entity) = (old.get(id).copied(), changed.get(id).copied());
-        if id == CRATE_FILE || properties(before_entity) == properties(after_entity) {
+        let both = before_entity.is_some() && after_entity.is_some();
+        if id == CRATE_FILE || (both && same_values(before_entity, after_entity)) {
             continue;
         }
         let into = target(&nodes, id);
         let Some(after_entity) = after_entity else {
             if into != root
+                && !stays.contains(&into)
                 && let Some(index) = position(&nodes, &into)
             {
                 nodes.remove(index);
@@ -129,21 +205,15 @@ pub fn merge(
             }
             continue;
         };
-        let index = match position(&nodes, &into) {
-            Some(index) => index,
+        // An entity that the graph lost meanwhile comes back whole, not only its changed values.
+        let (index, before_entity) = match position(&nodes, &into) {
+            Some(index) => (index, before_entity),
             None => {
                 nodes.push(Map::from_iter([("@id".to_owned(), Value::String(into))]));
-                nodes.len() - 1
+                (nodes.len() - 1, None)
             }
         };
-        let local = |value: &Value| match value["@id"].as_str() {
-            Some(reference) if value.is_object() => {
-                let mut value = value.clone();
-                value["@id"] = Value::String(target(&nodes, reference));
-                value
-            }
-            _ => value.clone(),
-        };
+        let local = |value: &Value| local(&nodes, value);
         let (was, now) = (properties(before_entity), properties(Some(after_entity)));
         let names: BTreeSet<&String> = was.keys().chain(now.keys()).collect();
         let mut updates = Vec::new();
@@ -161,11 +231,14 @@ pub fn merge(
             if same {
                 continue;
             }
-            let mut kept: Vec<Value> = current
-                .into_iter()
-                .filter(|value| !previous.contains(value))
+            let named = |value: &Value| value["@id"].as_str().is_some_and(|id| stays.contains(id));
+            let mut kept: Vec<Value> = (current.iter())
+                .filter(|value| !previous.contains(value) || named(value))
+                .cloned()
                 .collect();
-            for value in values {
+            // A value that the graph removed since the base does not come back.
+            let values = values.into_iter();
+            for value in values.filter(|v| current.contains(v) || !previous.contains(v)) {
                 if !kept.contains(&value) {
                     kept.push(value);
                 }
@@ -277,6 +350,71 @@ mod tests {
         let merged: Value = serde_json::from_str(&merged).unwrap();
         assert_eq!(entity(&merged, "./data/a.csv"), None);
         assert_eq!(entity(&merged, "./").unwrap().get("hasPart"), None);
+    }
+
+    #[test]
+    fn edited_entity_stays() {
+        // Removed by the commit: one file got a description meanwhile, one a reference, one
+        // nothing. Only the last goes, and the others keep their place in the root.
+        let part = |name: &str| json!({"@id": name});
+        let file = |name: &str| json!({"@id": name, "@type": "File"});
+        let names = ["a.csv", "b.csv", "c.csv"];
+        let parts = json!([part("a.csv"), part("b.csv"), part("c.csv")]);
+        let base = crate_with(parts, names.map(file).to_vec());
+        let mut live = base.clone();
+        live["@graph"][2]["description"] = json!("Edited in the portal");
+        live["@graph"][1]["mainEntity"] = part("b.csv");
+        let new = crate_with(json!([]), Vec::new());
+        let merged = merge(&live.to_string(), Some(&base), &new, None).unwrap();
+        let merged: Value = serde_json::from_str(&merged.unwrap()).unwrap();
+        assert_eq!(entity(&merged, "a.csv"), Some(&live["@graph"][2]));
+        assert_eq!(entity(&merged, "b.csv"), Some(&file("b.csv")));
+        assert_eq!(entity(&merged, "c.csv"), None);
+        let root = entity(&merged, "./").unwrap();
+        assert_eq!(root["hasPart"], json!([part("a.csv"), part("b.csv")]));
+        assert_eq!(root["mainEntity"], part("b.csv"));
+    }
+
+    #[test]
+    fn removed_values_gone() {
+        // The portal removed a keyword and a person; the commit adds a keyword and edits the
+        // person. The keyword does not come back, the edited person does, with all values.
+        let person = json!({"@id": "#ada", "@type": "Person", "name": "Ada"});
+        let mut base = crate_with(json!([]), vec![person]);
+        base["@graph"][1]["keywords"] = json!(["a", "b"]);
+        let mut live = crate_with(json!([]), Vec::new());
+        live["@graph"][1]["keywords"] = json!(["b"]);
+        let mut new = base.clone();
+        new["@graph"][1]["keywords"] = json!(["a", "b", "c"]);
+        new["@graph"][2]["email"] = json!("ada@example.org");
+        let merged = merge(&live.to_string(), Some(&base), &new, None).unwrap();
+        let merged: Value = serde_json::from_str(&merged.unwrap()).unwrap();
+        let root = entity(&merged, "./").unwrap();
+        assert_eq!(root["keywords"], json!(["b", "c"]));
+        assert_eq!(entity(&merged, "#ada"), Some(&new["@graph"][2]));
+    }
+
+    #[test]
+    fn sorting_restores_nothing() {
+        // The portal removed a person whose emails the commit only sorts.
+        let person = |emails: Value| json!({"@id": "#ada", "@type": "Person", "email": emails});
+        let base = crate_with(json!([]), vec![person(json!(["b", "a"]))]);
+        let new = crate_with(json!([]), vec![person(json!(["a", "b"]))]);
+        let live = crate_with(json!([]), Vec::new());
+        let merged = merge(&live.to_string(), Some(&base), &new, None).unwrap();
+        assert_eq!(merged, None);
+    }
+
+    #[test]
+    fn both_spellings_match() {
+        // Storage gives the file and the mention of it one spelling, the commit had two.
+        let file = |id: &str| json!({"@id": id, "@type": "File"});
+        let live = crate_with(json!([{"@id": "./data/a.csv"}]), vec![file("./data/a.csv")]);
+        let base = crate_with(json!([{"@id": "./data/a.csv"}]), vec![file("data/a.csv")]);
+        let new = crate_with(json!([]), Vec::new());
+        let merged = merge(&live.to_string(), Some(&base), &new, None).unwrap();
+        let merged: Value = serde_json::from_str(&merged.unwrap()).unwrap();
+        assert_eq!(entity(&merged, "./data/a.csv"), None);
     }
 
     #[test]

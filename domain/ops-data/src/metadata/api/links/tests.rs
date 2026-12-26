@@ -65,7 +65,7 @@ fn limit_sets_cursor() {
         0,
     );
     assert_eq!(page.documents.len(), 2);
-    assert_eq!(page.next_after, Some(Ulid::from_bytes([2; 16])));
+    assert_eq!(page.next_after, Some(Ulid::from_bytes([2; 16]).to_string()));
     assert!(!page.complete);
 }
 
@@ -123,7 +123,7 @@ fn hidden_page_continues() {
     };
     let page = merge_pages([hidden], 10, 0);
     assert!(page.documents.is_empty());
-    assert_eq!(page.next_after, Some(Ulid::from_bytes([5; 16])));
+    assert_eq!(page.next_after, Some(Ulid::from_bytes([5; 16]).to_string()));
     assert!(!page.complete);
 }
 
@@ -137,7 +137,7 @@ fn smallest_end_bounds() {
     let page = merge_pages([short, node(vec![document(3, "b")])], 10, 0);
     let ids: Vec<_> = page.documents.iter().map(|doc| doc.document_id).collect();
     assert_eq!(ids, [Ulid::from_bytes([1; 16]), Ulid::from_bytes([2; 16])]);
-    assert_eq!(page.next_after, Some(Ulid::from_bytes([2; 16])));
+    assert_eq!(page.next_after, Some(Ulid::from_bytes([2; 16]).to_string()));
 }
 
 #[test]

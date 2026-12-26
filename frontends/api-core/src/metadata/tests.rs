@@ -209,3 +209,56 @@ async fn restricted_names_readable() {
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn restricted_refuses_forms() {
+    // Restricted writers cannot bypass ensure_readable_files with s3://, global or hash forms.
+    use aruna_core::structs::identity::auth::{PathRestriction, Permission};
+    use aruna_core::structs::storage::data::identity::content_id;
+    use aruna_core::structs::storage::global_id::GlobalId;
+    let (_storage_dir, storage_handle) = test_storage();
+    let realm_id = test_realm_id();
+    let node_id = iroh::SecretKey::from_bytes(&[14u8; 32]).public();
+    let state = test_state(
+        Arc::new(test_context(storage_handle)),
+        realm_id,
+        node_id,
+        NodeCapabilities::user_node(realm_id).unwrap(),
+    )
+    .await;
+    let auth = AuthContext {
+        user_id: aruna_core::user::id::UserId::local(Ulid::generate(), realm_id),
+        realm_id,
+        path_restrictions: None,
+        session: None,
+    };
+    let restricted = AuthContext {
+        path_restrictions: Some(vec![PathRestriction {
+            pattern: format!("/{realm_id}/g/{}/meta/**", Ulid::generate()),
+            permission: Permission::WRITE,
+        }]),
+        ..auth.clone()
+    };
+    let version = GlobalId::Version {
+        realm_id,
+        version_id: Ulid::generate(),
+    }
+    .to_url();
+    for id in [
+        "s3://private-bucket/secret.csv".to_string(),
+        version,
+        content_id([9u8; 32]),
+    ] {
+        let entity = serde_json::json!({"@id": id, "@type": "File"});
+        let entities = crate_entities(&entity);
+        assert!(
+            ensure_readable_files(&state, &auth, &entities)
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            ensure_readable_files(&state, &restricted, &entities).await,
+            Err(ServerError::Forbidden)
+        ));
+    }
+}

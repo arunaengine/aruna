@@ -8,7 +8,6 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
-use aruna_core::repository::RepositoryPull;
 use aruna_core::rows::{outside_answer, outside_call};
 use aruna_core::structs::execution::harvest::RepositoryConnectorKind;
 use aruna_core::structs::execution::job::input::{
@@ -385,11 +384,11 @@ impl Operation for UpdateDatasetOperation {
         let spec = &self.run.spec;
         // Pausing or deleting the link while the files were imported cancels the update.
         if let ImportRoCrateSource::Repository {
-            pull: Some(RepositoryPull::Update { link_id }),
-            ..
+            pull: Some(pull), ..
         } = &spec.source
+            && let Some((link_id, _)) = pull.update_link()
         {
-            let running = PullRunningOperation::new(self.run.job_id, spec.document_id, *link_id);
+            let running = PullRunningOperation::new(self.run.job_id, spec.document_id, link_id);
             return Ok(Next::Call(IoCall::child(running)));
         }
         Ok(self.check_allowed())

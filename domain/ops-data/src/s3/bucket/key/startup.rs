@@ -16,6 +16,7 @@ use aruna_core::structs::storage::encryption::{
     BucketEncryption, BucketKeyRecord, BucketKeyRef, KeyState, UnlockStatus,
 };
 use aruna_core::types::{Key, Value};
+use std::collections::BTreeMap;
 use thiserror::Error;
 use ulid::Ulid;
 
@@ -41,6 +42,8 @@ impl From<IoError> for StartupError {
 #[derive(Debug, Default, PartialEq)]
 pub struct ManagedKeys {
     pub opened: Vec<BucketKeyRef>,
+    /// Active generations opened at startup, with the bucket name for sealing pending holders.
+    pub active: Vec<(String, BucketKeyRef)>,
     pub failed: Vec<(BucketKeyRef, String)>,
     /// Settings or key rows that do not decode; their buckets stay locked.
     pub unreadable: usize,
@@ -50,6 +53,7 @@ pub struct ManagedKeys {
 pub struct OpenManagedOperation {
     step: StartupStep,
     buckets: Vec<Ulid>,
+    active: BTreeMap<BucketKeyRef, String>,
     scanning: Option<Ulid>,
     records: Vec<BucketKeyRecord>,
     current: Option<BucketKeyRecord>,
@@ -96,6 +100,7 @@ impl OpenManagedOperation {
         Self {
             step: StartupStep::ScanSettings,
             buckets: Vec::new(),
+            active: BTreeMap::new(),
             scanning: None,
             records: Vec::new(),
             current: None,
@@ -151,14 +156,21 @@ impl OpenManagedOperation {
     }
 
     fn settings_scanned(&mut self, values: Vec<(Key, Value)>, next: Option<Key>) -> StartupTurn {
-        for (_, value) in values {
+        for (key, value) in values {
             match BucketEncryption::from_bytes(value.as_ref()) {
                 // Retiring managed keys stay in the vault while off or vault_locked moves run.
-                Ok(BucketEncryption {
-                    bucket_id: Some(bucket_id),
-                    ..
-                }) => self.buckets.push(bucket_id),
-                Ok(_) => {}
+                Ok(settings) => {
+                    if let Some(bucket_id) = settings.bucket_id {
+                        self.buckets.push(bucket_id);
+                    }
+                    if let (Some(active), Ok(bucket)) = (
+                        settings.active_key(),
+                        String::from_utf8(key.as_ref().to_vec()),
+                    ) && !bucket.is_empty()
+                    {
+                        self.active.insert(active, bucket);
+                    }
+                }
                 Err(_) => self.keys.unreadable += 1,
             }
         }
@@ -213,6 +225,9 @@ impl OpenManagedOperation {
         match installed {
             Ok(status) => {
                 self.keys.opened.push(status.key);
+                if let Some(bucket) = self.active.remove(&status.key) {
+                    self.keys.active.push((bucket, status.key));
+                }
                 self.current = None;
                 self.next_key()
             }

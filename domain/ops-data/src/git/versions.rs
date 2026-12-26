@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::git::{
-    CommitInfo, FileChange, GitEffect, GitEvent, GitRecord, RefUpdate, ZERO_OID, refs_clash,
+    CommitInfo, FileChange, GitEffect, GitEvent, GitRecord, RefUpdate, Refs, ZERO_OID, refs_clash,
     valid_ref,
 };
 use aruna_core::git_state::{GitState, Projection};
@@ -831,13 +831,9 @@ impl Operation for ConflictRefOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<String>, GitError> {
         let projection = result.child::<Projection, GitError>()??;
-        let conflict = self.conflict;
-        let name = (projection.state.refs.iter())
-            .find(|(name, target)| {
-                parse_conflict(name, target).is_some_and(|kept| kept.id == conflict)
-            })
-            .map(|(name, _)| name.clone());
-        Ok(Next::Done(name.ok_or(GitError::NotFound)?))
+        let (name, _) =
+            find_conflict(&projection.state.refs, self.conflict).ok_or(GitError::NotFound)?;
+        Ok(Next::Done(name))
     }
 }
 
@@ -1199,21 +1195,55 @@ pub(super) fn plain(message: &str) -> String {
         .to_string()
 }
 
+/// Finds a kept conflict by its derived id, or by its old record id when unambiguous.
+pub(super) fn find_conflict(refs: &Refs, id: Ulid) -> Option<(String, Conflict)> {
+    let mut legacy: Option<(String, Conflict)> = None;
+    let mut ambiguous = false;
+    for (name, target) in refs {
+        let Some((conflict, record)) = parse_entry(name, target) else {
+            continue;
+        };
+        if conflict.id == id {
+            return Some((name.clone(), conflict));
+        }
+        if record == id {
+            if legacy.is_some() {
+                ambiguous = true;
+            } else {
+                legacy = Some((name.clone(), conflict));
+            }
+        }
+    }
+    legacy.filter(|_| !ambiguous)
+}
+
 pub(super) fn parse_conflict(name: &str, target: &str) -> Option<Conflict> {
+    parse_entry(name, target).map(|(conflict, _)| conflict)
+}
+
+fn parse_entry(name: &str, target: &str) -> Option<(Conflict, Ulid)> {
     let rest = name.strip_prefix("refs/conflicts/")?;
     let (kind, rest) = rest.split_once('/')?;
-    let (short, id) = rest.rsplit_once('/')?;
+    let (short, record) = rest.rsplit_once('/')?;
     let (branch, tag) = match kind {
         "heads" => (Some(short.to_string()), None),
         "tags" => (None, Some(short.to_string())),
         _ => return None,
     };
-    Some(Conflict {
-        id: id.parse().ok()?,
+    let record: Ulid = record.parse().ok()?;
+    let conflict = Conflict {
+        id: conflict_id(name),
         branch,
         tag,
         version: target.to_string(),
-    })
+    };
+    Some((conflict, record))
+}
+
+fn conflict_id(name: &str) -> Ulid {
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&blake3::hash(name.as_bytes()).as_bytes()[..16]);
+    Ulid::from_bytes(bytes)
 }
 
 #[cfg(test)]

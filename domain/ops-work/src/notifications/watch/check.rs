@@ -9,6 +9,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::AuthorizationError;
 use aruna_core::errors::ConversionError;
 use aruna_core::id::NodeId;
+use aruna_core::keyspaces::GROUP_DELETE_KEYSPACE;
 use aruna_core::metrics::WatchMetricReason;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::notification::NotificationKind;
@@ -17,8 +18,10 @@ use aruna_core::structs::execution::notification_watch::{
     watch_path_matches,
 };
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::identity::group_delete::{GroupWriteError, check_group_write};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::types::Value;
 use aruna_core::user::id::UserId;
 use thiserror::Error;
 use tracing::warn;
@@ -34,7 +37,9 @@ use aruna_core::request_policy::{PolicyRequestExtras, policy_request_with};
 use aruna_ops_identity::auth::check_permissions::{
     CheckPermissionsConfig, CheckPermissionsOperation,
 };
-use aruna_ops_identity::auth::enforcement::{PolicyEvaluator, PolicyLoadOperation};
+use aruna_ops_identity::auth::enforcement::{
+    PolicyEvaluator, PolicyLoadOperation, group_from_path,
+};
 use aruna_ops_identity::auth::error::PolicyEnforcementError;
 
 const WATCH_CREATE_OPERATION: &str = "notifications.create_watch";
@@ -74,6 +79,8 @@ pub struct WatchCheckOperation {
 enum CheckState {
     #[default]
     Permission,
+    /// Whether the group without access rules was deleted.
+    Group,
     Policy,
 }
 
@@ -91,6 +98,7 @@ impl Operation for WatchCheckOperation {
     fn next(&mut self, result: IoResult) -> Turn {
         match self.state {
             CheckState::Permission => self.permitted(result.child::<bool, AuthorizationError>()?),
+            CheckState::Group => Ok(Next::Done(unruled(result.value()?))),
             CheckState::Policy => {
                 let loaded = result.child::<PolicyEvaluator, PolicyEnforcementError>()?;
                 self.evaluated(loaded)
@@ -271,6 +279,12 @@ impl WatchCheckOperation {
                 | AuthorizationError::GroupNotFound
                 | AuthorizationError::DocNotFound),
             ) => {
+                let path = self.checks.front().map(|check| &check.permission_path[..]);
+                if let Some(group_id) = path.and_then(group_from_path) {
+                    self.state = CheckState::Group;
+                    let row = (GROUP_DELETE_KEYSPACE, group_id.to_bytes().to_vec().into());
+                    return Ok(Next::Call(IoCall::Read(vec![row])));
+                }
                 return Ok(Next::Done(WatchAuthorization::Unavailable(
                     error.to_string(),
                 )));
@@ -478,6 +492,17 @@ impl PathCheck {
             return None;
         };
         Some(WatchAuthorization::Denied(denial))
+    }
+}
+
+/// The answer for a group without access rules here: a deleted one gets none any more, so its
+/// watches and notices must not hold up the others; any other one may still get them.
+fn unruled(deletion: Option<Value>) -> WatchAuthorization {
+    match check_group_write(deletion.as_deref()) {
+        Err(GroupWriteError::Deleted) => {
+            WatchAuthorization::Denied(WatchAuthorizationDenial::PermissionDenied)
+        }
+        _ => WatchAuthorization::Unavailable("the group has no access rules here".to_string()),
     }
 }
 

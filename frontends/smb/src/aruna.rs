@@ -53,8 +53,6 @@ pub struct ArunaSmbBackend {
     node_id: NodeId,
     credential_key: CredentialEncryptionKey,
     revoked: broadcast::Sender<Revocation>,
-    /// The bucket incarnation each credential connected a share to.
-    shares: Mutex<HashMap<(String, String), u128>>,
     opens: Mutex<HashMap<u64, Entry>>,
     next_handle: AtomicU64,
     /// Handles whose cleanup close failed handoff during disconnect or logoff.
@@ -72,7 +70,6 @@ impl ArunaSmbBackend {
             node_id: config.node_id,
             credential_key: config.credential_key,
             revoked,
-            shares: Mutex::new(HashMap::new()),
             opens: Mutex::new(HashMap::new()),
             next_handle: AtomicU64::new(1),
             orphans: Mutex::new(HashMap::new()),
@@ -167,10 +164,18 @@ impl ArunaSmbBackend {
         let entry = entry.ok_or(BackendError::Invalid)?;
         let owned = match (&entry, &scope.share) {
             (Entry::Bucket(open), ShareTarget::Bucket(bucket)) => {
-                open.access_key == scope.credential.access_key && open.bucket == *bucket
+                open.access_key == scope.credential.access_key
+                    && open.bucket == *bucket
+                    && scope
+                        .incarnation
+                        .is_none_or(|incarnation| open.incarnation == incarnation)
             }
             (Entry::Root(open), ShareTarget::Bucket(bucket)) => {
-                open.access_key == scope.credential.access_key && open.bucket == *bucket
+                open.access_key == scope.credential.access_key
+                    && open.bucket == *bucket
+                    && scope
+                        .incarnation
+                        .is_none_or(|incarnation| open.incarnation == incarnation)
             }
             (Entry::Job(open), ShareTarget::JobView(job)) => {
                 open.access_key == scope.credential.access_key && open.job == *job
@@ -342,9 +347,7 @@ impl SmbBackend for ArunaSmbBackend {
             },
             Entry::Root(open) => match change {
                 InfoChange::EndOfFile(_) => Err(BackendError::IsDirectory),
-                InfoChange::Basic(_) | InfoChange::Allocation(_) => {
-                    self.root_status(&open).await.map(|_| ())
-                }
+                InfoChange::Basic(_) | InfoChange::Allocation(_) => self.touch_root(&open).await,
             },
             Entry::Job(_) => Err(BackendError::ReadOnly),
         }

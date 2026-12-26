@@ -7,6 +7,9 @@ use super::*;
 use crate::tests::notifications::user;
 use aruna_core::calls::ChildOutcome;
 use aruna_core::structs::identity::auth::{Actor, PathRestriction};
+use aruna_core::structs::identity::group_delete::{
+    GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord,
+};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use ulid::Ulid;
 
@@ -25,6 +28,25 @@ fn mask() -> WatchEventMask {
 fn listing() -> WatchCheckOperation {
     let binding = WatchAuthorizationBinding::default();
     WatchCheckOperation::listing(owner().realm_id, owner(), &prefix(), mask(), &binding)
+}
+
+fn deletion(phase: GroupDeletePhase) -> GroupDeleteRecord {
+    let node = crate::tests::locations::node_id(1);
+    let plan = GroupDeletePlan {
+        request_id: Ulid::from_parts(6, 6),
+        group_id: Ulid::from_parts(5, 5),
+        realm_id: owner().realm_id,
+        owner: owner(),
+        requested_by: owner(),
+        coordinator: node,
+        nodes: [node].into(),
+    };
+    GroupDeleteRecord {
+        plan,
+        phase,
+        deleted_by: None,
+        event: None,
+    }
 }
 
 fn allowed(result: Result<bool, AuthorizationError>) -> IoResult {
@@ -135,12 +157,27 @@ fn refusals_keep_kind() {
         denial(WatchAuthorizationDenial::PermissionDenied)
     );
 
-    let mut missing = listing();
-    missing.first().unwrap();
-    assert!(matches!(
-        missing.next(allowed(Err(AuthorizationError::DocNotFound))),
-        Ok(Next::Done(WatchAuthorization::Unavailable(_)))
-    ));
+    // A group without rules may still get them, unless it was deleted.
+    for phase in [
+        None,
+        Some(GroupDeletePhase::Preparing),
+        Some(GroupDeletePhase::Deleted),
+    ] {
+        let deleted = phase == Some(GroupDeletePhase::Deleted);
+        let mut missing = listing();
+        missing.first().unwrap();
+        let asked = missing.next(allowed(Err(AuthorizationError::DocNotFound)));
+        assert!(matches!(asked, Ok(Next::Call(IoCall::Read(_)))));
+        let record = phase.map(|phase| deletion(phase).to_bytes().unwrap().into());
+        let answer = missing.next(IoResult::Values(vec![record]));
+        match deleted {
+            true => assert_eq!(answer, denial(WatchAuthorizationDenial::PermissionDenied)),
+            false => assert!(matches!(
+                answer,
+                Ok(Next::Done(WatchAuthorization::Unavailable(_)))
+            )),
+        }
+    }
 
     let mut failed = listing();
     failed.first().unwrap();

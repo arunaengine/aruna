@@ -201,6 +201,7 @@ pub struct PublishStageOperation {
     stage: Option<(NfsStageRecord, Value)>,
     target_grant: Option<VfsGrant>,
     prepared: Option<PreparedPut>,
+    version_id: Option<Ulid>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +212,7 @@ enum StagePublishStep {
     Prepare,
     Open,
     Put,
+    Synced,
     Done,
 }
 
@@ -241,36 +243,40 @@ impl Operation for PublishStageOperation {
             (StagePublishStep::Put, _) => {
                 match result.child::<PutObjectResult, PutObjectError>()? {
                     Ok(written) => {
-                        self.step = StagePublishStep::Done;
-                        let (stage, _) = self.stage.as_ref().ok_or(VfsError::Conflict)?;
-                        let grant = self.target_grant.as_ref().ok_or(VfsError::Conflict)?;
-                        let key = self.destination(stage);
-                        let remove = vfs_call(VfsEffect::RemoveCheckpoint {
-                            stage_id: stage.stage_id,
-                            generation: stage.generation,
-                        });
-                        let complete = CompletePutOperation::new(CompletePutInput {
-                            realm_id: self.input.admin.context.realm_id,
-                            node_id: self.input.admin.context.node_id,
-                            auth: grant.context.clone(),
-                            group_id: grant.bucket.group_id,
-                            bucket: self.input.admin.bucket.clone(),
-                            key: key.clone(),
-                            version_id: written.version_id,
-                            size_bytes: stage.logical_size,
-                        });
-                        Ok(Next::Then {
-                            output: PublishedStage {
-                                version_id: written.version_id,
-                                key,
-                            },
-                            calls: vec![IoCall::Sync, remove, IoCall::child(complete)],
-                        })
+                        self.version_id = Some(written.version_id);
+                        self.step = StagePublishStep::Synced;
+                        Ok(Next::Call(IoCall::Sync))
                     }
                     Err(error) => {
                         Err(refusal(&error).unwrap_or(VfsError::Unavailable(error.to_string())))
                     }
                 }
+            }
+            (StagePublishStep::Synced, _) => {
+                result.done()?;
+                self.step = StagePublishStep::Done;
+                let (stage, _) = self.stage.as_ref().ok_or(VfsError::Conflict)?;
+                let grant = self.target_grant.as_ref().ok_or(VfsError::Conflict)?;
+                let version_id = self.version_id.ok_or(VfsError::Conflict)?;
+                let key = self.destination(stage);
+                let remove = vfs_call(VfsEffect::RemoveCheckpoint {
+                    stage_id: stage.stage_id,
+                    generation: stage.generation,
+                });
+                let complete = CompletePutOperation::new(CompletePutInput {
+                    realm_id: self.input.admin.context.realm_id,
+                    node_id: self.input.admin.context.node_id,
+                    auth: grant.context.clone(),
+                    group_id: grant.bucket.group_id,
+                    bucket: self.input.admin.bucket.clone(),
+                    key: key.clone(),
+                    version_id,
+                    size_bytes: stage.logical_size,
+                });
+                Ok(Next::Then {
+                    output: PublishedStage { version_id, key },
+                    calls: vec![remove, IoCall::child(complete)],
+                })
             }
             (StagePublishStep::Done, _) => Err(VfsError::Conflict),
         }
@@ -287,6 +293,7 @@ impl PublishStageOperation {
             stage: None,
             target_grant: None,
             prepared: None,
+            version_id: None,
         }
     }
 

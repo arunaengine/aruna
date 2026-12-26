@@ -127,22 +127,30 @@ impl ArunaNfsBackend {
         drive(operation, &self.context).await
     }
 
-    /// A directory without a live marker shows only while the caller can list one child of it,
-    /// so children hidden by policy never reveal their parent.
-    async fn implicit_shows(
+    /// Admits a directory: `s3.ListObjectsV2` on its prefix, plus `s3.HeadObject` on its
+    /// marker when it has one, else at least one visible child below it.
+    pub(super) async fn admit_directory(
         &self,
         binding: &NfsMountBinding,
         key: &str,
         identity: Option<&HandleIdentity>,
     ) -> Result<(), VfsError> {
-        let implicit = matches!(
+        let prefix = marker_key(key);
+        self.authorize(binding, VfsAccess::List, None, Some(prefix.clone()))
+            .await?;
+        let marker = matches!(
             identity,
-            Some(HandleIdentity::Directory(
-                DirectoryWitness::Descendant { .. } | DirectoryWitness::Unpublished { .. }
-            ))
+            Some(HandleIdentity::Directory(DirectoryWitness::Marker { .. }))
         );
-        if !implicit {
-            return Ok(());
+        if marker {
+            match self
+                .authorize(binding, VfsAccess::Head, Some(prefix), None)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(VfsError::Denied) => {}
+                Err(error) => return Err(error),
+            }
         }
         let mut resume = ListResume::Start;
         loop {
@@ -280,11 +288,17 @@ impl ArunaNfsBackend {
         let lookup = LookupInstanceOperation::new(scope, InstanceTarget::Key(key.to_string()));
         let summary = drive(lookup, &self.context).await?;
         if let Some(summary) = summary.filter(|summary| summary.detached.is_none()) {
-            let admitted = object_key(key, summary.kind);
-            self.authorize(binding, VfsAccess::Head, admitted, None)
-                .await?;
-            self.implicit_shows(binding, key, Some(&summary.identity))
-                .await?;
+            match summary.kind {
+                HandleKind::File => {
+                    let admitted = object_key(key, summary.kind);
+                    self.authorize(binding, VfsAccess::Head, admitted, None)
+                        .await?;
+                }
+                HandleKind::Directory => {
+                    self.admit_directory(binding, key, Some(&summary.identity))
+                        .await?;
+                }
+            }
             return Ok(Probe {
                 identity: summary.identity,
                 kind: summary.kind,
@@ -297,24 +311,35 @@ impl ArunaNfsBackend {
             Some(kind) => vec![kind],
             None => vec![HandleKind::File, HandleKind::Directory],
         };
-        for kind in kinds {
-            match self.probe_open(binding, key, kind).await {
+        let mut denied = false;
+        for next in kinds {
+            match self.probe_open(binding, key, next).await {
                 Ok(opened) => {
-                    self.implicit_shows(binding, key, Some(&opened.identity))
-                        .await?;
+                    if next == HandleKind::Directory {
+                        self.admit_directory(binding, key, Some(&opened.identity))
+                            .await?;
+                    }
                     return Ok(Probe {
                         identity: opened.identity,
-                        kind,
+                        kind: next,
                         size: opened.size,
                         change: opened.change,
                         version_id: None,
                     });
                 }
                 Err(VfsError::IsDirectory | VfsError::NotDirectory) => continue,
+                Err(VfsError::Denied) if kind.is_none() && next == HandleKind::File => {
+                    denied = true;
+                    continue;
+                }
                 Err(error) => return Err(error),
             }
         }
-        Err(VfsError::NotFound)
+        Err(if denied {
+            VfsError::Denied
+        } else {
+            VfsError::NotFound
+        })
     }
 
     /// The durable handle of `key`, allocated lazily for the identity a probe found.
@@ -394,18 +419,18 @@ impl ArunaNfsBackend {
             let time = shown_time(summary.base_version, identity, binding.created_at_ms);
             return Ok(object_attributes(binding, object.object_id, facts, time));
         }
-        let admitted = object_key(&located.key, located.kind);
-        match object.object_id == LIVE_ROOT {
-            true => self.authorize_root(binding).await,
-            false => {
-                self.authorize(binding, VfsAccess::Head, admitted, None)
-                    .await
-            }
+        if object.object_id == LIVE_ROOT {
+            self.authorize_root(binding).await.map_err(status_of)?;
+        } else if located.kind == HandleKind::Directory {
+            self.admit_directory(binding, &located.key, identity)
+                .await
+                .map_err(status_of)?;
+        } else {
+            let admitted = object_key(&located.key, located.kind);
+            self.authorize(binding, VfsAccess::Head, admitted, None)
+                .await
+                .map_err(status_of)?;
         }
-        .map_err(status_of)?;
-        self.implicit_shows(binding, &located.key, identity)
-            .await
-            .map_err(|error| lookup_status(&error))?;
         let (version_id, size, change) = match located.kind {
             HandleKind::Directory => (None, 0, self.change_of(binding, &located.key).await?),
             HandleKind::File => match self.instance_at(binding, &located.key, identity).await? {
@@ -431,16 +456,22 @@ impl ArunaNfsBackend {
     ) -> Result<u32, NfsStat4> {
         let located = self.locate(binding, object).await?;
         let key = located.key.clone();
-        if located.detached.is_none() {
+        if located.detached.is_none()
+            && located.kind == HandleKind::Directory
+            && object.object_id != LIVE_ROOT
+        {
             let identity = located.identity.as_ref();
-            self.implicit_shows(binding, &key, identity)
-                .await
-                .map_err(|error| lookup_status(&error))?;
+            match self.admit_directory(binding, &key, identity).await {
+                Ok(()) => {}
+                Err(error) if withheld(&error) => return Ok(0),
+                Err(error) => return Err(lookup_status(&error)),
+            }
         }
         let own = object_key(&key, located.kind);
         let children = (!key.is_empty()).then(|| children_prefix(&key));
-        // The root is entered by whoever may list a part of it, like in `authorize_root`.
-        let (enter, entered, inside) = match object.object_id == LIVE_ROOT {
+        // Live directories are entered by whoever may list below them after `admit_directory`.
+        let dir_list = object.object_id == LIVE_ROOT || located.detached.is_none();
+        let (enter, entered, inside) = match dir_list {
             true => (VfsAccess::List, None, Some(children_prefix(&key))),
             false => (VfsAccess::Head, own.clone(), None),
         };

@@ -1,16 +1,17 @@
 //! The task cache of workflow runs: the scope a task may use, the lookup that checks the caller's
-//! READ and the stored versions of every cached output, and the store of a successful result.
+//! READ and every cached output, and the store of a result, shared once the workflow accepted it.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoResult, Next};
-use aruna_core::keyspaces::WORKFLOW_CACHE_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::keyspaces::{RUN_LOG_KEYSPACE, WORKFLOW_CACHE_KEYSPACE};
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::workflow_run::{
-    CacheScope, RunFile, WorkflowCacheRecord, WorkflowRunRecord, cache_row,
+    CacheScope, RunFile, WorkflowCacheRecord, WorkflowRunRecord, cache_row, waiting_key,
 };
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::storage::blob::BucketInfo;
+use aruna_core::types::{Key, KeySpace, Value};
 use aruna_ops_data::replication::bao_read::{BaoReadError, BaoReadOutput};
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
@@ -41,7 +42,11 @@ pub fn deterministic(request: &StartTask) -> bool {
 
 /// The scope a task uses: the run's own, narrowed to the run when non-deterministic or restricted.
 pub fn task_scope(run: &WorkflowRunRecord, request: &StartTask) -> CacheScope {
-    match deterministic(request) && run.path_restrictions.is_none() {
+    result_scope(run, deterministic(request))
+}
+
+fn result_scope(run: &WorkflowRunRecord, deterministic: bool) -> CacheScope {
+    match deterministic && run.path_restrictions.is_none() {
         true => run.cache_scope,
         false => CacheScope::Run,
     }
@@ -80,7 +85,8 @@ enum LookupStep {
 pub struct LookupCacheOperation {
     run: WorkflowRunRecord,
     task_key: String,
-    pending: Vec<String>,
+    /// The rows to ask, the last one first.
+    pending: Vec<(KeySpace, Key)>,
     candidate: Option<WorkflowCacheRecord>,
     checks: Vec<RunFile>,
     /// Results on other nodes count as not found, since one of these did not answer before.
@@ -92,12 +98,13 @@ type LookupNext = Result<Next<Option<CacheHit>>, CatalogError>;
 
 impl LookupCacheOperation {
     pub fn new(run: &WorkflowRunRecord, scope: CacheScope, task_key: &str) -> Self {
-        let mut pending = namespaces(run, scope);
-        pending.reverse();
+        let rows = namespaces(run, scope).into_iter().rev();
         Self {
             run: run.clone(),
             task_key: task_key.to_owned(),
-            pending,
+            pending: rows
+                .map(|name| (WORKFLOW_CACHE_KEYSPACE, cache_row(&name, task_key)))
+                .collect(),
             candidate: None,
             checks: Vec::new(),
             nearby: false,
@@ -105,17 +112,19 @@ impl LookupCacheOperation {
         }
     }
 
+    /// Asks first for the result of an earlier attempt that still waits for its verdict at `row`.
+    pub fn waiting(mut self, row: Key) -> Self {
+        self.pending.push((RUN_LOG_KEYSPACE, row));
+        self
+    }
+
     fn next_namespace(&mut self) -> LookupNext {
         self.candidate = None;
-        let Some(namespace) = self.pending.pop() else {
+        let Some(row) = self.pending.pop() else {
             return Ok(Next::Done(None));
         };
         self.step = LookupStep::Row;
-        let row = cache_row(&namespace, &self.task_key);
-        Ok(Next::Call(IoCall::Read(vec![(
-            WORKFLOW_CACHE_KEYSPACE,
-            row,
-        )])))
+        Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
     fn next_check(&mut self) -> LookupNext {
@@ -179,10 +188,12 @@ impl Operation for LookupCacheOperation {
                         return self.next_namespace();
                     }
                 };
-                let non_run = !record.scope_namespace.starts_with("run:");
+                // A result that waits for its verdict names no place, and is one of this run too.
+                let place = &record.scope_namespace;
+                let shared = !place.is_empty() && !place.starts_with("run:");
                 if record.exit_code != 0
                     || record.task_key != self.task_key
-                    || (non_run && (record.has_secrets || !record.deterministic))
+                    || (shared && (record.has_secrets || !record.deterministic))
                 {
                     return self.next_namespace();
                 }
@@ -237,16 +248,16 @@ enum StoreStep {
     Write,
 }
 
-/// Pins the outputs of a task that ended with exit code 0 to their written versions, and stores
-/// the result under each namespace once every output is a pinned file. Answers the pinned files.
+/// Pins the outputs of a task that ended with exit code 0 to their written versions, and lets the
+/// result wait for its verdict once every output is a pinned file. Answers the pinned files.
 #[derive(Debug, PartialEq)]
 pub struct StoreCacheOperation {
-    namespaces: Vec<String>,
+    /// Where the result waits; `None` when it is not saved.
+    row: Option<Key>,
     record: WorkflowCacheRecord,
     pending: Vec<RunFile>,
     pinned: Vec<RunFile>,
     complete: bool,
-    now_ms: u64,
     step: StoreStep,
 }
 
@@ -262,11 +273,8 @@ pub struct CacheEntry {
 }
 
 impl StoreCacheOperation {
-    pub fn new(run: &WorkflowRunRecord, scope: CacheScope, entry: CacheEntry) -> Self {
-        let effective_scope = match entry.deterministic && !entry.has_secrets {
-            true => scope,
-            false => CacheScope::Run,
-        };
+    /// Keeps the result of the attempt `(task number, attempt)` of the current start.
+    pub fn new(run: &WorkflowRunRecord, attempt: (u64, u32), entry: CacheEntry) -> Self {
         let (stdout_tail, stderr_tail) = match entry.has_secrets {
             true => (Vec::new(), Vec::new()),
             false => (entry.stdout_tail, entry.stderr_tail),
@@ -285,14 +293,19 @@ impl StoreCacheOperation {
             has_secrets: entry.has_secrets,
         };
         Self {
-            namespaces: namespaces(run, effective_scope),
+            row: Some(waiting_key(run.run_id, run.attempts, attempt.0, attempt.1)),
             record,
             pending: entry.outputs.into_iter().rev().collect(),
             pinned: Vec::new(),
             complete: true,
-            now_ms: 0,
             step: StoreStep::Write,
         }
+    }
+
+    /// Pins the outputs and saves no result.
+    pub fn unsaved(mut self) -> Self {
+        self.row = None;
+        self
     }
 
     fn next_head(&mut self) -> Result<Next<Vec<RunFile>>, CatalogError> {
@@ -319,33 +332,23 @@ impl StoreCacheOperation {
     }
 
     fn write(&mut self) -> Result<Next<Vec<RunFile>>, CatalogError> {
-        if !self.complete {
+        let Some(row) = self.row.take().filter(|_| self.complete) else {
             return Ok(Next::Done(std::mem::take(&mut self.pinned)));
-        }
-        let mut writes = Vec::new();
-        for namespace in &self.namespaces {
-            let mut record = self.record.clone();
-            record.scope_namespace = namespace.clone();
-            record.outputs = self.pinned.clone();
-            record.created_at_ms = self.now_ms;
-            writes.push((
-                WORKFLOW_CACHE_KEYSPACE,
-                cache_row(namespace, &record.task_key),
-                ByteView::from(record.to_bytes()?),
-            ));
-        }
+        };
+        self.record.outputs = self.pinned.clone();
+        let value = ByteView::from(self.record.to_bytes()?);
         self.step = StoreStep::Write;
-        Ok(Next::Call(IoCall::Write(writes)))
+        Ok(Next::Call(IoCall::Write(vec![(
+            RUN_LOG_KEYSPACE,
+            row,
+            value,
+        )])))
     }
 }
 
 impl Operation for StoreCacheOperation {
     type Output = Vec<RunFile>;
     type Error = CatalogError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
 
     fn first(&mut self) -> Result<Next<Vec<RunFile>>, CatalogError> {
         self.next_head()
@@ -375,6 +378,117 @@ impl Operation for StoreCacheOperation {
                 Ok(Next::Done(std::mem::take(&mut self.pinned)))
             }
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum VerdictStep {
+    Waiting,
+    /// The saved result that answered the refused attempt, as it was read then.
+    Shared(Key, Value),
+    Write,
+    Delete,
+}
+
+/// Ends the wait of the result of one attempt. An accepted new result is saved for its scope, and
+/// a refused one that was saved before is removed, unless another run replaced it meanwhile.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VerdictOperation {
+    run: WorkflowRunRecord,
+    row: Key,
+    accepted: bool,
+    now_ms: u64,
+    step: VerdictStep,
+}
+
+type VerdictNext = Result<Next<()>, CatalogError>;
+
+impl Operation for VerdictOperation {
+    type Output = ();
+    type Error = CatalogError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> VerdictNext {
+        let row = (RUN_LOG_KEYSPACE, self.row.clone());
+        Ok(Next::Call(IoCall::Read(vec![row])))
+    }
+
+    fn next(&mut self, result: IoResult) -> VerdictNext {
+        match std::mem::replace(&mut self.step, VerdictStep::Delete) {
+            VerdictStep::Waiting => match result.value()? {
+                Some(value) => self.judge(value),
+                None => Ok(Next::Done(())),
+            },
+            VerdictStep::Shared(key, read) => {
+                let same = result.value()?.is_some_and(|value| value == read);
+                self.delete(same.then_some((WORKFLOW_CACHE_KEYSPACE, key)))
+            }
+            VerdictStep::Write => {
+                result.done()?;
+                self.delete(None)
+            }
+            VerdictStep::Delete => {
+                result.done()?;
+                Ok(Next::Done(()))
+            }
+        }
+    }
+}
+
+impl VerdictOperation {
+    pub fn new(run: &WorkflowRunRecord, (task, attempt): (u64, u32), accepted: bool) -> Self {
+        Self {
+            run: run.clone(),
+            row: waiting_key(run.run_id, run.attempts, task, attempt),
+            accepted,
+            now_ms: 0,
+            step: VerdictStep::Waiting,
+        }
+    }
+
+    fn judge(&mut self, value: Value) -> VerdictNext {
+        let record = WorkflowCacheRecord::from_bytes(&value)?;
+        // Only a result that was saved before names where.
+        match (record.scope_namespace.is_empty(), self.accepted) {
+            (true, true) => self.share(record),
+            (false, false) => {
+                let key = cache_row(&record.scope_namespace, &record.task_key);
+                let row = (WORKFLOW_CACHE_KEYSPACE, key.clone());
+                self.step = VerdictStep::Shared(key, value);
+                Ok(Next::Call(IoCall::Read(vec![row])))
+            }
+            _ => self.delete(None),
+        }
+    }
+
+    fn share(&mut self, mut record: WorkflowCacheRecord) -> VerdictNext {
+        let scope = result_scope(&self.run, record.deterministic && !record.has_secrets);
+        record.created_at_ms = self.now_ms;
+        let mut writes = Vec::new();
+        for namespace in namespaces(&self.run, scope) {
+            let key = cache_row(&namespace, &record.task_key);
+            record.scope_namespace = namespace;
+            let value = ByteView::from(record.to_bytes()?);
+            writes.push((WORKFLOW_CACHE_KEYSPACE, key, value));
+        }
+        self.step = VerdictStep::Write;
+        Ok(Next::Call(IoCall::Write(writes)))
+    }
+
+    /// Deletes the waiting row, and the saved result beside it.
+    fn delete(&mut self, saved: Option<(KeySpace, Key)>) -> VerdictNext {
+        let waiting = (RUN_LOG_KEYSPACE, self.row.clone());
+        self.step = VerdictStep::Delete;
+        Ok(Next::Call(IoCall::Delete(
+            saved.into_iter().chain([waiting]).collect(),
+        )))
     }
 }
 

@@ -648,3 +648,131 @@ fn abort_failures_judged() {
     let denied = child(Err::<(), _>(AuthorizeError::PermissionDenied));
     assert_eq!(failure(page.next(denied)).kind, JobErrorKind::Permanent);
 }
+
+fn row_entry(key: &str, version_id: Ulid) -> (Key, Value) {
+    let key = VersionKey::new("data", key, version_id).to_bytes().unwrap();
+    (Key::from(key), Value::from(Vec::new()))
+}
+
+// After head-based listing ends, stored version rows are paged with a cursor and deleted.
+#[test]
+fn sweeps_remaining_rows() {
+    let mut run = run_at(prefix_scope(), PurgePhase::DeletePage);
+    run.guards = Some(Vec::new());
+    let mut page = turn(run);
+    page.first().unwrap();
+    page.next(child(Ok::<_, PauseError>(false))).unwrap();
+    let end = ended(page.next(versions(Vec::new(), None)));
+    assert_eq!(end.run.phase, PurgePhase::DeleteRows { after: None });
+
+    let mut page = turn(*end.run);
+    page.first().unwrap();
+    let bucket_prefix = Key::from(VersionKey::bucket_prefix("data").unwrap());
+    assert_eq!(
+        page.next(child(Ok::<_, PauseError>(false))),
+        Ok(Next::Call(IoCall::Page {
+            space: BLOB_VERSIONS_KEYSPACE,
+            prefix: bucket_prefix.clone(),
+            after: None,
+            limit: PURGE_BATCH_SIZE,
+        }))
+    );
+    let skip = row_entry("other/skip", Ulid::from_bytes([7; 16]));
+    let cursor = skip.0.clone();
+    let end = ended(page.next(IoResult::Page {
+        rows: vec![skip],
+        next: Some(cursor.clone()),
+    }));
+    assert_eq!(
+        end.run.phase,
+        PurgePhase::DeleteRows {
+            after: Some(cursor.clone()),
+        }
+    );
+
+    let mut page = turn(*end.run);
+    page.first().unwrap();
+    assert_eq!(
+        page.next(child(Ok::<_, PauseError>(false))),
+        Ok(Next::Call(IoCall::Page {
+            space: BLOB_VERSIONS_KEYSPACE,
+            prefix: bucket_prefix,
+            after: Some(cursor),
+            limit: PURGE_BATCH_SIZE,
+        }))
+    );
+    let keep = row_entry("other/keep", Ulid::from_bytes([8; 16]));
+    let orphan_id = Ulid::from_bytes([9; 16]);
+    let orphan = row_entry("logs/orphan", orphan_id);
+    assert!(is_child(&page.next(IoResult::Page {
+        rows: vec![keep, orphan],
+        next: None,
+    })));
+    let guard = ("space", Key::from(vec![1]), None);
+    let pins = child(Ok::<_, PinnedError>((vec![false], vec![guard.clone()])));
+    assert!(is_child(&page.next(pins)));
+    let expected_delete = BulkDeleteOperation::new(BulkDeleteInput {
+        bucket: "data".to_string(),
+        entries: vec![BulkDeleteEntry {
+            key: "logs/orphan".to_string(),
+            version_id: Some(orphan_id),
+            if_match: None,
+        }],
+        group_id: group(),
+        realm_id: RealmId([1; 32]),
+        node_id: node(),
+        deleted_by: spec(prefix_scope()).auth_context.user_id,
+        restrictions: None,
+        guards: vec![guard.clone()],
+        table: None,
+    });
+    assert_eq!(
+        page.next(child(Ok::<_, AuthorizeError>(()))),
+        Ok(Next::Call(IoCall::child(expected_delete)))
+    );
+    let deleted = child(Ok::<_, DeleteObjectError>(Vec::<BulkDeleteOutcome>::new()));
+    assert_eq!(
+        page.next(deleted),
+        Ok(Next::Call(IoCall::Delete(Vec::new())))
+    );
+    assert!(is_child(&page.next(IoResult::Done)));
+    assert!(is_child(&page.next(renewed(false))));
+    let end = ended(page.next(stored()));
+    assert_eq!(end.run.phase, PurgePhase::FinalList);
+    assert_eq!(end.run.guards, Some(vec![guard]));
+    assert_eq!(end.run.checkpoint.batches_completed, 1);
+
+    // A file purge scans only its exact object prefix.
+    let mut file = turn(run_at(file_scope(), PurgePhase::DeleteRows { after: None }));
+    file.first().unwrap();
+    let object_prefix = Key::from(VersionKey::object_prefix("data", "a").unwrap());
+    assert_eq!(
+        file.next(child(Ok::<_, PauseError>(false))),
+        Ok(Next::Call(IoCall::Page {
+            space: BLOB_VERSIONS_KEYSPACE,
+            prefix: object_prefix,
+            after: None,
+            limit: PURGE_BATCH_SIZE,
+        }))
+    );
+    let end = ended(file.next(IoResult::Page {
+        rows: Vec::new(),
+        next: None,
+    }));
+    assert_eq!(end.run.phase, PurgePhase::FinalList);
+}
+
+// A stored version row pinned by a release still refuses the purge permanently.
+#[test]
+fn pinned_row_refuses() {
+    let mut page = turn(run_at(file_scope(), PurgePhase::DeleteRows { after: None }));
+    page.first().unwrap();
+    page.next(child(Ok::<_, PauseError>(false))).unwrap();
+    let row = row_entry("a", Ulid::from_bytes([10; 16]));
+    assert!(is_child(&page.next(IoResult::Page {
+        rows: vec![row],
+        next: None,
+    })));
+    let pins = child(Ok::<_, PinnedError>((vec![true], ReleaseGuards::new())));
+    assert_eq!(failure(page.next(pins)).kind, JobErrorKind::Permanent);
+}

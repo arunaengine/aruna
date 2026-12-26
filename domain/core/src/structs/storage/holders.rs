@@ -19,6 +19,18 @@ pub enum KeyLookup {
     Missing,
     /// No holder of the directory answered.
     Unavailable,
+    /// The answer for an account that was merged into this one, whose vault opens its copies.
+    Merged(UserId, Box<KeyLookup>),
+}
+
+impl KeyLookup {
+    /// The answer of the directory, also for a merged account.
+    pub fn answer(&self) -> &Self {
+        match self {
+            Self::Merged(_, answer) => answer,
+            answer => answer,
+        }
+    }
 }
 
 /// The state of one holder for the active key generation.
@@ -57,7 +69,7 @@ pub enum RecoveryState {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Recovery {
     pub state: RecoveryState,
-    /// Distinct users with a ready copy; several keys of one user count once.
+    /// Distinct vaults with a ready copy; several keys of one user and merged accounts count once.
     pub ready_holders: usize,
     pub ready_with_recovery: usize,
 }
@@ -191,7 +203,7 @@ pub fn resolve_holders(
             let own = |copy: &&SealedCopy| copy.user_id == user_id;
             let ready = copies.iter().any(|copy| own(&copy));
             let lookup = lookups.get(&user_id).unwrap_or(&KeyLookup::Unavailable);
-            let (state, has_recovery) = match lookup {
+            let (state, has_recovery) = match lookup.answer() {
                 KeyLookup::Keys(keys) if !keys.is_empty() => {
                     let state = if ready {
                         HolderState::Ready
@@ -215,7 +227,7 @@ pub fn resolve_holders(
                     true => (HolderState::Ready, Some(false)),
                     false => (HolderState::MissingKey, Some(false)),
                 },
-                KeyLookup::Unavailable => match ready {
+                KeyLookup::Unavailable | KeyLookup::Merged(..) => match ready {
                     true => (HolderState::Ready, None),
                     false => (HolderState::Unavailable, None),
                 },
@@ -233,11 +245,20 @@ pub fn resolve_holders(
         .iter()
         .filter(|holder| holder.has_recovery.is_none())
         .count();
-    let ready = holders
-        .iter()
-        .filter(|holder| holder.state == HolderState::Ready);
-    let ready_holders = ready.clone().count();
-    let ready_with_recovery = ready
+    // Whoever loses the vault of the primary account loses the copies of the merged ones with it.
+    let mut vaults: BTreeMap<UserId, &HolderEntry> = BTreeMap::new();
+    for holder in (holders.iter()).filter(|holder| holder.state == HolderState::Ready) {
+        let primary = match lookups.get(&holder.user_id) {
+            Some(KeyLookup::Merged(primary, _)) => *primary,
+            _ => holder.user_id,
+        };
+        let counted = vaults.entry(primary).or_insert(holder);
+        if holder.user_id == primary {
+            *counted = holder;
+        }
+    }
+    let ready_holders = vaults.len();
+    let ready_with_recovery = (vaults.values())
         .filter(|holder| holder.has_recovery == Some(true))
         .count();
     let met = ready_holders >= 2 || (ready_holders == 1 && ready_with_recovery == 1);

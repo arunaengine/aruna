@@ -161,7 +161,8 @@ pub(super) async fn create_multipart_upload(
         req.input.metadata.clone().unwrap_or_default(),
         req.input.content_type.as_deref(),
         &req.headers,
-    ));
+    ))
+    .in_bucket(bucket_info.as_ref().map(BucketInfo::identity));
     if let Some(gate) = gate {
         operation = operation.with_gate(gate);
     }

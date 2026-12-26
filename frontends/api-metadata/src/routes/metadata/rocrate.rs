@@ -589,7 +589,7 @@ as none."#,
         ),
         (status = 400, description = "Malformed body, unknown fields, a missing `rocrate` field, a document id that is not a structured metadata id, a message over 4096 bytes or with control characters other than line breaks and tabs, a non-object RO-Crate, a Profile root (prof:Profile) for a document outside profiles/, or RO-Crate validation violations, which are listed in the error body: also types, language tags and property addresses that are not valid", body = ErrorResponse),
         (status = 401, description = "Missing or invalid bearer token, or a holder rejected the forwarded credential", body = ErrorResponse),
-        (status = 403, description = "Token belongs to another realm, or WRITE is denied on the document", body = ErrorResponse),
+        (status = 403, description = "Token belongs to another realm, or WRITE is denied on the document, or a path-restricted token names a file of Aruna that it may not read or that this node does not know", body = ErrorResponse),
         (status = 404, description = "No holder knows this document", body = ErrorResponse),
         (status = 412, description = "A newer edit landed after `expected_revision`; nothing was written", body = ErrorResponse),
         (status = 503, description = "Realm placement view unreadable, the document has no usable holder, the revision exceeds the stored-document limit, or no holder accepted the forwarded write; the write was not accepted and may be retried", body = ErrorResponse)
@@ -711,7 +711,7 @@ caller's own token.
         ),
         (status = 400, description = "Malformed body, a body that is not a single JSON-LD object or that contains @graph, a document id that is not a structured metadata id, a property name, type or language tag that is not valid, such as one with a space, a Profile type (prof:Profile) on the root of a document outside profiles/, or RO-Crate violations listed in the error body", body = ErrorResponse),
         (status = 401, description = "Missing or invalid bearer token, or a holder rejected the forwarded credential", body = ErrorResponse),
-        (status = 403, description = "Token belongs to another realm, or WRITE is denied on the document", body = ErrorResponse),
+        (status = 403, description = "Token belongs to another realm, or WRITE is denied on the document, or a path-restricted token names a file of Aruna that it may not read or that this node does not know", body = ErrorResponse),
         (status = 404, description = "No holder knows this document", body = ErrorResponse),
         (status = 503, description = "Realm placement view unreadable, the document has no usable holder, the revision exceeds the stored-document limit, or no holder accepted the forwarded write; the write was not accepted and may be retried", body = ErrorResponse)
     ),
@@ -925,7 +925,7 @@ caller's own token.
         ),
         (status = 400, description = "Malformed body, a body that is not a single JSON-LD object or that contains @graph, a document id that is not a structured metadata id, a property name, type or language tag that is not valid, such as one with a space, or RO-Crate violations listed in the error body", body = ErrorResponse),
         (status = 401, description = "Missing or invalid bearer token, or a holder rejected the forwarded credential", body = ErrorResponse),
-        (status = 403, description = "Token belongs to another realm, or WRITE is denied on the document", body = ErrorResponse),
+        (status = 403, description = "Token belongs to another realm, or WRITE is denied on the document, or a path-restricted token names a file of Aruna that it may not read or that this node does not know", body = ErrorResponse),
         (status = 404, description = "No holder knows this document", body = ErrorResponse),
         (status = 503, description = "Realm placement view unreadable, the document has no usable holder, the revision exceeds the stored-document limit, or no holder accepted the forwarded write; the write was not accepted and may be retried", body = ErrorResponse)
     ),

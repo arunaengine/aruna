@@ -53,7 +53,7 @@ prometheus-client = { workspace = true }
 ed25519-dalek = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 getrandom = { workspace = true, optional = true }
-cel-interpreter = { workspace = true }
+cel = { workspace = true }
 globset = { workspace = true }
 opentelemetry = { workspace = true }
 oxrdf = { workspace = true }
