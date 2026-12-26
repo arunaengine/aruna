@@ -4,9 +4,10 @@
 
 use super::{probe_targets, range_holders};
 use crate::distribution::test_record::{member, replicated, secret};
-use aruna_core::structs::storage::distribution::snapshot::DistributionSnapshot;
+use aruna_core::structs::storage::distribution::snapshot::{DistributionSnapshot, RangeFill};
 use aruna_core::structs::storage::distribution::{DataStrategy, MemberState, MetadataCoverage};
 use aruna_runner::driver::drive;
+use ulid::Ulid;
 
 /// The two shards split at "m", each replicated on the other member, every member ready.
 fn ready_set() -> DistributionSnapshot {
@@ -74,6 +75,20 @@ fn probes_full_member() {
         probe_targets(&snapshot, secret(3).public()),
         vec![vec![secret(2).public()]]
     );
+    // While one of its copies still fills, the holders of each range are asked instead.
+    snapshot.lifecycle.fills.push(RangeFill {
+        fill_id: Ulid::from_bytes([40; 16]),
+        range_id: snapshot.config.ranges[0].range_id,
+        member_id: member(2),
+        admitted: false,
+    });
+    assert_eq!(
+        probe_targets(&snapshot, secret(3).public()),
+        vec![
+            vec![secret(1).public()],
+            vec![secret(2).public(), secret(1).public()],
+        ]
+    );
 }
 
 // An index row that does not decode fails with the decoding error.
@@ -83,7 +98,6 @@ fn keeps_decoding_error() {
     use aruna_core::calls::IoResult;
     use aruna_core::operation::Operation;
     use aruna_core::types::Value;
-    use ulid::Ulid;
 
     let mut read = indexed_key(Ulid::from_bytes([9; 16]), Ulid::from_bytes([5; 16]));
     read.first().unwrap();
