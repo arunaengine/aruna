@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -340,6 +340,9 @@ impl DhtDriver {
                 self.op_spans.insert(op_id, span);
                 self.deadlines
                     .insert(op_id, TokioInstant::now() + options.deadline);
+                if options.presence.is_none() {
+                    self.deadlines.shared.insert(op_id);
+                }
                 self.process_op_input(
                     op_id,
                     DhtInput::Cmd(DhtCmd::Get {
@@ -1348,6 +1351,9 @@ enum DriverEvent {
 struct OpDeadlines {
     by_op: HashMap<OpId, TokioInstant>,
     order: BTreeSet<(TokioInstant, OpId)>,
+    /// Lookups that another node can answer as well, so none may use up their time. Presence asks
+    /// each node about itself: one that has just come back gets all the time.
+    shared: HashSet<OpId>,
 }
 
 impl OpDeadlines {
@@ -1361,6 +1367,7 @@ impl OpDeadlines {
         if let Some(at) = self.by_op.remove(&op_id) {
             self.order.remove(&(at, op_id));
         }
+        self.shared.remove(&op_id);
     }
 
     fn next(&self) -> Option<TokioInstant> {
@@ -1375,6 +1382,7 @@ impl OpDeadlines {
             }
             self.order.remove(&(at, op_id));
             self.by_op.remove(&op_id);
+            self.shared.remove(&op_id);
             expired.push(op_id);
         }
         expired
@@ -1384,10 +1392,14 @@ impl OpDeadlines {
         self.by_op.contains_key(&op_id)
     }
 
-    /// How long one node may take: half of the time left, so that a silent one does not use up
-    /// the lookup that the others have answered.
+    /// How long one node may take for a shared lookup: half of the time left, so that a silent one
+    /// does not use up the lookup that the others have answered.
     fn patience(&self, op_id: OpId, now: TokioInstant) -> Option<Duration> {
-        (self.by_op.get(&op_id)).map(|at| at.saturating_duration_since(now) / 2)
+        let at = self
+            .by_op
+            .get(&op_id)
+            .filter(|_| self.shared.contains(&op_id))?;
+        Some(at.saturating_duration_since(now) / 2)
     }
 
     fn len(&self) -> usize {
