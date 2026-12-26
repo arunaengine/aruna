@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use craqle::{ActorId, GraphId, GraphReplicaSnapshot, VectorClock};
 use ulid::Ulid;
@@ -521,6 +521,61 @@ fn deletions_judged_alone() {
         holder.admit_together(&together);
         assert!(!holder.is_deleted() && holder.is_listed(), "{together:?}");
     }
+}
+
+// Random edits and deletions of a month, where each deletion had seen some of the edits. In every
+// order they end as the rule says: a deletion is overruled by an edit that it had not seen, at most
+// seven days apart, and the document stays if all are and one edit is unknown to every deletion.
+#[test]
+fn random_sets_agree() {
+    let mut random = 7_u64;
+    let mut below = |bound: u64| {
+        random = random.wrapping_mul(6_364_136_223_846_793_005);
+        random = random.wrapping_add(1_442_695_040_888_963_407);
+        (random >> 33) % bound
+    };
+    let mut ends = BTreeSet::new();
+    for _ in 0..200 {
+        let edits = 1..=1 + below(3);
+        let edits: Vec<_> = edits
+            .map(|author| edit(author as u8, below(30 * DAY)))
+            .collect();
+        let mut deletions = Vec::new();
+        for _ in 0..1 + below(3) {
+            let seen: Vec<_> = edits.iter().filter(|_| below(2) == 0).collect();
+            deletions.push((below(30 * DAY), seen));
+        }
+        let overrules = |edit: &MetadataEventRecord, at: u64, seen: &[&MetadataEventRecord]| {
+            edit.occurred_at_ms.abs_diff(at) <= 7 * DAY && !seen.contains(&edit)
+        };
+        let overruled = deletions.iter();
+        let overruled = overruled.filter(|(at, seen)| {
+            let mut edits = edits.iter();
+            edits.any(|edit| overrules(edit, *at, seen))
+        });
+        let overruled = overruled.count();
+        let known = |edit| deletions.iter().any(|(_, seen)| seen.contains(&edit));
+        let has_unknown = edits.iter().any(|edit| !known(edit));
+        let is_kept = has_unknown && overruled == deletions.len();
+
+        let create = create();
+        let named = deletions
+            .iter()
+            .map(|(at, seen)| deletion(*at, [&create].into_iter().chain(seen.iter().copied())));
+        let mut events: Vec<_> = named.collect();
+        events.push(upsert(create.clone()));
+        events.extend(edits.iter().cloned().map(upsert));
+        for _ in 0..3 {
+            for last in (1..events.len()).rev() {
+                events.swap(last, below(last as u64 + 1) as usize);
+            }
+            let holder = Holder::after(&events);
+            assert_eq!(holder.is_listed(), is_kept, "{events:?}");
+        }
+        ends.insert((is_kept, has_unknown, overruled.min(2)));
+    }
+    // Among them are kept ones, and ones that stay hidden though one deletion was overruled.
+    assert!(ends.contains(&(true, true, 2)) && ends.contains(&(false, true, 1)));
 }
 
 // The node that accepted a change tells its author once that a deletion dropped it. Nobody hears of
