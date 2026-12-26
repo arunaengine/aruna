@@ -633,7 +633,6 @@ async fn deny_tools(fixture: &Fixture) {
 // The policies of a group reach the tools that write a dataset which only other nodes hold.
 #[tokio::test]
 async fn forwarded_policy_stops() {
-    use aruna_core::structs::placement::record::NodePlacementEntry;
     let fixture = fixture().await;
     let id = seed_document(&fixture, "datasets/held-elsewhere").await;
     let (server, realm_id) = (&fixture.server, fixture.auth.realm_id);
@@ -642,14 +641,9 @@ async fn forwarded_policy_stops() {
     let mut config = drive(config, &context).await.unwrap();
     let other = iroh::SecretKey::from_bytes(&[12u8; 32]).public();
     config.ensure_node(other, RealmNodeKind::Server);
-    config.placement_map = vec![NodePlacementEntry {
-        node_id,
-        location: String::new(),
-        weight: 0,
-        full: false,
-        draining: false,
-        labels: Default::default(),
-    }];
+    // A device checks with its own copy, while a server would ask the other node for the record.
+    let owner = fixture.auth.user_id;
+    config.ensure_node(node_id, RealmNodeKind::User { owner });
     let actor = Actor {
         node_id,
         user_id: fixture.auth.user_id,
