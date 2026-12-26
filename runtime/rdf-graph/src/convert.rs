@@ -56,7 +56,7 @@ pub(crate) fn error_from_craqle(error: CraqleError) -> MetadataError {
 }
 
 // Search waits, memory budgets and cancelled work clear on retry, like storage faults.
-fn transient_kind(kind: craqle::CraqleErrorKind) -> bool {
+pub(crate) fn transient_kind(kind: craqle::CraqleErrorKind) -> bool {
     use craqle::CraqleErrorKind::*;
     matches!(
         kind,
