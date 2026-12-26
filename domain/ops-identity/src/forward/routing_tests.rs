@@ -166,3 +166,31 @@ fn no_holder_undeliverable() {
         ))
     );
 }
+
+// A full history on this holder and a miss on the other do not prove that the document is gone.
+#[test]
+fn capacity_and_miss() {
+    use aruna_core::metadata::api::UpdateDocumentMutation;
+    let mutation = UpdateDocumentMutation::ReplaceRoCrate {
+        jsonld: "{}".to_string(),
+    };
+    let message = MetadataTransportMessage::ForwardUpdateDocument {
+        auth_token: None,
+        config_digest: [0; 32],
+        document_id: Ulid::nil(),
+        public: None,
+        mutation,
+        expected_revision: None,
+        commit_message: None,
+    };
+    let (here, there) = (node(9), node(1));
+    let local = Some(here);
+    let holders = [here, there];
+    let mut operation = ForwardHoldersOperation::new(local, &holders, &message, local, true);
+    assert_eq!(asked(operation.first()), there);
+    let miss = peer_answer(there, &MetadataTransportMessage::WriteNotFound);
+    assert!(matches!(
+        operation.next(miss),
+        Err(HolderWriteError::Undeliverable(_))
+    ));
+}
