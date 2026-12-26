@@ -1500,8 +1500,10 @@ impl ProcessJobOperation {
             if denied {
                 return self.finish(Ok(BlobJobOutcome::Failed));
             }
-            if failure == Some(ReplicationFailure::PredecessorCopied) {
-                return self.finish(Ok(BlobJobOutcome::Ordinary));
+            if failure == Some(ReplicationFailure::OrdinaryNeeded)
+                && let Some(creator) = self.creator.take()
+            {
+                return self.finish(Ok(BlobJobOutcome::Ordinary(creator)));
             }
         }
         if result.replicated > 0
@@ -1918,9 +1920,9 @@ impl DeliverJobOperation {
                 self.done.has_more_due = true;
                 self.finish()
             }
-            Ok(BlobJobOutcome::Ordinary) => {
+            Ok(BlobJobOutcome::Ordinary(creator)) => {
                 self.done.has_more_due = true;
-                let settle = SettleRowsOperation::new(vec![ordinary_row(job)?]);
+                let settle = SettleRowsOperation::new(vec![ordinary_row(job, creator)?]);
                 self.call(SingleStep::Rescheduled, settle.into_call())
             }
             Err(error) => self.reschedule(job, error),
@@ -2118,8 +2120,9 @@ pub(super) fn job_source_auth<'a>(
 
 /// The settle that puts an advance back as an ordinary version, still due, which the target
 /// admits by the rights of the relationship's creator.
-fn ordinary_row((key, job): Job) -> Result<SettledRow, ConversionError> {
+fn ordinary_row((key, job): Job, creator: AuthContext) -> Result<SettledRow, ConversionError> {
     let next_job = BlobJobRecord {
+        writer_auth_context: Some(creator),
         reference_advance: None,
         ..job.clone()
     };
@@ -2277,6 +2280,7 @@ mod step_tests {
     use aruna_core::structs::storage::replication_queue::{
         ReferenceAdvance, ReplicateScopeInput, ReplicationMode,
     };
+    use aruna_core::user::id::UserId;
 
     fn empty_page() -> IoResult {
         IoResult::Page {
@@ -2386,25 +2390,34 @@ mod step_tests {
     #[test]
     fn copied_predecessor_requeued() {
         // The target kept a copy of the version before, so the same job goes on without its
-        // advance, still due, and the target asks for the rights of a writer.
-        let job = version_job().with_reference_advance(ReferenceAdvance {
+        // advance, still due, and the target asks for the rights of the sync's creator.
+        let mut job = version_job().with_reference_advance(ReferenceAdvance {
             generation: 8,
             predecessor: Ulid::from_parts(4, 4),
         });
+        job.writer_auth_context = None;
+        let creator = AuthContext {
+            user_id: UserId::local(Ulid::from_parts(6, 6), RealmId::from_bytes([9; 32])),
+            ..AuthContext::anonymous(RealmId::from_bytes([9; 32]))
+        };
         let refused = ReplicateScopeResult {
             failed: 1,
-            failure: Some(ReplicationFailure::PredecessorCopied),
+            failure: Some(ReplicationFailure::OrdinaryNeeded),
             ..Default::default()
         };
-        assert_eq!(
-            run_scoped(job.clone(), Ok(refused)),
-            Ok(BlobJobOutcome::Ordinary)
-        );
+        let mut run = ProcessJobOperation::new(job.clone(), None, NodeRouting::default(), None);
+        run.step = JobStep::Scope;
+        run.creator = Some(creator.clone());
+        let outcome: Result<_, ReplicateScopeError> = Ok(refused);
+        let ended = run.next(IoResult::Child(ChildOutcome::new(outcome)));
+        let ordinary = BlobJobOutcome::Ordinary(creator.clone());
+        assert_eq!(ended, Ok(Next::Done(Ok(ordinary))));
         let key = blob_job_key(&job).unwrap();
-        let row = ordinary_row((key.to_vec(), job.clone())).unwrap();
+        let row = ordinary_row((key.to_vec(), job.clone()), creator.clone()).unwrap();
         let (_, stored, value) = row.write.unwrap();
         assert_eq!(stored, key);
-        assert_eq!(BlobJobRecord::from_bytes(&value).unwrap(), version_job());
+        let again = BlobJobRecord::from_bytes(&value).unwrap();
+        assert_eq!(again, version_job().with_writer_auth(creator));
         assert_eq!(*row.seen, *job.to_bytes().unwrap());
     }
 

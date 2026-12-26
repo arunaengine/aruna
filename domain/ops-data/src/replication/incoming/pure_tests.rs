@@ -864,9 +864,9 @@ fn copied_predecessor_refused() {
         .with_publisher(publisher);
     let op = advance_operation(manifest, publisher);
     let refused = op.validate_advance(&copy).unwrap_err();
-    assert_eq!(refused, IncomingVersionError::PredecessorCopied);
+    assert_eq!(refused, IncomingVersionError::OrdinaryNeeded);
     let told = ReplicationItemError::from_peer_reason(&refused.to_string());
-    assert_eq!(told.failure, ReplicationFailure::PredecessorCopied);
+    assert_eq!(told.failure, ReplicationFailure::OrdinaryNeeded);
 }
 
 #[test]
@@ -1466,10 +1466,7 @@ fn advance_requires_predecessor() {
         let turn = op.next(head_row(
             pointer.map(|pointer| pointer.to_bytes().unwrap().into()),
         ));
-        assert!(matches!(
-            turn,
-            Err(IncomingVersionError::InvalidReferenceAdvance)
-        ));
+        assert!(matches!(turn, Err(IncomingVersionError::OrdinaryNeeded)));
     }
 
     let mut op = advance_operation(manifest, publisher);

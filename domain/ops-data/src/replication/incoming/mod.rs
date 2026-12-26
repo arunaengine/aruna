@@ -121,9 +121,10 @@ pub enum IncomingVersionError {
     CurrentVersionMissing,
     #[error("Invalid reference advance")]
     InvalidReferenceAdvance,
-    /// The version before is a copy here, so its successor has to come with a writer's rights.
-    #[error("reference_predecessor_copied")]
-    PredecessorCopied,
+    /// The version before is a copy here or not the newest, so its successor has to come with a
+    /// writer's rights.
+    #[error("reference_ordinary_needed")]
+    OrdinaryNeeded,
     #[error("A version with this id is stored with another origin")]
     OriginMismatch,
     #[error("Materialized replication manifest is missing blob info")]
@@ -860,7 +861,7 @@ impl IncomingVersionOperation {
             return Ok(());
         };
         if matches!(previous.state, BlobVersionState::Materialized { .. }) {
-            return Err(IncomingVersionError::PredecessorCopied);
+            return Err(IncomingVersionError::OrdinaryNeeded);
         }
         let incoming = self.reference_version()?;
         let (
