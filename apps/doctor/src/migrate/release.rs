@@ -7,7 +7,9 @@ use super::kinds::{Entry, Kind, kind_in};
 use super::rows::{OldNode, decode};
 use crate::migrate::refused;
 use aruna_core::auth::{MAX_TOKEN_LIFETIME, REVOCATION_GRACE_SECS};
-use aruna_core::keyspaces::{COMPUTE_DEPARTURE_KEYSPACE, DOCUMENT_STATE_KEYSPACE};
+use aruna_core::keyspaces::{
+    COMPUTE_DEPARTURE_KEYSPACE, DOCUMENT_STATE_KEYSPACE, TASK_TIMER_KEYSPACE,
+};
 use aruna_core::node::state::{LAST_CONTACT_KEY, START_FENCE_KEY};
 use aruna_core::reducer::AdminDocumentState;
 use aruna_core::reducer::revocation::revoked_token_entry;
@@ -17,6 +19,9 @@ use commonstorage::backup::BackupError;
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display, Formatter};
 
+/// What a refusal names, since data of any other build was never tried.
+pub(super) const TAKEN: &str = "Only data of the releases 3.0.0-alpha.159, 3.0.0-alpha.231 and \
+     3.0.0-alpha.232 can be taken.";
 /// The longest time in seconds between a revocation and its end that release 3.0.0-alpha.159 can
 /// write, with room for the time between the two clock readings.
 const LATEST_END: u64 = MAX_TOKEN_LIFETIME + 2 * REVOCATION_GRACE_SECS;
@@ -26,13 +31,17 @@ const LATEST_END: u64 = MAX_TOKEN_LIFETIME + 2 * REVOCATION_GRACE_SECS;
 pub enum Release {
     #[value(name = "3.0.0-alpha.159")]
     Alpha159,
+    /// Stores everything as the next one, so only the operator names it and [`Release::of`] answers
+    /// the next one.
+    #[value(name = "3.0.0-alpha.231")]
+    Alpha231,
     #[value(name = "3.0.0-alpha.232")]
     Alpha232,
 }
 
 impl Release {
-    /// The release that wrote `old`. Traces of the later one decide. Nothing proves the earlier one,
-    /// so without a trace the `named` release counts.
+    /// The release that wrote `old`. Traces of the later one decide, and a server that ran without
+    /// leaving one is of the earlier one. One that never ran shows nothing, so it has to be `named`.
     pub(super) fn of(old: &OldNode, named: Option<Self>) -> Result<Self, BackupError> {
         let traces = later_traces(old)?;
         match named {
@@ -41,7 +50,12 @@ impl Release {
                 Self::Alpha159,
                 traces.join(", ")
             ))),
+            Some(Self::Alpha231) => Ok(Self::Alpha232),
             _ if !traces.is_empty() => Ok(Self::Alpha232),
+            None if !old.holds_rows(TASK_TIMER_KEYSPACE)? => Err(refused(format!(
+                "this node never ran for long enough to show which release wrote it. Name that \
+                 release with `--release`. {TAKEN}"
+            ))),
             named => Ok(named.unwrap_or(Self::Alpha159)),
         }
     }
@@ -68,6 +82,7 @@ impl Display for Release {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Alpha159 => "3.0.0-alpha.159",
+            Self::Alpha231 => "3.0.0-alpha.231",
             Self::Alpha232 => "3.0.0-alpha.232",
         })
     }

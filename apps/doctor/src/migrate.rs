@@ -20,7 +20,7 @@ use compare::{OpenShards, read_shards};
 use irokle::DatabaseStorage;
 use irokle::storage::StoragePressure;
 use kinds::{Entry, Kind, graph_entry, node_entry};
-use release::Release;
+use release::{Release, TAKEN};
 use rows::{Fate, NewRows, OldNode, RowCount, Run, Written, count_written};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -100,8 +100,10 @@ pub async fn migrate_node(request: MigrateRequest, named: Option<Release>) -> Re
     println!("{}", serde_json::to_string_pretty(&output)?);
     if !output.problems.is_empty() {
         let problems = output.problems.join("\n- ");
-        let message =
-            format!("this node cannot be migrated, and nothing was written:\n- {problems}");
+        let message = format!(
+            "this node cannot be migrated, and nothing was written. {TAKEN} What stands in the \
+             way:\n- {problems}"
+        );
         return Err(refused(message).into());
     }
     let Some(to) = &output.to else {
@@ -234,7 +236,10 @@ impl MigrateOutput {
             let release = old.release.to_string();
             let row = release.as_bytes();
             run.new.write(NODE_STATE_KEYSPACE, SOURCE_ROW, row)?;
-            let note = format!("this node comes from release {release}");
+            let note = format!(
+                "this node comes from release {}, or {release}",
+                Release::Alpha231
+            );
             run.notes.push(note);
         }
         later_rows::report_told(&mut run);

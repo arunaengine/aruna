@@ -193,8 +193,17 @@ async fn first_start_known() {
         (old.node, old.realm)
     };
     // Stopped before the fence: nothing tells the release, so the operator has to name it.
-    assert_eq!(release(&folder, None), Release::Alpha159);
-    assert_eq!(release(&folder, Some(Release::Alpha232)), Release::Alpha232);
+    let timers = open_database(&folder.from).existing_keyspace(TASK_TIMER_KEYSPACE);
+    timers.unwrap().unwrap().clear().unwrap();
+    let asked = Release::of(&folder.open(), None).unwrap_err().to_string();
+    for (named, stored) in [
+        (Release::Alpha159, Release::Alpha159),
+        (Release::Alpha231, Release::Alpha232),
+        (Release::Alpha232, Release::Alpha232),
+    ] {
+        assert_eq!(release(&folder, Some(named)), stored);
+        assert!(asked.contains(&named.to_string()), "{asked}");
+    }
     // Stopped later in its first start, or started once and never met a management node.
     start_step(&folder, RaiseFenceOperation::new(node, realm)).await;
     let row = |folder: &OldFolder, key: &[u8]| {

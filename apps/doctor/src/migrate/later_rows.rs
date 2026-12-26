@@ -54,7 +54,7 @@ pub(super) const HIDDEN_DATASETS: &str = "automations and their runs asked for p
 pub(super) const ENDED_LINKS: &str =
     "share links end, since their makers had all their logins ended after they made them";
 pub(super) const EARLY_CUTS: &str = "accounts had their logins ended, perhaps before release 3.0.0-alpha.230. That end is read a week \
-     too early, as release 3.0.0-alpha.232 does";
+     too early, as the old release does";
 pub(super) const MERGED_USERS: &str =
     "accounts were merged into another one. The person reaches the bucket keys of both now";
 pub(super) const OPEN_KEYS: &str =

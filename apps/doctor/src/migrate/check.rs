@@ -13,7 +13,7 @@ use super::earlier_rows::{NARROW_LINKS, read_facts, read_link};
 use super::kinds::{Kind, kind_in};
 use super::later_rows::{Told, tell_row};
 use super::registers::{REGISTER_SPACES, RegisterWrite, counting_writes, writer_view};
-use super::release::Release;
+use super::release::{Release, TAKEN};
 use super::rows::{OldNode, RowError, decode};
 use super::sync_store::is_left;
 use crate::bundle::{check_target_path, node_id};
@@ -213,7 +213,7 @@ impl Check {
         if !check.problems.is_empty() {
             let problems = check.problems.join("\n- ");
             return Err(refused(format!(
-                "this node cannot be checked:\n- {problems}"
+                "this node cannot be checked. {TAKEN} What stands in the way:\n- {problems}"
             )));
         }
         let own = *check.node.id();
@@ -1284,7 +1284,7 @@ pub(super) const NO_FACTS: &str = "no facts about the node itself (addresses, ex
 pub(super) const OTHER_ROWS: &str = "rows of an unknown form, which were not compared";
 pub(super) const ODD_HISTORY: &str =
     "rows of the old history have an unknown form, which stops the migration";
-const FIRST_STEP: &str = "The first step changes this folder, and release 3.0.0-alpha.232 cannot read all of it \
+const FIRST_STEP: &str = "The first step changes this folder, and the old release cannot read all of it \
      afterwards. Only a copy from before that step is a way back.\nThe step gives some rows \
      another form. Only `migrate --dry-run` after it names every row that still stops the migration.";
 /// The finding that only the old release can solve.

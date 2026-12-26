@@ -41,7 +41,7 @@ pub(super) fn kind_in(release: Release, name: &str) -> Option<Kind> {
     // The earlier release did not have such rows.
     let later = |kind| match release {
         Release::Alpha159 => Kind::Absent,
-        Release::Alpha232 => kind,
+        Release::Alpha231 | Release::Alpha232 => kind,
     };
     if name == names::CRAQLE_ROWS_KEYSPACE {
         return Some(Kind::Absent);
