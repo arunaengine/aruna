@@ -1157,7 +1157,8 @@ keeps the private half as its token and passes the public one as `token_public_k
 `encrypted_buckets` to `POST /access/credentials`. The node never gets the token. S3 clients send its
 lowercase hex as `aws_session_token` (`~/.aws/credentials`); it does not work in presigned URLs. An
 unlocked or node managed bucket issues the keys for the token at once, and for a locked one a key
-holder issues what `key_requests` lists. Revoking the credential ends them.
+holder issues what `key_requests` lists. Revoking the credential or a key rotation ends them.
+`GET /data/buckets/{bucket}/storage/encryption/tokens` lists the issued ones.
 
 Over S3, encrypted buckets report `AES256`, and `PutBucketEncryption` with `AES256` enables
 `node_managed` encryption; disabling encryption is REST-only, and KMS or SSE-C headers are rejected.
