@@ -4,7 +4,6 @@
 
 use super::*;
 use aruna_core::metadata::api::CreateDocumentPayload;
-use aruna_core::placement::resolve_shard_holders;
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use aruna_core::structs::placement::record::METADATA_HANDLE;
 use aruna_core::structured_id::{BucketId, MetaResourceId, PlacementHandle, StructuredId};
@@ -98,6 +97,13 @@ fn frozen_holders_checked() {
     operation.first().unwrap();
     let deletes = operation.next(stored(&foreign));
     assert_eq!(deletes, Ok(Next::Done(foreign.clone())));
+    // One of the frozen holders is left and may know more changes of the caller.
+    let holders = resolve_shard_holders(&config, &foreign.placement);
+    let kept = record(&config, id, holders[1]);
+    let mut operation = HeldRecordOperation::to_delete(config.clone(), holder, id);
+    operation.first().unwrap();
+    let deletes = operation.next(stored(&kept));
+    assert!(matches!(deletes, Err(HeldRecordError::Unavailable(_))));
     let mut operation = HeldRecordOperation::new(config, holder, id);
     operation.first().unwrap();
     assert!(matches!(

@@ -14,7 +14,7 @@ use aruna_core::keyspaces::{
 use aruna_core::metadata::protocol::MetadataTransportMessage;
 use aruna_core::metadata::{GraphLifecycleRecord, MetadataEventRecord};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::placement::holds_placement;
+use aruna_core::placement::{holds_placement, resolve_shard_holders};
 use aruna_core::rows::{decode, read_row, values};
 use aruna_core::storage_entries::{create_event_key, graph_lifecycle_key, metadata_document_key};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
@@ -22,6 +22,7 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::Key;
+use aruna_ops_identity::forward::routing::holder_intersection;
 use ulid::Ulid;
 
 pub fn routed_record_matches(
@@ -239,7 +240,8 @@ pub struct HeldRecordOperation {
 }
 
 impl HeldRecordOperation {
-    /// For a deletion, which a holder that came later writes as well.
+    /// For a deletion, which the present holders write as well once no frozen holder is left. Before,
+    /// a frozen one may have seen changes of the caller that did not arrive here yet.
     pub fn to_delete(config: RealmConfigDocument, node_id: NodeId, document_id: Ulid) -> Self {
         Self {
             needs_place: false,
@@ -275,7 +277,11 @@ impl HeldRecordOperation {
                 "metadata registry record does not match its structured placement".to_string(),
             ));
         }
-        if self.needs_place && !record.holder_node_ids.contains(&self.local_node_id) {
+        let frozen = &record.holder_node_ids;
+        let is_replaced = !self.needs_place
+            && holder_intersection(&resolve_shard_holders(&self.config, &placement), frozen)
+                .is_empty();
+        if !is_replaced && !frozen.contains(&self.local_node_id) {
             return Err(HeldRecordError::Unavailable(
                 "node is not a frozen holder for this metadata document".to_string(),
             ));
