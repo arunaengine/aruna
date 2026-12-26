@@ -18,6 +18,7 @@ use aruna_core::structs::storage::encryption::{BucketEncryption, BucketKeyError,
 use aruna_core::structs::storage::holders::KeyLookup;
 use aruna_core::types::Value;
 use aruna_core::user::id::UserId;
+use aruna_ops_identity::users::read_document::{PersonAccountsOperation, ReadUserError};
 use thiserror::Error;
 
 use crate::s3::bucket::seal_missing::{SealMissingError, SealMissingInput, SealMissingOperation};
@@ -43,6 +44,7 @@ impl From<IoError> for SealPublishedError {
 
 #[derive(Debug, PartialEq)]
 enum SealState {
+    ReadAccounts,
     ScanSettings,
     ReadBucket,
     Seal,
@@ -50,13 +52,15 @@ enum SealState {
 
 type Step = Result<Next<Vec<String>>, SealPublishedError>;
 
-/// Seals copies for the publisher of `record`; answers the buckets that sealed one. A locked
-/// bucket is skipped: its next unlock seals the missing copies.
+/// Seals copies for the publisher of `record`, also where an account merged into theirs is the
+/// holder; answers the buckets that sealed one. A locked bucket waits for its next unlock.
 #[derive(Debug, PartialEq)]
 pub struct SealPublishedOperation {
     realm_id: RealmId,
     node_id: NodeId,
     record: UserKeyRecord,
+    /// The answers for the publisher and for the accounts merged into theirs.
+    lookups: BTreeMap<UserId, KeyLookup>,
     state: SealState,
     pages: PrefixPages,
     page: VecDeque<(String, BucketKeyRef)>,
@@ -70,12 +74,24 @@ impl SealPublishedOperation {
             realm_id,
             node_id,
             record,
-            state: SealState::ScanSettings,
+            lookups: BTreeMap::new(),
+            state: SealState::ReadAccounts,
             pages: PrefixPages::new(BUCKET_ENCRYPTION_KEYSPACE, Vec::new(), PAGE),
             page: VecDeque::new(),
             current: None,
             sealed: Vec::new(),
         }
+    }
+
+    /// Without the accounts merged into it, the publisher's own account still gets its copies.
+    fn accounts_read(&mut self, accounts: Vec<UserId>) -> Step {
+        let user_id = self.record.user_id;
+        let keys = KeyLookup::Keys(vec![self.record.clone()]);
+        let merged = |account| (account, KeyLookup::Merged(user_id, Box::new(keys.clone())));
+        self.lookups = accounts.into_iter().map(merged).collect();
+        self.lookups.insert(user_id, keys);
+        self.state = SealState::ScanSettings;
+        Ok(Next::Call(self.pages.call()))
     }
 
     fn page_read(&mut self, result: IoResult) -> Step {
@@ -109,14 +125,13 @@ impl SealPublishedOperation {
         let Some(info) = value.and_then(|value| BucketInfo::from_bytes(&value).ok()) else {
             return Ok(self.next_bucket());
         };
-        let user_id = self.record.user_id;
         let input = SealMissingInput {
             bucket: bucket.clone(),
             group_id: info.group_id,
             realm_id: self.realm_id,
             node_id: self.node_id,
             key,
-            lookups: BTreeMap::from([(user_id, KeyLookup::Keys(vec![self.record.clone()]))]),
+            lookups: self.lookups.clone(),
         };
         self.state = SealState::Seal;
         self.current = Some(bucket);
@@ -141,11 +156,16 @@ impl Operation for SealPublishedOperation {
     type Error = SealPublishedError;
 
     fn first(&mut self) -> Step {
-        Ok(Next::Call(self.pages.call()))
+        let accounts = PersonAccountsOperation::new(self.record.user_id);
+        Ok(Next::Call(IoCall::child(accounts)))
     }
 
     fn next(&mut self, result: IoResult) -> Step {
         match self.state {
+            SealState::ReadAccounts => {
+                let accounts = result.child::<Vec<UserId>, ReadUserError>()?;
+                self.accounts_read(accounts.unwrap_or_default())
+            }
             SealState::ScanSettings => self.page_read(result),
             SealState::ReadBucket => self.bucket_read(result.value()?),
             SealState::Seal => {
@@ -167,11 +187,14 @@ mod tests {
     use crate::s3::bucket::encryption::{EnableEncryptionOperation, EnableInput};
     use crate::s3::bucket::key::install::{InstallInput, InstallKeyOperation};
     use aruna_blob::blob::BlobHandler;
+    use aruna_core::calls::ChildOutcome;
     use aruna_core::compute::SecretBytes;
     use aruna_core::effects::StorageEffect;
     use aruna_core::events::{Event, StorageEvent};
-    use aruna_core::keyspaces::{AUTH_KEYSPACE, KEY_COPY_KEYSPACE};
+    use aruna_core::keyspaces::{AUTH_KEYSPACE, KEY_COPY_KEYSPACE, USER_KEYSPACE};
     use aruna_core::node::vault::NodeVaultKey;
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::user::User;
     use aruna_core::structs::placement::record::PlacementRef;
     use aruna_core::structs::storage::blob::{Backend, BackendConfig};
     use aruna_core::structs::storage::encryption::{
@@ -180,6 +203,7 @@ mod tests {
     use aruna_core::structs::storage::format::Compression;
     use aruna_core::types::Key;
     use aruna_core::user::id::UserId;
+    use aruna_core::user::validation::{MERGED_INTO_ATTRIBUTE, MERGED_PREFIX};
     use aruna_runner::driver::{DriverContext, drive};
     use std::collections::HashMap;
     use std::time::SystemTime;
@@ -324,6 +348,41 @@ mod tests {
         let second = SealPublishedOperation::new(realm_id, node_id, key_record(admin, 9, node_id));
         let sealed = drive(second, &context).await;
         assert_eq!(sealed, Ok(vec!["sealed".to_string()]));
+
+        // The admin was merged into another account, whose key opens the bucket from then on, but
+        // only once the records of both name the merge.
+        let primary = UserId::new(Ulid::from_bytes([7; 16]), realm_id);
+        let lists = format!("{MERGED_PREFIX}{}", admin.user_ulid);
+        let records = [
+            (admin, MERGED_INTO_ATTRIBUTE.to_string(), primary),
+            (primary, lists, admin),
+        ];
+        let mut answers = Vec::new();
+        for (user_id, attribute, other) in records {
+            let user = User {
+                user_id,
+                name: "person".to_string(),
+                subject_ids: Vec::new(),
+                alias_user_ids: Default::default(),
+                attributes: [(attribute, other.to_string())].into(),
+            };
+            let actor = Actor {
+                node_id,
+                user_id,
+                realm_id,
+            };
+            let write = StorageEffect::Write {
+                key_space: USER_KEYSPACE,
+                key: user_id.to_bytes().into(),
+                value: user.to_bytes(&actor).unwrap().into(),
+                txn_id: None,
+            };
+            storage.send_storage_effect(write).await;
+            let key = key_record(primary, 10, node_id);
+            let seal = SealPublishedOperation::new(realm_id, node_id, key);
+            answers.push(drive(seal, &context).await.unwrap());
+        }
+        assert_eq!(answers, [Vec::new(), vec!["sealed".to_string()]]);
     }
 
     fn operation() -> SealPublishedOperation {
@@ -367,7 +426,10 @@ mod tests {
     fn skips_unsealable_buckets() {
         // A plain bucket is never read; a bucket without a record is skipped.
         let mut operation = operation();
-        assert_eq!(operation.first(), scan_call(None));
+        let _ = operation.first();
+        let accounts = Ok::<_, ReadUserError>(vec![operation.record.user_id]);
+        let accounts = IoResult::Child(ChildOutcome::new(accounts));
+        assert_eq!(operation.next(accounts), scan_call(None));
         let page = settings_page(
             vec![
                 ("plain", BucketEncryption::default()),
