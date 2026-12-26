@@ -455,6 +455,12 @@ impl Holder {
         if received == Received::Accepted {
             self.accept(message);
         }
+        // The change of a deleted document is refused, but the holders compare its revision.
+        if let Some(history) = self.histories.get_mut(&message.record.document_id())
+            && history.deleted.is_some()
+        {
+            history.revision = history.revision.max(Some(message.change.current));
+        }
         received == Received::Early
     }
 

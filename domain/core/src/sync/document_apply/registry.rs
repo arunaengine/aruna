@@ -93,14 +93,10 @@ impl RowPlan for GraphLifecyclePlan {
         let Some(delete) = delete_record(rows, record.document_id)? else {
             return Ok(Planned::output(false));
         };
-        let (live, registry) = registry_live(rows, record.group_id, record.document_id, &delete)?;
-        if !delete.covers_graph(record) || live {
+        if !delete.covers_graph(record) {
             return Ok(Planned::output(false));
         }
-        let deletes = registry
-            .as_ref()
-            .map(registry_delete_entries)
-            .unwrap_or_default();
+        let deletes = registry_cleanup(rows, &delete)?;
         let writes = vec![(space, key, self.primary_bytes.clone().into())];
         Ok(Planned::changes(true, deletes, writes))
     }
@@ -120,26 +116,9 @@ impl RowPlan for DocumentLifecyclePlan {
     fn plan(&self, rows: &mut PlanRows) -> Step<Planned<bool>> {
         let record = &self.record;
         let writes = lifecycle_entries(rows, record, &self.change)?;
-        let cleanup = if let MetadataLifecycleRecord::Delete { event } = record
-            && event.tombstone.is_deleted()
-        {
-            let current = delete_record(rows, record.document_id())?;
-            if writes.is_some() {
-                Some(event.clone())
-            } else {
-                current
-            }
-        } else {
-            None
-        };
-        let deletes = match cleanup.as_ref() {
-            Some(delete) => registry_cleanup(
-                rows,
-                delete.tombstone.group_id,
-                delete.tombstone.document_id,
-                delete,
-            )?,
-            None => Vec::new(),
+        let deletes = match record {
+            MetadataLifecycleRecord::Delete { event } => registry_cleanup(rows, event)?,
+            _ => Vec::new(),
         };
         if writes.is_none() && deletes.is_empty() {
             return Ok(Planned::output(false));
@@ -332,9 +311,8 @@ fn lifecycle_entries(
     // One lifecycle target carries every event: an older concurrent upsert still belongs in
     // the event log, but never moves the lifecycle revision back.
     let stale = lifecycle_stale(rows, &target, change)?;
-    if stale && record.upsert().is_none() {
-        return Ok(None);
-    }
+    let revision = shard_revision_entry(&target, change).map_err(invalid)?;
+    let revision = (!stale).then_some(revision);
     if let Some(event) = record.upsert() {
         validate_metadata_event(event)?;
         if create_fence(rows, event)? {
@@ -373,12 +351,19 @@ fn lifecycle_entries(
             }
             entries
         }
-        MetadataLifecycleRecord::Delete { event } => document_delete_entries(event, rows.now_ms())?,
+        // The revision of a newer change never holds a deletion back.
+        MetadataLifecycleRecord::Delete { event } => {
+            let order =
+                |delete: &MetadataDeleteRecord| (delete.tombstone.updated_at_ms, delete.event_id);
+            let stored = delete_record(rows, record.document_id())?;
+            match stored.is_some_and(|stored| order(&stored) >= order(event)) {
+                true => Vec::new(),
+                false => document_delete_entries(event, rows.now_ms())?,
+            }
+        }
     };
-    if !stale {
-        entries.push(shard_revision_entry(&target, change).map_err(invalid)?);
-    }
-    Ok(Some(entries))
+    entries.extend(revision);
+    Ok((!entries.is_empty()).then_some(entries))
 }
 
 /// The accepted create event of a document, if any: the first row of its event log.
@@ -448,7 +433,8 @@ fn graph_record(rows: &mut PlanRows, graph_iri: &str) -> Step<Option<GraphLifecy
     Ok(Some(postcard::from_bytes(&value).map_err(invalid)?))
 }
 
-fn delete_record(rows: &mut PlanRows, document_id: Ulid) -> Step<Option<MetadataDeleteRecord>> {
+/// The stored deletion of a document. It is final, whatever change comes before or after it.
+pub fn delete_record(rows: &mut PlanRows, document_id: Ulid) -> Step<Option<MetadataDeleteRecord>> {
     let key = document_lifecycle_key(document_id);
     let Some(value) = rows.read(DOCUMENT_LIFECYCLE_KEYSPACE, key)? else {
         return Ok(None);
@@ -464,49 +450,28 @@ fn delete_record(rows: &mut PlanRows, document_id: Ulid) -> Step<Option<Metadata
 
 /// Whether a stored delete, a graph tombstone or the deletion of its group fences this event out.
 pub fn create_fence(rows: &mut PlanRows, event: &MetadataEventRecord) -> Step<bool> {
-    let fenced = match delete_record(rows, event.record.document_id)? {
-        Some(delete) => event.event_id <= delete.deleted_after_id,
-        None => {
-            graph_record(rows, &event.record.graph_iri)?.is_some_and(|record| record.is_deleted())
-        }
-    };
-    if !fenced {
-        return group_fence(rows, event.record.group_id);
-    }
-    Ok(fenced)
+    Ok(record_fenced(rows, &event.record)? || group_fence(rows, event.record.group_id)?)
 }
 
 /// Whether a stored delete or graph tombstone fences this registry record out.
 pub fn record_fenced(rows: &mut PlanRows, record: &MetadataRegistryRecord) -> Step<bool> {
-    if let Some(delete) = delete_record(rows, record.document_id)? {
-        return Ok(!registry_live(rows, record.group_id, record.document_id, &delete)?.0);
-    }
-    Ok(graph_record(rows, &record.graph_iri)?.is_some_and(|record| record.is_deleted()))
+    Ok(delete_record(rows, record.document_id)?.is_some()
+        || graph_record(rows, &record.graph_iri)?.is_some_and(|record| record.is_deleted()))
 }
 
 fn registry_cleanup(
     rows: &mut PlanRows,
-    group_id: Ulid,
-    document_id: Ulid,
     delete: &MetadataDeleteRecord,
 ) -> Step<Vec<(KeySpace, Key)>> {
-    if !delete.deletes_document(group_id, document_id) {
-        return Ok(Vec::new());
-    }
     let target = DocumentTarget::MetadataRegistry {
-        group_id,
-        document_id,
+        group_id: delete.tombstone.group_id,
+        document_id: delete.tombstone.document_id,
     };
     // A missing registry row means cleanup already ran; an equal delete replay stays a no-op.
     let Some(value) = rows.read(target.storage_keyspace(), target.storage_key())? else {
         return Ok(Vec::new());
     };
     let record: MetadataRegistryRecord = postcard::from_bytes(&value).map_err(invalid)?;
-    if record.updated_at_ms > delete.tombstone.updated_at_ms
-        || record.last_event_id > delete.deleted_after_id
-    {
-        return Ok(Vec::new());
-    }
     Ok(registry_delete_entries(&record))
 }
 
@@ -609,23 +574,4 @@ pub fn document_delete_entries(
         entries.push(graph_prune_entry(&job).map_err(invalid)?);
     }
     Ok(entries)
-}
-
-fn registry_live(
-    rows: &mut PlanRows,
-    group_id: Ulid,
-    document_id: Ulid,
-    delete: &MetadataDeleteRecord,
-) -> Step<(bool, Option<MetadataRegistryRecord>)> {
-    let target = DocumentTarget::MetadataRegistry {
-        group_id,
-        document_id,
-    };
-    let Some(value) = rows.read(target.storage_keyspace(), target.storage_key())? else {
-        return Ok((false, None));
-    };
-    let record: MetadataRegistryRecord = postcard::from_bytes(&value).map_err(invalid)?;
-    let live = record.updated_at_ms > delete.tombstone.updated_at_ms
-        || record.last_event_id > delete.deleted_after_id;
-    Ok((live, Some(record)))
 }

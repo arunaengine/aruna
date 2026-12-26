@@ -12,8 +12,8 @@ use super::events::{ApplyEventPlan, ApplyOutcome};
 use super::followups::{FollowUpNode, followup_id, followup_row, order_rows};
 use super::quarantine::quarantine_entries;
 use super::registry::{
-    PidMappingPlan, Row, accepted_create, create_fence, event_logged, lifecycle_stale,
-    placement_fence, same_create_event, validate_metadata_event, want_fences,
+    PidMappingPlan, Row, accepted_create, create_fence, delete_record, event_logged,
+    lifecycle_stale, placement_fence, same_create_event, validate_metadata_event, want_fences,
 };
 use super::{ApplyError, PlacementOutcome, Step, invalid};
 use crate::deferred_topics::DocumentSyncDependency;
@@ -281,6 +281,10 @@ impl RowPlan for CreateBatchPlan {
                         .push((apply.target.clone(), apply.record.clone()));
                 }
                 Verdict::Skip => {}
+                Verdict::Deleted { with_revision } => {
+                    let revision = candidate.revision.iter().filter(|_| with_revision);
+                    rows.stage(Vec::new(), revision.cloned().collect());
+                }
                 Verdict::Defer(dependency, message) => {
                     outcome.notes.push(note(apply, message));
                     held.insert(apply.identity.topic);
@@ -343,8 +347,14 @@ struct Candidate {
 
 /// What the batch does with one candidate.
 enum Verdict {
-    Accept { with_revision: bool },
+    Accept {
+        with_revision: bool,
+    },
     Skip,
+    /// The document is deleted for good. Only its newest revision may move on.
+    Deleted {
+        with_revision: bool,
+    },
     Defer(Option<DocumentSyncDependency>, &'static str),
     Reject(&'static str, &'static str),
 }
@@ -387,6 +397,18 @@ impl BatchRun {
         }
         if let Some(mapping) = &apply.mapping {
             rows.want(ID_MAPPING_KEYSPACE, persistent_id_key(mapping.target));
+        }
+        if delete_record(rows, document_id)?.is_some() {
+            // The holders compare this revision, in whichever order the change and the deletion came.
+            let with_revision = match &apply.lifecycle_revision {
+                Some(revision) => {
+                    !lifecycle_stale(rows, &apply.target, revision)?
+                        && placement_fence(rows, &apply.record.record)?
+                            == PlacementOutcome::Accepted(())
+                }
+                None => false,
+            };
+            return Ok(Verdict::Deleted { with_revision });
         }
         if create_fence(rows, &apply.record)? {
             return Ok(Verdict::Skip);
