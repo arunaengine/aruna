@@ -933,6 +933,7 @@ fn map_bucket_section(result: BucketSearchExecution) -> BucketsSection {
         .fanout_stats
         .failed_partitions
         .iter()
+        .chain(&result.fanout_stats.omitted)
         .map(ToString::to_string)
         .collect::<Vec<_>>();
     if result.fanout_stats.discovery_failed {
@@ -1023,10 +1024,7 @@ async fn run_groups(
             // Per-result visibility: only disclose a group the caller can read,
             // mirroring document search (READ on the group's data root).
             let path = format!("/{realm_id}/g/{}/data/**", group.group_id);
-            if crate::auth::ensure_permission(state, auth, path, Permission::READ)
-                .await
-                .is_ok()
-            {
+            if crate::auth::permission_granted(state, auth, path, Permission::READ).await? {
                 let group_id = group.group_id.to_string();
                 hits.push(GroupHit {
                     group_id: group_id.clone(),
