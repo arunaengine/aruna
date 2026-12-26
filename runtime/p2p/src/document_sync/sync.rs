@@ -285,7 +285,15 @@ impl DocumentSyncService {
                         short_display_id(peer),
                         duration_ms(elapsed)
                     ));
-                    warn!(%peer, context = %context, error = %error, "Document sync peer sync failed; deferring to resync scheduler");
+                    match error {
+                        // A peer that is passed over was reported when it fell silent.
+                        NetError::Connection(_) => {
+                            debug!(%peer, context = %context, "Passed over a silent peer")
+                        }
+                        _ => {
+                            warn!(%peer, context = %context, error = %error, "Document sync peer sync failed; deferring to resync scheduler")
+                        }
+                    }
                     if first_error.is_none() {
                         first_error = Some(error.to_string());
                     }
@@ -323,19 +331,19 @@ impl DocumentSyncService {
         topic_id: ::irokle::TopicId,
         selection: PeerSelection,
     ) -> Result<()> {
-        let net = self.net.clone();
+        let service = self.clone();
         Self::sync_peer_fanout(
             selection,
             format!("document sync topic {topic_id}"),
             move |peer| {
-                let net = net.clone();
+                let service = service.clone();
                 async move {
-                    match timeout(PEER_SYNC_TIMEOUT, net.sync_peer_now(peer, topic_id)).await {
-                        Ok(Ok(())) => Ok(()),
+                    let sync = service.net.sync_peer_now(peer, topic_id);
+                    match service.away.exchange(peer, sync).await? {
+                        Ok(()) => Ok(()),
                         // Irokle schedules the pages left after its budget.
-                        Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
-                        Ok(Err(error)) => Err(NetError::Bootstrap(error.to_string())),
-                        Err(_) => Err(NetError::Timeout(PEER_SYNC_TIMEOUT)),
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+                        Err(error) => Err(NetError::Bootstrap(error.to_string())),
                     }
                 }
             },
@@ -412,12 +420,8 @@ impl DocumentSyncService {
     async fn sync_batch_with(&self, peer: PeerId, topic_ids: Vec<::irokle::TopicId>) -> Result<()> {
         let peer_addr = peer_endpoint_addr(peer)?;
         // Irokle bounds each exchange, but not the wait for an outbound slot.
-        let results = timeout(
-            PEER_SYNC_TIMEOUT,
-            self.net.sync_topics_now(peer_addr, &topic_ids),
-        )
-        .await
-        .map_err(|_| NetError::Timeout(PEER_SYNC_TIMEOUT))?;
+        let sync = self.net.sync_topics_now(peer_addr, &topic_ids);
+        let results = self.away.exchange(peer, sync).await?;
         finish_batch_sync(peer, &results)
     }
 

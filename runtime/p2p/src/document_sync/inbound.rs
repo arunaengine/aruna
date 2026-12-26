@@ -21,8 +21,9 @@ impl DocumentSyncService {
     /// peer immediately. It is not pooled: streams over it toward the dialer are
     /// never accepted by the accept loop.
     pub fn register_inbound_connection(&self, connection: &iroh::endpoint::Connection) {
-        self.net
-            .note_peer_reachable(node_to_peer(&connection.remote_id()));
+        let peer = node_to_peer(&connection.remote_id());
+        self.away.heard(&peer);
+        self.net.note_peer_reachable(peer);
     }
 
     /// Admission for one inbound sync stream, decided before any payload byte
@@ -57,6 +58,7 @@ impl DocumentSyncService {
     ) -> Result<Vec<::irokle::TopicId>> {
         let stream_started = Instant::now();
         let _permit = self.admit_inbound(peer)?;
+        self.away.heard(&node_to_peer(&peer));
         self.net.note_peer_reachable(node_to_peer(&peer));
         let BiStream(mut send, mut recv, _) = stream;
         let mut byte_reservation =
