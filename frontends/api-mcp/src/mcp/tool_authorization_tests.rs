@@ -633,17 +633,30 @@ async fn deny_tools(fixture: &Fixture) {
 // The policies of a group reach the tools that write a dataset which only other nodes hold.
 #[tokio::test]
 async fn forwarded_policy_stops() {
+    use aruna_core::structs::placement::record::NodePlacementEntry;
     let fixture = fixture().await;
     let id = seed_document(&fixture, "datasets/held-elsewhere").await;
     let (server, realm_id) = (&fixture.server, fixture.auth.realm_id);
     let (context, node_id) = (server.state.get_ctx(), server.state.get_node_id());
+    deny_tools(&fixture).await;
+    // The record that a holder answers with is judged like one that is found here.
+    let arguments = IdInput { id: id.to_string() };
+    let extras = super::super::tool_extras("delete_dataset", &arguments).unwrap();
+    let probed = super::forwarded_probe(server, &fixture.auth, id, extras).await;
+    let refused = error_body(probed.expect_err("the policy refuses the tool"));
+    assert_eq!(refused["code"], "Forbidden");
     let config = aruna_ops_identity::document_repository::GetConfigOperation::new(realm_id);
     let mut config = drive(config, &context).await.unwrap();
     let other = iroh::SecretKey::from_bytes(&[12u8; 32]).public();
     config.ensure_node(other, RealmNodeKind::Server);
-    // A device checks with its own copy, while a server would ask the other node for the record.
-    let owner = fixture.auth.user_id;
-    config.ensure_node(node_id, RealmNodeKind::User { owner });
+    config.placement_map = vec![NodePlacementEntry {
+        node_id,
+        location: String::new(),
+        weight: 0,
+        full: false,
+        draining: false,
+        labels: Default::default(),
+    }];
     let actor = Actor {
         node_id,
         user_id: fixture.auth.user_id,
@@ -654,7 +667,7 @@ async fn forwarded_policy_stops() {
     write_doc(&context, REALM_CONFIG_KEYSPACE, key, row.into()).await;
     let holds = crate::lookup::origin_holds(&server.state, id).await;
     assert_eq!(holds, Some(false), "this node holds nothing now");
-    deny_tools(&fixture).await;
+    // Without an answer of the holder nobody knows the group, so nothing is written.
     let parts = || Extension(parts_with(Some(fixture.auth.clone())));
     let replace = ReplaceDatasetInput {
         id: id.to_string(),
@@ -662,12 +675,12 @@ async fn forwarded_policy_stops() {
         public: None,
     };
     let replaced = server.replace_dataset(parts(), Parameters(replace)).await;
-    let refused = denied_body(replaced, "the policy refuses the tool");
-    assert_eq!(refused["code"], "Forbidden");
+    let refused = denied_body(replaced, "no holder has answered");
+    assert_eq!(refused["code"], "Service unavailable");
     let input = Parameters(IdInput { id: id.to_string() });
     let deleted = server.delete_dataset(parts(), input).await;
-    let refused = denied_body(deleted, "the policy refuses the tool");
-    assert_eq!(refused["code"], "Forbidden");
+    let refused = denied_body(deleted, "no holder has answered");
+    assert_eq!(refused["code"], "Service unavailable");
 }
 
 // The policies of a group reach the tools that name a job of the caller in it.
