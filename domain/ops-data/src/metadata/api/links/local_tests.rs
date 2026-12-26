@@ -232,6 +232,7 @@ fn describe_readable(document_id: Ulid) -> DescribeOperation {
         auth: None,
         document_id,
         postings: Vec::new(),
+        shards: None,
         stage: DescribeStage::Readable(record),
     }
 }
