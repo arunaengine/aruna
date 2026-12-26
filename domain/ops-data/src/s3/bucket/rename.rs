@@ -28,7 +28,7 @@ use aruna_core::structs::storage::blob::{
     BackendLocation, BackendRef, BlobHeadKey, BlobVersion, BlobVersionState, BucketInfo,
     CurrentVersionPointer, HashIndex, ManagedCopyRecord, VersionKey, ensure_confined_path,
 };
-use aruna_core::structs::storage::bucket_metadata::release_marker;
+use aruna_core::structs::storage::bucket_metadata::{RELEASE_TAG, release_marker};
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::format::{CompressionMigration, EncodingClass};
 use aruna_core::structs::storage::group_backend::MAX_KEY_LEN;
@@ -1140,9 +1140,10 @@ fn describe(
         .iter()
         .map(|(key, _)| key.version_id)
         .collect();
-    let mut movable = true;
+    let (mut movable, mut release) = (true, false);
     for (key, value) in &found.versions {
         let version = BlobVersion::from_bytes(value)?;
+        release |= version.metadata.contains_key(RELEASE_TAG);
         if Some(key.version_id) == item.current {
             item.deleted = version.is_deleted();
         }
@@ -1165,6 +1166,9 @@ fn describe(
         Some(format!("the key `{}` is renamed as well", item.to))
     } else if uploads.contains(&item.from) || uploads.contains(&item.to) {
         Some("a multipart upload to the key is open".to_string())
+    } else if release {
+        // Its release would lose the hold on its files.
+        Some("the key describes a published release".to_string())
     } else if !movable {
         Some("the key holds encrypted, referenced or unfinished versions".to_string())
     } else {
