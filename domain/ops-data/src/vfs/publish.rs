@@ -21,7 +21,7 @@ use crate::s3::object::put::{
     PutObjectConfig, PutObjectError, PutObjectOperation, PutObjectResult, RowFence,
 };
 use aruna_core::calls::{IoCall, IoResult, Next};
-use aruna_core::errors::StorageError;
+use aruna_core::errors::{BlobError, StorageError};
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{NFS_STATE_KEYSPACE, VFS_WATCH_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
@@ -615,6 +615,7 @@ pub(crate) fn refusal(error: &PutObjectError) -> Option<VfsError> {
         PutObjectError::QuotaExceeded { .. } | PutObjectError::QuotaGateError(_) => {
             Some(VfsError::QuotaExceeded)
         }
+        PutObjectError::BlobWriteFailed(BlobError::KeyTooLong) => Some(VfsError::NameTooLong),
         PutObjectError::StorageError(_) => None,
         other => match other.to_string() {
             text if text.to_ascii_lowercase().contains("quarantin") => Some(VfsError::Quarantined),
@@ -1493,7 +1494,8 @@ impl VfsCloseOperation {
                 | VfsError::Conflict
                 | VfsError::Quarantined
                 | VfsError::ReadOnly
-                | VfsError::VaultLocked,
+                | VfsError::VaultLocked
+                | VfsError::NameTooLong,
             ) => self.check_seal(),
             // A transient failure keeps the operation and the last stable bytes.
             Err(error) => Err(error),

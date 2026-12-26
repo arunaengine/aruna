@@ -84,6 +84,8 @@ pub enum VfsError {
     Denied,
     #[error("the name is not valid here")]
     InvalidName,
+    #[error("the path is too long")]
+    NameTooLong,
     #[error("the object is a directory")]
     IsDirectory,
     #[error("the object is not a directory")]

@@ -6,7 +6,7 @@ use super::super::handles::{
     ClaimHandleOperation, HandleAllocation, HandleClaim, Held, WitnessFacts, select_witness,
 };
 use super::super::path::{
-    NameFacts, NameUse, Projected, check_component, marker_key, project_name,
+    NameFacts, NameUse, Projected, check_component, check_key, marker_key, project_name,
 };
 use super::super::policy::{
     VfsAccess, VfsAccessContext, VfsGrant, VfsRequest, authorize_call, grant_of,
@@ -459,6 +459,7 @@ impl VfsOpenOperation {
         let (parent, name) =
             super::super::path::split_parent(&self.input.key).ok_or(VfsError::InvalidName)?;
         check_component(name, protocol, NameUse::Create, parent.is_empty())?;
+        check_key(&self.input.key)?;
         if !self.input.write {
             return Err(VfsError::Denied);
         }

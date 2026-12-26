@@ -446,6 +446,7 @@ pub(crate) fn vfs_failure(error: VfsError) -> BackendError {
         | VfsError::Quarantined
         | VfsError::Distributed => BackendError::Denied,
         VfsError::InvalidName | VfsError::BadCookie => BackendError::Invalid,
+        VfsError::NameTooLong => BackendError::NameTooLong,
         VfsError::IsDirectory => BackendError::IsDirectory,
         VfsError::NotDirectory => BackendError::NotDirectory,
         VfsError::NotEmpty => BackendError::NotEmpty,

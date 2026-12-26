@@ -5,7 +5,7 @@
 
 use super::super::handles::Held;
 use super::super::path::{
-    NameUse, check_component, creates_cycle, export_holds, marker_key, split_parent,
+    NameUse, check_component, check_key, creates_cycle, export_holds, marker_key, split_parent,
 };
 use super::super::policy::{
     VfsAccess, VfsAccessContext, VfsGrant, VfsRequest, authorize_call, grant_of,
@@ -371,6 +371,10 @@ impl VfsRenameOperation {
         }
         let (parent, name) = split_parent(to).ok_or(VfsError::InvalidName)?;
         check_component(name, context.protocol, NameUse::Create, parent.is_empty())?;
+        match self.input.kind {
+            HandleKind::File => check_key(to)?,
+            HandleKind::Directory => check_key(&marker_key(to))?,
+        }
         if self.input.kind == HandleKind::Directory && creates_cycle(from, to) {
             return Err(VfsError::InvalidName);
         }

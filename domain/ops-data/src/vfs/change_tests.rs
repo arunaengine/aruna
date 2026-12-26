@@ -10,7 +10,7 @@ use super::recovery::ReceiptOutcome;
 use super::{VfsError, state_key, watch_key};
 use crate::s3::object::put::PutObjectError;
 use aruna_core::calls::{IoCall, IoResult, Next};
-use aruna_core::errors::StorageError;
+use aruna_core::errors::{BlobError, StorageError};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::storage::vfs::{
@@ -207,6 +207,28 @@ fn rename_refusals_first() {
         VfsRenameOperation::new(cycle).first(),
         Err(VfsError::InvalidName)
     );
+    let prefix = format!(
+        "{}/{}/{}/{}",
+        "a".repeat(250),
+        "b".repeat(250),
+        "c".repeat(250),
+        "d".repeat(250)
+    );
+    let mut long_file = rename(false);
+    long_file.to = format!("{prefix}/{}", "e".repeat(21));
+    assert_eq!(
+        VfsRenameOperation::new(long_file).first(),
+        Err(VfsError::NameTooLong)
+    );
+    let mut long_dir = rename(false);
+    (long_dir.kind, long_dir.to) = (
+        HandleKind::Directory,
+        format!("{prefix}/{}", "e".repeat(20)),
+    );
+    assert_eq!(
+        VfsRenameOperation::new(long_dir).first(),
+        Err(VfsError::NameTooLong)
+    );
 }
 
 #[test]
@@ -352,6 +374,9 @@ fn put_refusals_classified() {
     );
     let full = PutObjectError::QuotaExceeded { limit: 1, usage: 2 };
     assert_eq!(refusal(&full), Some(VfsError::QuotaExceeded));
+    let long = PutObjectError::BlobWriteFailed(BlobError::KeyTooLong);
+    assert_eq!(refusal(&long), Some(VfsError::NameTooLong));
+    assert!(!super::closes::is_transient_close(&VfsError::NameTooLong));
     // A storage failure may hide a commit; only the receipt decides.
     let lost = PutObjectError::StorageError(StorageError::ReadError("lost".to_string()));
     assert_eq!(refusal(&lost), None);

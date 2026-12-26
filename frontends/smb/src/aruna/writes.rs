@@ -541,6 +541,7 @@ impl ArunaSmbBackend {
                             | VfsError::Quarantined
                             | VfsError::StaleHandle
                             | VfsError::KeyRequired
+                            | VfsError::NameTooLong
                     );
                 if transient || refused {
                     return match self.queue_pending(open, publish).await {

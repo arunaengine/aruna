@@ -149,6 +149,7 @@ fn vfs_errors_map() {
         (VfsError::NotFound, NfsStat4::NoEntry),
         (VfsError::Denied, NfsStat4::Access),
         (VfsError::InvalidName, NfsStat4::Invalid),
+        (VfsError::NameTooLong, NfsStat4::NameTooLong),
         (VfsError::IsDirectory, NfsStat4::IsDirectory),
         (VfsError::NotDirectory, NfsStat4::NotDirectory),
         (VfsError::NotEmpty, NfsStat4::NotEmpty),

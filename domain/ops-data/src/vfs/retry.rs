@@ -542,7 +542,8 @@ fn is_lasting_refusal(error: &VfsError) -> bool {
         | VfsError::StaleHandle
         | VfsError::ExpiredHandle
         | VfsError::Distributed
-        | VfsError::ReadOnly => true,
+        | VfsError::ReadOnly
+        | VfsError::NameTooLong => true,
         VfsError::NotFound
         | VfsError::InvalidName
         | VfsError::IsDirectory

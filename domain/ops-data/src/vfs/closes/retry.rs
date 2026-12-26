@@ -762,7 +762,8 @@ impl RetryCloseOperation {
                     | VfsError::Exists
                     | VfsError::StaleHandle
                     | VfsError::Denied
-                    | VfsError::ReadOnly,
+                    | VfsError::ReadOnly
+                    | VfsError::NameTooLong,
                 ) => self.retain_sealed(),
                 Some(refused) => self.end_or_cleanup(Err(refused)),
                 None => self.end_or_cleanup(Err(VfsError::Unavailable(error.to_string()))),
@@ -1436,5 +1437,6 @@ fn is_sealed_refusal(error: &VfsError) -> bool {
             | VfsError::StaleHandle
             | VfsError::ExpiredHandle
             | VfsError::Distributed
+            | VfsError::NameTooLong
     )
 }

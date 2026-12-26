@@ -273,6 +273,8 @@ pub enum BackendError {
     Unsupported,
     #[error("invalid request")]
     Invalid,
+    #[error("name too long")]
+    NameTooLong,
     #[error("crosses shares or exports")]
     CrossDevice,
     #[error("delete pending")]
@@ -305,6 +307,7 @@ impl BackendError {
             Self::Revoked => status::NETWORK_SESSION_EXPIRED,
             Self::Unsupported => status::NOT_SUPPORTED,
             Self::Invalid => status::INVALID_PARAMETER,
+            Self::NameTooLong => status::NAME_TOO_LONG,
             Self::CrossDevice => status::NOT_SAME_DEVICE,
             Self::DeletePending => status::DELETE_PENDING,
             Self::Busy => status::INSUFFICIENT_RESOURCES,
