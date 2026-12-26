@@ -443,11 +443,12 @@ impl MergeUsersOperation {
     }
 }
 
-/// Marks `user` merged into `primary`; a newly merged account is also deactivated.
+/// Marks `user` merged into `primary`; a newly merged account is also deactivated. The merge comes
+/// first: a node that heard only of the deactivation would stop the work of the person.
 fn point_at(user: &mut User, primary: UserId, deactivate: bool) -> Vec<AdminDocumentOperation> {
     let mut pairs = vec![(MERGED_INTO_ATTRIBUTE, primary.to_string())];
     if deactivate {
-        pairs.insert(0, (DEACTIVATED_ATTRIBUTE, "true".to_string()));
+        pairs.push((DEACTIVATED_ATTRIBUTE, "true".to_string()));
     }
     pairs
         .into_iter()
@@ -459,4 +460,29 @@ fn point_at(user: &mut User, primary: UserId, deactivate: bool) -> Vec<AdminDocu
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aruna_core::structs::identity::realm::RealmId;
+
+    #[test]
+    fn merge_marked_first() {
+        let id = |seed| UserId::local(ulid::Ulid::from_bytes([seed; 16]), RealmId([1; 32]));
+        let mut user = User {
+            user_id: id(1),
+            name: "Ada".to_string(),
+            subject_ids: Vec::new(),
+            alias_user_ids: Default::default(),
+            attributes: Default::default(),
+        };
+        let keys: Vec<_> = (point_at(&mut user, id(2), true).into_iter())
+            .map(|operation| match operation {
+                AdminDocumentOperation::UserAttributeSet { key, .. } => key,
+                other => panic!("unexpected operation {other:?}"),
+            })
+            .collect();
+        assert_eq!(keys, [MERGED_INTO_ATTRIBUTE, DEACTIVATED_ATTRIBUTE]);
+    }
 }
