@@ -191,6 +191,8 @@ struct Announcer<'a> {
     refused: Vec<String>,
     /// How many documents have a newer change than the shard manifest names.
     lagging: u64,
+    /// How many deletions it announces though nobody looked whether another node has the dataset.
+    unseen: u64,
 }
 
 impl<'a> Announcer<'a> {
@@ -218,6 +220,7 @@ impl<'a> Announcer<'a> {
             unlisted: 0,
             left: 0,
             lagging: 0,
+            unseen: 0,
         }))
     }
 
@@ -471,6 +474,11 @@ impl<'a> Announcer<'a> {
         if !announces {
             return Ok(());
         }
+        // An old deletion ends its dataset on all nodes, also where people still read it.
+        let is_deletion = matches!(target, DocumentTarget::MetadataDocumentLifecycle { .. });
+        if is_deletion && self.open.is_none() && self.config.sync_eligible_nodes()?.len() > 1 {
+            self.unseen += 1;
+        }
         let event = match bytes {
             Some(bytes) => DocumentOutboxEvent::Upsert { bytes, change },
             None => DocumentOutboxEvent::Delete { change },
@@ -708,6 +716,7 @@ impl<'a> Announcer<'a> {
                 run.notes.push(format!("{count} documents {what}"));
             }
         }
+        run.unseen = self.unseen;
         if !self.refused.is_empty() {
             run.problems.push(format!(
                 "{} documents cannot be announced: {}",

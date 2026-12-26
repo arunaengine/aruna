@@ -71,6 +71,8 @@ pub struct CompareRequest {
     pub files: Vec<PathBuf>,
     /// The new file for the shards whose holders differ.
     pub shards: Option<PathBuf>,
+    /// The code of the list of datasets that end, once somebody has agreed to it.
+    pub confirm: Option<String>,
 }
 
 pub async fn compare_nodes(request: CompareRequest) -> Result<(), CliError> {
@@ -83,6 +85,7 @@ pub async fn compare_nodes(request: CompareRequest) -> Result<(), CliError> {
         }
         let comparison = Comparison::read(&request.files)?;
         if let Some(shards) = &request.shards {
+            comparison.confirm_ended(request.confirm.as_deref())?;
             comparison.open_shards()?.write(shards)?;
         }
         Ok(comparison)
@@ -114,6 +117,8 @@ pub(super) struct Comparison {
     /// Whether the nodes still move shards, which they have to finish before the migration.
     is_moving: bool,
     open: ShardSet,
+    /// The datasets that a deletion of one node ends on the others, which still have them.
+    ended: Vec<String>,
 }
 
 /// One file as the comparison names it.
@@ -194,6 +199,7 @@ impl Comparison {
             is_partial: false,
             is_moving: false,
             open,
+            ended: Vec::new(),
         };
         // One node before and after its migration needs no other node.
         let is_pair = matches!(files, [old, new] if old.line.node == new.line.node);
@@ -229,6 +235,9 @@ impl Comparison {
             let present = self.of_form(form);
             if present.len() > 1 {
                 self.compare_holders(name, entries, &present);
+            }
+            if form == Form::Old && name.kind == "document" {
+                self.find_ended(name, entries, &present);
             }
             differed |= form == Form::Old && self.differences.len() > known;
         }
@@ -388,6 +397,48 @@ impl Comparison {
         if !faults.is_empty() {
             self.differ(name, faults.join("; "));
         }
+    }
+
+    /// Notes a dataset that one node deleted while another still has it. An old deletion does not name
+    /// what its author had seen, so after the migration it is final on all nodes.
+    fn find_ended(&mut self, name: &EntryName, entries: &[Option<Entry>], present: &[usize]) {
+        let with = |fact: &str, without: &str| {
+            let has = |node: &&usize| {
+                let entry = entries[**node].as_ref();
+                let has = |fact| {
+                    entry.is_some_and(|entry| {
+                        entry.facts.contains_key(fact) || entry.own.contains_key(fact)
+                    })
+                };
+                has(fact) && !has(without)
+            };
+            let nodes = present.iter().filter(has);
+            let names = nodes.map(|node| self.nodes[*node].name.clone());
+            names.collect::<Vec<_>>()
+        };
+        let (deleted, there) = (with("delete", "record"), with("record", "delete"));
+        if !deleted.is_empty() && !there.is_empty() {
+            let (deleted, there) = (joined(&deleted), joined(&there));
+            let id = &name.id;
+            (self.ended).push(format!(
+                "dataset {id}: deleted on {deleted}, there on {there}"
+            ));
+        }
+    }
+
+    /// Refuses until somebody has agreed to the datasets that end, which the code stands for.
+    fn confirm_ended(&self, confirm: Option<&str>) -> Result<(), BackupError> {
+        let list = self.ended.join("\n- ");
+        let code = blake3::hash(list.as_bytes()).to_hex()[..8].to_string();
+        if self.ended.is_empty() || confirm == Some(&*code) {
+            return Ok(());
+        }
+        Err(refused(format!(
+            "no list of shards was written, since somebody has to agree first that these datasets \
+             end on all nodes:\n- {list}\nIf that is right, run this command again with `--confirm \
+             {code}`. To keep one, save its RO-Crate from a node that still has it first, and create \
+             it anew after the migration"
+        )))
     }
 
     /// Whether `node` has to hold the shard by the settings of any node of `present`, since their
@@ -555,6 +606,7 @@ impl Display for Comparison {
         let parts = [
             ("Expected:", expected),
             ("To know:", self.notes.iter().collect()),
+            ("Ends on all nodes:", self.ended.iter().collect()),
             ("Differences:", self.differences.iter().collect()),
         ];
         for (title, texts) in parts {
@@ -1129,6 +1181,36 @@ mod tests {
         assert!(found.to_string().contains("NO: "), "{found}");
     }
 
+    // One node deleted a dataset that another still shows. It is named, and the list that the
+    // migration needs is only written once somebody has agreed to exactly this list.
+    #[test]
+    fn ends_after_confirmation() {
+        let folder = Folder::new();
+        let dataset = |id: &str, fact: &str| {
+            let facts = [(NEWEST, "5"), (fact, "1 00")];
+            entry("document", id, Place::Shard(shard(1)), &facts)
+        };
+        let both = |fact: &str| dataset("2", fact);
+        let files = [("a", "delete"), ("b", "record"), ("c", "record")].map(|(id, fact)| {
+            let lines = [
+                node(id, Form::Old),
+                dataset("1", fact),
+                both("delete"),
+                Line::End,
+            ];
+            folder.write(id, &lines)
+        });
+        let found = Comparison::read(&files).unwrap();
+        let ended = "dataset 1: deleted on a, there on b and c";
+        assert_eq!(found.ended, [ended]);
+        assert!(found.to_string().contains(ended), "{found}");
+        let refusal = found.confirm_ended(None).unwrap_err().to_string();
+        assert!(refusal.contains(ended), "{refusal}");
+        assert!(found.confirm_ended(Some("00000000")).is_err());
+        let (_, code) = refusal.split_once("--confirm ").unwrap();
+        found.confirm_ended(Some(&code[..8])).unwrap();
+    }
+
     /// The node `id`, which waits for the decision of its realm or not.
     fn waiting(id: &str, form: Form, waits: bool) -> Line {
         let Line::Node(line) = node(id, form) else {
@@ -1169,6 +1251,7 @@ mod tests {
         let request = CompareRequest {
             files: vec![old, stranger],
             shards: None,
+            confirm: None,
         };
         let ended = compare_nodes(request).await;
         assert!(matches!(ended, Err(CliError::NotCompared)), "{ended:?}");

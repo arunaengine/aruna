@@ -26,7 +26,7 @@ use aruna_core::document::{
 use aruna_core::git::{GitPackRecord, GitRecord};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces as names;
-use aruna_core::metadata::{MetadataDeleteRecord, MetadataRawRevision};
+use aruna_core::metadata::{MetadataDeleteRecord, MetadataLifecycleRecord, MetadataRawRevision};
 use aruna_core::placement::cover::{ShardSet, document_shard};
 use aruna_core::placement::resolver::PlacementResolutionContext;
 use aruna_core::placement::{resolve_shard_holders, target_placement_ref};
@@ -689,10 +689,14 @@ impl Check {
             }
             // In the old node every other row repeats an event.
             names::DOCUMENT_LIFECYCLE_KEYSPACE if value.first() != Some(&1) => {
-                return match self.node.form() {
-                    Form::Old => Ok(()),
-                    Form::New => Err(RowError::unreadable("only a delete may be here")),
+                if self.node.form() == Form::Old {
+                    return Ok(());
+                }
+                // A node that ran since its migration also has deletions of the present form.
+                let MetadataLifecycleRecord::DeleteSeen { delete } = decode(value)? else {
+                    return Err(RowError::unreadable("only a delete may be here"));
                 };
+                ("delete", encoded(&delete)?)
             }
             names::DOCUMENT_LIFECYCLE_KEYSPACE => {
                 let delete: MetadataDeleteRecord = decode(value.get(1..).unwrap_or_default())?;

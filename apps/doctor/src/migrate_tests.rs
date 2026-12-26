@@ -4,8 +4,9 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::admin_events::OpenChange;
+use super::compare::OpenShards;
 use super::kinds::{Kind, kind_of};
-use super::rows::{NewRows, OldNode, RowCount, Run};
+use super::rows::{NewRows, OldNode, RowCount, Run, decode};
 use super::{MigrateOutput, MigrateRequest, free_space, migrate};
 use crate::bundle::tests::{insert, leftovers};
 use crate::copy::tests::{NodeRows, database_rows, node_rows};
@@ -27,7 +28,8 @@ use aruna_core::structs::identity::group_delete::{
     GroupDeleteCertificate, GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord, MembershipFence,
 };
 use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, MIGRATION_ROW, encode_layout};
-use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
+use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::backend_import::{WriteIntent, WritePrecondition, intent_key};
 use aruna_core::structs::storage::blob::BackendRef;
 use aruna_core::user::id::UserId;
@@ -64,15 +66,49 @@ impl OldFolder {
     }
 
     pub(super) fn run(&self, dry_run: bool) -> Result<MigrateOutput, BackupError> {
+        self.run_with(self.compared(), dry_run)
+    }
+
+    fn run_with(
+        &self,
+        open_shards: Option<PathBuf>,
+        dry_run: bool,
+    ) -> Result<MigrateOutput, BackupError> {
         let request = MigrateRequest {
             from: self.from.clone(),
             to: (!dry_run).then(|| self.to.clone()),
             craqle_path: None,
             sync_path: None,
-            open_shards: None,
+            open_shards,
             dry_run,
         };
         migrate(&request, |_| Ok(u64::MAX))
+    }
+
+    /// The result of a comparison whose nodes disagree about every shard, so that this one announces
+    /// all it has. None for a node without a realm.
+    pub(super) fn compared(&self) -> Option<PathBuf> {
+        let main = open_stopped(&self.from, OpenOptions::new().read_only(true)).ok()?;
+        let state = node_state(&main).ok()??;
+        let configs = main.keyspace(REALM_CONFIG_KEYSPACE, KeyspaceOptions::default());
+        let config = configs.ok()?.get(state.realm_id.as_bytes()).ok()??;
+        let config: RealmConfigDocument = decode(&config).ok()?;
+        let shards = config.strategies.iter().flat_map(|strategy| {
+            (0..strategy.shard_count).map(|shard| PlacementRef {
+                strategy_id: strategy.strategy_id,
+                shard,
+            })
+        });
+        let node = iroh::SecretKey::from_bytes(&state.net_secret_key).public();
+        let open = OpenShards {
+            realm: state.realm_id.to_string(),
+            nodes: vec![node.to_string()],
+            shards: shards.collect(),
+        };
+        let path = self.from.with_file_name("compared.json");
+        let _ = std::fs::remove_file(&path);
+        open.write(&path).unwrap();
+        Some(path)
     }
 
     /// Adds a group that was deleted long ago, with its event in the form of the old release. If it
@@ -363,6 +399,20 @@ fn refuses_foreign_shards() {
         let refused = migrate(&request, |_| Ok(u64::MAX)).unwrap_err();
         assert!(refused.to_string().contains(reason), "{refused}");
     }
+}
+
+// An old deletion ends its dataset on every node, so somebody has to have looked whether one of them
+// still has it.
+#[test]
+fn deletions_want_comparison() {
+    let old = OldFolder::new(named_kind(), 1);
+    let found = old.run_with(None, false).unwrap().problems;
+    assert!(
+        matches!(&found[..], [found] if found.contains("nobody looked")),
+        "{found:?}"
+    );
+    assert!(!old.to.exists());
+    assert_eq!(old.run(false).unwrap().problems, Vec::<String>::new());
 }
 
 #[test]

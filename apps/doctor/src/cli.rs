@@ -180,7 +180,7 @@ pub enum Commands {
         sync_path: Option<PathBuf>,
         /// List of the shards whose holders differ, which `compare` made from the present files of
         /// all nodes. Without it this node announces its documents in every shard as if the holders
-        /// differed.
+        /// differed. A node of a realm with others needs it if a dataset was deleted there.
         #[arg(long)]
         open_shards: Option<PathBuf>,
         /// Read everything, write nothing and name each row that cannot be migrated.
@@ -224,6 +224,10 @@ pub enum Commands {
         /// to be made from the present files of all nodes.
         #[arg(long)]
         shards: Option<PathBuf>,
+        /// The code of the list of datasets that one node deleted and another still has. They end on
+        /// all nodes, so the file for `migrate` is only written once somebody has agreed.
+        #[arg(long)]
+        confirm: Option<String>,
     },
     /// Decide over the rights, users and settings of a realm whose nodes were all migrated. No
     /// node starts before that: `export` on every node, `decide` on one, `take` on every node.

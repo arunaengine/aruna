@@ -16,7 +16,8 @@ use crate::tests::fixtures::{built_kinds, named_kind, open_database};
 use aruna_core::compute::ExecutorCapability;
 use aruna_core::credential_encryption::{CredentialEncryptionKey, open_bytes, seal_bytes};
 use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord};
-use aruna_core::metadata::MetadataMergedRevision;
+use aruna_core::metadata::deletion::{SeenChanges, SeenDelete};
+use aruna_core::metadata::{MetadataLifecycleRecord, MetadataMergedRevision};
 use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::policy::PlacementSubject;
@@ -158,7 +159,7 @@ impl Checked {
             to: Some(to.clone()),
             craqle_path: None,
             sync_path: None,
-            open_shards,
+            open_shards: open_shards.or_else(|| self.old.compared()),
             dry_run: false,
         };
         let output = migrate(&request, |_| Ok(u64::MAX)).unwrap();
@@ -446,6 +447,39 @@ fn names_each_damage() {
         );
         assert!(found.to_string().contains("\nNO: "), "{found}");
     }
+}
+
+// A node that ran since its migration has deletions that name what their authors had seen. They are
+// read like the ones that the migration wrote.
+#[test]
+fn reads_seen_deletions() {
+    let node = Checked::new(named_kind(), 1);
+    let mut rows = node.new_rows();
+    let findings = |name: &str, rows: &NodeRows| {
+        let folder = node.dir.path().join(name);
+        write_rows(&folder, rows);
+        let check = Check::read(node.request(&folder)).unwrap();
+        let findings = check.findings().into_iter();
+        let texts: Vec<_> = findings.map(|finding| format!("{finding:?}")).collect();
+        texts
+    };
+    let before = findings("migrated", &rows);
+    let mut changed = 0;
+    for ((space, _), value) in &mut rows {
+        if space == names::DOCUMENT_LIFECYCLE_KEYSPACE {
+            let MetadataLifecycleRecord::Delete { event } = decode(value).unwrap() else {
+                panic!("the migration only writes deletions here");
+            };
+            let delete = Box::new(SeenDelete {
+                newest: event,
+                seen: SeenChanges::default(),
+            });
+            *value = encoded(&MetadataLifecycleRecord::DeleteSeen { delete }).unwrap();
+            changed += 1;
+        }
+    }
+    assert!(changed > 0);
+    assert_eq!(findings("used", &rows), before);
 }
 
 #[test]
