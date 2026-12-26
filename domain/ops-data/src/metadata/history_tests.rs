@@ -20,11 +20,12 @@ use aruna_core::git::{CaptureMark, GitAnswer, GitNode};
 use aruna_core::handle::Handle;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    DOCUMENT_IRI_KEYSPACE, EVENT_JOURNAL_KEYSPACE, EVENT_LOG_KEYSPACE, IRI_INDEX_KEYSPACE,
-    MATERIALIZATION_CAPTURE_KEYSPACE, PENDING_PROJECTION_KEYSPACE, SHARD_MANIFEST_KEYSPACE,
-    SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
+    DOCUMENT_IRI_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_JOURNAL_KEYSPACE, EVENT_LOG_KEYSPACE,
+    IRI_INDEX_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
+    SHARD_MANIFEST_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
+use aruna_core::metadata::deletion::SeenDelete;
 use aruna_core::metadata::{
     EventSize, MetadataEffect, MetadataError, MetadataEvent, MetadataEventRecord,
     MetadataLifecycleRecord, OpeningRule, ProfileValidationState,
@@ -33,7 +34,8 @@ use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::{JOURNAL_ROW, PENDING_ROW, SourceEvent};
 use aruna_core::row_plan::PlanOperation;
 use aruna_core::storage_entries::{
-    iri_reference_key, pending_projection_target, shard_revision_read, shard_revision_value,
+    document_lifecycle_key, iri_reference_key, pending_projection_target, shard_revision_read,
+    shard_revision_value,
 };
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
@@ -57,7 +59,7 @@ use super::audit::LocalPageOperation;
 use super::checkpoint_window::CheckpointWindowOperation;
 use super::create_document::{CreateDocumentConfig, CreateDocumentOperation};
 use super::create_entry::CreateEntryOperation;
-use super::delete_document::DeleteDocumentOperation;
+use super::delete_document::{DeleteDocumentError, DeleteDocumentOperation};
 use super::forward::replay::CreateRowsOperation;
 use super::iri_index::{BacklinksOperation, listed_postings};
 use super::live_records::LiveRecordsOperation;
@@ -82,8 +84,8 @@ struct History {
     create: Option<MetadataEventRecord>,
     later: BTreeMap<Ulid, MetadataEventRecord>,
     revision: Option<DocumentSyncRevision>,
-    /// The node that deleted the document, and the last event it knew.
-    deleted: Option<(NodeId, Ulid)>,
+    /// What the deletions that reached the holder had seen together.
+    deleted: Option<SeenDelete>,
 }
 
 impl History {
@@ -97,6 +99,13 @@ impl History {
         let events = self.events().into_iter();
         let newest = events.max_by_key(|event| event.record.freshness());
         newest.expect("an accepted document has a create")
+    }
+
+    /// Whether the deletions leave no change out, so that nobody sees the document.
+    fn is_hidden(&self) -> bool {
+        let events = self.events();
+        (self.deleted.as_ref())
+            .is_some_and(|delete| !events.iter().any(|event| delete.seen.misses(event)))
     }
 
     /// Whether everybody may read the document once all its events are built.
@@ -267,7 +276,7 @@ impl Holder {
 
     /// Documents both known and alive here.
     fn live(&self) -> Vec<Ulid> {
-        let live = |history: &History| history.create.is_some() && history.deleted.is_none();
+        let live = |history: &History| history.create.is_some() && !history.is_hidden();
         let histories = self.histories.iter();
         let live = histories.filter(|(_, history)| live(history));
         live.map(|(document_id, _)| *document_id).collect()
@@ -332,8 +341,14 @@ impl Holder {
     }
 
     async fn delete(&self, document_id: Ulid) {
-        let delete = DeleteDocumentOperation::new(self.actor(), group_id(), document_id);
-        drive(delete, &self.context).await.expect("a delete");
+        loop {
+            let delete = DeleteDocumentOperation::new(self.actor(), group_id(), document_id);
+            match drive(delete, &self.context).await {
+                // The caller runs a delete that lost a conflict again.
+                Err(DeleteDocumentError::StorageError(StorageError::TransactionConflict)) => {}
+                deleted => break deleted.expect("a delete"),
+            }
+        }
     }
 
     async fn project(&self) {
@@ -440,10 +455,13 @@ impl Holder {
                 history.later.insert(event.event_id, event.clone());
             }
             None => {
-                let MetadataLifecycleRecord::Delete { event } = &message.record else {
+                let MetadataLifecycleRecord::DeleteSeen { delete } = &message.record else {
                     unreachable!("a record without an event deletes");
                 };
-                history.deleted = Some((revision.actor, event.deleted_after_id));
+                match &mut history.deleted {
+                    Some(deleted) => deleted.merge(delete),
+                    None => history.deleted = Some((**delete).clone()),
+                }
             }
         }
         history.revision = history.revision.max(Some(revision));
@@ -454,12 +472,6 @@ impl Holder {
         let received = self.receive(message, follow_up).await;
         if received == Received::Accepted {
             self.accept(message);
-        }
-        // The change of a deleted document is refused, but the holders compare its revision.
-        if let Some(history) = self.histories.get_mut(&message.record.document_id())
-            && history.deleted.is_some()
-        {
-            history.revision = history.revision.max(Some(message.change.current));
         }
         received == Received::Early
     }
@@ -504,9 +516,8 @@ impl Holder {
                 assert_eq!(batch.failed, None);
                 if batch.accepted.is_empty() {
                     let known = self.histories.get(&document_id);
-                    let known = known.is_some_and(|known| {
-                        known.create.is_some() || known.deleted.is_some() || batch.notes.is_empty()
-                    });
+                    let known =
+                        known.is_some_and(|known| known.create.is_some() || batch.notes.is_empty());
                     return match known {
                         true => Received::Refused,
                         false => Received::Early,
@@ -543,15 +554,10 @@ impl Holder {
             let postings = postings.flat_map(|(_, list)| listed_postings(document_id, list));
             let postings: BTreeSet<Vec<u8>> = postings.collect();
             listed.extend(postings.iter().cloned());
-            if let Some((node_id, known)) = history.deleted {
+            if history.is_hidden() {
                 self.check_deleted(document_id).await;
-                // The registry row of a change the delete did not know stays.
-                if history.events().iter().all(|event| event.event_id <= known) {
-                    let rows = CreateRowsOperation::new(document_id);
-                    assert_eq!(drive(rows, &self.context).await, Ok(None));
-                }
-                // Only a node a delete reached drops the postings; no reader follows the others.
-                assert!(node_id == self.node_id || postings.is_empty());
+                let rows = CreateRowsOperation::new(document_id);
+                assert_eq!(drive(rows, &self.context).await, Ok(None));
                 continue;
             }
             self.check_events(document_id, history).await;
@@ -848,16 +854,21 @@ async fn settle(holders: &mut [Holder; 2]) -> usize {
         assert!(holder.inbox.is_empty(), "an event never arrives");
         listed += holder.check().await;
     }
-    // Both know the same events and revision of a document that lives on both.
+    // Both know the same events, deletions and revision of each document, and show it alike.
     let [one, other] = holders;
-    for document_id in one.live() {
-        let (one, other) = (&one.histories[&document_id], &other.histories[&document_id]);
-        if other.deleted.is_none() {
-            assert_eq!(
-                (one.events(), one.revision),
-                (other.events(), other.revision)
-            );
-        }
+    assert_eq!(one.live(), other.live());
+    for (document_id, known) in &one.histories {
+        let told = &other.histories[document_id];
+        assert_eq!(
+            (known.events(), &known.deleted, known.revision),
+            (told.events(), &told.deleted, told.revision)
+        );
+        let deletion = document_lifecycle_key(*document_id);
+        let rows = one.rows(DOCUMENT_LIFECYCLE_KEYSPACE, &deletion).await;
+        assert_eq!(
+            rows,
+            other.rows(DOCUMENT_LIFECYCLE_KEYSPACE, &deletion).await
+        );
     }
     listed
 }

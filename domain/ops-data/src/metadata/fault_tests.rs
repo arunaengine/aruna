@@ -14,9 +14,9 @@ use aruna_core::handle::Handle;
 use aruna_core::keyspaces::{
     CAPTURE_SEQUENCE_KEYSPACE, DOCUMENT_IRI_KEYSPACE, DOCUMENT_JOB_KEYSPACE,
     EVENT_JOURNAL_KEYSPACE, EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
-    IRI_INDEX_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
-    METADATA_AUDIT_KEYSPACE, METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
-    PRUNE_JOB_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    HIDDEN_RECORD_KEYSPACE, IRI_INDEX_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, METADATA_AUDIT_KEYSPACE, METADATA_INDEX_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
 use aruna_core::metadata::{
@@ -502,7 +502,7 @@ impl Scenario for DeleteDocument {
         deleted.map_err(|error| error.to_string())
     }
 
-    // Graph and rows are one commit, so they agree before any repair runs.
+    // All rows are one commit, so they agree before any repair runs.
     async fn recover(&self, _context: &DriverContext) {}
 
     async fn check(
@@ -515,10 +515,8 @@ impl Scenario for DeleteDocument {
         let held = graph.contains_graph(self.record().graph_iri).await;
         let kept = !rows(context, METADATA_INDEX_KEYSPACE).await.is_empty();
         let mut problems = Vec::new();
-        if held != Ok(kept) {
-            problems.push(format!(
-                "the registry row is there: {kept}, the graph: {held:?}"
-            ));
+        if held != Ok(true) {
+            problems.push(format!("the graph is there: {held:?}"));
         }
         if acknowledged && kept {
             problems.push("the acknowledged deletion is gone".to_string());
@@ -529,10 +527,10 @@ impl Scenario for DeleteDocument {
         };
         let lifecycles = rows(context, GRAPH_LIFECYCLE_KEYSPACE).await;
         let marked = lifecycles.iter().any(deleted);
-        let queued = !rows(context, PRUNE_JOB_KEYSPACE).await.is_empty();
-        if marked == kept || queued == kept {
+        let aside = !rows(context, HIDDEN_RECORD_KEYSPACE).await.is_empty();
+        if marked == kept || aside == kept {
             problems.push(format!(
-                "the registry row is there: {kept}, a tombstone: {marked}, a prune job: {queued}"
+                "the registry row is there: {kept}, a tombstone: {marked}, a record aside: {aside}"
             ));
         }
         problems
