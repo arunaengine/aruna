@@ -58,6 +58,8 @@ pub struct Duplicate {
     pub key: String,
     pub keep: BackendLocation,
     pub copies: Vec<BackendLocation>,
+    /// The versions of the kept file.
+    pub(super) kept: Vec<Ulid>,
     /// The versions that read a copy now, with their stored rows.
     pub(super) versions: Vec<(Ulid, Vec<u8>)>,
     /// Copies no version reads, which only a row names, by location id with their index row
@@ -600,7 +602,11 @@ impl DuplicatesOperation {
         }
         let routing = self.routing.as_deref();
         let keep = kept_file(routing, (&self.bucket, &self.key), &files);
-        let (keep, _) = files.remove(keep);
+        let (keep, readers) = files.remove(keep);
+        let own = twins.iter().filter(|(file, ..)| file.ulid == keep.ulid);
+        let kept = (readers.iter().map(|(id, _)| *id))
+            .chain(own.map(|(.., version)| *version))
+            .collect();
         let versions = files
             .iter()
             .flat_map(|(_, readers)| readers.clone())
@@ -617,6 +623,7 @@ impl DuplicatesOperation {
             key: self.key.clone(),
             keep,
             copies,
+            kept,
             versions,
             twins,
         });
