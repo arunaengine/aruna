@@ -106,9 +106,10 @@ a large RO-Crate dataset temporarily uses roughly twice the size of the crate. K
 skew exceeds `MAX_CLOCK_SKEW_SECS` (default 300 seconds).
 
 A node keeps its state in one embedded database, chosen with `ARUNA_DATABASE`. The default `fjall`
-is what all nodes ran on so far. `sqlite` is new: it has not yet run in production, so try it on a
-test node first. It is a choice for a new node: a node whose folder holds the other database does
-not start, writes nothing, and names the folder and what to do.
+is what all nodes ran on so far. Support for `sqlite` is experimental: it works best on NVMe disks
+and has not yet run in production, so try it on a test node first. It is a choice for a new node: a
+node whose folder holds the other database does not start, writes nothing, and names the folder and
+what to do.
 
 The database also holds the document sync rows and the metadata graphs. Earlier releases kept both
 in databases of their own: the sync rows in `<DATABASE_DIR>/document-sync` or where
@@ -941,9 +942,9 @@ index is not part of a bundle; the node builds it again.
 ### Moving a node to another database
 
 A node keeps its state in one of two embedded databases, which `ARUNA_DATABASE` names: `fjall` (the
-default) or `sqlite`. The setting does not convert stored data. `aruna-doctor copy-database` copies
-a stopped node into a new folder on the database you choose, and leaves the old folder as it is. It
-refuses a node of an earlier release.
+default) or `sqlite` (experimental). The setting does not convert stored data. `aruna-doctor
+copy-database` copies a stopped node into a new folder on the database you choose, and leaves the
+old folder as it is. It refuses a node of an earlier release.
 Use it to change the database of a node. For backups, use `backup` or `bundle`.
 
 Both folders exist at the same time, so check the free space first. The new folder needs room for
