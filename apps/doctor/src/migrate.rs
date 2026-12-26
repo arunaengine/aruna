@@ -44,6 +44,8 @@ mod later_rows;
 #[cfg(test)]
 mod peer_tests;
 mod postings;
+#[cfg(test)]
+mod realm_tests;
 mod registers;
 pub mod release;
 mod rows;

@@ -52,12 +52,13 @@ pub(crate) mod fixtures {
     /// rows are of format 1.0. One graph has a replaced topic, another one only a policy.
     const OLD_GRAPHS: &[u8] = include_bytes!("../tests/fixtures/old_graphs.backup");
 
-    /// Two realms of three nodes that release 3.0.0-alpha.159 wrote until each was stopped by a kill,
-    /// after `aruna-doctor migrate` of a7e94a903a. The first has creates that wait and refused
-    /// changes, the second revoked S3 keys and encrypted buckets. Their keys open nothing else.
-    const OLD_REALMS: [&[u8]; 2] = [
+    /// Realms of three stopped nodes after `aruna-doctor migrate` of a7e94a903a. The first, with waiting
+    /// creates and refused changes, and the second, with revoked S3 keys and encrypted buckets, come
+    /// from release 3.0.0-alpha.159, the third from 3.0.0-alpha.232. Their keys open nothing else.
+    const OLD_REALMS: [&[u8]; 3] = [
         include_bytes!("../tests/fixtures/old_realm.backup.zst"),
         include_bytes!("../tests/fixtures/second_realm.backup.zst"),
+        include_bytes!("../tests/fixtures/later_realm.backup.zst"),
     ];
 
     pub(crate) fn env_lock() -> &'static Mutex<()> {
@@ -102,7 +103,7 @@ pub(crate) mod fixtures {
     }
 
     /// Writes node `number` of [`OLD_REALMS`] below `root` as it was, with three databases of
-    /// `kind`: 1 to 3 are the nodes of the first realm, 4 to 6 those of the second.
+    /// `kind`: 1 to 3 are the nodes of the first realm, 4 to 6 those of the second, 7 to 9 the third.
     pub(crate) fn write_realm_node(root: &Path, kind: DatabaseKind, number: u8) {
         let (realm, number) = ((number - 1) / 3, (number - 1) % 3 + 1);
         let backup = zstd::Decoder::new(OLD_REALMS[usize::from(realm)]).unwrap();
