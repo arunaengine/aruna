@@ -17,7 +17,7 @@ use aruna_workflow_contract::preflight::check_path;
 use aruna_workflow_contract::{ContractError, HostRpcRequest, HostRpcResult, LiveWorkflowEvent};
 use executor::MemoryJournal;
 use run_database::RunReader;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use uwe::application::Policy;
 use uwe::run::{
@@ -174,6 +174,12 @@ async fn prepare_and_run(
             outputs.as_mut(),
         )
         .await?;
+        if !rpc.cancel_token().is_cancelled()
+            && let Some(values) = outputs.as_ref().and_then(result_values)
+            && let Err(error) = store.append_results(values).await
+        {
+            tracing::warn!(%error, "the host did not keep the result values of the run");
+        }
     }
     let nodes = &run.execution.graph.nodes;
     let failed = (nodes.iter())
@@ -783,6 +789,30 @@ fn is_empty_dir(path: &Path) -> bool {
         .ok()
         .and_then(|mut iter| iter.next())
         .is_none()
+}
+
+/// Non-file workflow results by name, leaving out every entry that is or contains a file or folder.
+fn result_values(outputs: &Value) -> Option<Map<String, Value>> {
+    let values: Map<String, Value> = outputs
+        .as_object()?
+        .iter()
+        .filter(|(_, value)| !contains_file(value))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    (!values.is_empty()).then_some(values)
+}
+
+fn contains_file(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            matches!(
+                map.get("class").and_then(Value::as_str),
+                Some("File" | "Directory")
+            ) || map.values().any(contains_file)
+        }
+        Value::Array(items) => items.iter().any(contains_file),
+        _ => false,
+    }
 }
 
 /// Formats a delivered directory URI beneath the run's configured output base.

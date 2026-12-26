@@ -785,3 +785,28 @@ fn separates_symlink_receipts() {
         "aruna://results/run/tree_link/b/item.txt?version=v2"
     );
 }
+
+#[test]
+fn filters_result_values() {
+    let mixed = json!({
+        "code": 1,
+        "label": "ok",
+        "nums": [1, 2],
+        "meta": {"ok": true},
+        "file": {"class": "File", "location": "aruna://delivered/a.txt"},
+        "dir": {"class": "Directory", "location": "aruna://delivered/d/"},
+        "nested_rec": {"count": 3, "inner": {"class": "File", "location": "aruna://delivered/b.txt"}},
+        "nested_arr": [{"nested": {"class": "Directory", "location": "aruna://delivered/c/"}}],
+    });
+    let kept = result_values(&mixed).expect("values");
+    assert_eq!(
+        Value::Object(kept),
+        json!({"code": 1, "label": "ok", "nums": [1, 2], "meta": {"ok": true}})
+    );
+    let only_files = json!({
+        "a": {"class": "File", "location": "aruna://delivered/a.txt"},
+        "b": [{"class": "Directory", "location": "aruna://delivered/b/"}],
+    });
+    assert!(result_values(&only_files).is_none());
+    assert!(result_values(&json!({})).is_none());
+}

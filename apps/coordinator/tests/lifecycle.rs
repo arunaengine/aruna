@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 
 use crate::host::{FakeHost, MockNode, TaskMode, drive_run};
 use crate::workflows::{
-    ARGO, COMPOSED, COMPOSED_NEXTFLOW, EQUAL_FILES, FIXTURES, REVERSE_TOOL, SHOUT_PROCESS,
+    ARGO, COMPOSED, COMPOSED_NEXTFLOW, CWL, EQUAL_FILES, FIXTURES, REVERSE_TOOL, SHOUT_PROCESS,
     SHOUT_TOOL, SNAKEMAKE, source,
 };
 
@@ -1243,4 +1243,95 @@ async fn lowered_step_settings() {
         .find(|t| t.step_id == "shout")
         .expect("shout");
     assert_eq!(second.site.as_deref(), Some("giessen"));
+}
+
+pub fn code_start() -> RunStartPayload {
+    let tool = r#"cwlVersion: v1.2
+class: CommandLineTool
+baseCommand: [grep, nothing, /dev/null]
+successCodes: [0, 1]
+hints:
+  DockerRequirement:
+    dockerPull: debian:stable-slim
+inputs: []
+outputs:
+  code:
+    type: int
+    outputBinding:
+      outputEval: $(runtime.exitCode)
+"#;
+    let mut start = snakemake_start();
+    start.source = source(&[("tool.cwl", tool)]);
+    start.entrypoint = "tool.cwl".into();
+    start.language = Some(WorkflowLanguage::Cwl);
+    start
+}
+
+fn logged_results(node: &MockNode) -> Vec<Value> {
+    (node.log.iter())
+        .filter_map(|entry| match entry {
+            RunLogEntry::Change { change_json, .. } if change_json["change"] == "results" => {
+                Some(change_json["values"].clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logs_result_values() {
+    let mut int_node = MockNode::new(TaskMode::Succeed);
+    int_node.accepted_code = Some(1);
+    let int_node = finished_run("run-val-int", code_start(), int_node).await;
+    assert_eq!(logged_results(&int_node), [json!({"code": 1})]);
+    let seqs: Vec<u64> = (int_node.log.iter())
+        .filter_map(|entry| match entry {
+            RunLogEntry::Change { seq, .. } => Some(*seq),
+            RunLogEntry::Begin { .. } => None,
+        })
+        .collect();
+    assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
+
+    let mut file_start = snakemake_start();
+    file_start.source = source(&[("hello.cwl", CWL)]);
+    file_start.entrypoint = "hello.cwl".into();
+    file_start.language = Some(WorkflowLanguage::Cwl);
+    let file_node =
+        finished_run("run-val-file", file_start, MockNode::new(TaskMode::Succeed)).await;
+    assert!(logged_results(&file_node).is_empty());
+
+    let record_tool = r#"cwlVersion: v1.2
+class: CommandLineTool
+baseCommand: [grep, nothing, /dev/null]
+successCodes: [0, 1]
+hints:
+  DockerRequirement:
+    dockerPull: debian:stable-slim
+inputs: []
+outputs:
+  code:
+    type: int
+    outputBinding:
+      outputEval: $(runtime.exitCode)
+  bundle:
+    type:
+      type: record
+      fields:
+        count:
+          type: int
+          outputBinding:
+            outputEval: $(runtime.exitCode)
+        file:
+          type: File
+          outputBinding:
+            glob: out.txt
+"#;
+    let mut rec_start = snakemake_start();
+    rec_start.source = source(&[("record.cwl", record_tool)]);
+    rec_start.entrypoint = "record.cwl".into();
+    rec_start.language = Some(WorkflowLanguage::Cwl);
+    let mut rec_node = MockNode::new(TaskMode::Succeed);
+    rec_node.accepted_code = Some(1);
+    let rec_node = finished_run("run-val-rec", rec_start, rec_node).await;
+    assert_eq!(logged_results(&rec_node), [json!({"code": 1})]);
 }
