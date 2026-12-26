@@ -6,6 +6,7 @@ use super::*;
 use crate::placement::fence::write_generation;
 use crate::placement::{bucket_membership, resolve_shard_holders};
 use crate::structs::placement::record::PlacementRef;
+use crate::structs::placement::transition::DrainLimit;
 
 fn secret(seed: u8) -> iroh::SecretKey {
     iroh::SecretKey::from_bytes(&[seed; 32])
