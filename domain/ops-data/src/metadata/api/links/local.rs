@@ -57,7 +57,8 @@ pub struct LinksLocalOperation {
     links: VecDeque<DataLink>,
     asked: Option<DataLink>,
     matches: BTreeMap<Ulid, Postings>,
-    end: Option<Ulid>,
+    cursors: BTreeMap<DataLink, Ulid>,
+    cursor: Option<Ulid>,
     stage: LinkStage,
 }
 
@@ -65,7 +66,7 @@ pub struct LinksLocalOperation {
 enum LinkStage {
     Prefixes,
     Postings,
-    Describe(Vec<Ulid>),
+    Describe(Vec<Ulid>, Option<Ulid>),
     Status,
 }
 
@@ -88,10 +89,9 @@ impl Operation for LinksLocalOperation {
                 self.stage = LinkStage::Postings;
                 self.postings_read(result)
             }
-            LinkStage::Describe(documents) => {
+            LinkStage::Describe(documents, end) => {
                 described(documents, result, self.request.confirm, &mut self.page)?;
-                self.stage = LinkStage::Status;
-                Ok(Next::Call(status_call(false)))
+                self.after_describe(end)
             }
             LinkStage::Status => {
                 status(result, &mut self.page)?;
@@ -113,6 +113,7 @@ impl LinksLocalOperation {
                 }
             }
         }
+        let cursor = request.after;
         Self {
             realm_id,
             auth,
@@ -127,7 +128,8 @@ impl LinksLocalOperation {
             links,
             asked: None,
             matches: BTreeMap::new(),
-            end: None,
+            cursors: BTreeMap::new(),
+            cursor,
             stage: LinkStage::Prefixes,
         }
     }
@@ -174,15 +176,23 @@ impl LinksLocalOperation {
         let Some(link) = self.links.pop_front() else {
             return self.describe();
         };
-        if !self.budget.take_seek() {
+        if self.budget.rows == 0 || !self.budget.take_seek() {
             // An unread identifier may hold documents anywhere after the page start.
             self.page.cut = true;
-            return self.next_link();
+            self.links.clear();
+            self.matches.clear();
+            return self.finish(self.cursor);
         }
         let link_key = link.key();
-        let limit = self.limit.min(self.budget.rows).max(1);
-        let start = (self.request.after)
-            .map(|document_id| IterStart::After(Key::from(posting_key(&link_key, document_id))));
+        let need = (self.limit + 1).saturating_sub(self.page.documents.len());
+        let batch = if self.cursor != self.request.after {
+            need.max(32)
+        } else {
+            need
+        };
+        let limit = batch.min(self.budget.rows).max(1);
+        let after = self.cursors.get(&link).copied().or(self.request.after);
+        let start = after.map(|id| IterStart::After(Key::from(posting_key(&link_key, id))));
         self.asked = Some(link);
         Ok(Next::Call(iter_call(link_key, start, limit)))
     }
@@ -213,34 +223,68 @@ impl LinksLocalOperation {
         }
         // Each identifier is read up to its last returned document; beyond the smallest such
         // end another identifier may still hold unread documents.
-        if next.is_some() {
-            match last {
-                Some(last) => self.end = Some(self.end.map_or(last, |end| end.min(last))),
-                None => self.page.cut = true,
+        match (next.is_some(), last) {
+            (true, Some(last)) => {
+                self.cursors.insert(link, last);
+            }
+            (true, None) => {
+                self.cursors.remove(&link);
+                self.page.cut = true;
+            }
+            (false, _) => {
+                self.cursors.remove(&link);
             }
         }
         self.next_link()
     }
 
     fn describe(&mut self) -> Result<Next<LinkNodePage>, MetadataApiError> {
-        self.page.cut |= self.budget.exhausted();
-        if let Some((nth, _)) = self.matches.iter().nth(self.limit - 1)
-            && self.matches.len() > self.limit
-        {
-            let nth = *nth;
-            self.end = Some(self.end.map_or(nth, |end| end.min(nth)));
+        let end = self.cursors.values().copied().min();
+        let mut ready = BTreeMap::new();
+        for (id, postings) in std::mem::take(&mut self.matches) {
+            if end.is_none_or(|end| id <= end) {
+                ready.insert(id, postings);
+            } else {
+                self.matches.insert(id, postings);
+            }
         }
-        self.page.next = self.end;
-        if let Some(end) = self.end {
-            self.matches.retain(|document_id, _| *document_id <= end);
+        if ready.is_empty() {
+            return self.after_describe(end);
         }
-        if self.matches.is_empty() {
-            self.stage = LinkStage::Status;
-            return Ok(Next::Call(status_call(false)));
-        }
-        let (documents, call) = describe_all((self.realm_id, &self.auth), &mut self.matches);
-        self.stage = LinkStage::Describe(documents);
+        let (documents, call) = describe_all((self.realm_id, &self.auth), &mut ready);
+        self.stage = LinkStage::Describe(documents, end);
         Ok(Next::Call(call))
+    }
+
+    fn after_describe(
+        &mut self,
+        end: Option<Ulid>,
+    ) -> Result<Next<LinkNodePage>, MetadataApiError> {
+        if self.page.documents.len() > self.limit {
+            self.page.documents.truncate(self.limit);
+            return self.finish(self.page.documents.last().map(|doc| doc.document_id));
+        }
+        let Some(end) = end else {
+            return self.finish(None);
+        };
+        self.cursor = Some(end);
+        if self.budget.exhausted() {
+            self.page.cut = true;
+            return self.finish(Some(end));
+        }
+        for (link, &after) in &self.cursors {
+            if after <= end {
+                self.links.push_back(link.clone());
+            }
+        }
+        self.stage = LinkStage::Postings;
+        self.next_link()
+    }
+
+    fn finish(&mut self, next: Option<Ulid>) -> Result<Next<LinkNodePage>, MetadataApiError> {
+        self.page.next = next.filter(|id| Some(*id) != self.request.after);
+        self.stage = LinkStage::Status;
+        Ok(Next::Call(status_call(false)))
     }
 }
 

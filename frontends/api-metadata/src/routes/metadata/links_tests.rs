@@ -434,3 +434,138 @@ async fn anonymous_remote_part() {
         "{refused:?}"
     );
 }
+
+#[tokio::test]
+async fn hides_private_cursor() {
+    // Private datasets never leak their ULIDs via next_after, and non-part rows never hide
+    // a real linked part from file_part_of.
+    use crate::tests::datasets::describe_parts;
+    let test = setup_state().await;
+    store_bucket(&test, BUCKET).await;
+    let raw = folder(&test, "raw/");
+    let hidden1 = describe(&test, "datasets/private-1", false, &raw).await;
+    let hidden2 = describe(&test, "datasets/private-2", false, &raw).await;
+    let other = stranger(&test);
+    let first = data_links(
+        State(test.state.clone()),
+        RealmAuth(other.clone()),
+        Extension(None),
+        Query(DataLinksParams {
+            id: raw.clone(),
+            parts_only: false,
+            after: None,
+            limit: Some(1),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert!(first.documents.is_empty());
+    assert!(first.next_after.is_none());
+    assert!(first.hidden_references_exist);
+    // Without a network only the look for other nodes fails; the page itself is not cut.
+    assert_eq!((first.nodes_failed, first.pending_materializations), (2, 0));
+
+    let visible = describe(&test, "datasets/public", true, &raw).await;
+    let second = data_links(
+        State(test.state.clone()),
+        RealmAuth(other),
+        Extension(None),
+        Query(DataLinksParams {
+            id: raw.clone(),
+            parts_only: false,
+            after: None,
+            limit: Some(1),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(second.documents.len(), 1);
+    assert_eq!(second.documents[0].document_id, visible.to_string());
+    assert!(second.next_after.is_none());
+    assert!(second.hidden_references_exist);
+    assert_ne!(visible, hidden1);
+    assert_ne!(visible, hidden2);
+
+    let part_folder = folder(&test, "part/");
+    for index in 0..10 {
+        describe_parts(
+            &test,
+            &format!("datasets/file-{index}"),
+            true,
+            &[(&part_folder, "File")],
+        )
+        .await;
+    }
+    let real_part = describe(&test, "datasets/real-part", true, &part_folder).await;
+    let found = part_of_file(&test, &test.auth, BUCKET, "part/a.fq")
+        .await
+        .unwrap();
+    assert_eq!(found.datasets.len(), 1);
+    assert_eq!(found.datasets[0].document_id, real_part.to_string());
+    assert!(!found.more);
+}
+
+#[tokio::test]
+async fn pages_visible_datasets() {
+    // Visible datasets still page cleanly by document id, and invalid cursors answer 400.
+    let test = setup_state().await;
+    store_bucket(&test, BUCKET).await;
+    let raw = folder(&test, "raw/");
+    let a = describe(&test, "datasets/one", true, &raw).await;
+    let b = describe(&test, "datasets/two", true, &raw).await;
+    let (first_doc, second_doc) = if a < b { (a, b) } else { (b, a) };
+    let page1 = data_links(
+        State(test.state.clone()),
+        RealmAuth(test.auth.clone()),
+        Extension(None),
+        Query(DataLinksParams {
+            id: raw.clone(),
+            parts_only: false,
+            after: None,
+            limit: Some(1),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(page1.documents.len(), 1);
+    assert_eq!(page1.documents[0].document_id, first_doc.to_string());
+    assert_eq!(
+        page1.next_after.as_deref(),
+        Some(first_doc.to_string().as_str())
+    );
+
+    let page2 = data_links(
+        State(test.state.clone()),
+        RealmAuth(test.auth.clone()),
+        Extension(None),
+        Query(DataLinksParams {
+            id: raw.clone(),
+            parts_only: false,
+            after: page1.next_after,
+            limit: Some(1),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(page2.documents.len(), 1);
+    assert_eq!(page2.documents[0].document_id, second_doc.to_string());
+    assert!(page2.next_after.is_none());
+
+    let bad = data_links(
+        State(test.state.clone()),
+        RealmAuth(test.auth.clone()),
+        Extension(None),
+        Query(DataLinksParams {
+            id: raw,
+            parts_only: false,
+            after: Some("not-a-cursor".to_string()),
+            limit: Some(1),
+        }),
+    )
+    .await;
+    assert!(matches!(bad, Err(ServerError::BadRequestMessage(_))));
+}
