@@ -325,7 +325,11 @@ impl WriteServeOperation {
                 request @ (Message::ForwardUpdateDocument { document_id, .. }
                 | Message::ForwardDeleteDocument { document_id, .. }),
             ) => {
-                let held = HeldRecordOperation::new(config.clone(), node, document_id);
+                let held = match &request {
+                    Message::ForwardDeleteDocument { .. } => HeldRecordOperation::to_delete,
+                    _ => HeldRecordOperation::new,
+                };
+                let held = held(config.clone(), node, document_id);
                 self.request = Some(request);
                 self.call(WriteStage::Held, IoCall::child(held))
             }

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::metadata::forward::replay::tests::{fixture, record};
 use aruna_core::calls::ChildOutcome;
 use aruna_core::events::{Event, MetadataAnswer, NetEvent};
 use aruna_core::metadata::MetadataError;
@@ -78,6 +79,23 @@ fn delete_needs_config() {
         delete.next(missing),
         Err(MetadataWriteError::Undeliverable(_))
     ));
+}
+
+// After all holders of the create were replaced, those of now delete the document.
+#[test]
+fn replaced_holders_delete() {
+    let (config, id, holder, outsider) = fixture();
+    let record = record(&config, id, outsider);
+    let actor = Actor {
+        node_id: holder,
+        realm_id: config.realm_id,
+        ..actor()
+    };
+    let mut delete = RouteDeleteOperation::new((actor, Some(holder)), Some(record), id, None);
+    delete.first().unwrap();
+    let turn = delete.next(child(Ok::<_, GetConfigError>(config)));
+    assert!(matches!(turn, Ok(Next::Call(_))), "{turn:?}");
+    assert_eq!(delete.stage, DeleteStage::Local);
 }
 
 #[test]

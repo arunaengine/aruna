@@ -232,16 +232,27 @@ pub struct HeldRecordOperation {
     config: RealmConfigDocument,
     local_node_id: NodeId,
     document_id: Ulid,
+    /// Whether the caller writes a change, for which only the frozen holders have a place.
+    needs_place: bool,
     placement: Option<PlacementRef>,
     scanning: bool,
 }
 
 impl HeldRecordOperation {
+    /// For a deletion, which a holder that came later writes as well.
+    pub fn to_delete(config: RealmConfigDocument, node_id: NodeId, document_id: Ulid) -> Self {
+        Self {
+            needs_place: false,
+            ..Self::new(config, node_id, document_id)
+        }
+    }
+
     pub fn new(config: RealmConfigDocument, local_node_id: NodeId, document_id: Ulid) -> Self {
         Self {
             config,
             local_node_id,
             document_id,
+            needs_place: true,
             placement: None,
             scanning: false,
         }
@@ -264,7 +275,7 @@ impl HeldRecordOperation {
                 "metadata registry record does not match its structured placement".to_string(),
             ));
         }
-        if !record.holder_node_ids.contains(&self.local_node_id) {
+        if self.needs_place && !record.holder_node_ids.contains(&self.local_node_id) {
             return Err(HeldRecordError::Unavailable(
                 "node is not a frozen holder for this metadata document".to_string(),
             ));
@@ -322,4 +333,4 @@ impl Operation for HeldRecordOperation {
 
 #[cfg(test)]
 #[path = "replay_tests.rs"]
-mod tests;
+pub(super) mod tests;

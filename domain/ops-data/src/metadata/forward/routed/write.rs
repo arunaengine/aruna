@@ -56,7 +56,8 @@ enum DeleteStage {
 }
 
 /// Deletes one document: here when this node holds it, otherwise at its holders, which it asks in
-/// the order of a change. A known record pins the holders to its frozen holder set.
+/// the order of a change. A known record pins the holders to its frozen holder set while one of
+/// them is left.
 #[derive(Debug, PartialEq)]
 pub struct RouteDeleteOperation {
     actor: Actor,
@@ -100,15 +101,9 @@ impl RouteDeleteOperation {
             ));
         }
         let current_holders = resolve_shard_holders(&config, &placement);
-        let holders = self.record.as_ref().map_or_else(
-            || current_holders.clone(),
-            |record| holder_intersection(&current_holders, &record.holder_node_ids),
-        );
-        if self.record.is_some() && holders.is_empty() {
-            return Err(undeliverable(
-                "metadata document has no active frozen holder with history capacity",
-            ));
-        }
+        let frozen = (self.record.as_ref())
+            .map(|record| holder_intersection(&current_holders, &record.holder_node_ids));
+        let holders = (frozen.filter(|holders| !holders.is_empty())).unwrap_or(current_holders);
         let local_node_id = self.actor.node_id;
         let local_holds = holders.contains(&local_node_id);
         // Each holder deletes itself, so the changes its callers just made there count as seen.

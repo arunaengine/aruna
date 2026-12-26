@@ -14,7 +14,7 @@ fn node(seed: u8) -> NodeId {
     iroh::SecretKey::from_bytes(&[seed; 32]).public()
 }
 
-fn fixture() -> (RealmConfigDocument, Ulid, NodeId, NodeId) {
+pub(in crate::metadata::forward) fn fixture() -> (RealmConfigDocument, Ulid, NodeId, NodeId) {
     let realm_id = RealmId::from_bytes([8; 32]);
     let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
     config.seed_default_placement();
@@ -30,7 +30,11 @@ fn fixture() -> (RealmConfigDocument, Ulid, NodeId, NodeId) {
     (config, document_id, holders[0], outsider.unwrap())
 }
 
-fn record(config: &RealmConfigDocument, id: Ulid, holder: NodeId) -> MetadataRegistryRecord {
+pub(in crate::metadata::forward) fn record(
+    config: &RealmConfigDocument,
+    id: Ulid,
+    holder: NodeId,
+) -> MetadataRegistryRecord {
     let realm_id = config.realm_id;
     let group_id = Ulid::from_bytes([3; 16]);
     MetadataRegistryRecord {
@@ -87,9 +91,13 @@ fn outsider_refused_early() {
 
 #[test]
 fn frozen_holders_checked() {
-    // A record frozen to other holders is not this node's to change.
+    // A record frozen to other holders is not this node's to change, only to delete.
     let (config, id, holder, outsider) = fixture();
     let foreign = record(&config, id, outsider);
+    let mut operation = HeldRecordOperation::to_delete(config.clone(), holder, id);
+    operation.first().unwrap();
+    let deletes = operation.next(stored(&foreign));
+    assert_eq!(deletes, Ok(Next::Done(foreign.clone())));
     let mut operation = HeldRecordOperation::new(config, holder, id);
     operation.first().unwrap();
     assert!(matches!(
