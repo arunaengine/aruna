@@ -37,11 +37,7 @@ use aruna_core::structs::execution::workflow_run::{
 use aruna_core::structs::identity::admin_audit::{
     AdminAuditAction, AdminAuditRecord, SecretAudit, SecretUse,
 };
-use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
-use aruna_ops_identity::auth::check_permissions::{
-    CheckPermissionsConfig, CheckPermissionsOperation,
-};
 use aruna_ops_identity::auth::enforcement::{compiled_policies, policy_reads, read_policies};
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::secrets::node::{record_key, value_entry};
@@ -205,32 +201,25 @@ impl ReleaseVaultSecrets {
         Ok(Next::Call(peer_call(peer, frame, METADATA_IO_TIMEOUT)))
     }
 
-    /// Whoever started the run may have left the group since, so each job asks for the right again.
+    /// The creator of the run may have left the group since, so each job asks for the right again.
     fn check_creator(&mut self) -> SecretNext {
-        let (user_id, realm_id) = (self.run.user_id, self.run.realm_id);
         self.step = Step::Creator;
-        let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
-            auth_context: AuthContext::new(user_id, realm_id),
-            path: workflow_permission_path(realm_id, self.run.group_id),
-            required_permission: Permission::WRITE,
-        });
-        Ok(Next::Call(IoCall::child(check)))
+        let path = workflow_permission_path(self.run.realm_id, self.run.group_id);
+        Ok(Next::Call(IoCall::child(self.run.write_check(path))))
     }
 
     /// A node that does not hold the roles of the group yet decides nothing, so the job retries.
     fn creator_checked(&mut self, result: IoResult) -> SecretNext {
         let allowed = result
-            .child::<bool, AuthorizationError>()
-            .map_err(|error| JobError::retryable(error.to_string()))?
+            .child::<bool, AuthorizationError>()?
             .map_err(|error| JobError::retryable(error.to_string()))?;
-        match self.pending.last().cloned() {
-            Some((_, binding)) if !allowed => {
-                let reason = "who started the run may no longer run workflows in the group";
-                let message = format!("secret `{}` refused: {reason}", binding.name);
-                self.refuse(&binding, None, "creator", message)
-            }
-            _ => self.next_secret(),
-        }
+        let refused = self.pending.last().filter(|_| !allowed);
+        let Some((_, binding)) = refused.cloned() else {
+            return self.next_secret();
+        };
+        let reason = "the creator of the run may no longer run workflows in the group";
+        let message = format!("secret `{}` refused: {reason}", binding.name);
+        self.refuse(&binding, None, "creator", message)
     }
 
     fn next_secret(&mut self) -> SecretNext {
