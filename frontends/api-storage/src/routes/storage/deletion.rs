@@ -509,6 +509,7 @@ async fn set_coverage(
 - `delete_storage_files` also deletes the files of the purged versions in linked storage. A file
   is deleted only at the exact backend version Aruna recorded, only after the versions are gone
   and on disk, and only while no other key, version, link or copy reads it; such files stay.
+  It waits until every server of the realm has confirmed that no other storage uses the folder.
   It needs an unrestricted token, and for a bucket `confirm` set to the bucket name.
 - A file, folder or bucket purge is refused while any release pins a version in it, also one
   the caller cannot read; the refusal names no release. Delete the release crate version first,
@@ -664,7 +665,7 @@ pub struct DeleteImpactRequest {
 pub struct StorageFileImpact {
     pub path: String,
     pub bytes: u64,
-    /// Why the file stays after the purge; omitted when it is deleted.
+    /// Why the file stays after the purge, for now or for good; omitted when it is deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<String>,
 }
@@ -689,7 +690,7 @@ pub struct DeleteImpact {
     /// Files in linked storage the versions read, and their bytes.
     pub storage_files: u64,
     pub storage_bytes: u64,
-    /// Files of this page that would stay, because something else reads them.
+    /// Files of this page that would stay, for the reason each one names.
     pub kept_files: u64,
     /// `false` when the totals stopped at their limit and are lower bounds.
     pub complete: bool,
@@ -710,7 +711,8 @@ pub struct DeleteImpact {
 **Behavior**
 - Totals count every version of the scope on this node, its bytes, and each linked-storage file
   once. `kept_files` counts the files of this page that would stay because a key outside the
-  scope, another link or a missing exact backend version keeps them.
+  scope, another link or a missing exact backend version keeps them, or because not every server
+  of the realm has confirmed yet that no other storage uses the folder. Those wait for the answers.
 - Pages follow key and version order; `next` resumes after the last version passed over and
   names only keys the caller may read. `filter` lists only keys that contain its text; the
   totals stay for the whole scope.

@@ -1071,6 +1071,20 @@ deny = ["169.254.0.0/16"]
 Group admins can register their own S3 endpoint and credentials under the group's **Storage** tab
 without setting up rules yet, then attach buckets in either of two ways.
 
+A bucket, or a folder in it, can be connected only once in a realm. When a group registers a storage
+with a fixed bucket, the node asks every server of the realm. The registration is refused when one of
+them uses the same folder, a folder inside it or one around it. Separate folders of one bucket can be
+connected separately. Aruna writes nothing into the bucket for this. A server that does not answer
+stops nobody: the storage works, but files of linked folders are not deleted for good at the provider
+until every server has answered. The storage page names the missing servers, and the node asks them
+again every five minutes. A server that was removed from the realm is not asked.
+
+Two storages can still end up with the same folder when their servers could not reach each other. Once
+they do, a storage that every server confirmed stays, otherwise the older one. The other one is
+switched off and says why. Storages without any answers yet, as after an upgrade or a restore, always
+stay on: of two that share a folder, the younger one only never deletes files for good at the provider
+until one of the two is removed. The same holds for each bucket of a storage without a fixed bucket.
+
 A default rule (`PUT /data/groups/{group_id}/storage/routing`) sends new uploads for all buckets in
 the group into one external S3 bucket under Aruna's own object layout, without scanning existing
 files in that bucket. At most one default rule can exist per group. Selecting **Use as default** on

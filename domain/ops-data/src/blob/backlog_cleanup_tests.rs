@@ -907,3 +907,92 @@ async fn drops_outboard_rows() {
     .unwrap();
     assert_eq!(kept.len(), 1);
 }
+
+// A file of a linked folder goes only once every server confirmed the place. One of a storage
+// that is switched off for another connection stays at the provider for good.
+#[test]
+fn deletion_awaits_servers() {
+    use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
+    use aruna_core::operation::Operation;
+    use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage};
+    use aruna_core::structs::storage::place::PlaceState;
+    let node = CleanupNode {
+        routing: Default::default(),
+        has_blob: true,
+    };
+    let BlobCleanupWork::DeleteBlob { location } =
+        BlobCleanupWork::from_bytes(&group_delete_work()).unwrap()
+    else {
+        panic!("a delete");
+    };
+    let BackendRef::Group(backend_id) = location.backend else {
+        panic!("a tenant's storage");
+    };
+    let work = BlobCleanupWork::ReleaseRenamed {
+        location,
+        import_id: Ulid::from_parts(1, 1),
+        version_id: Ulid::from_parts(2, 2),
+        version: "one".to_string(),
+    };
+    let after = |state: PlaceState, disabled: bool| {
+        let mut record = GroupStorage {
+            backend_id,
+            group_id: Ulid::from_parts(3, 3),
+            name: "tenant".to_string(),
+            kind: GroupBackendKind::S3,
+            public_config: HashMap::from([("bucket".to_string(), "lab".to_string())]),
+            created_at: SystemTime::UNIX_EPOCH,
+            updated_at: SystemTime::UNIX_EPOCH,
+            created_by: Default::default(),
+            disabled,
+            cleanup: Default::default(),
+        };
+        record.set_place("", &state);
+        let mut drain = ProcessCleanupOperation::new(node.clone());
+        drain.first().unwrap();
+        drain.next(IoResult::Values(vec![None])).unwrap();
+        let rows = vec![(vec![1u8].into(), work.to_bytes().unwrap().into())];
+        drain.next(IoResult::Page { rows, next: None }).unwrap();
+        let record = Ok::<_, IoError>(Some(record));
+        let turn = drain.next(IoResult::Child(ChildOutcome::new(record)));
+        (drain, turn)
+    };
+    let run = |has_blob| {
+        let node = CleanupNode {
+            has_blob,
+            ..node.clone()
+        };
+        let run = CleanupWorkOperation::new(work.clone(), node);
+        Ok(Next::Call(IoCall::child(run)))
+    };
+    let confirmed = PlaceState {
+        waiting: Some(Default::default()),
+        ..PlaceState::default()
+    };
+    assert_eq!(after(confirmed, false).1, run(true));
+    assert_eq!(after(PlaceState::default(), false).1, run(false));
+    let taken = PlaceState {
+        taken: Some(iroh::SecretKey::from_bytes(&[1; 32]).public()),
+        ..PlaceState::default()
+    };
+    assert_eq!(after(taken.clone(), false).1, run(false));
+    assert!(
+        matches!(after(taken, true).1, Ok(Next::Call(IoCall::Delete(rows))) if rows.len() == 1)
+    );
+    // The row waits for the next pass and is no failure, unless the provider itself failed.
+    let confirmed = PlaceState {
+        waiting: Some(Default::default()),
+        ..PlaceState::default()
+    };
+    for (state, failed) in [(PlaceState::default(), 0), (confirmed, 1)] {
+        let (mut drain, _) = after(state, false);
+        let row = Ok::<_, MigrationError>(RowOutcome::Failed);
+        drain.next(IoResult::Child(ChildOutcome::new(row))).unwrap();
+        let outcome = BlobCleanupOutcome {
+            failed,
+            kept: 1 - failed,
+            ..BlobCleanupOutcome::default()
+        };
+        assert_eq!(drain.next(IoResult::Done), Ok(Next::Done(outcome)));
+    }
+}
