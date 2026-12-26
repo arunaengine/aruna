@@ -254,7 +254,7 @@ fn tells_open_uploads() {
     old.clear_steps();
     let told = |output: &MigrateOutput| {
         let mut notes = output.notes.iter();
-        notes.any(|note| note.starts_with("1 writes into linked folders ended without a version"))
+        notes.any(|note| note.starts_with("1 entries of writes into linked folders stay"))
     };
     assert!(!told(&old.run(true).unwrap()));
     let intent = WriteIntent {

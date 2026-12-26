@@ -228,10 +228,10 @@ impl MigrateOutput {
         let mut counts = run.counts.iter();
         let intents = counts.find(|count| count.name == IMPORT_INTENT_KEYSPACE && count.kept > 0);
         if let Some(intents) = intents {
-            // The old rows do not tell whether the upload was refused.
+            // One write can have two entries, and none tells whether the upload was refused.
             self.notes.push(format!(
-                "{} writes into linked folders ended without a version. The next import makes one \
-                 of those files that are there, as the old release does, also of a refused upload",
+                "{} entries of writes into linked folders stay. The next import may take a file \
+                 that fits one as its version, as the old release does, also of a refused upload",
                 intents.kept
             ));
         }
