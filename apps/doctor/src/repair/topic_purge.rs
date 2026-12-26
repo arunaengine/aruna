@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::node_layout::{refuse_newer, stored_layout};
+use super::node_layout::{FJALL_MARKER, open_database, refuse_newer, stored_layout};
 use super::topic_rows::{self, InfoRows};
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
@@ -61,19 +61,11 @@ fn purge_output(
         .parse::<TopicId>()
         .map_err(|error| ExplorerError::Refused(format!("topic id: {error}")))?;
     // Opening takes the store lock, so this refuses while the node runs.
-    let db = OptimisticTxDatabase::builder(Path::new(database_path)).open()?;
+    let db = open_database(database_path)?;
     refuse_newer(stored_layout(&db)?)?;
     let realm_id = topic_rows::node_realm(&db)?
         .ok_or_else(|| ExplorerError::Refused("node has no realm".to_string()))?;
-    if !sync_path.exists() {
-        return Err(ExplorerError::Refused(format!(
-            "no document sync store at {}; name it with --sync-path",
-            sync_path.display()
-        )));
-    }
-    let held = FjallStorage::open(sync_path)?
-        .topic_state(&topic)?
-        .is_some();
+    let held = sync_store(sync_path)?.topic_state(&topic)?.is_some();
     let applied = db.keyspace(APPLIED_OPS_KEYSPACE, KeyspaceCreateOptions::default)?;
     let quarantine = db.keyspace(SYNC_QUARANTINE_KEYSPACE, KeyspaceCreateOptions::default)?;
     let usage = db.keyspace(QUARANTINE_USAGE_KEYSPACE, KeyspaceCreateOptions::default)?;
@@ -133,6 +125,21 @@ fn purge_output(
             topic_rows::purge_topics(sync_path, &cleanup.topics)?;
     }
     Ok(output)
+}
+
+/// The document sync store at `path`. Irokle would make an empty one in any other folder or
+/// database, and that holds no topic.
+fn sync_store(path: &Path) -> Result<FjallStorage, ExplorerError> {
+    if path.join(FJALL_MARKER).is_file() {
+        let db = OptimisticTxDatabase::builder(path).open()?;
+        if db.keyspace_exists("records") {
+            return Ok(FjallStorage::from_database(db)?);
+        }
+    }
+    Err(ExplorerError::Refused(format!(
+        "no document sync store at {}; name it with --sync-path",
+        path.display()
+    )))
 }
 
 #[cfg(test)]
@@ -351,6 +358,26 @@ mod tests {
 
         assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
         assert!(!wrong.exists() && topic_exists(&store, &store.purged));
+        assert_eq!(read(&store.path, SYNC_OUTBOX_KEYSPACE).len(), 2);
+        assert_eq!(read(&store.path, APPLIED_OPS_KEYSPACE).len(), 2);
+    }
+
+    // The folder of a volume that is not mounted holds no store, so nothing is known of the topic.
+    #[test]
+    fn rejects_empty_mount() {
+        let store = two_topics();
+        let empty = tempdir().unwrap();
+        let path = store.path.to_str().unwrap();
+
+        let error = purge_output(path, empty.path(), &store.purged.to_string(), true).unwrap_err();
+
+        assert!(matches!(error, ExplorerError::Refused(_)), "{error}");
+        assert_eq!(std::fs::read_dir(empty.path()).unwrap().count(), 0);
+        // Another database holds no topic either.
+        let other = empty.path().join("other");
+        drop(OptimisticTxDatabase::builder(&other).open().unwrap());
+        assert!(purge_output(path, &other, &store.purged.to_string(), true).is_err());
+        assert!(topic_exists(&store, &store.purged));
         assert_eq!(read(&store.path, SYNC_OUTBOX_KEYSPACE).len(), 2);
         assert_eq!(read(&store.path, APPLIED_OPS_KEYSPACE).len(), 2);
     }

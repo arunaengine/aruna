@@ -103,7 +103,7 @@ pub struct AbortUploadOperation {
     skip_status_check: bool,
     resume_abort: bool,
     idle_ms: Option<u64>,
-    /// The provider ended the upload and dropped its parts.
+    /// The provider ended the upload and dropped its parts, or an earlier abort may have done so.
     ended: bool,
     cleanup: WriteCleanup<AbortUploadError>,
 }
@@ -183,12 +183,14 @@ impl AbortUploadOperation {
     /// A purge may skip status checks after it owns the destination write fence.
     pub fn including_in_progress(mut self) -> Self {
         self.skip_status_check = true;
+        self.ended = true;
         self
     }
 
     /// Also finishes an abort that stopped midway, judged on the record read in this transaction.
     pub fn resuming_abort(mut self) -> Self {
         self.resume_abort = true;
+        self.ended = true;
         self
     }
 
@@ -737,6 +739,27 @@ mod pure_tests {
                     assert_eq!(operation.state, AbortUploadState::ResetUpload);
                 }
             }
+        }
+    }
+
+    // An abort before a stop may have ended the upload at the provider already.
+    #[test]
+    fn resumed_abort_stays() {
+        let mut record = record();
+        record.backend_upload = Some(BackendUpload {
+            location: part_location(),
+            upload_id: "provider".to_string(),
+            record_id: record.upload_id,
+        });
+        let abort = || AbortUploadOperation::new(input());
+        for mut abort in [abort().resuming_abort(), abort().including_in_progress()] {
+            abort.first().unwrap();
+            let marked = ChildOutcome::new(Ok::<_, AbortUploadError>(record.clone()));
+            abort.next(IoResult::Child(marked)).unwrap();
+            let error = || BlobError::DeleteError("unreachable".to_string());
+            let failed = Event::blob(BlobEvent::Error(error()));
+            let turn = abort.next(IoResult::Event(Box::new(failed)));
+            assert_eq!(turn, Err(error().into()));
         }
     }
 

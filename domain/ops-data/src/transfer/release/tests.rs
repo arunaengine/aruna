@@ -257,6 +257,51 @@ async fn pins_exact_versions() {
     assert!(output.complete);
 }
 
+// The listed version is read, also when the file was deleted or changed since the listing.
+#[tokio::test]
+async fn pins_listed_version() {
+    use crate::s3::object::list::{ListBucketError, ListBucketResult, ListedObject};
+    use crate::transfer::origin::ReadOriginOperation;
+    use aruna_core::structs::storage::blob::BlobHeadKey;
+
+    let fixture = fixture().await;
+    let info = info(fixture.group_id);
+    let op = operation(&fixture, (&fixture.owner, info.clone()), vec![], None).await;
+    let scope = BucketScope {
+        realm_id: fixture.realm_id,
+        node_id: fixture.node_id,
+        bucket: BUCKET,
+        info: &info,
+    };
+    let id = Ulid::from_bytes([10; 16]);
+    let names = ("db/", "db/release.json");
+    let access = &op.config.access;
+    let mut files = publish::ReleaseFilesOperation::new(scope, access, names, (None, None));
+    files.first().unwrap();
+    let listed = ListedObject {
+        head: BlobHeadKey::new(BUCKET, "db/a.fasta"),
+        version_id: id,
+        location: None,
+        source_metadata: None,
+        referenced: false,
+        kind: None,
+        source_path: None,
+        connector_id: None,
+        origin_node_id: None,
+        last_refresh: None,
+        version_created_at: None,
+        link: None,
+    };
+    let page = Ok::<_, ListBucketError>(ListBucketResult {
+        objects: vec![listed],
+        common_prefixes: Vec::new(),
+        continuation_token: None,
+    });
+    let read = ReadOriginOperation::new(fixture.realm_id, BUCKET, "db/a.fasta", Some(id));
+    let asked = files.next(IoResult::Child(aruna_core::calls::ChildOutcome::new(page)));
+    assert_eq!(asked, Ok(Next::Call(IoCall::child(read))));
+}
+
 #[tokio::test]
 async fn access_and_tags() {
     let fixture = fixture().await;
@@ -305,6 +350,19 @@ async fn asks_range_coordinators() {
     let other = (snapshot.config.ranges.iter())
         .find(|range| range.coordinator != binding(&snapshot, 1, 5).member_id)
         .unwrap();
+    // A range that was split meanwhile is refused, as nobody looks for it here.
+    let retired = Ulid::from_bytes([254; 16]);
+    let asker = (&fixture.owner, info.clone());
+    let mut holder = operation(&fixture, asker, Vec::new(), None).await;
+    holder.config.ranges = Some(vec![retired]);
+    let _ = holder.first();
+    let answer = match holder.next(set(&bytes)).unwrap() {
+        Next::Done(answer) => answer,
+        Next::Call(_) => output(holder.next(rows(&[]))),
+        other => panic!("unexpected step {other:?}"),
+    };
+    assert_eq!(answer.refused, [retired]);
+
     let remote_answer = |refused: Vec<Ulid>| {
         let answer: Result<HolderAnswer, AskHolderError> =
             Ok(HolderAnswer::Members(RangeMembers {

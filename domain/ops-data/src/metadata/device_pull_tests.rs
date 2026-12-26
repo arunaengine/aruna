@@ -133,6 +133,37 @@ fn commit(deleted: bool) -> CommitPullOperation {
     )
 }
 
+// A bucket with placement rules takes the file of a synced folder only when the write knows where
+// this node stands.
+#[test]
+fn commit_names_place() {
+    use aruna_core::structs::placement::policy::PlacementSubject;
+    let mut pull = commit(false);
+    pull.stage = CommitStage::Quota(
+        Box::new(PullBody::empty()),
+        RoutingSnapshot::single(pull.bucket.group_id),
+    );
+    let config = RealmConfigDocument::default_for_realm(pull.auth.realm_id, Vec::new());
+    let asked = pull.next(child(Ok::<_, GetConfigError>(config)));
+    let gate = GateOperation::new(pull.auth.realm_id, 0);
+    assert_eq!(asked, Ok(Next::Call(IoCall::child(gate))));
+    let context = GateContext {
+        realm_id: pull.auth.realm_id,
+        subject: PlacementSubject {
+            node_id: node(1),
+            generation: 1,
+            location: "here".to_string(),
+            labels: Default::default(),
+            executor_kind: None,
+            local_to_controller: false,
+        },
+        now_ms: 0,
+        admitting: true,
+    };
+    let put = pull.next(child(Ok::<_, GateContextError>(Some(context))));
+    assert!(format!("{put:?}").contains("gate_context: Some(GateContext"));
+}
+
 #[test]
 fn delete_queues_marker() {
     let mut pull = commit(true);

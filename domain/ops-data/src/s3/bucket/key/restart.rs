@@ -336,11 +336,15 @@ impl Replay {
             at_ms: record.at_ms,
         };
         if let Some(intent) = record.intent_id {
-            trail.intents.remove(&intent);
+            // Both can be of one millisecond, and then the outcome may sort first.
+            if trail.intents.remove(&intent).is_none() {
+                trail.ended.insert(intent);
+            }
         }
         match record.outcome {
             AuditOutcome::Intent => {
-                if matches!(record.action, AuditAction::Unlock | AuditAction::Extend) {
+                let ended = trail.ended.remove(&record.event_id);
+                if !ended && matches!(record.action, AuditAction::Unlock | AuditAction::Extend) {
                     let mut pending = pending;
                     // Activation can follow the request deadline, so only outcomes establish expiry.
                     pending.session.deadline_ms = None;
@@ -435,6 +439,8 @@ impl Pending {
 struct Trail {
     open: Option<Session>,
     intents: BTreeMap<Ulid, Pending>,
+    /// Intents whose outcome was read before them.
+    ended: BTreeSet<Ulid>,
     lock: Option<Lock>,
     sequence: Option<Ulid>,
 }

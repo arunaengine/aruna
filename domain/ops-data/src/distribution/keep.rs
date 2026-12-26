@@ -14,6 +14,7 @@ use aruna_core::keyspaces::{
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{read_row, values};
 use aruna_core::structs::storage::blob::BackendLocation;
+use aruna_core::structs::storage::distribution::MemberState;
 use aruna_core::structs::storage::distribution::fence::LocalFence;
 use aruna_core::structs::storage::distribution::on_use::{
     Attachment, CACHE_TOTALS_KEY, CacheEntry, CacheTotals, FillClaim, KeptKind, attachment_key,
@@ -258,7 +259,10 @@ impl PublishKeptOperation {
             .as_deref()
             .map(DistributionView::from_bytes)
             .transpose()?;
-        let member = view.is_some_and(|view| view.snapshot().member(self.copy.member_id).is_some());
+        let member = view.is_some_and(|view| {
+            let member = view.snapshot().member(self.copy.member_id);
+            member.is_some_and(|member| member.state != MemberState::Leaving)
+        });
         if self.copy.kind == KeptKind::Attachment {
             return match member {
                 true => self.write_kept(),

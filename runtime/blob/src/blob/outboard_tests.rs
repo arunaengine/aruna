@@ -11,11 +11,12 @@ use aruna_core::effects::{BlobEffect, StorageEffect};
 use aruna_core::events::{BlobEvent, Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    BLOB_LOCATIONS_KEYSPACE, BLOB_OUTBOARD_KEYSPACE, BLOB_QUARANTINE_KEYSPACE,
+    BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_OUTBOARD_KEYSPACE,
+    BLOB_QUARANTINE_KEYSPACE,
 };
 use aruna_core::structs::checksum::HASH_BLAKE3;
 use aruna_core::structs::storage::blob::{
-    ArchiveKey, BackendLocation, BackendRef, ResolvedBackend,
+    ArchiveKey, BackendLocation, BackendRef, BlobCleanupWork, ResolvedBackend,
 };
 use aruna_core::structs::storage::encryption::{BlockCipher, BlockKeys, BucketKeyRef, SealPlan};
 use aruna_core::structs::storage::format::{StoredFormat, StoredLayout};
@@ -521,6 +522,76 @@ async fn skips_encrypted_outboard() {
         keyspace_count(&context.storage_handle, BLOB_OUTBOARD_KEYSPACE).await,
         0
     );
+}
+
+// While the bytes of a copy arrive, a check of the reservations leaves the one of its bucket.
+#[tokio::test]
+async fn running_replica_reserved() {
+    use crate::blob::control_plane::{read_replication_message, send_replication_message};
+    use crate::messages::{MessageType, ReplicationMessage};
+    let context = setup_blob_handle(16).await;
+    let handler = context.blob_handle.handler.clone();
+    let mut stream_rx = capture_streams(&handler);
+    let data = payload(45, 1024);
+    let written = handler.write_blob(
+        "bucket",
+        "running.bin",
+        ResolvedBackend::node_default(),
+        test_user_id(),
+        stream_from_bytes(&data),
+    );
+    let BlobEvent::WriteFinished { location } = written.await else {
+        panic!("source write failed")
+    };
+    assert!(location.get_blake3().is_some());
+    let source = location.ulid;
+    let (send_id, recv_id) = open_pair(&handler, &mut stream_rx).await;
+    let receiver = handler.clone();
+    let receiving = tokio::spawn(async move {
+        let place = (ResolvedBackend::node_default(), None);
+        let limits = (MIN_SIZE, PAGE_BYTES);
+        receiver
+            .receive_replica(None, recv_id, place, false, limits)
+            .await
+    });
+    // The sender announces the file and then sends nothing.
+    let stream = handler.connection_handle(send_id).await.ok().unwrap();
+    let mut stream = stream.lock().await;
+    let root = blake3::hash(&data);
+    let announced = MessageType::BaoTreeInfo { location, root };
+    let announced = ReplicationMessage::new(Ulid::generate(), announced);
+    let patience = Duration::from_secs(60);
+    let sent = send_replication_message(&mut stream.0, announced, patience, "announcing").await;
+    assert!(sent.is_ok());
+    let taken = read_replication_message(&mut stream.1, patience, "waiting").await;
+    assert!(taken.is_ok());
+    let reserved = timeout(patience, async {
+        loop {
+            let rows = StorageEffect::Iter {
+                key_space: BLOB_CLEANUP_KEYSPACE,
+                prefix: None,
+                start: None,
+                limit: 16,
+                txn_id: None,
+            };
+            let rows = context.storage_handle.send_storage_effect(rows).await;
+            let Event::Storage(StorageEvent::IterResult { values, .. }) = rows else {
+                panic!("unexpected iter event")
+            };
+            for (_, value) in values {
+                if let Ok(BlobCleanupWork::ReconcileReservation { location }) =
+                    BlobCleanupWork::from_bytes(&value)
+                    && location.ulid != source
+                {
+                    return location;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    let reserved = reserved.await.expect("the copy reserves its place");
+    assert_eq!(handler.reconcile_reservation(reserved).await, Ok(false));
+    receiving.abort();
 }
 
 #[tokio::test]

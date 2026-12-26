@@ -6,7 +6,9 @@
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id_mint::IdMint;
 use aruna_core::operation::Operation;
-use aruna_core::placement::transition::{TransitionRequest, expansion_buckets, plan_transition};
+use aruna_core::placement::transition::{
+    TransitionPlanError, TransitionRequest, expansion_buckets, plan_transition,
+};
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::transition::{CandidatePlacementMap, TransitionLimits};
@@ -107,7 +109,15 @@ impl Operation for EnsureActivatedOperation {
                 let config = result
                     .child::<RealmConfigDocument, GetConfigError>()?
                     .map_err(|_| MutatePlacementError::ConfigMissing)?;
-                if let Some(epoch) = config.newest_map_epoch() {
+                // An activation is final, so a map from before a strategy never gets one of it.
+                let newest = config.newest_map_epoch().filter(|epoch| {
+                    let map = config.candidate_map(*epoch);
+                    let mut strategies = config.strategies.iter();
+                    map.is_some_and(|map| {
+                        strategies.all(|s| map.selector(&s.strategy_id).is_some())
+                    })
+                });
+                if let Some(epoch) = newest {
                     self.epoch = epoch;
                     return self.initialize(config);
                 }
@@ -211,7 +221,11 @@ impl ExpandPlacementOperation {
                 );
                 continue;
             }
-            let buckets = expansion_buckets(config, strategy_id, self.epoch).map_err(invalid)?;
+            let buckets = match expansion_buckets(config, strategy_id, self.epoch) {
+                // A strategy that no node fits yet waits for one and stops no other node.
+                Err(TransitionPlanError::TargetHoldersEmpty(_)) => Vec::new(),
+                buckets => buckets.map_err(invalid)?,
+            };
             if buckets.is_empty() {
                 continue;
             }
@@ -288,7 +302,7 @@ fn next_map(config: &RealmConfigDocument) -> (u64, CandidatePlacementMap) {
     (epoch, config.freeze_map(epoch))
 }
 
-fn invalid(error: aruna_core::placement::transition::TransitionPlanError) -> MutatePlacementError {
+fn invalid(error: TransitionPlanError) -> MutatePlacementError {
     MutatePlacementError::InvalidInput(error.to_string())
 }
 

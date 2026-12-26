@@ -11,6 +11,7 @@ use aruna_core::structs::execution::staging::{
 use aruna_core::structs::execution::table::{RowMapper, RowOutcome, TableRows, parse_rows};
 use aruna_core::structs::storage::blob::BackendRef;
 use aruna_core::structs::storage::format::EncodingClass;
+use fjall::OptimisticTxDatabase;
 use std::collections::HashMap;
 use std::time::{Duration, UNIX_EPOCH};
 

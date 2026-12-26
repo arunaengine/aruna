@@ -116,8 +116,13 @@ pub fn snapshot_database(
     db_path: impl AsRef<Path>,
     snapshot_path: impl AsRef<Path>,
 ) -> Result<SnapshotStats, SnapshotError> {
+    let db_path = db_path.as_ref();
+    if !db_path.join(FJALL_MARKER).is_file() {
+        let missing = format!("no database at {}", db_path.display());
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, missing).into());
+    }
     let (_, stats) = publish_file(snapshot_path.as_ref(), |file| {
-        let db = OptimisticTxDatabase::builder(db_path.as_ref()).open()?;
+        let db = OptimisticTxDatabase::builder(db_path).open()?;
         let mut writer = SnapshotWriter::new(BufWriter::new(file), unix_now()?)?;
         writer.database(db.inner(), "")?;
         writer.finish()?;
@@ -182,7 +187,7 @@ fn import_into(
         }
     }
 
-    db.persist(PersistMode::Buffer)?;
+    db.persist(PersistMode::SyncAll)?;
     Ok(())
 }
 
@@ -379,6 +384,15 @@ mod tests {
         assert_eq!(staged, 1, "only the snapshot file is left");
     }
 
+    // Fjall would create the database, and the file would look like a snapshot of the node.
+    #[test]
+    fn rejects_missing_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("node.snapshot");
+        assert!(snapshot_database(dir.path().join("wrong"), &target).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
     // The snapshot holds the private node key, so no other user of the host may read the file.
     #[cfg(unix)]
     #[test]
@@ -386,7 +400,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("node.snapshot");
-        snapshot_database(dir.path().join("database"), &target).unwrap();
+        let database = dir.path().join("database");
+        drop(OptimisticTxDatabase::builder(&database).open().unwrap());
+        snapshot_database(database, &target).unwrap();
         let mode = std::fs::metadata(&target).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "{mode:o}");
     }

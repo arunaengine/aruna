@@ -4,7 +4,7 @@
 
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
-use crate::repair::node_layout::{refuse_newer, stored_layout};
+use crate::repair::node_layout::{open_database, refuse_newer, stored_layout};
 use aruna_core::keyspaces::{
     BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE,
 };
@@ -13,11 +13,10 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::cleanup::{ReclaimCandidate, ReclaimCandidateKey};
 use chrono::{DateTime, Utc};
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, Readable};
+use fjall::{KeyspaceCreateOptions, Readable};
 use serde::Serialize;
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::time::SystemTime;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ulid::Ulid;
 
 #[derive(Debug, Serialize)]
@@ -79,7 +78,7 @@ fn parse_backend(backend: &str) -> Result<BackendRef, ExplorerError> {
 
 fn seed_output(database_path: &str, backend: &str) -> Result<SeedOutput, ExplorerError> {
     let wanted = parse_backend(backend)?;
-    let db = OptimisticTxDatabase::builder(Path::new(database_path)).open()?;
+    let db = open_database(database_path)?;
     refuse_newer(stored_layout(&db)?)?;
     let locations = db.keyspace(BLOB_LOCATIONS_KEYSPACE, KeyspaceCreateOptions::default)?;
     let candidates = db.keyspace(BLOB_RECLAIM_KEYSPACE, KeyspaceCreateOptions::default)?;
@@ -124,7 +123,7 @@ fn seed_output(database_path: &str, backend: &str) -> Result<SeedOutput, Explore
 /// Queue depth and stuck physical deletes per backend. A backend whose
 /// `oldest_enqueued_at` never advances is the reclaim-blocked signal.
 fn status_output(database_path: &str) -> Result<ReclaimStatusOutput, ExplorerError> {
-    let db = OptimisticTxDatabase::builder(Path::new(database_path)).open()?;
+    let db = open_database(database_path)?;
     let mut backends: BTreeMap<String, BackendReclaim> = BTreeMap::new();
 
     let candidates = db.keyspace(BLOB_RECLAIM_KEYSPACE, KeyspaceCreateOptions::default)?;
@@ -143,22 +142,32 @@ fn status_output(database_path: &str) -> Result<ReclaimStatusOutput, ExplorerErr
     let cleanups = db.keyspace(BLOB_CLEANUP_KEYSPACE, KeyspaceCreateOptions::default)?;
     for entry in db.read_tx().iter(&cleanups) {
         let (key, value) = entry.into_inner()?;
-        if let Ok(
-            BlobCleanupWork::DeleteBlob { location }
-            | BlobCleanupWork::ReconcileWrite { location, .. }
-            | BlobCleanupWork::ReconcileReservation { location }
-            | BlobCleanupWork::ReleaseRenamed { location, .. },
-        ) = BlobCleanupWork::from_bytes(value.as_ref())
-        {
-            let row = backends.entry(location.backend.to_string()).or_default();
+        let Ok(work) = BlobCleanupWork::from_bytes(value.as_ref()) else {
+            continue;
+        };
+        // A move to settle names its storages by the writes it left.
+        let named: BTreeSet<_> = match &work {
+            BlobCleanupWork::SettleMove { intents, .. } => {
+                intents.iter().map(|(_, intent)| &intent.backend).collect()
+            }
+            _ => (work.location().iter().map(|location| &location.backend)).collect(),
+        };
+        // The key of an upload to settle keeps the time of the old file.
+        let queued = match &work {
+            BlobCleanupWork::SettleUpload { since_ms, .. } => {
+                UNIX_EPOCH.checked_add(Duration::from_millis(*since_ms))
+            }
+            _ => {
+                (<[u8; 16]>::try_from(key.as_ref()).ok()).map(|id| Ulid::from_bytes(id).datetime())
+            }
+        };
+        for backend in named {
+            let row = backends.entry(backend.to_string()).or_default();
             row.queued_cleanups += 1;
             // Cleanup keys are generated ULIDs, so a stalled physical delete
             // dates itself even after its candidate row is gone.
-            if let Ok(bytes) = <[u8; 16]>::try_from(key.as_ref()) {
-                fold_oldest(
-                    &mut row.oldest_enqueued_at,
-                    Ulid::from_bytes(bytes).datetime(),
-                );
+            if let Some(queued) = queued {
+                fold_oldest(&mut row.oldest_enqueued_at, queued);
             }
         }
     }
@@ -174,10 +183,13 @@ mod tests {
     use super::{seed_output, status_output};
     use crate::explorer::ExplorerError;
     use aruna_core::keyspaces::{
-        BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE, NODE_STATE_KEYSPACE,
+        BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE, NODE_STATE_KEYSPACE,
     };
     use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
-    use aruna_core::structs::storage::blob::{BackendLocation, BackendRef, BlobLocationKey};
+    use aruna_core::structs::storage::backend_import::WriteIntent;
+    use aruna_core::structs::storage::blob::{
+        BackendLocation, BackendRef, BlobCleanupWork, BlobLocationKey, VersionKey,
+    };
     use aruna_core::structs::storage::format::EncodingClass;
     use aruna_core::structs::storage::format::StoredFormat;
     use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, Readable};
@@ -255,6 +267,52 @@ mod tests {
             .keyspace(BLOB_RECLAIM_KEYSPACE, KeyspaceCreateOptions::default)
             .unwrap();
         assert_eq!(db.read_tx().iter(&candidates).count(), 1);
+    }
+
+    // A planned release and an unfinished upload wait at their storage like every other cleanup.
+    #[test]
+    fn counts_every_cleanup() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("db");
+        let location = location(BackendRef::node_default(), false);
+        let intent = WriteIntent {
+            key: "key".to_string(),
+            version_id: Ulid::nil(),
+            backend: BackendRef::Node("cold".to_string()),
+            created_by: Default::default(),
+            written: None,
+            mover: Some(1),
+            condition: Default::default(),
+            refused: false,
+        };
+        let work = [
+            BlobCleanupWork::DeleteBlob {
+                location: location.clone(),
+            },
+            BlobCleanupWork::SettleUpload {
+                attempt: Ulid::nil(),
+                location,
+                upload_id: "upload".to_string(),
+                since_ms: 5_000,
+            },
+            BlobCleanupWork::SettleMove {
+                version: VersionKey::new("bucket", "key", Ulid::nil()),
+                intents: vec![(vec![1], intent.clone()), (vec![2], intent)],
+            },
+        ];
+        {
+            let db = OptimisticTxDatabase::builder(&path).open().unwrap();
+            let rows = db.keyspace(BLOB_CLEANUP_KEYSPACE, KeyspaceCreateOptions::default);
+            let rows = rows.unwrap();
+            let mut txn = db.write_tx().unwrap();
+            for (seed, work) in work.iter().enumerate() {
+                txn.insert(rows.clone(), [seed as u8; 16], work.to_bytes().unwrap());
+            }
+            let _ = txn.commit().unwrap();
+        }
+        let status = status_output(path.to_str().unwrap()).unwrap();
+        assert_eq!(status.backends["node:default"].queued_cleanups, 2);
+        assert_eq!(status.backends["node:cold"].queued_cleanups, 1);
     }
 
     #[test]

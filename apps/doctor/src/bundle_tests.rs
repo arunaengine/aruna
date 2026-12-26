@@ -162,6 +162,20 @@ fn restores_whole_node() {
     assert!(config.join("backends.toml").is_file());
 }
 
+// The restored node looks for its folder also when it holds no file yet.
+#[test]
+fn restores_empty_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sources = stopped_node(dir.path());
+    sources.content_dir = dir.path().join("empty");
+    std::fs::create_dir(&sources.content_dir).unwrap();
+    let file = dir.path().join("node.bundle");
+    write_bundle(&sources, &file).unwrap();
+    let target = dir.path().join("restored");
+    restore_backup(&file, &target).unwrap();
+    assert!(target.join("blobstore").is_dir());
+}
+
 #[test]
 fn refuses_running_node() {
     let dir = tempfile::tempdir().unwrap();

@@ -307,6 +307,8 @@ fn plan_entries(
             .collect::<Vec<_>>();
         let archive_path = match matches.as_slice() {
             [archive_path] => (*archive_path).clone(),
+            // Its content is in the description, such as the rules of a Profile.
+            [] if validated.inline_ids.contains(file_id) => continue,
             [] => {
                 return Err(ImportFailure::Permanent(format!(
                     "File entity `{file_id}` has no archive payload"

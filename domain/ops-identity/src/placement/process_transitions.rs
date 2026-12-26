@@ -44,6 +44,7 @@ use crate::realm::mutate_placement::{
 };
 use crate::shard::pull::PullTopicsOperation;
 use crate::shard::verify::ConvergeOperation;
+use crate::shard::verify::forget_verification;
 use crate::shard::{AssembleManifestOperation, ManifestError, shard_answer, shard_call};
 use crate::sync::document_outbox::OutboxTimerOperation;
 use crate::sync::outbox::record::outbox_stream_prefixes;
@@ -361,6 +362,7 @@ struct DrainStepOperation {
 enum DrainStage {
     Close,
     Topic,
+    Forget,
     Blocker,
 }
 
@@ -406,6 +408,13 @@ impl Operation for DrainStepOperation {
                         });
                     }
                 }
+                // A return of the bucket compares it again, with what others wrote meanwhile.
+                self.stage = DrainStage::Forget;
+                let forget = forget_verification(self.realm_id, &self.placement);
+                Ok(Next::Call(forget))
+            }
+            DrainStage::Forget => {
+                result.done()?;
                 Ok(self.blocker())
             }
             DrainStage::Blocker => {
@@ -1041,9 +1050,12 @@ impl ExpansionsOperation {
             let mut own = transitions
                 .iter()
                 .filter(|t| t.plan.strategy_id == strategy_id);
-            // Onboarding owns the first expansion; requiring its record prevents
-            // duplicate issuance.
-            if own.clone().next().is_none() || own.any(|t| !t.is_terminal()) {
+            // Onboarding owns the first expansion; requiring its record prevents duplicate
+            // issuance. A finished one leaves only the higher epoch after its grace.
+            let first = (config.placement_activations.iter())
+                .filter(|activation| activation.strategy_id == strategy_id)
+                .all(|activation| activation.activation_epoch <= 1);
+            if own.clone().next().is_none() && first || own.any(|t| !t.is_terminal()) {
                 continue;
             }
             let Ok(buckets) = expansion_buckets(&config, strategy_id, epoch) else {
