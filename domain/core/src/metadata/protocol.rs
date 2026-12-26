@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime};
 
 use crate::admin_documents::{AdminDocumentClock, AdminDocumentEvent};
@@ -822,10 +823,12 @@ pub enum MetadataTransportMessage {
     /// A server asks whether this one holds a connection to the same places at a provider.
     AskPlaces {
         asks: Vec<PlaceAsk>,
+        /// All servers the asking one knows.
+        servers: BTreeSet<NodeId>,
     },
     /// One answer per asked place, in the same order.
     PlacesAnswered {
-        result: Result<Vec<Option<PlaceFound>>, MetadataReadError>,
+        result: Result<Vec<PlaceFound>, MetadataReadError>,
     },
 }
 

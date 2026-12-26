@@ -1077,13 +1077,14 @@ them uses the same folder, a folder inside it or one around it. Separate folders
 connected separately. Aruna writes nothing into the bucket for this. A server that does not answer
 stops nobody: the storage works, but files of linked folders are not deleted for good at the provider
 until every server has answered. The storage page names the missing servers, and the node asks them
-again every five minutes. A server that was removed from the realm is not asked.
+again every five minutes. A server that was removed from the realm is not asked. No server asks a
+personal computer, so a personal computer never deletes files of linked folders for good at a provider.
 
 Two storages can still end up with the same folder when their servers could not reach each other. Once
-they do, a storage that every server confirmed stays, otherwise the older one. The other one is
+they do, neither deletes files of linked folders for good at the provider until one of the two is
+removed. A storage that every server confirmed stays on, otherwise the older one. The other one is
 switched off and says why. Storages without any answers yet, as after an upgrade or a restore, always
-stay on: of two that share a folder, the younger one only never deletes files for good at the provider
-until one of the two is removed.
+stay on.
 
 On a storage without a fixed bucket each bucket is checked on its own when a link or the default rule
 first uses it, and a bucket that another storage uses is refused. Such a storage always stays on. A

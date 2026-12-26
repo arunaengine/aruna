@@ -301,9 +301,9 @@ impl Operation for ServeRequestOperation {
                     IoCall::child(ServeSecretOperation::new(realm_id, node, peer, request))
                 })
             }
-            MetadataTransportMessage::AskPlaces { asks } => {
+            MetadataTransportMessage::AskPlaces { asks, servers } => {
                 let (_, realm_id) = self.node.local.ok_or(IoError::Unfinished)?;
-                let answer = AnswerPlacesOperation::new(realm_id, peer, asks);
+                let answer = AnswerPlacesOperation::new(realm_id, peer, asks, servers);
                 self.call(Waiting::Reply, IoCall::retry(answer, peer.as_bytes()))
             }
             _ => {

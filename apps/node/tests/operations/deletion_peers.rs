@@ -111,7 +111,7 @@ async fn peers_delete_together() {
 }
 
 // Both servers hold the same folder without knowing of each other. Once they reach each other, the
-// older storage is confirmed and the younger one is switched off.
+// younger storage is switched off, and neither deletes there while both are connected.
 #[tokio::test]
 async fn places_settle_once() {
     let mut first = Fixture::new(&[1, 2]).await;
@@ -153,7 +153,7 @@ async fn places_settle_once() {
         let record = drive(GetBackendOperation::new(id), context).await;
         let record = record.unwrap().unwrap();
         assert_eq!(record.disabled, !stays);
-        assert_eq!(record.may_delete("a.csv"), stays.then_some(true));
+        assert_eq!(record.may_delete("a.csv"), stays.then_some(false));
     }
     assert!(first_handler.stop(Duration::from_secs(60)).await);
     assert!(second_handler.stop(Duration::from_secs(60)).await);

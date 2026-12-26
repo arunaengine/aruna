@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::document_repository::GetConfigError;
 use crate::groups::backends::create::{
     CreateBackendError, CreateBackendInput, CreateBackendOperation,
 };
@@ -117,6 +118,12 @@ impl Realm {
 
     /// Stores the realm config on every server, without the servers `left`.
     async fn configure(&self, left: &[usize]) {
+        for at in 0..self.servers.len() {
+            self.configure_one(at, left).await;
+        }
+    }
+
+    async fn configure_one(&self, to: usize, left: &[usize]) {
         let mut config = RealmConfigDocument::default_for_realm(REALM, Vec::new());
         for (at, server) in self.servers.iter().enumerate() {
             if !left.contains(&at) && server.node != node(99) {
@@ -130,11 +137,10 @@ impl Realm {
             user_id: owner,
             realm_id: REALM,
         };
-        for server in &self.servers {
-            let key = REALM.as_bytes().to_vec().into();
-            let value = config.to_bytes(&actor).unwrap().into();
-            write_entries(&server.storage, vec![(REALM_CONFIG_KEYSPACE, key, value)]).await;
-        }
+        let key = REALM.as_bytes().to_vec().into();
+        let value = config.to_bytes(&actor).unwrap().into();
+        let row = (REALM_CONFIG_KEYSPACE, key, value);
+        write_entries(&self.servers[to].storage, vec![row]).await;
     }
 
     async fn put(&self, at: usize, record: &GroupStorage) {
@@ -348,7 +354,7 @@ impl Realm {
             let error = MetadataError::Backend("no answer".to_string());
             return Err(PeerRequestError::Failed(error));
         }
-        let Ok(Message::AskPlaces { asks }) = decode_message(frame) else {
+        let Ok(Message::AskPlaces { asks, servers }) = decode_message(frame) else {
             panic!("only places are asked for");
         };
         // What a server asks about is written down there before.
@@ -365,7 +371,7 @@ impl Realm {
             );
         }
         let from = self.servers[from].node;
-        let answer = AnswerPlacesOperation::new(REALM, from, asks);
+        let answer = AnswerPlacesOperation::new(REALM, from, asks, servers);
         let answer = self.run(to, answer).await.unwrap();
         // No answer tells anything about the storage of another group.
         let bytes = encode_message(&answer).unwrap();
@@ -437,12 +443,54 @@ async fn removed_server_ignored() {
 }
 
 #[tokio::test]
+async fn unknown_server_counts() {
+    // Server 0 comes from a backup and does not know server 2 yet, which has the folder by now.
+    let mut realm = Realm::new(3).await;
+    realm.configure_one(0, &[2]).await;
+    let (restored, newer) = (storage(1, "raw"), fresh(2, "raw"));
+    realm.put(0, &restored).await;
+    realm.put(2, &newer).await;
+    realm.pass(0).await;
+    assert!(!realm.state(0, &restored).await.confirmed());
+    realm.configure(&[]).await;
+    realm.pass(0).await;
+    let restored = realm.get(0, &restored).await.unwrap();
+    assert_eq!(restored.may_delete("a"), Some(false));
+    assert!(restored.place_notice().unwrap().contains("one of the two"));
+}
+
+#[tokio::test]
+async fn reads_storages_first() {
+    // A link that is saved between two reads is seen, or its storage counts as changed.
+    let realm = Realm::new(1).await;
+    let key = REALM.as_bytes().to_vec();
+    let config = read_value(&realm.servers[0].storage, REALM_CONFIG_KEYSPACE, key).await;
+    let config = RealmConfigDocument::from_bytes(&config.unwrap()).unwrap();
+    let config: Result<_, GetConfigError> = Ok(config);
+    let mut run = AskPlacesOperation::new(None);
+    run.local = Some((node(1), REALM));
+    run.step = AskStep::Config;
+    let mut turn = run.next(IoResult::Child(ChildOutcome::new(config)));
+    let mut read = Vec::new();
+    while let Ok(Next::Call(IoCall::Page { space, .. })) = turn {
+        read.push(space);
+        let rows = Vec::new();
+        turn = run.next(IoResult::Page { rows, next: None });
+    }
+    let links = [BACKEND_IMPORT_KEYSPACE, IMPORT_REMOVAL_KEYSPACE];
+    assert_eq!(
+        read,
+        [[STORAGE_BACKEND_KEYSPACE].as_slice(), &links].concat()
+    );
+}
+
+#[tokio::test]
 async fn refuses_strangers() {
     // Neither a removed server nor one of another realm gets an answer.
     let mut realm = Realm::new(2).await;
     realm.configure(&[1]).await;
     for peer in [node(2), node(50)] {
-        let answer = AnswerPlacesOperation::new(REALM, peer, Vec::new());
+        let answer = AnswerPlacesOperation::new(REALM, peer, Vec::new(), BTreeSet::new());
         let refused = Err(MetadataReadError::Forbidden);
         let refused = Message::PlacesAnswered { result: refused };
         assert_eq!(realm.run(0, answer).await, Ok(refused));
@@ -460,8 +508,13 @@ async fn confirmed_one_stays() {
     realm.put(0, &old).await;
     realm.pass(0).await;
     assert!(realm.get(0, &old).await.unwrap().disabled);
-    let young = realm.get(1, &young).await.unwrap();
-    assert!(!young.disabled && young.may_delete("a") == Some(true));
+    // Links of the older one still show files there, so nothing is deleted until it is gone.
+    for deletes in [false, true] {
+        let young = realm.get(1, &young).await.unwrap();
+        assert!(!young.disabled && young.may_delete("a") == Some(deletes));
+        realm.take(0, &old).await;
+        realm.pass(1).await;
+    }
 }
 
 #[tokio::test]
@@ -476,11 +529,15 @@ async fn older_one_stays() {
         realm.pass(first).await;
         realm.pass(1 - first).await;
         realm.pass(first).await;
-        let old = realm.get(0, &old).await.unwrap();
-        assert!(!old.disabled && old.may_delete("a") == Some(true));
+        let kept = realm.get(0, &old).await.unwrap();
+        assert!(!kept.disabled && kept.may_delete("a") == Some(false));
         let young = realm.get(1, &young).await.unwrap();
         assert!(young.disabled && young.may_delete("a").is_none());
         assert!(young.place_notice().unwrap().contains("switched off"));
+        realm.take(1, &young).await;
+        realm.pass(0).await;
+        let kept = realm.get(0, &old).await.unwrap();
+        assert_eq!(kept.may_delete("a"), Some(true));
     }
 }
 
@@ -515,8 +572,8 @@ async fn both_connect_together() {
 
 #[tokio::test]
 async fn old_pair_works() {
-    // Neither has an entry about its place. Both go on working, only the older one deletes for
-    // good, and the younger one does once the older one is gone.
+    // Neither has an entry about its place. Both go on working and delete nothing for good. The
+    // younger one does once the older one is gone.
     for at in [0, 1] {
         let mut realm = Realm::new(2).await;
         let (old, young) = (storage(1, "raw"), storage(2, "raw"));
@@ -530,7 +587,7 @@ async fn old_pair_works() {
         assert!(!kept.disabled && kept.may_delete("a") == Some(false));
         assert!(kept.place_notice().unwrap().contains("one of the two"));
         let first = realm.get(0, &old).await.unwrap();
-        assert!(!first.disabled && first.may_delete("a") == Some(true));
+        assert!(!first.disabled && first.may_delete("a") == Some(false));
         realm.take(0, &old).await;
         realm.pass(at).await;
         assert!(realm.state(at, &young).await.confirmed());
@@ -627,7 +684,8 @@ async fn last_link_frees() {
 
 #[tokio::test]
 async fn computers_ask_too() {
-    // No server asks a personal computer, so it gives way to every server, also as the older one.
+    // No server asks a personal computer, so it gives way to every server, also as the older one,
+    // and never deletes for good.
     let mut realm = Realm::new(2).await;
     let storage_handle = MemoryStorage::open();
     storage_handle.open_vault(NodeVaultKey::random());
@@ -638,7 +696,8 @@ async fn computers_ask_too() {
     });
     realm.configure(&[]).await;
     let own = realm.connect(2, "own").await.unwrap();
-    assert_eq!(own.may_delete("a.csv"), Some(true));
+    assert_eq!(own.may_delete("a.csv"), Some(false));
+    assert!(realm.connect(2, "own/2026").await.is_err());
     let (old, younger) = (storage(1, "raw"), fresh(2, "raw"));
     realm.put(2, &old).await;
     realm.put(1, &younger).await;

@@ -37,18 +37,16 @@ pub struct PlaceAsk {
     pub connecting: bool,
 }
 
-/// An overlapping connection. It tells nothing about the group or the bucket.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct PlaceFound {
-    pub confirmed: bool,
-    pub backend_id: Ulid,
-}
-
-impl PlaceFound {
-    /// Whether this one keeps the place against the unconfirmed connection `other`.
-    pub fn stays(&self, other: Ulid) -> bool {
-        self.confirmed || self.backend_id < other
-    }
+/// What a server has at an asked place, the weightiest last. It names no group and no storage.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum PlaceFound {
+    Free,
+    /// Free here, but the asking server does not know every server yet, so it asks again.
+    Unsure,
+    /// Another connection that gives way.
+    Yields,
+    /// Another connection that stays.
+    Stays,
 }
 
 /// How far the realm confirmed a place, kept as text in the settings of its storage.
@@ -58,8 +56,8 @@ pub struct PlaceState {
     pub round: u32,
     /// Made before this check or restored from a backup, so it is never switched off.
     pub kept: bool,
-    /// The server with another connection that keeps the place.
-    pub taken: Option<NodeId>,
+    /// The servers with another connection to the place. Nobody deletes there until it is gone.
+    pub taken: BTreeSet<NodeId>,
     /// The servers that still have to answer; `None` before the first question.
     pub waiting: Option<BTreeSet<NodeId>>,
 }

@@ -44,6 +44,8 @@ pub struct AskPlacesOperation {
     step: AskStep,
     local: Option<(NodeId, RealmId)>,
     servers: BTreeSet<NodeId>,
+    /// This is a personal computer. No server asks it, so it never counts as confirmed.
+    device: bool,
     pages: PrefixPages,
     rules: Vec<BackendImport>,
     /// A link is being removed, so files of its bucket may still have to be deleted.
@@ -97,7 +99,10 @@ impl Operation for AskPlacesOperation {
                 };
                 let servers = config.sync_eligible_nodes().map_err(codec)?;
                 self.servers = servers.into_iter().collect();
-                self.read(IMPORT_REMOVAL_KEYSPACE)
+                // It waits for itself, for good.
+                let local = self.local.map(|(node, _)| node);
+                self.device = local.is_some_and(|node| self.servers.insert(node));
+                self.read(STORAGE_BACKEND_KEYSPACE)
             }
             AskStep::Rows(space) => {
                 for (_, value) in self.pages.take(result)? {
@@ -118,8 +123,9 @@ impl Operation for AskPlacesOperation {
                 }
                 match (self.pages.done(), space) {
                     (false, _) => Ok(Next::Call(self.pages.call())),
-                    (_, IMPORT_REMOVAL_KEYSPACE) => self.read(BACKEND_IMPORT_KEYSPACE),
-                    (_, BACKEND_IMPORT_KEYSPACE) => self.read(STORAGE_BACKEND_KEYSPACE),
+                    // A link that is saved or removed meanwhile is seen, or its storage changed.
+                    (_, STORAGE_BACKEND_KEYSPACE) => self.read(BACKEND_IMPORT_KEYSPACE),
+                    (_, BACKEND_IMPORT_KEYSPACE) => self.read(IMPORT_REMOVAL_KEYSPACE),
                     _ => self.plan(),
                 }
             }
@@ -153,6 +159,7 @@ impl AskPlacesOperation {
             step: AskStep::Node,
             local: None,
             servers: BTreeSet::new(),
+            device: false,
             pages: record_pages(),
             rules: Vec::new(),
             removing: false,
@@ -196,7 +203,12 @@ impl AskPlacesOperation {
                 let waiting = state.waiting.get_or_insert_with(|| self.servers.clone());
                 // A server that left the realm is not asked any more.
                 waiting.retain(|node| self.servers.contains(node));
-                for node in waiting.iter() {
+                state.taken.retain(|node| self.servers.contains(node));
+                for node in waiting.union(&state.taken) {
+                    let own = self.local.is_some_and(|(local, _)| local == *node);
+                    if self.device && own && self.connecting.is_none() {
+                        continue;
+                    }
                     let ask = PlaceAsk {
                         place: place.clone(),
                         backend_id: *backend_id,
@@ -233,13 +245,17 @@ impl AskPlacesOperation {
         let asks = self.asks.get(&node).into_iter().flatten();
         let asks: Vec<_> = asks.map(|(_, ask)| ask.clone()).collect();
         if node == local {
-            let build = move || AnswerPlacesOperation::new(realm_id, node, asks.clone());
+            let servers = self.servers.clone();
+            let build =
+                move || AnswerPlacesOperation::new(realm_id, node, asks.clone(), servers.clone());
             let answer = boxed_retry(build, node.as_bytes(), |result| {
                 Event::Child(ChildOutcome::new(result))
             });
             return Ok(Effect::SubOperation(answer));
         }
-        let frame = encode_message(&Message::AskPlaces { asks }).map_err(IoError::Codec)?;
+        let servers = self.servers.clone();
+        let ask = Message::AskPlaces { asks, servers };
+        let frame = encode_message(&ask).map_err(IoError::Codec)?;
         let request = metadata_request(node, frame, ASK_WAIT);
         Ok(Effect::Net(NetEffect::MetadataRequest(Box::new(request))))
     }
@@ -254,9 +270,9 @@ impl AskPlacesOperation {
         self.settle(AskStep::Settle)
     }
 
-    fn apply(&mut self, node: NodeId, bucket: &str, ask: &PlaceAsk, found: Option<PlaceFound>) {
+    fn apply(&mut self, node: NodeId, bucket: &str, ask: &PlaceAsk, found: PlaceFound) {
         // The new connection goes, so nothing may count as an answer for it.
-        if ask.connecting && found.is_some() {
+        if ask.connecting && found >= PlaceFound::Yields {
             self.refused = true;
             let record = self.records.get_mut(&ask.backend_id);
             if let Some((_, record)) = record.filter(|(_, record)| record.splits()) {
@@ -270,14 +286,22 @@ impl AskPlacesOperation {
         let Some((_, mut state)) = record.places().remove(bucket) else {
             return;
         };
-        if found.is_some_and(|found| found.stays(ask.backend_id)) {
-            // The server stays on the list, so it is asked until the other connection is gone.
-            state.taken = Some(node);
+        match found {
+            PlaceFound::Unsure => false,
+            PlaceFound::Free => state.taken.remove(&node),
+            _ => state.taken.insert(node),
+        };
+        let own = self.local.is_some_and(|(local, _)| local == node);
+        if found == PlaceFound::Stays {
             // One bucket of several cannot be switched off alone.
-            record.disabled |= !state.kept && !record.splits();
-        } else {
-            state.taken = state.taken.filter(|other| *other != node);
-            state.waiting.get_or_insert_default().remove(&node);
+            record.disabled |= !state.kept && !state.confirmed() && !record.splits();
+        } else if let Some(waiting) = state.waiting.as_mut().filter(|all| all.contains(&node)) {
+            if found == PlaceFound::Unsure {
+                // This pass did not know every server, so a later one asks all of them again.
+                state.waiting = None;
+            } else if !(self.device && own) {
+                waiting.remove(&node);
+            }
         }
         record.set_place(bucket, &state);
     }
@@ -352,7 +376,9 @@ pub struct AnswerPlacesOperation {
     realm_id: RealmId,
     peer: NodeId,
     asks: Vec<PlaceAsk>,
-    found: Vec<Option<PlaceFound>>,
+    /// The servers the asking one knows.
+    servers: BTreeSet<NodeId>,
+    found: Vec<PlaceFound>,
     pages: PrefixPages,
     /// A personal computer asks. No server asks it back, so its connections always give way.
     device: bool,
@@ -382,12 +408,18 @@ impl Operation for AnswerPlacesOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<Message>, IoError> {
         match self.step {
             AnswerStep::Config => {
-                let kind = config_of(result)?.and_then(|config| node_kind(&config, self.peer));
-                if kind.is_none() {
+                let config = config_of(result)?;
+                let kind = (config.as_ref()).and_then(|config| node_kind(config, self.peer));
+                let (Some(config), Some(kind)) = (config, kind) else {
                     let result = Err(MetadataReadError::Forbidden);
                     return Ok(Next::Done(Message::PlacesAnswered { result }));
+                };
+                self.device = !kind.is_sync_eligible();
+                let mut servers = config.sync_eligible_nodes().map_err(codec)?.into_iter();
+                // A server the asking one never heard of may have the place as well.
+                if servers.any(|node| !self.servers.contains(&node)) {
+                    self.found.fill(PlaceFound::Unsure);
                 }
-                self.device = !kind.is_some_and(|kind| kind.is_sync_eligible());
                 self.step = AnswerStep::Rows;
             }
             AnswerStep::Rows => {
@@ -414,12 +446,18 @@ impl Operation for AnswerPlacesOperation {
 }
 
 impl AnswerPlacesOperation {
-    pub fn new(realm_id: RealmId, peer: NodeId, asks: Vec<PlaceAsk>) -> Self {
+    pub fn new(
+        realm_id: RealmId,
+        peer: NodeId,
+        asks: Vec<PlaceAsk>,
+        servers: BTreeSet<NodeId>,
+    ) -> Self {
         Self {
             realm_id,
             peer,
-            found: vec![None; asks.len()],
+            found: vec![PlaceFound::Free; asks.len()],
             asks,
+            servers,
             pages: record_pages(),
             device: false,
             step: AnswerStep::Config,
@@ -427,29 +465,33 @@ impl AnswerPlacesOperation {
         }
     }
 
-    /// Notes the overlaps of `record`. One that loses asks the peer again, as the peer may have
-    /// answered it before it had the asked connection. Outputs whether the record changed.
+    /// Notes the overlaps of `record`, which then deletes nothing until the other one is gone. One
+    /// that loses asks the peer again, as the peer may have answered it before it had the asked
+    /// connection. Outputs whether the record changed.
     fn compare(&mut self, record: &mut GroupStorage) -> bool {
         let mut changed = false;
         for (bucket, (place, mut state)) in record.places() {
-            let own = PlaceFound {
-                confirmed: state.confirmed() || self.device,
-                backend_id: record.backend_id,
-            };
-            let mut loses = false;
+            let (mut meets, mut loses) = (false, false);
             for (ask, found) in self.asks.iter().zip(&mut self.found) {
-                if ask.backend_id == own.backend_id || !place.overlaps(&ask.place) {
+                if ask.backend_id == record.backend_id || !place.overlaps(&ask.place) {
                     continue;
                 }
-                loses |= !ask.connecting && !own.stays(ask.backend_id);
-                let order = |found: &PlaceFound| (!found.confirmed, found.backend_id);
-                *found = found.take().into_iter().chain([own]).min_by_key(order);
+                let first = record.backend_id < ask.backend_id;
+                let stays = self.device || state.confirmed() || first;
+                let own = match stays {
+                    true => PlaceFound::Stays,
+                    false => PlaceFound::Yields,
+                };
+                *found = own.max(*found);
+                meets |= !ask.connecting && !self.device;
+                loses |= !ask.connecting && !stays;
             }
-            if loses {
+            let mut new = meets && state.taken.insert(self.peer);
+            if let Some(waiting) = state.waiting.as_mut().filter(|_| loses) {
+                new |= waiting.insert(self.peer);
+            }
+            if new {
                 state.round += 1;
-                if let Some(waiting) = state.waiting.as_mut() {
-                    waiting.insert(self.peer);
-                }
                 record.set_place(&bucket, &state);
                 changed = true;
             }
@@ -467,7 +509,7 @@ fn codec(error: ConversionError) -> IoError {
 }
 
 /// What a server found; anything but a whole answer counts as none.
-fn answer_of(node: NodeId, result: GroupResult) -> Option<Vec<Option<PlaceFound>>> {
+fn answer_of(node: NodeId, result: GroupResult) -> Option<Vec<PlaceFound>> {
     let GroupResult::Done(event) = result else {
         return None;
     };

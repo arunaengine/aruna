@@ -972,7 +972,7 @@ fn deletion_awaits_servers() {
     assert_eq!(after(confirmed, false).1, run(true));
     assert_eq!(after(PlaceState::default(), false).1, run(false));
     let taken = PlaceState {
-        taken: Some(iroh::SecretKey::from_bytes(&[1; 32]).public()),
+        taken: [iroh::SecretKey::from_bytes(&[1; 32]).public()].into(),
         ..PlaceState::default()
     };
     assert_eq!(after(taken.clone(), false).1, run(false));
