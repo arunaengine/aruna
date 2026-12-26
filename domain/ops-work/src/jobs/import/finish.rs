@@ -335,15 +335,22 @@ enum UpdateStep {
 pub(super) struct UpdateDatasetOperation {
     run: ImportRun,
     checkpoint: ImportCheckpoint,
+    /// The versions of the files this pull wrote.
+    written: Vec<String>,
     base: Option<Ulid>,
     step: UpdateStep,
 }
 
 impl UpdateDatasetOperation {
-    pub(super) fn new(run: ImportRun, checkpoint: ImportCheckpoint) -> Self {
+    pub(super) fn new(run: ImportRun, checkpoint: ImportCheckpoint, plan: &ImportPlan) -> Self {
+        let written = plan
+            .entries
+            .iter()
+            .map(|entry| entry.version_id.to_string());
         Self {
             run,
             checkpoint,
+            written: written.collect(),
             base: None,
             step: UpdateStep::Running,
         }
@@ -423,6 +430,13 @@ impl Operation for UpdateDatasetOperation {
                         .map(|value| value.digest)
                 };
                 if digest(&current).is_none() || digest(&current) != digest(&jsonld) {
+                    // One that names a file of this pull took the update before a later edit. It
+                    // keeps the files, and the older revision tells the link of that edit.
+                    if let Some(base) = self.base
+                        && self.written.iter().any(|version| current.contains(version))
+                    {
+                        return Ok(self.finish(base));
+                    }
                     return Err(ImportFailure::Permanent(
                         "the dataset changed while the pull ran; pull again".to_string(),
                     ));

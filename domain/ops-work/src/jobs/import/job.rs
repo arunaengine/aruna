@@ -269,8 +269,7 @@ impl ImportJobOperation {
                 IoCall::child(RewriteCrateOperation::new(run, checkpoint, plan?.clone()))
             }
             ImportPhase::Create if updates_link(&run.spec) => {
-                plan?;
-                IoCall::child(UpdateDatasetOperation::new(run, checkpoint))
+                IoCall::child(UpdateDatasetOperation::new(run, checkpoint, plan?))
             }
             ImportPhase::Create => IoCall::child(CreateDatasetOperation::new(run, checkpoint)),
             ImportPhase::Cleanup | ImportPhase::Done => {

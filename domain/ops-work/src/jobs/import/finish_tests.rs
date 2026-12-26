@@ -16,7 +16,7 @@ fn updating(step: UpdateStep) -> UpdateDatasetOperation {
         rewritten_json: Some("{}".to_string()),
         ..Default::default()
     };
-    let mut update = UpdateDatasetOperation::new(run(), checkpoint);
+    let mut update = UpdateDatasetOperation::new(run(), checkpoint, &plan(&["a"]));
     update.base = Some(Ulid::from_parts(1, 1));
     update.step = step;
     update
@@ -93,6 +93,19 @@ fn moved_dataset_fails() {
             "the dataset changed while the pull ran; pull again".to_string()
         ))
     );
+}
+
+// One that was edited after it took the update keeps the files of the pull.
+#[test]
+fn edited_dataset_finishes() {
+    let mut update = updating(UpdateStep::Current);
+    let file = format!("arn:aruna:a@{}", entry("a").version_id);
+    let edited = format!(r#"{{"@id": "{file}", "https://schema.org/name": "Edited"}}"#);
+    let answer = child(Ok::<_, TransferError>((edited, Ulid::from_parts(2, 2))));
+    let Ok(Next::Done(checkpoint)) = update.next(answer) else {
+        panic!("a rollback would delete the files");
+    };
+    assert!(checkpoint.created && !rollback_required(&checkpoint));
 }
 
 // A holder that refuses the base revision reports the conflict in plain words.
