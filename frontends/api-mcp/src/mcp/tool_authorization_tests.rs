@@ -670,10 +670,19 @@ async fn forwarded_policy_stops() {
     let replaced = server.replace_dataset(parts(), Parameters(replace)).await;
     let refused = denied_body(replaced, "the policy refuses the tool");
     assert_eq!(refused["code"], "Forbidden");
-    let input = Parameters(IdInput { id: id.to_string() });
-    let deleted = server.delete_dataset(parts(), input).await;
-    let refused = denied_body(deleted, "the policy refuses the tool");
-    assert_eq!(refused["code"], "Forbidden");
+    // A computer knows the dataset only by its own copy.
+    use aruna_ops_data::device::{replica, replica_store::store_replica};
+    let copied = Ulid(id.0 + (1 << 80));
+    let (group_id, path) = (fixture.group_id, "datasets/copied".to_string());
+    let origin = replica::ReplicaOrigin::Realm;
+    let copy = replica::ReplicaRecord::new(copied, group_id, path, origin);
+    drive(store_replica(&copy), &context).await.unwrap();
+    for id in [id, copied] {
+        let input = Parameters(IdInput { id: id.to_string() });
+        let deleted = server.delete_dataset(parts(), input).await;
+        let refused = denied_body(deleted, "the policy refuses the tool");
+        assert_eq!(refused["code"], "Forbidden");
+    }
 }
 
 // The policies of a group reach the tools that name a job of the caller in it.
