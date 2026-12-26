@@ -10,6 +10,7 @@ use aruna_core::keyspaces::{LEFT_RECORD_KEYSPACE, PENDING_PROJECTION_KEYSPACE};
 use aruna_core::metadata::{MetadataEffect, MetadataEvent};
 use aruna_core::operation::Operation;
 use aruna_core::placement::cover::document_shard;
+use aruna_core::placement::shard_subject_bytes;
 use aruna_core::row_plan::PlanOperation;
 use aruna_core::rows::{PrefixPages, decode};
 use aruna_core::shard_records::{EnterRecordsPlan, left_record_prefix};
@@ -126,9 +127,15 @@ impl Operation for ShardRecordsOperation {
                 }
                 let records = (rows.iter())
                     .map(|(_, value)| decode::<MetadataRegistryRecord>(value))
-                    .collect::<Result<_, _>>()?;
-                let enter = PlanOperation::new(EnterRecordsPlan { records });
-                self.call(RecordsStage::Entered, IoCall::child(enter))
+                    .collect::<Result<Vec<_>, _>>()?;
+                // A save at the same time must not end the whole pass over the shards.
+                let enter = move || {
+                    let records = records.clone();
+                    PlanOperation::new(EnterRecordsPlan { records })
+                };
+                let seed = shard_subject_bytes(&self.placement);
+                let enter = IoCall::retry_with(enter, &seed);
+                self.call(RecordsStage::Entered, enter)
             }
             RecordsStage::Entered => {
                 let entered = result.child::<Vec<MetadataRegistryRecord>, ApplyError>()?;
