@@ -843,7 +843,7 @@ async fn hides_trailing_group() {
 
 #[tokio::test]
 async fn truncates_hidden_tail() {
-    // When the round cap stops after filling limit with hidden matches, report truncation.
+    // When the round cap stops with a full page, it says so and can be continued.
     let fx = setup().await;
     let node_id = iroh::SecretKey::from_bytes(&[11u8; 32]).public();
     let hidden_owner = UserId::local(Ulid::from_bytes([234u8; 16]), fx.realm_id);
@@ -899,7 +899,7 @@ async fn truncates_hidden_tail() {
         .unwrap();
     assert_eq!(section.hits.len(), 1);
     assert_eq!(section.hits[0].group_id, fx.groups[0].to_string());
-    assert!(section.next_cursor.is_none());
+    assert_eq!(section.next_cursor, Some(fx.groups[0].to_string()));
     assert!(section.truncated);
 }
 

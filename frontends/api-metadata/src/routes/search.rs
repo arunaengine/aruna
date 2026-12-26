@@ -1040,9 +1040,13 @@ async fn run_groups(
             Some(key) => scan_cursor = Some(key),
             None => break 'fill,
         }
-        // The round cap stopped before deciding whether another visible group follows.
+        // The round cap stopped before deciding whether another visible group follows, so a full
+        // page can be continued.
         if round + 1 == MAX_GROUP_ROUNDS {
             truncated = true;
+            if hits.len() >= limit {
+                next_cursor = hits.last().map(|hit| hit.group_id.clone());
+            }
         }
     }
     Ok(Some(GroupsSection {
