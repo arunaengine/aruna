@@ -19,7 +19,7 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::encryption::{
     BucketHolder, BucketKeyError, BucketKeyRef, GrantState, SealedCopy,
 };
-use aruna_core::structs::storage::holders::{HolderState, KeyLookup, resolve_holders};
+use aruna_core::structs::storage::holders::{KeyLookup, resolve_holders};
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_core::user::id::UserId;
 use std::collections::{BTreeMap, BTreeSet};

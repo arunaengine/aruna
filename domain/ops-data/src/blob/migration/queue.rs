@@ -879,7 +879,7 @@ impl ForgetRemovedOperation {
         let mut deletes = Vec::new();
         // A copy that reclaim has decided to keep, for another version or because its storage keeps
         // all, is no longer waited for.
-        for (key, rows) in keys.into_iter().zip(values.chunks_exact(2)) {
+        for (key, rows) in keys.into_iter().zip(values.as_chunks::<2>().0) {
             match rows.iter().all(Option::is_some) {
                 true => self.left += 1,
                 false => deletes.push((TRANSITION_CLEANUP_KEYSPACE, key)),
