@@ -436,7 +436,6 @@ impl KeyOperation {
         // Same-context grants whose epochs the new key covers are merged into it: deleted here.
         let request = &grant.context.request;
         let deletes = self.deletes.len();
-        let mut merged = 0;
         for (key, value) in &values {
             let Ok(held) = KeyGrant::from_bytes(value).map(|g| g.context.request) else {
                 continue;
@@ -447,11 +446,14 @@ impl KeyOperation {
                 if let Some(row) = held.token_key() {
                     self.deletes.push((TOKEN_GRANT_KEYSPACE, row.into()));
                 }
-                merged += 1;
             }
         }
         // Other stored grants are only counted: this request's restrictions cannot judge them.
-        if values.len() - merged >= MAX_REQUESTS {
+        let gone = |key: &Key| {
+            let mut deletes = self.deletes.iter();
+            deletes.any(|(space, row)| *space == ABE_GRANT_KEYSPACE && row == key)
+        };
+        if values.iter().filter(|(key, _)| !gone(key)).count() >= MAX_REQUESTS {
             if !self.quiet || self.queue_full {
                 return self.fail(AbeError::Limit);
             }

@@ -12,9 +12,9 @@ use aruna_core::events::{BlobEvent, Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     ABE_COPY_KEYSPACE, ABE_ENVELOPE_KEYSPACE, ABE_PENDING_KEYSPACE, ABE_VERSION_KEYSPACE,
-    BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BUCKET_KEY_KEYSPACE,
-    PENDING_LOCATION_KEYSPACE, TRANSITION_CLEANUP_KEYSPACE, TRANSITION_KEYSPACE,
-    TRANSITION_QUEUE_KEYSPACE,
+    BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
+    BUCKET_KEY_KEYSPACE, PENDING_LOCATION_KEYSPACE, TRANSITION_CLEANUP_KEYSPACE,
+    TRANSITION_KEYSPACE, TRANSITION_QUEUE_KEYSPACE,
 };
 use aruna_core::node::vault::{VaultEntry, VaultPurpose};
 use aruna_core::operation::{Operation, TransactionMode};
@@ -22,8 +22,9 @@ use aruna_core::rows::{PrefixPages, read_row};
 use aruna_core::structs::identity::realm::{QuotaConfig, RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::abe::{ObjectEnvelope, PendingCopy};
 use aruna_core::structs::storage::blob::{
-    BackendLocation, BlobCleanupWork, BlobVersion, VersionKey,
+    BackendLocation, BlobCleanupWork, BlobLocationKey, BlobVersion, VersionKey,
 };
+use aruna_core::structs::storage::cleanup::ReclaimCandidateKey;
 use aruna_core::structs::storage::encryption::{
     BucketKeyRecord, BucketKeyRef, KeyState, KeyTicket, UnlockStatus,
 };
@@ -32,6 +33,7 @@ use aruna_core::structs::storage::transition::{
 };
 use aruna_core::task::{NO_TASK_HANDLE, TaskEffect, TaskEvent, TaskKey};
 use aruna_core::types::{Key, Value};
+use tracing::warn;
 
 use super::shared::MigrationError;
 use crate::blob::migration::drain::MIGRATION_CONTINUE;
@@ -163,7 +165,12 @@ impl Operation for ProcessTransitionsOperation {
                 self.record_read(bucket, record)
             }
             QueueStep::Advance => {
-                let wait = result.child::<Option<Duration>, MigrationError>()??;
+                let wait = result.child::<Option<Duration>, MigrationError>()?;
+                // One bucket that fails holds back neither the others nor the checks after them.
+                let wait = wait.unwrap_or_else(|error| {
+                    warn!(%error, "The encryption change of a bucket could not go on");
+                    Some(RECHECK)
+                });
                 if let Some(wait) = wait {
                     soonest(&mut self.next, wait);
                 }
@@ -775,9 +782,9 @@ impl ForgetRetiredOperation {
     }
 }
 
-/// Forgets deleted copies in one transaction; concurrent reclaim is in its snapshot or fails
-/// commit. Reclaim drops the location row before the backend delete, so only finished delete
-/// work proves removal. Outputs the count still present, with copies awaiting deletion or retry.
+/// Forgets the old copies that are gone or that reclaim keeps, in one transaction. Reclaim drops
+/// the location row before the backend delete, so only finished delete work proves removal.
+/// Outputs how many still await reclaim, deletion or a retry.
 #[derive(Debug, PartialEq)]
 struct ForgetRemovedOperation {
     prefix_len: usize,
@@ -855,7 +862,10 @@ impl ForgetRemovedOperation {
                 self.left += 1;
                 continue;
             }
+            let copy = BlobLocationKey::from_bytes(&location)?;
+            let queued = ReclaimCandidateKey::new(copy.backend, copy.encoding, copy.blake3_hash);
             reads.push((BLOB_LOCATIONS_KEYSPACE, location.into()));
+            reads.push((BLOB_RECLAIM_KEYSPACE, queued.to_bytes().into()));
             checked.push(key);
         }
         if reads.is_empty() {
@@ -867,10 +877,12 @@ impl ForgetRemovedOperation {
 
     fn locations_read(&mut self, keys: Vec<Key>, values: Vec<Option<Value>>) -> Turn<u64> {
         let mut deletes = Vec::new();
-        for (key, value) in keys.into_iter().zip(values) {
-            match value {
-                Some(_) => self.left += 1,
-                None => deletes.push((TRANSITION_CLEANUP_KEYSPACE, key)),
+        // A copy that reclaim has decided to keep, for another version or because its storage keeps
+        // all, is no longer waited for.
+        for (key, rows) in keys.into_iter().zip(values.chunks_exact(2)) {
+            match rows.iter().all(Option::is_some) {
+                true => self.left += 1,
+                false => deletes.push((TRANSITION_CLEANUP_KEYSPACE, key)),
             }
         }
         if deletes.is_empty() {
@@ -1272,10 +1284,10 @@ impl SourceScan {
             }
             ScanPhase::VersionRows => {
                 for value in result.values()? {
+                    // A version that lost its record keeps the change open, as nobody knows its key.
                     let Some(value) = value else {
-                        return Err(MigrationError::Failed(
-                            "could not read a remaining version's location".to_string(),
-                        ));
+                        self.pending += 1;
+                        continue;
                     };
                     let location = BackendLocation::from_bytes(&value)?;
                     self.versions += u64::from(self.record.needs(&location));
