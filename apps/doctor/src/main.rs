@@ -223,18 +223,22 @@ async fn run_command() -> Result<(), CliError> {
         Commands::Migrate {
             from,
             to,
+            database,
             craqle_path,
             sync_path,
             open_shards,
             release,
+            abandon_attempts,
             dry_run,
         } => {
             let request = MigrateRequest {
                 from,
                 to,
+                database,
                 craqle_path,
                 sync_path,
                 open_shards,
+                abandon_attempts,
                 dry_run,
             };
             migrate_node(request, release).await?

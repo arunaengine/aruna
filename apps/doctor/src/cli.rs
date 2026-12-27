@@ -162,9 +162,8 @@ pub enum Commands {
         #[arg(long)]
         craqle_path: Option<PathBuf>,
     },
-    /// Bring a stopped node of an old release into a new folder and compare every row. First run
-    /// `migrate` of the image built from a7e94a903a, which changes the old folder: keep a copy from
-    /// before it. This command changes no row there, but the database can tidy its files.
+    /// Bring a stopped node of release 3.0.0-alpha.159, 3.0.0-alpha.231 or 3.0.0-alpha.232 into a new
+    /// folder and compare every row. The old folder stays as it is.
     Migrate {
         /// Folder of the stopped node (`DATABASE_DIR`, formerly `STORAGE_PATH`).
         #[arg(long)]
@@ -172,6 +171,10 @@ pub enum Commands {
         /// New folder of the node; it must not exist, but its parent must.
         #[arg(long, required_unless_present = "dry_run")]
         to: Option<PathBuf>,
+        /// Database of the new folder: `fjall` or `sqlite`. The node needs the same
+        /// `ARUNA_DATABASE`.
+        #[arg(long, default_value_t)]
+        database: DatabaseKind,
         /// Metadata folder (`CRAQLE_STORAGE_PATH`); defaults to `<from>/craqle`.
         #[arg(long)]
         craqle_path: Option<PathBuf>,
@@ -188,13 +191,17 @@ pub enum Commands {
         /// that never started completely.
         #[arg(long)]
         release: Option<Release>,
+        /// Leave job attempts on outside executors behind. Their jobs are deleted, so nobody ends or
+        /// cleans them up afterwards.
+        #[arg(long)]
+        abandon_attempts: bool,
         /// Read everything, write nothing and name each row that cannot be migrated.
         #[arg(long)]
         dry_run: bool,
     },
     /// Read a stopped node completely, before or after `migrate`, and write what it holds into a file
     /// for `compare`. Refuses what it does not know, and tells what of release 3.0.0-alpha.232 stops
-    /// the migration or gets lost. It changes no row, but the database can tidy its files.
+    /// the migration or gets lost.
     Check {
         /// Folder of the stopped node (`DATABASE_DIR`, formerly `STORAGE_PATH`).
         #[arg(long)]
