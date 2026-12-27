@@ -9,6 +9,7 @@ use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::placement::policy::PlacementPolicyError;
 use aruna_core::structs::placement::policy::document::PlacementPolicyDocument;
 use thiserror::Error;
 use tracing::warn;
@@ -80,6 +81,15 @@ impl Operation for CreateRoutedOperation {
             return match result.child::<MetadataTransportMessage, HolderWriteError>()?? {
                 MetadataTransportMessage::PlacementPolicyCreated { document } => {
                     Ok(Next::Done(*document))
+                }
+                MetadataTransportMessage::GroupCreateConflict { .. } => {
+                    let policy_id = self.config.policy.policy_id;
+                    Err(
+                        CreatePolicyError::Policy(PlacementPolicyError::PolicyIdReuse {
+                            policy_id,
+                        })
+                        .into(),
+                    )
                 }
                 other => Err(HolderWriteError::Undeliverable(format!(
                     "holder answered a policy publication with {}",
@@ -208,6 +218,12 @@ impl Operation for ApplyPolicyOperation {
                 Err(CreatePolicyError::NotHolder { .. }) => {
                     MetadataTransportMessage::ForwardedWriteUnavailable
                 }
+                // A rejection would read as an outage, and this answer already stands for a conflict.
+                Err(CreatePolicyError::Policy(
+                    error @ PlacementPolicyError::PolicyIdReuse { .. },
+                )) => MetadataTransportMessage::GroupCreateConflict {
+                    reason: error.to_string(),
+                },
                 Err(error) => {
                     warn!(%error, "Forwarded policy publication failed");
                     MetadataTransportMessage::Reject(error.to_string())
