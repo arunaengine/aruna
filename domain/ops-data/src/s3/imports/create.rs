@@ -31,6 +31,7 @@ use aruna_core::structs::storage::routing::{RoutingTarget, StorageRoutingRule};
 use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_core::user::id::UserId;
+use aruna_ops_identity::groups::backends::place::connect_bucket;
 use aruna_ops_identity::groups::backends::{backend_key, record_writes};
 use aruna_ops_identity::groups::fence::group_fence_key;
 use std::collections::BTreeMap;
@@ -277,12 +278,12 @@ impl CreateImportOperation {
             return self.read();
         };
         self.state = CreateState::Ensure;
-        let ensure = Effect::blob(BlobEffect::EnsureBucket {
+        let ensure = connect_bucket(BlobEffect::EnsureBucket {
             backend: BackendRef::Group(backend_id),
             bucket,
             unused: false,
         });
-        Ok(Next::Call(ensure.into()))
+        Ok(Next::Call(ensure))
     }
 
     fn ensured(&mut self, event: Event) -> Turn {

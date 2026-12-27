@@ -249,6 +249,7 @@ pub struct ImportRenamesResponse {
 - On a backend without a fixed bucket the first folder of `backend_prefix` and of the write folder
   names a bucket. Each such bucket is found or created and tested with a write and a delete
   before the rule is stored; the backend then lists it as `bucket:<name>` in its `public_config`.
+  A bucket that another backend in the realm uses is refused with 400.
 
 **Limits**
 - The bucket must belong to the group, without compression and without encryption.

@@ -185,13 +185,16 @@ impl RemoveImportOperation {
         self.next_releases()
     }
 
-    /// A purge releases its files after it ended and needs their rows for the ETag, so the rows
-    /// and the provider bucket wait until none of these releases is queued anymore.
+    /// The release of a purged or renamed file needs its row for the ETag and the rule's place at
+    /// the provider, so the rows and the provider bucket wait until no such release is queued.
     fn releases_read(&mut self, result: IoResult) -> RemoveTurn {
         let rows = self.releases.take(result)?;
         // The queue itself drops a row that nobody can read.
         let planned = |value: &Value| match BlobCleanupWork::from_bytes(value) {
-            Ok(BlobCleanupWork::ReleasePlanned { import_id, .. }) => import_id == self.import_id,
+            Ok(
+                BlobCleanupWork::ReleasePlanned { import_id, .. }
+                | BlobCleanupWork::ReleaseRenamed { import_id, .. },
+            ) => import_id == self.import_id,
             _ => false,
         };
         if !rows.iter().any(|(_, value)| planned(value)) {
@@ -207,7 +210,7 @@ impl RemoveImportOperation {
                 })],
             }),
             None => Err(ImportRuleError::Conflict(
-                "purged files of the rule are not released yet".to_string(),
+                "files of the rule are not released yet".to_string(),
             )),
         }
     }
