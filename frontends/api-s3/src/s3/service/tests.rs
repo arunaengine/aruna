@@ -4229,39 +4229,42 @@ async fn fetch_owner_group() {
     assert_eq!(owners, vec![group_id.to_string()]);
 }
 
+fn view_request<T>(
+    input: T,
+    access: &UserAccess,
+    job_id: aruna_core::structs::execution::job::identity::JobId,
+) -> S3Request<T> {
+    let mut extensions = Extensions::new();
+    extensions.insert(access.clone());
+    extensions.insert(super::view::InputView { job_id });
+    S3Request {
+        input,
+        method: Method::GET,
+        uri: Uri::from_static("/"),
+        headers: HeaderMap::new(),
+        extensions,
+        credentials: None,
+        region: None,
+        service: None,
+        trailing_headers: None,
+    }
+}
+
 // The inputs of a run have no bucket record, so a request their view does not serve says so; an
 // empty list would read as a run without inputs.
 #[tokio::test]
 async fn refuses_view_requests() {
-    use super::view::InputView;
     use aruna_core::structs::execution::job::identity::JobId;
     use aruna_core::structs::placement::record::FIRST_GRANTABLE_HANDLE;
     use aruna_core::structured_id::{BucketId, PlacementHandle};
     use s3s::dto::{GetObjectAttributesInput, ListObjectVersionsInput, ListObjectsInput};
 
-    fn request<T>(input: T, access: &UserAccess, job_id: JobId) -> S3Request<T> {
-        let mut extensions = Extensions::new();
-        extensions.insert(access.clone());
-        extensions.insert(InputView { job_id });
-        S3Request {
-            input,
-            method: Method::GET,
-            uri: Uri::from_static("/"),
-            headers: HeaderMap::new(),
-            extensions,
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        }
-    }
-
     let (_storage_dir, service, access, _) = subpath_node().await;
     let handle = PlacementHandle::new(FIRST_GRANTABLE_HANDLE).unwrap();
     let job_id = JobId::from_parts(1, handle, BucketId::new(0).unwrap(), 1).unwrap();
-    let list = request(ListObjectsInput::default(), &access, job_id);
-    let versions = request(ListObjectVersionsInput::default(), &access, job_id);
-    let attributes = request(GetObjectAttributesInput::default(), &access, job_id);
+    let list = view_request(ListObjectsInput::default(), &access, job_id);
+    let versions = view_request(ListObjectVersionsInput::default(), &access, job_id);
+    let attributes = view_request(GetObjectAttributesInput::default(), &access, job_id);
     let refused = [
         service.list_objects(list).await.err(),
         service.list_object_versions(versions).await.err(),
@@ -4277,7 +4280,6 @@ async fn refuses_view_requests() {
 // 416 or NoSuchVersion.
 #[tokio::test]
 async fn view_checks_rights() {
-    use super::view::InputView;
     use aruna_core::keyspaces::JOB_KEYSPACE;
     use aruna_core::structs::execution::job::identity::JobId;
     use aruna_core::structs::execution::job::input::{
@@ -4288,23 +4290,6 @@ async fn view_checks_rights() {
     use aruna_core::structs::placement::record::FIRST_GRANTABLE_HANDLE;
     use aruna_core::structured_id::{BucketId, PlacementHandle};
     use s3s::dto::{ETagCondition, Range};
-
-    fn request<T>(input: T, access: &UserAccess, job_id: JobId) -> S3Request<T> {
-        let mut extensions = Extensions::new();
-        extensions.insert(access.clone());
-        extensions.insert(InputView { job_id });
-        S3Request {
-            input,
-            method: Method::GET,
-            uri: Uri::from_static("/"),
-            headers: HeaderMap::new(),
-            extensions,
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        }
-    }
 
     let (_storage_dir, service, access, group_id) = subpath_node().await;
     let handle = PlacementHandle::new(FIRST_GRANTABLE_HANDLE).unwrap();
@@ -4381,7 +4366,7 @@ async fn view_checks_rights() {
 
     let etag = Some(ETagCondition::ETag(ETag::Strong(version_id.to_string())));
     let head = || {
-        request(
+        view_request(
             HeadObjectInput {
                 key: "scan".to_string(),
                 if_none_match: etag.clone(),
@@ -4392,7 +4377,7 @@ async fn view_checks_rights() {
         )
     };
     let get = || {
-        request(
+        view_request(
             GetObjectInput {
                 key: "scan".to_string(),
                 if_none_match: etag.clone(),
@@ -4403,7 +4388,7 @@ async fn view_checks_rights() {
         )
     };
     let ranged = || {
-        request(
+        view_request(
             GetObjectInput {
                 key: "scan".to_string(),
                 range: Some(Range::Int {
@@ -4417,7 +4402,7 @@ async fn view_checks_rights() {
         )
     };
     let wrong = || {
-        request(
+        view_request(
             HeadObjectInput {
                 key: "scan".to_string(),
                 version_id: Some(Ulid::generate().to_string()),
