@@ -5,7 +5,6 @@
 
 use crate::bundle::{refuse_old_stores, refuse_retired};
 use crate::explorer::ExplorerError;
-use aruna_core::document::DocumentOutboxRecord;
 use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE, SYNC_SPACE_PREFIX};
 use aruna_core::structs::identity::node_state::PersistedNodeState;
 use aruna_core::structs::identity::realm::RealmId;
@@ -26,20 +25,20 @@ const PUBLISHED_KEYSPACE: &str = "document-sync-published";
 
 /// Rows of the node database to delete, and the topics to purge after they are gone.
 #[derive(Default)]
-pub(super) struct InfoCleanup {
-    pub(super) topics: Vec<TopicId>,
-    pub(super) cursors: Vec<Vec<u8>>,
-    pub(super) quarantine: Vec<Vec<u8>>,
-    pub(super) usage: Option<Vec<u8>>,
-    pub(super) outbox: Vec<Vec<u8>>,
+pub(crate) struct InfoCleanup {
+    pub(crate) topics: Vec<TopicId>,
+    pub(crate) cursors: Vec<Vec<u8>>,
+    pub(crate) quarantine: Vec<Vec<u8>>,
+    pub(crate) usage: Option<Vec<u8>>,
+    pub(crate) outbox: Vec<Vec<u8>>,
 }
 
 /// The node database keyspaces the cleanup reads and writes.
-pub(super) struct InfoRows<'a> {
-    pub(super) applied: &'a Keyspace,
-    pub(super) quarantine: &'a Keyspace,
-    pub(super) usage: &'a Keyspace,
-    pub(super) outbox: &'a Keyspace,
+pub(crate) struct InfoRows<'a> {
+    pub(crate) applied: &'a Keyspace,
+    pub(crate) quarantine: &'a Keyspace,
+    pub(crate) usage: &'a Keyspace,
+    pub(crate) outbox: &'a Keyspace,
 }
 
 pub(crate) fn cursor_key(topic_id: &TopicId) -> Vec<u8> {
@@ -47,7 +46,7 @@ pub(crate) fn cursor_key(topic_id: &TopicId) -> Vec<u8> {
 }
 
 /// The realm of the node, or `None` before it joined one.
-pub(super) fn node_realm(db: &Database) -> Result<Option<RealmId>, ExplorerError> {
+pub(crate) fn node_realm(db: &Database) -> Result<Option<RealmId>, ExplorerError> {
     Ok(persisted_node_state(db)?.map(|state| state.realm_id))
 }
 
@@ -66,12 +65,13 @@ pub(super) fn persisted_node_state(
         .map_err(|error| ExplorerError::Decode(error.to_string()))
 }
 
-/// Collects the cursor, quarantine and `queued` outbox rows of `topics` in the node database.
-pub(super) fn topic_rows(
+/// Collects the cursor and quarantine rows of `topics` in the node database, and the outbox rows whose
+/// value is `queued`.
+pub(crate) fn topic_rows(
     db: &Database,
     topics: &[TopicId],
     rows: InfoRows<'_>,
-    mut queued: impl FnMut(&DocumentOutboxRecord) -> bool,
+    mut queued: impl FnMut(&[u8]) -> bool,
 ) -> Result<InfoCleanup, ExplorerError> {
     let read = db.snapshot();
     let mut cleanup = InfoCleanup {
@@ -103,8 +103,7 @@ pub(super) fn topic_rows(
     }
     for entry in read.iter(rows.outbox) {
         let (key, value) = entry.into_inner()?;
-        if postcard::from_bytes::<DocumentOutboxRecord>(&value).is_ok_and(|record| queued(&record))
-        {
+        if queued(&value) {
             cleanup.outbox.push(key.to_vec());
         }
     }
@@ -161,7 +160,7 @@ pub(super) fn purge_topics(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use aruna_core::document::{
         DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentSyncRevision,
@@ -194,7 +193,7 @@ pub(super) mod tests {
             .unwrap();
     }
 
-    pub(in crate::repair) fn outbox(target: DocumentTarget) -> Vec<u8> {
+    pub(crate) fn outbox(target: DocumentTarget) -> Vec<u8> {
         let change = DocumentChange {
             base: None,
             current: DocumentSyncRevision {

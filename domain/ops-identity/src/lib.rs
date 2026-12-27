@@ -18,6 +18,7 @@ pub mod document_repository;
 pub mod endpoint_screening;
 pub mod forward;
 pub mod groups;
+pub mod migrated;
 pub mod node_layout;
 pub mod node_vault;
 pub mod onboarding;

@@ -7,7 +7,9 @@ use aruna_core::calls::ChildOutcome;
 use aruna_core::document::{
     DocumentSyncRevision, DocumentTarget, ShardManifestEntry, manifest_entry_digest,
 };
+use aruna_core::structs::identity::node_layout::MigratedValue;
 use aruna_core::structs::identity::realm::RealmNodeKind;
+use aruna_core::types::Value;
 use ulid::Ulid;
 
 fn node(seed: u8) -> NodeId {
@@ -77,10 +79,49 @@ fn unknown_peer_rejected() {
 #[test]
 fn assembly_failure_rejected() {
     let mut operation = asked(node(2));
-    operation.assembling = true;
+    operation.step = ServeStep::Assemble;
     let failed = Err::<ShardManifest, _>(ManifestError("scan failed".to_string()));
     let turn = operation.next(IoResult::Child(ChildOutcome::new(failed)));
     assert_eq!(rejected(turn), "scan failed");
+}
+
+// The part of a migrated node holds sealed secrets, so only a server of the realm gets a page of it.
+#[test]
+fn servers_get_pages() {
+    let asked = ShardTransportMessage::MigratedPage {
+        realm_id: realm(),
+        value: MigratedValue::Part,
+        index: 3,
+    };
+    let mut config = RealmConfigDocument::new(realm(), Vec::new(), 2);
+    config.ensure_node(node(1), RealmNodeKind::Server);
+    config.ensure_node(node(2), RealmNodeKind::Server);
+    let serve = |peer| {
+        let mut serve = ServeManifestOperation::new((node(1), realm()), peer, asked.clone());
+        serve.first().unwrap();
+        let turn = serve.next(config_answer(config.clone()));
+        (serve, turn)
+    };
+    assert!(rejected(serve(node(3)).1).contains("not a sync-eligible"));
+    let (mut served, turn) = serve(node(2));
+    let rows = [&MigratedValue::Part.row(3)[..], DECIDED_ROW];
+    let rows = rows.map(|row| (NODE_STATE_KEYSPACE, Key::from(row)));
+    assert_eq!(turn, Ok(Next::Call(IoCall::Read(rows.to_vec()))));
+    served.stamp(9_000);
+    let mut answered = |rows: [Option<&[u8]>; 2]| {
+        let rows = rows.map(|row| row.map(Value::from));
+        served.next(IoResult::Values(rows.to_vec()))
+    };
+    let page = |age_ms| {
+        let bytes = vec![1, 7];
+        let page = Some(ValuePage { bytes, age_ms });
+        Ok(Next::Done(ManifestAnswer::MigratedPage(page)))
+    };
+    assert_eq!(answered([Some(&[1, 7]), None]), page(0));
+    let since = 2_000_u64.to_be_bytes();
+    assert_eq!(answered([Some(&[1, 7]), Some(&since)]), page(7_000));
+    let none = Ok(Next::Done(ManifestAnswer::MigratedPage(None)));
+    assert_eq!(answered([None, None]), none);
 }
 
 fn holder_config() -> RealmConfigDocument {

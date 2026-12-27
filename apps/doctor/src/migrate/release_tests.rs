@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::super::tests::OldFolder;
-use super::super::{MigrateOutput, MigrateRequest, migrate_from};
+use super::super::{MigrateOutput, MigrateRequest, Migration, migrate_from};
 use super::*;
 use crate::bundle::tests::insert;
 use crate::copy::tests::node_rows;
@@ -68,12 +68,18 @@ fn run(
     let request = MigrateRequest {
         from: folder.from.clone(),
         to: (!dry_run).then(|| folder.to.clone()),
+        database: named_kind(),
         craqle_path: None,
         sync_path: None,
         open_shards: folder.compared(),
+        without: Default::default(),
+        abandon_attempts: false,
         dry_run,
     };
-    migrate_from(&request, named, |_| Ok(u64::MAX))
+    match migrate_from(&request, named, |_| Ok(u64::MAX))? {
+        Migration::Done(output) => Ok(*output),
+        other => panic!("nothing was migrated: {other:?}"),
+    }
 }
 
 /// Records in the settings and in their state that every login of `owner` from before `cutoff` ended,
@@ -349,7 +355,11 @@ fn stage_folder_left() {
     let folder = OldFolder::new(named_kind(), 1);
     std::fs::create_dir(folder.from.join("vfs-stage")).unwrap();
     let problems = |named| run(&folder, named, true).unwrap().problems;
-    assert!(problems(None)[0].contains("vfs-stage"));
+    let is_told = |named| {
+        let notes = run(&folder, named, true).unwrap().notes;
+        notes.iter().any(|note| note.contains("vfs-stage"))
+    };
+    assert!(is_told(None) && !is_told(Some(Release::Alpha232)));
     assert_eq!(problems(Some(Release::Alpha232)), Vec::<String>::new());
     insert(
         &open_database(&folder.from),

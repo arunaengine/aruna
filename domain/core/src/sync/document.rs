@@ -31,6 +31,7 @@ use crate::state_event::StateEvent;
 use crate::storage_entries::{document_event_key, document_lifecycle_key, graph_lifecycle_key};
 use crate::structs::execution::notification_watch::{interest_node_key, watch_subscription_key};
 use crate::structs::execution::setting::setting_key;
+use crate::structs::identity::node_layout::MigratedValue;
 use crate::structs::identity::realm::RealmId;
 use crate::structs::identity::user::vault::user_record_key;
 use crate::structs::persistent_id::persistent_id_key;
@@ -461,6 +462,12 @@ pub enum ShardTransportMessage {
     ManifestRequest {
         realm_id: RealmId,
         placement: PlacementRef,
+    },
+    /// Asks a migrated node for one page of a value that its realm needs for a decision.
+    MigratedPage {
+        realm_id: RealmId,
+        value: MigratedValue,
+        index: u32,
     },
 }
 

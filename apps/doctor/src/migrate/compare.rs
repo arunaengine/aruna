@@ -5,7 +5,7 @@
 
 use super::check::{
     CHANGED_KEYSPACE, NO_DEFINITION, NO_FACTS, NO_FILE, NO_FOLDER, NOT_READY, OPEN_CHANGES,
-    OTHER_ROWS, row_hash,
+    row_hash,
 };
 use crate::error::CliError;
 use crate::migrate::refused;
@@ -153,13 +153,6 @@ impl Comparison {
             if file.line.realm != first.line.realm {
                 return Err(refused(format!(
                     "{} and {} are of two realms",
-                    first.name, file.name
-                )));
-            }
-            if file.line.untouched != first.line.untouched {
-                return Err(refused(format!(
-                    "the first step of the migration ran only on one of {} and {}, and it changes \
-                     rows. Compare files from before it with each other",
                     first.name, file.name
                 )));
             }
@@ -531,7 +524,7 @@ impl Comparison {
                 *self.kinds.entry("gap".to_string()).or_default() += 1;
             } else {
                 // The files of a remote storage are never read, so they are only named.
-                self.is_partial |= [OTHER_ROWS, NO_FOLDER].contains(&finding.what.as_str());
+                self.is_partial |= finding.what == NO_FOLDER;
                 self.notes.push(text);
             }
         }
@@ -582,17 +575,7 @@ impl Display for Comparison {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         writeln!(f, "Compared, realm {}:", self.nodes[0].line.realm)?;
         for Node { name, line } in &self.nodes {
-            let step = if line.untouched {
-                " and its first step"
-            } else {
-                ""
-            };
-            writeln!(
-                f,
-                "- {name}: node {}, {}{step}",
-                short(&line.node),
-                line.form
-            )?;
+            writeln!(f, "- {name}: node {}, {}", short(&line.node), line.form)?;
         }
         let single = self.single.iter();
         let single: Vec<_> = single
@@ -780,8 +763,6 @@ pub(super) struct NodeLine {
     pub(super) realm: String,
     pub(super) node: String,
     pub(super) form: Form,
-    /// Whether the first step of the migration never ran on this node.
-    pub(super) untouched: bool,
     /// Whether the node waits for the decision of its realm.
     pub(super) waits: bool,
     /// The nodes that hold documents by the settings of the realm.
@@ -1027,7 +1008,6 @@ mod tests {
             realm: "realm".to_string(),
             node: id.to_string(),
             form,
-            untouched: false,
             waits: false,
             realm_nodes: ["a", "b", "c"].map(String::from).to_vec(),
             holders: BTreeMap::from(holders),
@@ -1293,11 +1273,7 @@ mod tests {
         assert_eq!(compared((Weight::Lost, NO_FILE, 2), lost).0, 1);
         assert_eq!(compared((Weight::Left, NO_FILE, 1), lost).0, 1);
 
-        for (what, answer) in [
-            (OTHER_ROWS, "\nNOT COMPLETE: "),
-            (NO_FOLDER, "\nNOT COMPLETE: "),
-            ("remote files", "\nYES: "),
-        ] {
+        for (what, answer) in [(NO_FOLDER, "\nNOT COMPLETE: "), ("remote files", "\nYES: ")] {
             let unchecked = (Weight::Unchecked, what, 1);
             let (_, text) = compared(unchecked, unchecked);
             assert!(text.contains(answer), "{text}");

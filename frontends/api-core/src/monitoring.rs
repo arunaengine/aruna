@@ -71,8 +71,26 @@ const READINESS_CHECKS: [&str; 3] = ["startup", "storage", "sync"];
 #[derive(Clone, Debug, Default)]
 pub struct Readiness {
     started: Arc<AtomicBool>,
-    waiting: Arc<AtomicBool>,
+    waiting: Arc<Mutex<Option<StartWait>>>,
     draining: Arc<AtomicBool>,
+}
+
+/// Why a node waits for others before it serves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartWait {
+    /// It was restored from a backup and has to catch up.
+    Restored,
+    /// It was migrated, and its realm has to decide first. It names what is missing.
+    Migrated(String),
+}
+
+impl std::fmt::Display for StartWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Restored => f.write_str("restored node has not caught up with the other nodes"),
+            Self::Migrated(missing) => write!(f, "migrated node waits for its realm: {missing}"),
+        }
+    }
 }
 
 impl Readiness {
@@ -84,13 +102,18 @@ impl Readiness {
         self.started.store(true, Ordering::SeqCst);
     }
 
-    /// Whether the start waits for the other nodes, as after a restore.
-    pub fn set_waiting(&self, waits: bool) {
-        self.waiting.store(waits, Ordering::SeqCst);
+    /// Says why the node keeps its ports closed although its start goes on, or that it does not.
+    pub fn set_waiting(&self, wait: Option<StartWait>) {
+        *self.waiting.lock().unwrap_or_else(|lock| lock.into_inner()) = wait;
+    }
+
+    pub fn waiting(&self) -> Option<StartWait> {
+        let waiting = self.waiting.lock().unwrap_or_else(|lock| lock.into_inner());
+        waiting.clone()
     }
 
     pub fn is_waiting(&self) -> bool {
-        self.waiting.load(Ordering::SeqCst)
+        self.waiting().is_some()
     }
 
     pub fn is_started(&self) -> bool {
@@ -330,8 +353,8 @@ struct ReadinessReport {
 /// Runs the `/readyz` checks. The refresher samples the same checks into gauges.
 async fn check_readiness(ctx: &DriverContext, readiness: &Readiness) -> ReadinessReport {
     let draining = readiness.is_draining();
-    let startup = if readiness.is_waiting() {
-        CheckOutcome::failed("restored node has not caught up with the other nodes")
+    let startup = if let Some(wait) = readiness.waiting() {
+        CheckOutcome::failed(wait)
     } else if !readiness.is_started() {
         CheckOutcome::failed("node has not finished startup")
     } else if draining {

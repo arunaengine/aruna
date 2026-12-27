@@ -23,6 +23,7 @@ use aruna_core::reducer::AdminDocumentState;
 use aruna_core::reducer::placement::overlay_placement;
 use aruna_core::storage_entries::reducer_state_key;
 use aruna_core::structs::identity::auth::Actor;
+use aruna_core::structs::identity::node_layout::{NEW_NODE, PLACED_NODE};
 use aruna_core::structs::identity::node_state::PersistedNodeState;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::structs::placement::record::{PlacementRef, PlacementStrategy};
@@ -34,7 +35,7 @@ use aruna_ops_work::node::counter_check::CounterCheckError;
 use aruna_runner::testing::{local_net, test_context};
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
-use commonstorage::{Database, DatabaseKind, OpenOptions};
+use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
@@ -560,7 +561,7 @@ async fn old_stores_hold() {
     for kind in [DatabaseKind::Fjall, DatabaseKind::Sqlite] {
         let temp = tempdir().expect("temp dir");
         let mut settings = reopen_settings(temp.path().to_str().expect("utf8 path"));
-        let find = |settings: &Settings| old_stores(settings).expect("folders read");
+        let find = |settings: &Settings| old_stores(settings, None).expect("folders read");
         let place = |folder: &str| {
             let folder = temp.path().join(folder);
             drop(Database::open(kind, &folder, OpenOptions::new()).expect("database opens"));
@@ -578,6 +579,11 @@ async fn old_stores_hold() {
         assert_eq!(find(&settings), moved);
 
         let storage = super::open_storage(&settings).expect("the node database opens");
+        let main = storage.database();
+        assert_eq!(
+            old_stores(&settings, main.as_ref()).expect("folders read"),
+            moved
+        );
         let acquired = Acquired::new(storage, TaskHandle::new());
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("port binds");
         let health = format!("http://{}/healthz", listener.local_addr().expect("address"));
@@ -601,19 +607,29 @@ async fn old_stores_hold() {
     }
 }
 
-// The setting of the old sync folder refuses the start once no database is there.
+// A migrated node has its graphs in its own database, so an old folder that its settings still name
+// stops nothing. One whose entries only have half of their places does not start.
 #[test]
-fn unused_folder_refused() {
+fn old_settings_ignored() {
     let temp = tempdir().expect("temp dir");
     let mut settings = reopen_settings(temp.path().to_str().expect("utf8 path"));
-    settings.old_sync_path = Some(temp.path().join("sync"));
-    let refused = super::open_storage(&settings).expect_err("start refused");
-    let refused = refused.to_string();
-    assert!(
-        refused.contains("DOCUMENT_SYNC_STORAGE_PATH names"),
-        "{refused}"
-    );
-    assert!(refused.contains("Remove it"), "{refused}");
+    let sync = temp.path().join("sync");
+    settings.old_sync_path = Some(sync.clone());
+    drop(Database::open(DatabaseKind::Fjall, &sync, OpenOptions::new()).expect("database opens"));
+    let storage = super::open_storage(&settings).expect("the setting has no effect");
+    let main = storage.database().expect("a database");
+    let find = || old_stores(&settings, Some(&main)).expect("folders read");
+    assert_eq!(find(), [sync]);
+    let graphs = main.keyspace("graph/quads", KeyspaceOptions::default());
+    graphs.expect("keyspace opens");
+    assert_eq!(find(), Vec::<PathBuf>::new());
+    for name in [NEW_NODE, PLACED_NODE] {
+        let begun = temp.path().join(name);
+        std::fs::create_dir(&begun).expect("folder is made");
+        let refused = super::open_storage(&settings).expect_err("start refused");
+        assert!(refused.to_string().contains("`aruna-doctor migrate` again"));
+        std::fs::remove_dir(&begun).expect("folder goes");
+    }
 }
 
 // The named database holds every store of the node, and a restart finds the node's identity in it.

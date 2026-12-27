@@ -3,7 +3,6 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::admin_events::OpenChange;
 use super::compare::OpenShards;
 use super::kinds::{Kind, kind_of};
 use super::rows::{NewRows, OldNode, RowCount, Run, decode};
@@ -17,8 +16,9 @@ use aruna_core::admin_documents::{
     AdminDocumentClock, AdminDocumentDot, AdminDocumentOperation, AdminDocumentTarget,
 };
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, GROUP_DELETE_KEYSPACE, IMPORT_INTENT_KEYSPACE, JOB_KEYSPACE,
-    NODE_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE, RECENT_INDEX_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_DELETE_KEYSPACE, IMPORT_INTENT_KEYSPACE,
+    JOB_KEYSPACE, NODE_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE, RECENT_INDEX_KEYSPACE,
+    SYNC_OUTBOX_KEYSPACE,
 };
 use aruna_core::reducer::paths::GROUP_DELETED_PATH;
 use aruna_core::reducer::{AdminAttributeVersion, AdminDocumentState};
@@ -27,12 +27,15 @@ use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::group_delete::{
     GroupDeleteCertificate, GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord, MembershipFence,
 };
-use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, MIGRATION_ROW, encode_layout};
+use aruna_core::structs::identity::node_layout::{
+    LAYOUT_ROW, MIGRATION_ROW, MigratedValue, encode_layout,
+};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::backend_import::{WriteIntent, WritePrecondition, intent_key};
 use aruna_core::structs::storage::blob::BackendRef;
 use aruna_core::user::id::UserId;
+use aruna_ops_identity::migrated::part::OpenChange;
 use commonstorage::backup::BackupError;
 use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -77,9 +80,12 @@ impl OldFolder {
         let request = MigrateRequest {
             from: self.from.clone(),
             to: (!dry_run).then(|| self.to.clone()),
+            database: DatabaseKind::detect(&self.from).unwrap().unwrap(),
             craqle_path: None,
             sync_path: None,
             open_shards,
+            without: Default::default(),
+            abandon_attempts: false,
             dry_run,
         };
         migrate(&request, |_| Ok(u64::MAX))
@@ -220,7 +226,8 @@ impl OldFolder {
         found
     }
 
-    /// Clears the rows that a step moves, so that the others can be compared.
+    /// Clears the rows that a step moves, so that the others can be compared. The written states
+    /// stay, as no document goes without its own.
     fn clear_steps(&self) {
         let folders = [
             ("", ""),
@@ -230,7 +237,8 @@ impl OldFolder {
         for (folder, prefix) in folders {
             let database = open_database(self.from.join(folder));
             for name in database.keyspace_names().unwrap() {
-                if let Some(Kind::Step(_)) = kind_of(&format!("{prefix}{name}")) {
+                let kind = kind_of(&format!("{prefix}{name}"));
+                if matches!(kind, Some(Kind::Step(_))) && name != DOCUMENT_STATE_KEYSPACE {
                     let rows = database.keyspace(&name, KeyspaceOptions::default());
                     rows.unwrap().clear().unwrap();
                 }
@@ -275,10 +283,13 @@ fn keeps_named_rows() {
         kept.retain(|(name, _), _| matches!(kind_of(name), Some(Kind::Keep | Kind::Rights)));
         assert!(kept.keys().any(|(name, _)| name == AUTH_KEYSPACE));
         let open = (NODE_STATE_KEYSPACE.to_string(), MIGRATION_ROW.to_vec());
-        kept.insert(open, b"[]".to_vec());
-        // The node announces its own usage, info and watch interest.
+        kept.insert(open, Vec::new());
+        // The node announces its own usage, info and watch interest, and brings its part.
         let mut written = node_rows(&old.to);
-        written.retain(|(name, _), _| name != SYNC_OUTBOX_KEYSPACE);
+        written.retain(|(name, key), _| {
+            ![SYNC_OUTBOX_KEYSPACE, DOCUMENT_STATE_KEYSPACE].contains(&&name[..])
+                && !MigratedValue::is_page(key)
+        });
         assert_eq!(written, kept);
         assert!(!leftovers(old.from.parent().unwrap()));
     }
@@ -337,20 +348,19 @@ fn stops_at_unknown() {
 
     let problems = old.problems();
 
-    let expected = [
-        "notes.txt",
-        "other",
-        "copy",
-        "new-kind",
-        RECENT_INDEX_KEYSPACE,
-        "new-records",
-    ];
+    let expected = ["new-kind", RECENT_INDEX_KEYSPACE, "new-records"];
     assert_eq!(problems.len(), expected.len(), "{problems:?}");
     for name in expected {
         assert!(
             problems.iter().any(|problem| problem.contains(name)),
             "{name}"
         );
+    }
+    // A file that belongs to no database harms nothing where it is.
+    let notes = old.run(true).unwrap().notes;
+    for name in ["notes.txt", "craqle/other", "craqle/store/copy"] {
+        let note = format!("{} is not taken", old.from.join(name).display());
+        assert!(notes.iter().any(|told| told.starts_with(&note)), "{name}");
     }
 }
 
@@ -359,15 +369,6 @@ fn refuses_other_forms() {
     let old = OldFolder::new(named_kind(), 1);
     let refusal = || old.run(true).unwrap_err().to_string();
     let main = || open_database(&old.from);
-    for layout in [1, 2] {
-        insert(
-            &main(),
-            NODE_STATE_KEYSPACE,
-            LAYOUT_ROW,
-            &encode_layout(layout),
-        );
-        assert!(refusal().contains("a7e94a903a"), "{}", refusal());
-    }
     insert(&main(), NODE_STATE_KEYSPACE, LAYOUT_ROW, &encode_layout(4));
     assert!(refusal().contains("newer"), "{}", refusal());
     insert(&main(), NODE_STATE_KEYSPACE, LAYOUT_ROW, &encode_layout(3));
@@ -382,9 +383,12 @@ fn refuses_foreign_shards() {
     let request = MigrateRequest {
         from: old.from.clone(),
         to: None,
+        database: named_kind(),
         craqle_path: None,
         sync_path: None,
         open_shards: Some(path.clone()),
+        without: Default::default(),
+        abandon_attempts: false,
         dry_run: true,
     };
     let state = node_state(&open_database(&old.from)).unwrap().unwrap();
@@ -401,18 +405,15 @@ fn refuses_foreign_shards() {
     }
 }
 
-// An old deletion ends its dataset on every node, so somebody has to have looked whether one of them
-// still has it.
+// An old deletion ends its dataset on every node, so the operator reads how many there are.
 #[test]
-fn deletions_want_comparison() {
+fn deletions_are_told() {
     let old = OldFolder::new(named_kind(), 1);
-    let found = old.run_with(None, false).unwrap().problems;
-    assert!(
-        matches!(&found[..], [found] if found.contains("nobody looked")),
-        "{found:?}"
-    );
-    assert!(!old.to.exists());
-    assert_eq!(old.run(false).unwrap().problems, Vec::<String>::new());
+    let output = old.run_with(None, false).unwrap();
+    assert_eq!(output.problems, Vec::<String>::new());
+    let told = |note: &String| note.contains("deleted here, which ends them on all nodes");
+    assert!(output.notes.iter().any(told), "{:?}", output.notes);
+    assert!(old.to.exists());
 }
 
 #[test]
@@ -421,9 +422,12 @@ fn needs_free_space() {
     let request = MigrateRequest {
         from: old.from.clone(),
         to: Some(old.to.clone()),
+        database: named_kind(),
         craqle_path: None,
         sync_path: None,
         open_shards: None,
+        without: Default::default(),
+        abandon_attempts: false,
         dry_run: false,
     };
     let refused = migrate(&request, |_| Ok(100)).unwrap_err().to_string();

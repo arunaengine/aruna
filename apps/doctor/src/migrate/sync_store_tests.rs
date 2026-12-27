@@ -6,7 +6,6 @@
 use super::{Change, DOCUMENT_EVENTS, FANOUT, GRAPH_EVENTS, RECORDS, SCHEMA, shown_time};
 use crate::bundle::tests::insert;
 use crate::copy::tests::NodeRows;
-use crate::migrate::admin_events::{OpenCause, OpenChange};
 use crate::migrate::tests::{OldFolder, Stepped};
 use crate::repair::topic_rows::cursor_key;
 use crate::tests::fixtures::{built_kinds, named_kind, open_database};
@@ -14,6 +13,7 @@ use aruna_core::document_apply::cursor::AppliedCursor;
 use aruna_core::keyspaces::{
     APPLIED_OPS_KEYSPACE, QUARANTINE_USAGE_KEYSPACE, SYNC_QUARANTINE_KEYSPACE,
 };
+use aruna_ops_identity::migrated::part::{OpenCause, OpenChange};
 use commonstorage::{Database, KeyspaceOptions};
 use irokle::storage::TopicState;
 use irokle::{EvictedOp, Op, TopicEviction, TopicId, TopicPayload};

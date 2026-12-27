@@ -3,49 +3,54 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::announce::tests::nodes::check_folder;
-use super::super::compare::Comparison;
-use super::super::decide::tests::decided_by;
-use super::super::decide::{DecideRequest, decide_realm};
-use super::super::export::NodeFile;
-use super::super::export::tests::states_of;
-use super::super::release::Release;
-use super::super::release::tests::{mark_later, open_later};
-use super::super::rows::{NewRows, OldNode, Run};
-use super::super::take::{TakeRequest, take_decision};
-use super::super::tests::OldFolder;
-use super::*;
+use super::announce::tests::nodes::check_folder;
+use super::compare::Comparison;
+use super::meeting_tests::{decide, decided_by, part_of, take};
+use super::release::tests::{mark_later, open_later};
+use super::rows::{NewRows, OldNode, RowError, Run, decode};
+use super::tests::OldFolder;
 use crate::bundle::tests::insert;
-use crate::copy::tests::node_rows;
+use crate::copy::tests::{NodeRows, node_rows};
 use crate::migrate::announce::{announce_documents, renew_outbox};
 use crate::tests::fixtures::{named_kind, open_database};
 use aruna_core::admin_documents::{AdminDocumentOperation, AdminDocumentTarget};
 use aruna_core::document::{
-    DocumentChangeKind, DocumentEvent, DocumentOutboxEvent, DocumentOutboxRecord,
-    DocumentSyncRevision,
+    DocumentChange, DocumentChangeKind, DocumentEvent, DocumentOutboxEvent, DocumentOutboxRecord,
+    DocumentSyncRevision, DocumentTarget,
 };
 use aruna_core::document_apply::events::{ApplyEventPlan, ApplyOutcome};
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     DOCUMENT_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
+use aruna_core::reducer::AdminDocumentState;
+use aruna_core::register::RegisterStamp;
 use aruna_core::row_plan::PlanOperation;
-use aruna_core::secret_registers::{SecretInfo, SecretLifecycle, SecretValue};
+use aruna_core::secret_registers::{
+    SecretBody, SecretDocument, SecretInfo, SecretLifecycle, SecretOwner, SecretValue,
+};
 use aruna_core::secrets::{SecretKind, SecretName, SecretSettings};
-use aruna_core::storage_entries::reducer_state_key;
+use aruna_core::storage_entries::{reducer_state_key, sync_revision_key};
 use aruna_core::structs::execution::email::{EMAIL_CATEGORIES, EmailPreference};
+use aruna_core::structs::execution::setting::SettingChannel;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::features::Feature;
-use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
+use aruna_ops_identity::migrated::DecisionError;
+use aruna_ops_identity::migrated::registers::{
+    REGISTER_SPACES, RegisterWrite, counting_writes, settle_writes, writer_view,
+};
+use aruna_ops_identity::secrets::owner::WriterView;
 use aruna_ops_identity::sync::outbox::record::{new_identified_record, outbox_write_entry};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::{scan_prefix, test_context};
 use aruna_storage::storage::memory::MemoryStorage;
 use commonstorage::Database;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
 use ulid::Ulid;
 
 const GROUP: GroupId = Ulid::from_parts(1, 1);
@@ -212,12 +217,12 @@ impl Servers {
         records.filter(is_register).collect()
     }
 
-    /// The migrated servers with the files of their export.
-    fn exported(self) -> [(OldFolder, PathBuf); 3] {
+    /// The servers after their migration.
+    fn migrated(self) -> [OldFolder; 3] {
         self.folders.map(|folder| {
             let output = folder.run(false).unwrap();
             assert_eq!(output.problems, Vec::<String>::new());
-            states_of(folder)
+            folder
         })
     }
 }
@@ -301,7 +306,9 @@ async fn learn(
         let mut writes = Vec::new();
         for space in REGISTER_SPACES {
             for (_, value) in scan_prefix(&context.storage_handle, space, b"").await {
-                let write = RegisterWrite::read(realm_id, (space, &value), |_| Ok(None));
+                let write = RegisterWrite::read(realm_id, (space, &value), |_| {
+                    Ok::<_, DecisionError>(None)
+                });
                 writes.push(write.unwrap());
             }
         }
@@ -313,49 +320,53 @@ async fn learn(
 /// The ids of the writes that count, in the order of their stamps.
 fn counted(writes: &[RegisterWrite], view: &WriterView) -> Vec<Ulid> {
     let writes = counting_writes(writes, view).into_values().flatten();
-    writes.map(|write| write.stamp.write_id).collect()
+    writes.map(|write| write.write_id()).collect()
 }
 
 fn read_all(servers: &Servers, writes: &[Written]) -> Vec<RegisterWrite> {
     let read = |(target, bytes, change): &Written| {
         let space = target.storage_keyspace();
         let change = postcard::to_allocvec(change).unwrap();
-        RegisterWrite::read(servers.realm, (space, bytes), |_| Ok(Some(change))).unwrap()
+        RegisterWrite::read(servers.realm, (space, bytes), |_| {
+            Ok::<_, RowError>(Some(change))
+        })
+        .unwrap()
     };
     writes.iter().map(read).collect()
 }
 
 #[test]
 fn last_writes_count() {
-    let servers = Servers::new();
-    let ids = |writes: &[Written]| counted(&read_all(&servers, writes), &servers.view);
+    let mut servers = Servers::new();
+    let ids =
+        |servers: &Servers, writes: &[Written]| counted(&read_all(servers, writes), &servers.view);
     let at = |ms| Ulid::from_parts(ms, 1);
     let mut writes = servers.create(0, 1, FIRST);
-    assert_eq!(ids(&writes), [FIRST, at(11), at(12)]);
+    assert_eq!(ids(&servers, &writes), [FIRST, at(11), at(12)]);
     // A new value replaces only the value.
     writes.push(servers.value(1, 2, at(20), FIRST));
-    assert_eq!(ids(&writes), [FIRST, at(11), at(20)]);
+    assert_eq!(ids(&servers, &writes), [FIRST, at(11), at(20)]);
     // Of a deleted secret nothing but the delete counts, also after a late value for it.
     writes.push(servers.delete(2, 3, at(30)));
     writes.push(servers.value(0, 9, at(31), FIRST));
-    assert_eq!(ids(&writes), [at(30)]);
+    assert_eq!(ids(&servers, &writes), [at(30)]);
     // A secret made anew has its own rules and value.
     writes.extend(servers.create(1, 4, at(40)));
-    assert_eq!(ids(&writes), [at(40), at(41), at(42)]);
+    assert_eq!(ids(&servers, &writes), [at(40), at(41), at(42)]);
     // A write from outside of the realm never counts, however late it is.
-    let mut foreign = read_all(&servers, &[servers.delete(0, 99, at(50))]);
     let stranger = iroh::SecretKey::from_bytes(&[77; 32]).public();
-    foreign[0].stamp.node_id = stranger;
-    foreign[0].secret.as_mut().unwrap().stamp.node_id = stranger;
-    foreign.extend(read_all(&servers, &writes));
-    assert_eq!(counted(&foreign, &servers.view), [at(40), at(41), at(42)]);
+    let member = std::mem::replace(&mut servers.nodes[0], stranger);
+    let mut foreign = vec![servers.delete(0, 99, at(50))];
+    servers.nodes[0] = member;
+    foreign.extend(writes);
+    assert_eq!(ids(&servers, &foreign), [at(40), at(41), at(42)]);
 
     let mut mails = vec![servers.mail(0, 1, at(1), true)];
-    assert_eq!(ids(&mails), [at(1)]);
+    assert_eq!(ids(&servers, &mails), [at(1)]);
     mails.push(servers.mail(1, 2, at(2), false));
     mails.push(servers.mail(0, 1, at(3), true));
     assert_eq!(
-        ids(&mails),
+        ids(&servers, &mails),
         [at(2)],
         "a setting that is off counts like any other"
     );
@@ -385,7 +396,7 @@ async fn joined_server_learns() {
             .collect();
         for held in learn(&context, servers.realm, &records).await {
             for write in &held {
-                let is_off = [at(30), at(2)].contains(&write.stamp.write_id);
+                let is_off = [at(30), at(2)].contains(&write.write_id());
                 assert!(is_off, "the server saw {write:?}");
             }
         }
@@ -409,29 +420,59 @@ async fn joined_server_learns() {
         counted(last, &servers.view),
         counted(&read_all(&servers, &writes), &servers.view)
     );
-    let old_value = |write: &RegisterWrite| write.stamp.write_id == at(12);
+    let old_value = |write: &RegisterWrite| write.write_id() == at(12);
     assert!(!held.iter().flatten().any(old_value));
 }
 
-/// What `decide` answers when the servers hold these writes. It stops before anybody has to agree.
-async fn refusal(servers: Servers, writes: [&[Written]; 3]) -> Option<String> {
+/// How many writes each server gets and all delete when the servers hold these, and what is told.
+async fn settled(servers: Servers, writes: [&[Written]; 3]) -> (usize, usize, Vec<String>) {
     for (number, writes) in writes.iter().enumerate() {
         servers.store(number, writes);
     }
-    let nodes = servers.exported();
-    let request = DecideRequest {
-        database_path: nodes[0].0.to.clone(),
-        files: nodes.iter().map(|(_, file)| file.clone()).collect(),
-        output: nodes[0].0.to.with_file_name("cut"),
-        confirm: None,
+    let (nodes, decision) = decided_by(servers.migrated());
+    let held = |folder: &OldFolder| {
+        let mut rows = node_rows(&folder.to);
+        rows.retain(|(space, _), _| REGISTER_SPACES.contains(&space.as_str()));
+        rows
     };
-    let error = decide_realm(request).await.unwrap_err();
-    let error = crate::error::error_text(&error);
-    (!error.contains("--confirm")).then_some(error)
+    let mut before = NodeRows::new();
+    for node in &nodes {
+        before.extend(held(node));
+        take(&node.to, &decision).await.unwrap();
+    }
+    let decision = decision.payload;
+    for target in &decision.dropped {
+        let row = (
+            target.storage_keyspace().to_string(),
+            target.storage_key().to_vec(),
+        );
+        assert!(
+            before.remove(&row).is_some(),
+            "it is a write of these servers"
+        );
+        assert!(nodes.iter().all(|node| !held(node).contains_key(&row)));
+    }
+    // Every server has the last writes now, whoever announces them.
+    for write in &decision.writes {
+        let key = write.target.storage_key().to_vec();
+        let row = (write.target.storage_keyspace().to_string(), key);
+        assert!(
+            nodes
+                .iter()
+                .all(|node| held(node).get(&row) == Some(&write.value))
+        );
+    }
+    let told = decision.report.into_iter();
+    let told = told.filter(|line| line.contains("Save it once more"));
+    (
+        decision.writes.len(),
+        decision.dropped.len(),
+        told.collect(),
+    )
 }
 
 #[tokio::test]
-async fn servers_must_agree() {
+async fn servers_agree_afterwards() {
     let at = |ms| Ulid::from_parts(ms, 1);
     let servers = Servers::new();
     let mut whole = servers.create(0, 1, FIRST);
@@ -439,36 +480,30 @@ async fn servers_must_agree() {
     whole.push(servers.delete(0, 2, at(30)));
     let mail = [servers.mail(1, 1, at(1), true)];
     let quiet = [mail[0].clone(), servers.mail(1, 2, at(2), false)];
-    let secret = "the secret \"catalog-key\" of group";
-    let setting = "the e-mail setting of user";
+    let none = Vec::<String>::new();
 
     // All hold the same, also a delete.
-    assert_eq!(refusal(servers, [&whole; 3]).await, None);
-    // A server was restored to a time before its own delete. It would announce the old create.
-    let refused = refusal(Servers::new(), [&created, &whole, &whole])
-        .await
-        .unwrap();
-    assert!(refused.contains(secret), "{refused}");
-    // The delete reached only its author.
-    let refused = refusal(Servers::new(), [&whole, &created, &created])
-        .await
-        .unwrap();
-    assert!(refused.contains(secret), "{refused}");
-    // Each server knows something else, and one nothing at all.
-    let refused = refusal(Servers::new(), [&created, &whole, &[]])
-        .await
-        .unwrap();
-    assert!(refused.contains(secret), "{refused}");
-    // An author that lacks its last word about e-mails, and another that never got the first one.
-    let refused = refusal(Servers::new(), [&quiet, &mail, &quiet])
-        .await
-        .unwrap();
+    assert_eq!(settled(servers, [&whole; 3]).await, (0, 0, none.clone()));
+    // The delete reached only its author, who still announces it.
+    let found = settled(Servers::new(), [&whole, &created, &created]).await;
+    assert_eq!(found, (1, 0, none));
+    // The author was restored to a time before its own delete. A server that joins later could only
+    // learn of the create, so that one goes.
+    for others in [&whole[..], &[]] {
+        let (stored, dropped, told) = settled(Servers::new(), [&created, &whole, others]).await;
+        assert_eq!((stored, dropped), (1, created.len()));
+        assert!(
+            told[0].starts_with("the secret \"catalog-key\" of group"),
+            "{told:?}"
+        );
+    }
+    // An author that lacks its last word about e-mails.
+    let (stored, dropped, told) = settled(Servers::new(), [&quiet, &mail, &quiet]).await;
+    assert_eq!((stored, dropped), (1, 1));
     assert!(
-        refused.contains(setting) && !refused.contains(secret),
-        "{refused}"
+        told[0].starts_with("the e-mail setting of user"),
+        "{told:?}"
     );
-    let refused = refusal(Servers::new(), [&[], &mail, &mail]).await.unwrap();
-    assert!(refused.contains(setting), "{refused}");
 }
 
 /// Only the author of a write can announce it, with its revision.
@@ -478,32 +513,18 @@ fn authors_are_needed() {
     let mut writes = servers.create(0, 1, FIRST);
     writes.push(servers.delete(1, 2, Ulid::from_parts(30, 1)));
     let known = read_all(&servers, &writes);
-    let view = &servers.view;
-    let of = |nodes: &[usize], writes| -> Result<(), BackupError> {
-        let nodes = nodes
-            .iter()
-            .map(|node| (servers.nodes[*node], view.clone(), writes));
-        check_agreed(&nodes.collect::<Vec<_>>(), view)
+    let of = |nodes: &[usize], writes: &[RegisterWrite]| {
+        let nodes = nodes.iter().map(|node| (servers.nodes[*node], writes));
+        let settled = settle_writes(&nodes.collect::<Vec<_>>(), &servers.view);
+        (settled.dropped.len(), settled.told.len())
     };
-    assert!(of(&[0, 1, 2], &known[..]).is_ok());
+    assert_eq!(of(&[0, 1, 2], &known), (0, 0));
     // The first server wrote only what does not count any more.
-    assert!(of(&[1, 2], &known[..]).is_ok());
-    let gone = of(&[0, 2], &known[..]).unwrap_err().to_string();
-    assert!(gone.contains(&servers.nodes[1].to_string()), "{gone}");
+    assert_eq!(of(&[1, 2], &known), (0, 0));
+    assert_eq!(of(&[0, 2], &known), (known.len() - 1, 1));
     let mut bare = known.clone();
     bare.last_mut().unwrap().change = None;
-    assert!(of(&[0, 1, 2], &bare[..]).is_err());
-    // The joined settings must not change the choice.
-    let nodes = servers.nodes.map(|node| (node, view.clone(), &known[..]));
-    let other = WriterView::default();
-    assert!(check_agreed(&nodes, &other).is_err());
-    // A create without its delete, which the only server that has it could not count yet.
-    let nodes = [
-        (servers.nodes[0], view.clone(), &known[..0]),
-        (servers.nodes[1], other, &known[..3]),
-        (servers.nodes[2], view.clone(), &known[..0]),
-    ];
-    assert!(check_agreed(&nodes, view).is_err());
+    assert_eq!(of(&[0, 1, 2], &bare), (known.len() - 1, 1));
 }
 
 /// The whole way: the realm decides, and every server still finds the secret with its rules.
@@ -520,25 +541,11 @@ async fn secrets_outlive_decision() {
     let (realm, expected) = (servers.realm, [at(1), FIRST, at(11), at(12)]);
     // The portal hides the compute page, which left this realm without runs already.
     servers.folders.iter().for_each(hide_compute);
-    let (nodes, cut) = decided_by(servers.exported());
-    let of = |folder: &OldFolder| TakeRequest {
-        database_path: folder.to.clone(),
-        cut: cut.clone(),
-    };
-    // A server whose secret changed since its export is not the one that the realm decided about.
-    let (target, bytes, _) = &writes[2];
-    let (space, key) = (target.storage_keyspace(), target.storage_key());
-    let folder = &nodes[0].0;
-    insert(&open_database(&folder.to), space, &key, &writes[0].1);
-    let refused = take_decision(of(folder)).await.unwrap_err();
-    let refused = crate::error::error_text(&refused);
-    assert!(refused.contains("changed after its export"), "{refused}");
-    insert(&open_database(&folder.to), space, &key, bytes);
-    for (folder, file) in &nodes {
-        let before = NodeFile::open(file).unwrap().later.unwrap();
-        assert_eq!(before.release, Release::Alpha232);
-        assert_eq!(before.writes.len(), writes.len());
-        take_decision(of(folder)).await.unwrap();
+    let (nodes, cut) = decided_by(servers.migrated());
+    for folder in &nodes {
+        let before = part_of(&folder.to).writes.unwrap();
+        assert_eq!(before.len(), writes.len());
+        take(&folder.to, &cut).await.unwrap();
         let rows = node_rows(&folder.to);
         let config = &rows[&(REALM_CONFIG_KEYSPACE.to_string(), realm.as_bytes().to_vec())];
         let config: RealmConfigDocument = decode(config).unwrap();
@@ -549,7 +556,7 @@ async fn secrets_outlive_decision() {
         // The settings are joined and signed now, and each write still counts by them.
         let state = &rows[&(DOCUMENT_STATE_KEYSPACE.to_string(), config_key(realm))];
         let view = writer_view(&decode(state).unwrap());
-        assert_eq!(counted(&before.writes, &view), expected);
+        assert_eq!(counted(&before, &view), expected);
         for (target, bytes, _) in &writes {
             let key = target.storage_key().to_vec();
             assert_eq!(rows[&(target.storage_keyspace().to_string(), key)], *bytes);
@@ -561,20 +568,15 @@ async fn secrets_outlive_decision() {
 async fn releases_never_mix() {
     let folders = [1, 2, 3].map(|number| OldFolder::new(named_kind(), number));
     mark_later(&folders[1]);
-    let nodes = folders.map(|folder| {
+    for folder in &folders {
         assert_eq!(folder.run(false).unwrap().problems, Vec::<String>::new());
-        states_of(folder)
-    });
-    let request = DecideRequest {
-        database_path: nodes[0].0.to.clone(),
-        files: nodes.iter().map(|(_, file)| file.clone()).collect(),
-        output: nodes[0].0.to.with_file_name("cut"),
-        confirm: None,
-    };
-    let error = decide_realm(request).await.unwrap_err();
-    let error = crate::error::error_text(&error);
-    let names = [Release::Alpha159, Release::Alpha232].map(|release| release.to_string());
-    assert!(names.iter().all(|name| error.contains(name)), "{error}");
+    }
+    let places = folders.each_ref().map(|folder| folder.to.clone());
+    let error = decide(&places).unwrap_err().to_string();
+    assert!(
+        error.contains("comes from release 3.0.0-alpha.159"),
+        "{error}"
+    );
 }
 
 /// The old outbox goes, so what it still wanted to send has to be stored here as it was sent.

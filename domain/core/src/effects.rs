@@ -19,6 +19,7 @@ use crate::operation::SubOperation;
 use crate::stream::{BackendStream, StreamError};
 use crate::structs::execution::job::family::{JobRecordEnvelope, JobRecordKind};
 use crate::structs::execution::source_access::{ListRequest, ResolvedSourceAccess, SourceMetadata};
+use crate::structs::identity::node_layout::MigratedValue;
 use crate::structs::identity::realm::RealmId;
 use crate::structs::placement::policy::PlacementPolicyRef;
 use crate::structs::placement::policy::document::PolicyPublicationClaim;
@@ -1042,6 +1043,13 @@ pub enum NetEffect {
     /// One step of catching up with the realm config after a start; answers
     /// `NetEvent::ConfigCatchUp`.
     ConfigCatchUp(Box<CatchUpEffect>),
+    /// Asks `peer` for a page of a [`MigratedValue`] of its realm; answers
+    /// `NetEvent::MigratedPage`.
+    MigratedPage {
+        peer: NodeId,
+        value: MigratedValue,
+        index: u32,
+    },
     /// Signs this node's statement that it is ready for a group deletion plan; answers
     /// `NetEvent::DeletePlanSigned`.
     SignDeletePlan(Box<crate::structs::identity::group_delete::GroupDeletePlan>),

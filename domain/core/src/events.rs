@@ -16,6 +16,7 @@ use crate::structs::execution::source_access::{
     ListCursor, ResolvedSourceAccess, ResolvedSourceConnector, SourceEntry, SourceMetadata,
     SourceStats,
 };
+use crate::structs::identity::node_layout::{PageError, ValuePage};
 use crate::structs::identity::realm::RealmId;
 use crate::structs::identity::user::vault::VaultRecords;
 use crate::structs::placement::policy::document::{PlacementPolicyDocument, PolicyPublication};
@@ -200,6 +201,7 @@ impl Event {
                     TopicPeers,
                     MissingTopicPeers,
                     ConfigCatchUp,
+                    MigratedPage,
                     DeletePlanSigned,
                     CountRelaySigned,
                     Notification,
@@ -879,6 +881,8 @@ pub enum NetEvent {
     /// unreadable.
     MissingTopicPeers(Result<Option<Vec<crate::id::NodeId>>, String>),
     ConfigCatchUp(CatchUpEvent),
+    /// The page, or nothing if the other node does not have the value yet.
+    MigratedPage(Result<Option<ValuePage>, PageError>),
     /// This node's signature over a group deletion plan.
     DeletePlanSigned(Result<crate::structs::identity::group_delete::GroupDeleteProof, String>),
     /// This node's signature over a count relay.

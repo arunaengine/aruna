@@ -1240,6 +1240,7 @@ fn effect_kind(effect: &Effect) -> &'static str {
         Effect::Net(NetEffect::SyncTopic { .. }) => "sync_topic",
         Effect::Net(NetEffect::MissingTopicPeers { .. }) => "missing_topic_peers",
         Effect::Net(NetEffect::ConfigCatchUp(_)) => "config_catch_up",
+        Effect::Net(NetEffect::MigratedPage { .. }) => "migrated_page",
         Effect::Net(NetEffect::Notification(_)) => "notification",
         Effect::Net(NetEffect::WakeInbox(_)) => "wake_inbox",
         Effect::Net(NetEffect::Heartbeat(_)) => "heartbeat",

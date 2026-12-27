@@ -36,6 +36,7 @@ use tracing::{debug, trace, warn};
 use crate::dht::handle::DhtHandle;
 use crate::document_sync::DocumentSyncService;
 use aruna_core::events::ShardNetEvent;
+use aruna_core::structs::identity::node_layout::PageError;
 
 /// A snapshot younger than this answers without any DHT work.
 const PRESENCE_FRESH: Duration = Duration::from_secs(10);
@@ -365,6 +366,9 @@ pub async fn handle_net_effect(ctx: &NetEffectContext, effect: NetEffect) -> Net
         NetEffect::ConfigCatchUp(_) => NetEvent::ConfigCatchUp(CatchUpEvent::Failed(
             "the realm config catch-up must be run by the operations runner".to_string(),
         )),
+        NetEffect::MigratedPage { .. } => NetEvent::MigratedPage(Err(PageError::Local(
+            "a migrated node must be asked by the operations runner".to_string(),
+        ))),
         NetEffect::Notification(_) => NetEvent::Notification(Err(
             "notification requests must be dispatched by the operations runner".to_string(),
         )),
@@ -768,6 +772,7 @@ fn net_effect_kind(effect: &NetEffect) -> &'static str {
         NetEffect::SyncTopic { .. } => "sync_topic",
         NetEffect::MissingTopicPeers { .. } => "missing_topic_peers",
         NetEffect::ConfigCatchUp(_) => "config_catch_up",
+        NetEffect::MigratedPage { .. } => "migrated_page",
         NetEffect::Notification(_) => "notification",
         NetEffect::WakeInbox(_) => "wake_inbox",
         NetEffect::Heartbeat(_) => "heartbeat",

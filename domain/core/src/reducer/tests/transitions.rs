@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::admin_documents::AdminDocumentDot;
 use crate::placement::fence::write_generation;
-use crate::placement::{bucket_membership, resolve_shard_holders};
+use crate::placement::{bucket_membership, read_holder_sets, resolve_shard_holders};
 use crate::structs::placement::record::PlacementRef;
 use crate::structs::placement::transition::DrainLimit;
 
@@ -975,6 +976,27 @@ fn turnovers_stay_bounded() {
         let maps: BTreeSet<u64> = config.candidate_maps.iter().map(|map| map.epoch).collect();
         assert_eq!(maps, BTreeSet::from([1, 2, turnovers.epoch]));
     }
+}
+
+#[test]
+fn dropped_holders_leave() {
+    // A realm that begins its histories anew leaves nodes 2 and 4 out. Node 2 never reported that it
+    // left the bucket, and node 4 holds it now. The finished turnover counts all the same.
+    let mut turnovers = Turnovers::new(&[1, 2]);
+    let id = Ulid::from_parts(turnovers.now_ms, 0);
+    turnovers.turn_over(id, &[1, 2], &[3, 4]);
+    turnovers.drain(id, 1);
+    turnovers.now_ms += Turnovers::GRACE_MS;
+    assert_eq!(turnovers.members(), nodes_of(&[2, 3, 4]));
+    let dot = AdminDocumentDot {
+        event_id: Ulid::from_parts(turnovers.now_ms, 9),
+        origin_node_id: node(1),
+        origin_seq: 99,
+    };
+    turnovers.state.drop_holders(&nodes_of(&[2, 4]), dot);
+    assert_eq!(turnovers.members(), nodes_of(&[3]));
+    let read = read_holder_sets(&turnovers.config(), &moved_bucket());
+    assert_eq!(read, Ok(vec![node(3)]));
 }
 
 #[test]

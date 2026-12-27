@@ -113,15 +113,15 @@ what to do.
 
 The database also holds the document sync rows and the metadata graphs. Earlier releases kept both
 in databases of their own: the sync rows in `<DATABASE_DIR>/document-sync` or where
-`DOCUMENT_SYNC_STORAGE_PATH` named it, the graphs in `store` below `CRAQLE_STORAGE_PATH`. A node that
-finds such a database does not serve: it stays up, `/healthz` answers 503, and the log names the
-folder. If its own database holds rows of an earlier release too, it ends with status 81 before that,
-and the log tells why. Only data of the releases 3.0.0-alpha.159, 3.0.0-alpha.231 and
-3.0.0-alpha.232 can be brought to this release, with `aruna-doctor migrate`. For any other, start the
-release that wrote the data. The command cannot recognize the data of every other build. If it asks
-for the release, a wrong name can lose data.
-Without a sync database, remove `DOCUMENT_SYNC_STORAGE_PATH`; the node refuses to start while it is
-set. `CRAQLE_STORAGE_PATH` still names the folder of the full text index.
+`DOCUMENT_SYNC_STORAGE_PATH` named it, the graphs in `store` below `CRAQLE_STORAGE_PATH`. A node with
+data of an earlier release does not serve. It ends with status 81, or it stays up while `/healthz`
+answers 503, and the log names `aruna-doctor migrate`. See
+[Migrating from an earlier release](#migrating-from-an-earlier-release), also for the releases that
+the command knows. For any other, start the release that wrote the data. The command cannot recognize
+the data of every other build. If it asks for the release, a wrong name can lose data.
+`DOCUMENT_SYNC_STORAGE_PATH` has no effect any more. `CRAQLE_STORAGE_PATH` still names the folder of
+the full text index. `STORAGE_PATH` and `BLOB_ROOT` of 3.0.0-alpha.159 are named `DATABASE_DIR` and
+`CONTENT_DIR` now; the old names still work.
 
 The settings that start with `ARUNA_FJALL_` keep their names and apply to both databases:
 
@@ -922,6 +922,47 @@ host and start the new release on that copy, so a failure shows first there.
 4. Start the node (`docker compose up -d`), check `http://127.0.0.1:3002/readyz`, and run
    `docker exec aruna /run/aruna-doctor info`. Keep the pre-upgrade backup until you are satisfied
    with the new version.
+
+#### Migrating from an earlier release
+
+Data of the releases 3.0.0-alpha.159, 3.0.0-alpha.231 and 3.0.0-alpha.232 can be brought to this
+release. All nodes of a realm migrate together, and the settings stay as they are.
+
+1. Stop all nodes.
+2. On each node, run `aruna-doctor migrate` of the new release with the settings and as the user of
+   the node:
+
+   ```bash
+   docker compose pull aruna
+   docker compose run --rm --no-deps aruna /run/aruna-doctor migrate
+   ```
+
+3. Start all nodes. Then update `aruna-cli` and Aruna Desktop.
+
+If something cannot be brought along, the command names it and changes nothing, and the old release
+can start again. That is so while a workflow run, a job on an outside executor or a change of the
+data placement has not ended. `aruna-doctor migrate --dry-run` tells it beforehand on a stopped
+node. The command also stops if the disk has too little free space, up to three times the size of
+the old databases. After a kill, run it again. For SQLite, set `ARUNA_DATABASE=sqlite` before you
+run it.
+
+The nodes serve nobody until all of them have met once and agreed on their rights, users and
+settings. Meanwhile `/readyz` fails with the reason, and the log names the missing nodes. What was
+revoked or deleted on one node is then gone on all, and the log lists every such decision. Let Aruna
+Desktop send its edits before you stop the nodes.
+
+If a node is gone for good, the others would wait for it forever. Stop each node whose log names it
+and run the command from that line, `aruna-doctor migrate --without <node id>`. It is no node of the
+realm any more then. What only it knew cannot be compared: a right that it had taken back can count
+again. It can only join again as a new node with an empty folder. Name only a node that is switched
+off and will never run again. One that only lost its network can be serving already and goes on with
+the old rights, and a management node that gets the names of all others opens a second realm. A node
+that is lost for good in the first minutes after the start keeps the others from taking in new data.
+Then go back to the old release on all others, and migrate them again without it.
+
+The old node stays in the folder `before-migration` below `DATABASE_DIR`, with a report. Delete it
+when you are satisfied. The file `way-back.txt` in it says how to go back to the old release, which
+all nodes have to do together and which loses what was written since.
 
 #### Storage layout number
 

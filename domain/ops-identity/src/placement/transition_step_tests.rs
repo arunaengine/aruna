@@ -21,7 +21,7 @@ use aruna_core::structs::placement::transition::{
 };
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 use aruna_p2p::shard_manifest::{
-    close_shard_stream, read_manifest_request, write_manifest, write_rejection,
+    close_shard_stream, read_manifest_request, write_manifest, write_migrated_page, write_rejection,
 };
 use aruna_p2p::streams::BiStream;
 use aruna_p2p::{InboundEventHandler, NetHandle};
@@ -1089,6 +1089,7 @@ impl InboundEventHandler for Holder {
         let written = match drive(serve, &self.context).await {
             Ok(ManifestAnswer::Manifest(header)) => write_manifest(&mut stream, &header).await,
             Ok(ManifestAnswer::Reject(reason)) => write_rejection(&mut stream, reason).await,
+            Ok(ManifestAnswer::MigratedPage(page)) => write_migrated_page(&mut stream, page).await,
             Err(error) => write_rejection(&mut stream, error.to_string()).await,
         };
         drop(written);
