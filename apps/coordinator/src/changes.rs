@@ -90,6 +90,9 @@ pub enum LoggedChange {
     Delivered {
         target: String,
         location: String,
+        /// Whether the file may replace one that is there already; an older log leaves it out.
+        #[serde(default = "replaces", skip_serializing_if = "Clone::clone")]
+        overwrite: bool,
     },
     Replays {
         run: String,
@@ -221,9 +224,14 @@ impl LoggedChange {
             Change::RemoteFiles(files) => LoggedChange::RemoteFiles {
                 files: files.iter().map(LoggedRemote::from).collect(),
             },
-            Change::Delivered { target, location } => LoggedChange::Delivered {
+            Change::Delivered {
+                target,
+                location,
+                overwrite,
+            } => LoggedChange::Delivered {
                 target: target.to_owned(),
                 location: location.to_owned(),
+                overwrite,
             },
             Change::Replays { run, task } => LoggedChange::Replays {
                 run: run.to_owned(),
@@ -291,7 +299,15 @@ impl LoggedChange {
                 files = logged.iter().map(RemoteFile::from).collect();
                 Change::RemoteFiles(&files)
             }
-            LoggedChange::Delivered { target, location } => Change::Delivered { target, location },
+            LoggedChange::Delivered {
+                target,
+                location,
+                overwrite,
+            } => Change::Delivered {
+                target,
+                location,
+                overwrite: *overwrite,
+            },
             LoggedChange::Replays { run, task } => Change::Replays { run, task: *task },
             LoggedChange::Ended { error, stopped } => Change::Ended {
                 error: error.as_deref(),
@@ -564,6 +580,10 @@ pub fn has_times(pages: &[RunLogPage]) -> bool {
         RunLogEntry::Begin { run_start_json } => run_start_json[TIME_KEY].is_i64(),
         RunLogEntry::Change { .. } => true,
     })
+}
+
+fn replaces() -> bool {
+    true
 }
 
 fn invalid_log(message: String) -> ContractError {

@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -30,6 +30,8 @@ pub struct CoordinatorRunStore {
     sequence: Mutex<u64>,
     /// Where a file came from, by the path that a task sees or, without a task, of a delivery.
     places: Mutex<HashMap<(Option<u64>, String), String>>,
+    /// The targets of deliveries that replace no file that is there already.
+    kept: Mutex<HashSet<String>>,
 }
 
 impl CoordinatorRunStore {
@@ -39,7 +41,15 @@ impl CoordinatorRunStore {
             rpc,
             sequence: Mutex::new(0),
             places: Mutex::default(),
+            kept: Mutex::default(),
         })
+    }
+
+    /// Whether the file or folder at a path came from a delivery that replaces no file.
+    pub fn keeps(&self, path: &str) -> bool {
+        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        (Path::new(path).ancestors())
+            .any(|folder| folder.to_str().is_some_and(|at| kept.contains(at)))
     }
 
     /// The name of the attempt that made the file at a path; `None` when no task made it. uwe
@@ -167,8 +177,18 @@ impl RunStore for CoordinatorRunStore {
                 let path = input.path.trim_end_matches('/').to_owned();
                 ((Some(task.id.0), path), input.source.clone())
             })),
-            Change::Delivered { target, location } => {
+            Change::Delivered {
+                target,
+                location,
+                overwrite,
+            } => {
                 places.insert((None, (*target).to_owned()), (*location).to_owned());
+                let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+                let target = target.trim_end_matches('/').to_owned();
+                match overwrite {
+                    true => kept.remove(&target),
+                    false => kept.insert(target),
+                };
             }
             _ => {}
         }
