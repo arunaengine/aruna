@@ -529,6 +529,7 @@ impl Operation for StartRunOperation {
             }
             AdmitStep::Encryption(view) => {
                 self.protected = self.protection(result)?;
+                self.drop_replaced()?;
                 self.next_part(*view)
             }
             AdmitStep::Config { view, protected } => self.check_node(view, protected, result),
@@ -748,6 +749,34 @@ impl StartRunOperation {
         !limited && self.automation.is_none() && !self.protected
     }
 
+    /// Asks no node for a file whose address a pin replaces, as the run never reads it.
+    fn drop_replaced(&mut self) -> Result<(), CatalogError> {
+        let (values, inputs) = (self.request.values.to_string(), &self.request.inputs_json);
+        let mut refs = Vec::new();
+        let merged = merge_run_inputs(self.node.0, &values, inputs.as_deref())?;
+        value_refs(&merged, &mut refs).map_err(CatalogError::Invalid)?;
+        let is_read = |input: &PinnedInput| {
+            // A file that an earlier run captured is named by its folder only.
+            let mut captured = self.retained_pins.iter();
+            captured.any(|pin| pin.2 == input.version_id)
+                || refs.iter().any(|(bucket, key, version, _)| {
+                    let version = version.unwrap_or_else(Ulid::nil);
+                    (bucket, key, version) == (&input.bucket, &input.key, input.version_id)
+                })
+        };
+        let parts = std::mem::take(&mut self.parts).into_iter();
+        let (read, replaced): (Vec<_>, Vec<_>) = parts.partition(is_read);
+        self.parts = read;
+        let is_kept = |(bucket, key): &(String, String)| {
+            !replaced.iter().any(|input| {
+                input.version_id.is_nil() && (&input.bucket, &input.key) == (bucket, key)
+            })
+        };
+        self.value_heads.retain(is_kept);
+        self.value_dirs.retain(is_kept);
+        Ok(())
+    }
+
     /// Asks for the named files, and for each file that an earlier run captured. This comes once it
     /// is known whether the run is protected.
     fn next_part(&mut self, view: VersionView) -> AdmitNext {
@@ -809,7 +838,7 @@ impl StartRunOperation {
                 PartAnswer::Here | PartAnswer::There(..) if scan.is_none() => continue,
                 PartAnswer::Here | PartAnswer::There(..) => {
                     return Err(CatalogError::Unavailable(format!(
-                        "{}/{} is moving to another node. Try again later.",
+                        "{}/{} is moving, or its node does not answer. Try again later.",
                         name.0, name.1
                     )));
                 }

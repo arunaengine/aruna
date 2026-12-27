@@ -480,6 +480,8 @@ pub struct ReadDataOperation {
     entries: Vec<ListEntry>,
     /// Files of the folder lie on other nodes, which each page of it asks too.
     spread: bool,
+    /// The node that coordinates the name has no file of it, so it can only be one of a folder.
+    missing: bool,
     step: Option<ReadStep>,
 }
 
@@ -634,8 +636,11 @@ impl Operation for ReadDataOperation {
                 Err(error) => Self::failed(refusal(error, self.call.address())?),
             },
             ReadStep::Part(target, info) => match result.child::<PartAnswer, CatalogError>()?? {
-                // A name without a file there may still be one of a folder.
-                PartAnswer::Here | PartAnswer::Missing => self.check_encryption(target, info),
+                PartAnswer::Here => self.check_encryption(target, info),
+                PartAnswer::Missing => {
+                    self.missing = true;
+                    self.check_encryption(target, info)
+                }
                 PartAnswer::There(node, target) => {
                     let (run, call) = (self.run.clone(), self.call.clone());
                     self.step = Some(ReadStep::Elsewhere);
@@ -672,12 +677,12 @@ impl Operation for ReadDataOperation {
                 }
                 self.accessed(target, *info)
             }
-            ReadStep::Head(target, info) => self.headed(target, *info, result),
+            ReadStep::Head(target, info) => self.headed(target, *info, result.child()?),
             ReadStep::Whole(target, mut info) => {
                 let member = info.distribution.as_ref().map(|binding| binding.member_id);
                 let asked = match &self.call {
                     DataCall::List { .. } => (false, true),
-                    DataCall::Stat { .. } => (true, target.version.is_none()),
+                    DataCall::Stat { .. } => (!self.missing, target.version.is_none()),
                     DataCall::Download { .. } => (true, false),
                 };
                 let route = result
@@ -739,6 +744,7 @@ impl ReadDataOperation {
             reported_version: None,
             entries: Vec::new(),
             spread: false,
+            missing: false,
             step: None,
         }
     }
@@ -779,6 +785,13 @@ impl ReadDataOperation {
 
     fn accessed(&mut self, target: Target, info: BucketInfo) -> ReadNext {
         match self.call.clone() {
+            // A copy here may still have the file that the coordinating node has no more.
+            DataCall::Stat { .. } if self.missing => {
+                self.headed(target, info, Err(HeadObjectError::NoSuchKey))
+            }
+            DataCall::Download { address, .. } if self.missing => {
+                Self::failed(not_found(format!("{address} does not exist")))
+            }
             DataCall::Stat { .. } => {
                 let head = HeadObjectOperation::new(HeadObjectInput {
                     bucket: target.bucket.clone(),
@@ -863,8 +876,12 @@ impl ReadDataOperation {
         Ok(Next::Call(IoCall::child(list)))
     }
 
-    fn headed(&mut self, target: Target, info: BucketInfo, result: IoResult) -> ReadNext {
-        let head = result.child::<HeadObjectResult, HeadObjectError>()?;
+    fn headed(
+        &mut self,
+        target: Target,
+        info: BucketInfo,
+        head: Result<HeadObjectResult, HeadObjectError>,
+    ) -> ReadNext {
         let missing = matches!(
             head,
             Err(HeadObjectError::NoSuchKey

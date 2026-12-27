@@ -1435,7 +1435,15 @@ fn finding(version: Option<Ulid>, describe: bool) -> (FindPartOperation, PartNex
     find.first().unwrap();
     find.next(child(Ok::<_, GetBucketError>(bucket))).unwrap();
     let routed = find.next(there(2));
-    (find, routed)
+    match version {
+        Some(_) => {
+            let copy = find.next(child(Err::<HeadObjectResult, _>(
+                HeadObjectError::NoSuchVersion,
+            )));
+            (find, copy)
+        }
+        None => (find, routed),
+    }
 }
 
 fn there(seed: u8) -> IoResult {
@@ -1458,6 +1466,7 @@ fn finds_coordinating_node() {
 
     let told = |version_id| LocationSummary {
         version_id,
+        group_id: Some(Ulid::from_parts(2, 2)),
         ..LocationSummary::absent()
     };
     let (mut gone, asked) = finding(None, false);
@@ -1482,6 +1491,90 @@ fn finds_coordinating_node() {
         error.to_string().contains("moving to another node"),
         "{error}"
     );
+}
+
+// As over S3: a silent node leaves the current version to a complete copy here, and an exact one is
+// read from here at once. A node that does not coordinate the name any more is no refusal.
+#[test]
+fn copy_stands_in() {
+    use aruna_core::structs::storage::distribution::route::ReadRoute;
+
+    for (kept, here) in [
+        (ReadRoute::Local { catching_up: false }, true),
+        (ReadRoute::Local { catching_up: true }, false),
+        (
+            ReadRoute::Holder {
+                range_id: Ulid::nil(),
+                node_id: node(2),
+            },
+            false,
+        ),
+    ] {
+        let (mut find, _) = finding(None, false);
+        let silent = child(Err::<LocationSummary, _>(LocationSummaryError::PeerDenied));
+        assert!(matches!(find.next(silent), Ok(Next::Call(_))));
+        match find.next(child(Ok::<_, GuardError>(kept))) {
+            Ok(Next::Done(PartAnswer::Here)) => assert!(here),
+            Ok(Next::Done(PartAnswer::Refused(error))) => {
+                assert!(
+                    !here && error.to_string().contains("does not answer"),
+                    "{error}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    let untold = || child(Ok::<_, LocationSummaryError>(LocationSummary::absent()));
+    let (mut moving, _) = finding(None, false);
+    moving.next(untold()).unwrap();
+    moving.next(there(2)).unwrap();
+    let Ok(Next::Done(PartAnswer::Refused(error))) = moving.next(untold()) else {
+        panic!("a moving part is no missing file");
+    };
+    let later = matches!(&error, ContractError::Internal { message }
+        if message.contains("is moving to another node; try again later"));
+    assert!(later, "{error:?}");
+}
+
+// A copy here may still have a file that the coordinating node has no more. The file is missing.
+#[test]
+fn deleted_file_missing() {
+    use super::super::data::ReadDataOperation;
+    use aruna_core::structs::storage::distribution::snapshot::DistributionView;
+    use aruna_ops_data::distribution::test_record::{binding, replicated};
+
+    let (snapshot, bytes) = replicated(true, 1);
+    let mut bucket = aruna_test_harness::s3::bucket_info(Ulid::from_parts(2, 2), user());
+    bucket.distribution = Some(binding(&snapshot, 1, 5));
+    let address = "s3://data/z.txt".to_owned();
+    let missing = |call| {
+        let mut read = ReadDataOperation::new(base_run(), node(1), call);
+        read.first().unwrap();
+        read.next(child(Ok::<_, CatalogError>(bucket.clone())))
+            .unwrap();
+        read.next(child(Ok::<_, CatalogError>(PartAnswer::Missing)))
+            .unwrap();
+        let next = read.next(IoResult::Values(vec![None])).unwrap();
+        (read, next)
+    };
+    let (mut stat, _) = missing(DataCall::Stat {
+        address: address.clone(),
+    });
+    let view = DistributionView::from_bytes(&bytes).unwrap();
+    stat.next(child(Ok::<_, GuardError>(view))).unwrap();
+    let listed = ObjectPage::<RangeEntry>::default();
+    let told = stat.next(child(Ok::<_, CatalogError>(listed)));
+    assert_eq!(
+        told,
+        Ok(Next::Done(HostRpcResult::StorageStat { entry: None }))
+    );
+    let (_, read) = missing(DataCall::Download { address, offset: 0 });
+    let gone = matches!(
+        read,
+        Next::Done(HostRpcResult::Failed(ContractError::NotFound { .. }))
+    );
+    assert!(gone, "{read:?}");
 }
 
 // A run holds the storage rules of a file of another node before it learns anything about it, so

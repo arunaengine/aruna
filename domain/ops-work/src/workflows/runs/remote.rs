@@ -26,11 +26,12 @@ use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::distribution::DistributionBinding;
+use aruna_core::structs::storage::distribution::route::ReadRoute;
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_core::types::{GroupId, Key};
 use aruna_ops_data::distribution::guard::GuardError;
-use aruna_ops_data::distribution::routing::read_coordinator;
+use aruna_ops_data::distribution::routing::{current_coordinator, route_read};
 use aruna_ops_data::replication::bao_read::{BaoReadError, BaoReadOutput};
 use aruna_ops_data::replication::locations::LocationSummaryError;
 use aruna_ops_data::replication::locations::remote::RemoteLocationOperation;
@@ -691,7 +692,8 @@ pub(super) enum PartAnswer {
 }
 
 /// Finds the node that coordinates a named file of a split bucket, and asks it as a person for the
-/// current version of a name without one. A refusal is asked again once, as the file may move.
+/// current version of a name without one, once more after a refusal, as the file may move. As over
+/// S3, a copy here gives an exact version, and the current one only while that node is silent.
 #[derive(Debug, PartialEq)]
 pub(super) struct FindPartOperation {
     auth: AuthContext,
@@ -699,11 +701,22 @@ pub(super) struct FindPartOperation {
     target: Target,
     binding: Option<DistributionBinding>,
     group_id: GroupId,
-    asked: Option<NodeId>,
     refused: bool,
     /// Ends with what the node tells about the exact version.
     describe: bool,
-    described: Option<(NodeId, Ulid)>,
+    step: PartStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum PartStep {
+    Bucket,
+    Route,
+    /// Whether the bytes of the exact version lie here too.
+    Copy(NodeId, Ulid),
+    Current(NodeId),
+    /// The node is silent; whether this node keeps a complete copy of its part.
+    Silent(ContractError),
+    Described(NodeId, Ulid),
 }
 
 type PartNext = Result<Next<PartAnswer>, CatalogError>;
@@ -718,21 +731,31 @@ impl Operation for FindPartOperation {
     }
 
     fn next(&mut self, result: IoResult) -> PartNext {
-        if let Some(node) = self.asked.take() {
-            return self.answered(node, result.child()?);
+        match std::mem::replace(&mut self.step, PartStep::Route) {
+            PartStep::Bucket => {
+                match result.child::<BucketInfo, GetBucketError>()? {
+                    Ok(info) => (self.binding, self.group_id) = (info.distribution, info.group_id),
+                    Err(GetBucketError::NotFound) => {}
+                    Err(error) => return Err(CatalogError::Storage(error.to_string())),
+                }
+                self.find_node()
+            }
+            PartStep::Route => self.routed(result.child()?),
+            PartStep::Copy(node, version) => {
+                match result.child::<HeadObjectResult, HeadObjectError>()? {
+                    Ok(head) if head.location.is_some() => Ok(Next::Done(PartAnswer::Here)),
+                    _ => self.found(node, version),
+                }
+            }
+            PartStep::Current(node) => self.answered(node, result.child()?),
+            PartStep::Silent(error) => Ok(Next::Done(
+                match result.child::<ReadRoute, GuardError>()? {
+                    Ok(ReadRoute::Local { catching_up: false }) => PartAnswer::Here,
+                    _ => PartAnswer::Refused(error),
+                },
+            )),
+            PartStep::Described(node, version) => self.capture((node, version), result),
         }
-        if let Some(file) = self.described {
-            return self.capture(file, result);
-        }
-        if self.binding.is_some() {
-            return self.routed(result.child()?);
-        }
-        match result.child::<BucketInfo, GetBucketError>()? {
-            Ok(info) => (self.binding, self.group_id) = (info.distribution, info.group_id),
-            Err(GetBucketError::NotFound) => {}
-            Err(error) => return Err(CatalogError::Storage(error.to_string())),
-        }
-        self.find_node()
     }
 }
 
@@ -744,10 +767,9 @@ impl FindPartOperation {
             target,
             binding: None,
             group_id: GroupId::nil(),
-            asked: None,
             refused: false,
             describe: false,
-            described: None,
+            step: PartStep::Bucket,
         }
     }
 
@@ -759,7 +781,7 @@ impl FindPartOperation {
 
     fn find_node(&self) -> PartNext {
         Ok(match &self.binding {
-            Some(split) => Next::Call(IoCall::child(read_coordinator(split, &self.target.key))),
+            Some(split) => Next::Call(IoCall::child(current_coordinator(split, &self.target.key))),
             None => Next::Done(PartAnswer::Here),
         })
     }
@@ -771,9 +793,15 @@ impl FindPartOperation {
         };
         self.target.node = Some(node);
         if let Some(version) = self.target.version {
-            return self.found(node, version);
+            self.step = PartStep::Copy(node, version);
+            let head = HeadObjectOperation::new(HeadObjectInput {
+                bucket: self.target.bucket.clone(),
+                key: self.target.key.clone(),
+                version_id: Some(version),
+            });
+            return Ok(Next::Call(IoCall::child(head)));
         }
-        self.asked = Some(node);
+        self.step = PartStep::Current(node);
         let request = LocationSummaryRequest {
             realm_id: self.auth.realm_id,
             bucket: self.target.bucket.clone(),
@@ -790,19 +818,36 @@ impl FindPartOperation {
         node: NodeId,
         answer: Result<LocationSummary, LocationSummaryError>,
     ) -> PartNext {
-        let refusal = match answer {
-            Ok(summary) => match summary.version_id {
-                Some(version) => return self.found(node, version),
-                None => return Ok(Next::Done(PartAnswer::Missing)),
+        let answer = match answer {
+            Ok(summary) => match (summary.version_id, summary.group_id) {
+                (Some(version), _) => return self.found(node, version),
+                (None, Some(_)) => PartAnswer::Missing,
+                // The node does not coordinate the name, or not any more.
+                (None, None) if !self.refused => return self.ask_again(),
+                (None, None) => {
+                    let name = address_of(&self.target.bucket, &self.target.key, None);
+                    PartAnswer::Refused(ContractError::internal(format!(
+                        "{name} is moving to another node; try again later"
+                    )))
+                }
             },
-            Err(LocationSummaryError::Denied) if !self.refused => {
-                self.refused = true;
-                return self.find_node();
+            Err(LocationSummaryError::Denied) if !self.refused => return self.ask_again(),
+            Err(LocationSummaryError::Denied) => {
+                PartAnswer::Refused(refusal_error(BaoReadRefusal::ReadDenied))
             }
-            Err(LocationSummaryError::Denied) => refusal_error(BaoReadRefusal::ReadDenied),
-            Err(error) => no_answer(&error),
+            Err(error) => {
+                let split = self.binding.as_ref().ok_or(IoError::Unfinished)?;
+                self.step = PartStep::Silent(no_answer(&error));
+                let kept = route_read(split, &self.target.key, false);
+                return Ok(Next::Call(IoCall::child(kept)));
+            }
         };
-        Ok(Next::Done(PartAnswer::Refused(refusal)))
+        Ok(Next::Done(answer))
+    }
+
+    fn ask_again(&mut self) -> PartNext {
+        self.refused = true;
+        self.find_node()
     }
 
     fn found(&mut self, node: NodeId, version: Ulid) -> PartNext {
@@ -811,7 +856,7 @@ impl FindPartOperation {
         if !self.describe {
             return Ok(Next::Done(PartAnswer::There(node, target)));
         }
-        self.described = Some((node, version));
+        self.step = PartStep::Described(node, version);
         let read = exact_read((self.auth.clone(), true), node, target, (true, None));
         Ok(Next::Call(read.ok_or(IoError::Unfinished)?))
     }

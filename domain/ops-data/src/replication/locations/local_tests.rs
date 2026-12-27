@@ -594,11 +594,13 @@ fn answers_on_stream() {
 }
 
 // Only the member that coordinates a name tells a peer its current version, and a deleted file has
-// none. Another member could take an older version for the current one.
+// none. Another member could take an older version for the current one. It says so without a
+// refusal, as the part may be moving.
 #[test]
 fn coordinator_tells_current() {
     use crate::distribution::guard::GuardError;
     use crate::distribution::test_record::{binding, record};
+    use aruna_core::replication_protocol::LocationSummary;
 
     let (snapshot, _) = record(true);
     let mut bucket = bucket_info();
@@ -628,10 +630,14 @@ fn coordinator_tells_current() {
     ] {
         let (_, turn) = answer(refused);
         let Some(BlobEffect::SendMessage { payload, .. }) = asked(&turn).as_blob() else {
-            panic!("expected a denial, got {turn:?}")
+            panic!("expected an answer, got {turn:?}")
         };
-        let denial = VersionReplicationMessage::from_bytes(payload).unwrap();
-        assert_eq!(denial, VersionReplicationMessage::LocationSummaryDenied);
+        let untold = VersionReplicationMessage::from_bytes(payload).unwrap();
+        let absent = LocationSummary::absent();
+        assert_eq!(
+            untold,
+            VersionReplicationMessage::LocationSummaryResponse(absent)
+        );
     }
     // An exact version is the same on every member.
     let exact = asking(Some(Ulid::from_bytes([3u8; 16])));
@@ -653,6 +659,7 @@ fn coordinator_tells_current() {
             panic!("expected the summary, got {told:?}")
         };
         assert_eq!(told.version_id.is_none(), deleted);
+        assert!(told.group_id.is_some(), "it is not taken for a moving part");
     }
 }
 
