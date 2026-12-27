@@ -168,7 +168,7 @@ async fn try_meeting(
             reason: format!("does not answer ({reason})"),
             is_silent: true,
         },
-        PageError::Refused(reason) => answers(node_id, &format!("is there, but: {reason}")),
+        error => answers(node_id, &format!("is there, but: {error}")),
     };
     loop {
         if !gone.is_empty() {

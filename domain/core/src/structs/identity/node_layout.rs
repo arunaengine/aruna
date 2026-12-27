@@ -85,6 +85,9 @@ pub enum PageError {
     /// The node is there, but gave no page.
     #[error("{0}")]
     Refused(String),
+    /// The node is there, and this one is no node of its realm any more.
+    #[error("its realm went on without this node, which can only join again as a new one")]
+    NoMember,
 }
 
 /// The row of the node state keyspace that names the release `aruna-doctor migrate` took the data

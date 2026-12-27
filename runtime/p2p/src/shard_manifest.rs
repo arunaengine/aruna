@@ -5,7 +5,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use aruna_core::alpn::Alpn;
+use aruna_core::alpn::{ADMISSION_CLOSE, Alpn};
 use aruna_core::document::{ManifestHeader, ShardTransportMessage};
 use aruna_core::id::NodeId;
 use aruna_core::structs::identity::node_layout::{MigratedValue, PageError, ValuePage};
@@ -20,6 +20,7 @@ use tokio::time::timeout;
 use tracing::debug;
 
 use crate::NetHandle;
+use crate::error::NetError;
 use crate::streams::BiStream;
 
 /// How long one shard manifest exchange may take on the asking side, from the request to the
@@ -51,6 +52,17 @@ pub enum ShardTransportResponse {
     MigratedPage(Option<ValuePage>),
 }
 
+/// How the network words a connection that the other node closed itself, so that node is running.
+const PEER_CLOSED: &str = "closed by peer";
+
+/// What a node that runs answered instead of a page.
+fn refusal(reason: String) -> PageError {
+    match reason.contains(ADMISSION_CLOSE) {
+        true => PageError::NoMember,
+        false => PageError::Refused(reason),
+    }
+}
+
 impl NetHandle {
     /// Fetches the page `index` of `value` from another migrated node of this realm.
     pub async fn fetch_migrated_page(
@@ -66,10 +78,19 @@ impl NetHandle {
         };
         let frame = encode_frame(&request, MAX_REQUEST_SIZE).map_err(PageError::Refused)?;
         let stream = self.open_stream(node_id, Alpn::Shard).await;
-        let mut stream = stream.map_err(|error| PageError::Silent(error.to_string()))?;
+        let mut stream = stream.map_err(|error| {
+            let reason = error.to_string();
+            let is_closed = reason.contains(ADMISSION_CLOSE) || reason.contains(PEER_CLOSED);
+            match is_closed || matches!(error, NetError::LocalUnavailable(_)) {
+                true => refusal(reason),
+                false => PageError::Silent(reason),
+            }
+        })?;
         let answer = exchange(&mut stream, &frame, MAX_PAGE_RESPONSE).await;
+        // The error of a lost stream leaves out why the other node closed it.
+        let closed = stream.close_reason().unwrap_or_default();
         close_shard_stream(&mut stream).await;
-        match answer.map_err(PageError::Refused)? {
+        match answer.map_err(|error| refusal(format!("{error} {closed}")))? {
             ShardTransportResponse::MigratedPage(page) => Ok(page),
             ShardTransportResponse::Reject(reason) => Err(PageError::Refused(reason)),
             ShardTransportResponse::Manifest(_) => {
