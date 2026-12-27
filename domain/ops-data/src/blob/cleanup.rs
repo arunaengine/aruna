@@ -36,7 +36,9 @@ use ulid::Ulid;
 
 use crate::blob::migration::drain::SettleMoveOperation;
 use crate::blob::migration::shared::MigrationError;
-use crate::blob::release::{DropClaimsOperation, ReleaseFile, ReleaseRenamedOperation};
+use crate::blob::release::{
+    DropClaimsOperation, LeaveFileOperation, ReleaseFile, ReleaseRenamedOperation,
+};
 use crate::blob::trail::{DropTrailOperation, TrailError};
 use crate::s3::multipart::abort::{AbortUploadError, AbortUploadInput, AbortUploadOperation};
 use aruna_core::structs::storage::routing::NodeRouting;
@@ -110,6 +112,8 @@ enum DrainStep {
     Page,
     Backend(Key, Box<BlobCleanupWork>),
     Work(Key, bool),
+    /// The end of a release whose file stays at the provider.
+    Left(Key),
     Deleted,
     Stored,
 }
@@ -152,16 +156,24 @@ impl Operation for ProcessCleanupOperation {
                     .map_or("", |location| &location.backend_path);
                 let record = record.ok().flatten();
                 let deletes = record.map_or(Some(false), |record| record.may_delete(path));
-                let releases = matches!(
-                    *work,
-                    BlobCleanupWork::ReleaseRenamed { .. } | BlobCleanupWork::ReleasePlanned { .. }
-                );
-                // Another connection has the place, so the file stays at the provider.
-                if releases && deletes.is_none() {
-                    self.row_dropped(key);
-                    return self.next_row();
+                let release = LeaveFileOperation::new(&work);
+                let waits = release.is_some() && deletes == Some(false);
+                match release.filter(|_| deletes.is_none()) {
+                    // Another connection has the place, so the file stays at the provider.
+                    Some(leave) => self.call(DrainStep::Left(key), IoCall::child(leave)),
+                    None => self.run_work(key, *work, waits),
                 }
-                self.run_work(key, *work, releases && deletes == Some(false))
+            }
+            DrainStep::Left(key) => {
+                match result.child::<bool, MigrationError>()? {
+                    Ok(true) => self.row_dropped(key),
+                    Ok(false) => self.worked(key, RowOutcome::Kept),
+                    Err(error) => {
+                        warn!(%error, "The release of a file that stays failed");
+                        self.worked(key, RowOutcome::Failed);
+                    }
+                }
+                self.next_row()
             }
             DrainStep::Work(key, waits) => {
                 let outcome = match result.child::<RowOutcome, MigrationError>()? {

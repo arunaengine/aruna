@@ -7,6 +7,7 @@ use super::{
     ProcessCleanupOperation, ReconcileTargetOperation, RowOutcome,
 };
 use crate::blob::migration::shared::MigrationError;
+use crate::blob::release::LeaveFileOperation;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, UPLOAD_KEYSPACE};
@@ -984,7 +985,11 @@ fn deletion_awaits_servers() {
         ..PlaceState::default()
     };
     for (state, disabled) in [(taken(true), false), (taken(true), true), (computer, false)] {
-        let dropped = after(state, disabled).1;
+        let (mut drain, left) = after(state, disabled);
+        let leave = LeaveFileOperation::new(&work).unwrap();
+        assert_eq!(left, Ok(Next::Call(IoCall::child(leave))));
+        let freed = Ok::<_, MigrationError>(true);
+        let dropped = drain.next(IoResult::Child(ChildOutcome::new(freed)));
         assert!(matches!(dropped, Ok(Next::Call(IoCall::Delete(rows))) if rows.len() == 1));
     }
     // The row waits for the next pass and is no failure, unless the provider itself failed.
