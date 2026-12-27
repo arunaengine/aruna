@@ -620,6 +620,10 @@ pub fn is_draining_holder(
     if *placement == PlacementRef::NIL {
         return false;
     }
+    // Once a shard has an activation, its moves tell how long a former holder stays.
+    if (config.activation(&placement.strategy_id, placement.shard)).is_some() {
+        return false;
+    }
     if !config
         .placement_entry(node_id)
         .is_some_and(|entry| entry.draining)

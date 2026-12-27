@@ -1004,6 +1004,57 @@ async fn reported_limit_decides() {
     }
 }
 
+// A former holder that is being emptied stays in the set for a while. Its report counts all the same.
+#[test]
+fn limit_beats_set() {
+    let genesis = ::irokle::OpId::from_bytes([3; 32]);
+    let (topic, peer) = (packed_topic(SHARDS[0]), node_to_peer(&node(91)));
+    let actor = ::irokle::actor_id_for(topic, peer);
+    let mut last = ::irokle::ActorClock::new();
+    last.observe(actor, 5);
+    let policy = ShardPublisherPolicy {
+        current: BTreeSet::from([peer]),
+        limits: BTreeMap::from([(peer, DrainLimit { genesis, last })]),
+    };
+    let counts = [5, 6].map(|actor_seq| {
+        let event = SyncQuarantineIdentity {
+            topic,
+            actor,
+            actor_seq,
+            position: 0,
+        };
+        policy.allows(&event, genesis)
+    });
+    assert_eq!(counts, [Some(true), Some(false)]);
+}
+
+// A server that gets a shard before it knows the holders uses its documents only afterwards, since
+// some may lie behind the report of a former one.
+#[tokio::test]
+async fn unknown_set_waits() {
+    let topic = packed_topic(SHARDS[0]);
+    let nodes = [91, 92].map(node);
+    let (holder, _) = packed_node(91, &nodes[1..]).await;
+    holder
+        .ensure_sync_topics(&[topic], nodes[1..].to_vec())
+        .unwrap();
+    let (fresh, rows) = packed_node(92, &nodes[..1]).await;
+    let create = created(SHARDS[0], 1);
+    let documents = vec![publishable(lifecycle_event(&create))];
+    holder.publish_documents(documents, Vec::new()).await;
+    exchange(&holder, &fresh, &[topic], || false);
+    for known in [false, true] {
+        if known {
+            install_set(&fresh, topic, (&nodes, &nodes), &[]).await;
+        }
+        fresh.reconcile_known_topics(vec![topic]).await.unwrap();
+        assert_eq!(row_of(&rows, &logged(&create)).await.is_some(), known);
+    }
+    for service in [holder, fresh] {
+        service.shutdown().await;
+    }
+}
+
 // Earlier releases reported no number. Nobody knows where such a history ends, so all of it counts.
 #[tokio::test]
 async fn unnumbered_report_counts() {

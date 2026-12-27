@@ -32,7 +32,7 @@ use aruna_core::row_plan::{PlanOperation, PlanRows, Planned, RowPlan};
 use aruna_core::types::Effects;
 use aruna_core::types::TxnId;
 
-use super::super::{DocumentSyncService, FRAME_LEN_LIMIT, node_to_peer};
+use super::super::{DocumentSyncService, FRAME_LEN_LIMIT, ShardPublisherPolicy, node_to_peer};
 use super::*;
 use crate::document_sync::cursor::applied_cursor_value;
 use crate::error::{NetError, Result};
@@ -47,7 +47,7 @@ use aruna_core::id::NodeId;
 use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
 use aruna_core::types::Value;
 use byteview::ByteView;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl From<ApplyError> for NetError {
     fn from(error: ApplyError) -> Self {
@@ -485,8 +485,10 @@ impl DocumentSyncService {
         topic_id: ::irokle::TopicId,
         cursor: &::irokle::ActorClock,
     ) -> Result<Vec<(DocumentEvent, ::irokle::ActorId, u64)>> {
-        let batch = self.document_event_batch(topic_id, cursor, FRAME_LEN_LIMIT)?;
-        Ok((batch.events.into_iter())
+        let assumed = self.assume_holders([topic_id]);
+        let batch = self.document_event_batch(topic_id, cursor, FRAME_LEN_LIMIT);
+        self.forget_holders(assumed);
+        Ok((batch?.events.into_iter())
             .map(|(event, identity)| (event, identity.actor, identity.actor_seq))
             .collect())
     }
@@ -501,13 +503,49 @@ impl DocumentSyncService {
             .expect("the clock reads")
     }
 
-    /// One reconcile pass, holding the reconcile lock as the runner does.
+    /// Takes the members of each topic as its holders where no set is installed, and names those.
+    pub(crate) fn assume_holders(
+        &self,
+        topics: impl IntoIterator<Item = ::irokle::TopicId>,
+    ) -> Vec<::irokle::TopicId> {
+        let mut sets = self.shard_publishers.write();
+        let mut assumed = Vec::new();
+        for topic in topics {
+            let state = self.node.storage().topic_state(&topic);
+            if let (false, Ok(Some(state))) = (sets.contains_key(&topic), state) {
+                let current = state.members.iter().copied().collect();
+                let limits = BTreeMap::new();
+                sets.insert(topic, ShardPublisherPolicy { current, limits });
+                assumed.push(topic);
+            }
+        }
+        assumed
+    }
+
+    fn forget_holders(&self, assumed: Vec<::irokle::TopicId>) {
+        let mut sets = self.shard_publishers.write();
+        assumed.iter().for_each(|topic| drop(sets.remove(topic)));
+    }
+
+    /// One reconcile pass with the members as holders of every topic whose set no test installed.
     pub(crate) async fn reconcile_document_topics(
         &self,
         topics: impl IntoIterator<Item = ::irokle::TopicId>,
     ) -> Result<DocumentReconcileResult> {
+        let topics: Vec<_> = topics.into_iter().collect();
+        let assumed = self.assume_holders(topics.iter().copied());
+        let result = self.reconcile_known_topics(topics).await;
+        self.forget_holders(assumed);
+        result
+    }
+
+    /// One reconcile pass, holding the reconcile lock as the runner does.
+    pub(crate) async fn reconcile_known_topics(
+        &self,
+        topics: Vec<::irokle::TopicId>,
+    ) -> Result<DocumentReconcileResult> {
         let _guard = self.hold_reconcile().await;
-        let operation = ReconcileTopicsOperation::new(self.realm_id, topics.into_iter().collect());
+        let operation = ReconcileTopicsOperation::new(self.realm_id, topics);
         let backends = Backends {
             storage: &self.storage,
             service: Some(self),

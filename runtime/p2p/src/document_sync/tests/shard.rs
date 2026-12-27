@@ -881,6 +881,7 @@ async fn replay_backlog() {
         .await
         .expect("cursor resets");
 
+    service.assume_holders([topic_id]);
     let first = service
         .document_event_batch(topic_id, &cursor, FRAME_LEN_LIMIT)
         .expect("first replay batch");

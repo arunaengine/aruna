@@ -364,11 +364,13 @@ impl ShardPublisherPolicy {
     /// the shard nor reported a number. Such an author may be about to become a holder.
     fn allows(&self, event: &SyncQuarantineIdentity, genesis: ::irokle::OpId) -> Option<bool> {
         let wrote = |peer: &PeerId| event.actor.belongs_to(event.topic, *peer);
-        if self.current.iter().any(wrote) {
-            return Some(true);
+        // Who holds the shard again has no limit, so this one is final also while its author stays in
+        // the set for a while.
+        if let Some((_, limit)) = self.limits.iter().find(|(peer, _)| wrote(peer)) {
+            let counts = event.actor_seq <= limit.last.get(&event.actor);
+            return Some(limit.genesis == genesis && counts);
         }
-        let (_, limit) = self.limits.iter().find(|(peer, _)| wrote(peer))?;
-        Some(limit.genesis == genesis && event.actor_seq <= limit.last.get(&event.actor))
+        self.current.iter().any(wrote).then_some(true)
     }
 }
 

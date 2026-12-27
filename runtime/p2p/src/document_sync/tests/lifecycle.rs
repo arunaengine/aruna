@@ -513,6 +513,8 @@ async fn metadata_placement_defers() {
     );
     reset_test_cursor(&service, config_topic).await;
 
+    // The pass takes the waiting topic along.
+    service.assume_holders([metadata_topic]);
     let applied = service
         .reconcile_document_topics([config_topic])
         .await

@@ -506,6 +506,15 @@ impl DocumentSyncService {
                 TopicPayload::Event(envelope) => Some((envelope, DocumentBatch::read(envelope))),
                 TopicPayload::Genesis(_) | TopicPayload::Control(_) => None,
             };
+            // Without the holder set of a shard nobody can say what counts, so it waits for that.
+            if let (None, Some((_, Ok(batch)))) = (&holders, &envelope)
+                && (batch.payloads().first())
+                    .and_then(|payload| DocumentEvent::from_payload(payload).ok())
+                    .is_some_and(|event| event.target().uses_shard_topic())
+            {
+                held_back = true;
+                continue;
+            }
             let documents = match &envelope {
                 Some((_, Ok(batch))) => batch.payloads().len(),
                 _ => 1,
