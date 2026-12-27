@@ -5,33 +5,12 @@
 
 use super::old_types::DocumentOutboxRecord;
 use crate::explorer::ExplorerError;
+use crate::repair::topic_rows::{InfoCleanup, InfoRows, node_realm, topic_rows};
 use aruna_core::document::DocumentTarget;
 use aruna_core::id::TopicId as DocumentTopic;
-use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
-use aruna_core::structs::identity::node_state::PersistedNodeState;
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::structs::sync_quarantine::{QUARANTINE_USAGE_KEY, SyncQuarantineUsage};
-use commonstorage::{Database, Keyspace, KeyspaceOptions, Readable};
+use commonstorage::Database;
 use irokle::TopicId;
-
-/// Rows of the node database to delete, and the topics to purge after they are gone. Empty when
-/// the node no longer holds `/node-info-v2`, so a repeated migration keeps the new topic.
-#[derive(Default)]
-pub(super) struct InfoCleanup {
-    pub(super) topics: Vec<TopicId>,
-    pub(super) cursors: Vec<Vec<u8>>,
-    pub(super) quarantine: Vec<Vec<u8>>,
-    pub(super) usage: Option<Vec<u8>>,
-    pub(super) outbox: Vec<Vec<u8>>,
-}
-
-/// The node database keyspaces the cleanup reads and writes.
-pub(super) struct InfoRows<'a> {
-    pub(super) applied: &'a Keyspace,
-    pub(super) quarantine: &'a Keyspace,
-    pub(super) usage: &'a Keyspace,
-    pub(super) outbox: &'a Keyspace,
-}
 
 /// The current `/node-info` topic, which has the id of the first one, and `/node-info-v2`.
 fn info_topics(realm_id: RealmId) -> [TopicId; 2] {
@@ -49,32 +28,8 @@ fn shared_topic(realm_id: RealmId, suffix: &[u8]) -> TopicId {
     TopicId::hash(bytes)
 }
 
-pub(super) fn cursor_key(topic_id: &TopicId) -> Vec<u8> {
-    [b"topic-cursor/".as_slice(), topic_id.as_bytes()].concat()
-}
-
-/// The realm of the node, or `None` before it joined one.
-pub(super) fn node_realm(db: &Database) -> Result<Option<RealmId>, ExplorerError> {
-    Ok(persisted_node_state(db)?.map(|state| state.realm_id))
-}
-
-/// The node's stored identity, or `None` before it has one.
-pub(super) fn persisted_node_state(
-    db: &Database,
-) -> Result<Option<PersistedNodeState>, ExplorerError> {
-    // Opening a missing keyspace would create it.
-    if !db.keyspace_exists(NODE_STATE_KEYSPACE)? {
-        return Ok(None);
-    }
-    let states = db.keyspace(NODE_STATE_KEYSPACE, KeyspaceOptions::default())?;
-    let Some(state) = db.snapshot().get(&states, NODE_STATE_KEY)? else {
-        return Ok(None);
-    };
-    postcard::from_bytes::<PersistedNodeState>(&state)
-        .map(Some)
-        .map_err(|error| ExplorerError::Decode(error.to_string()))
-}
-
+/// The rows of both topics. Empty when the node no longer holds `/node-info-v2`, so a repeated
+/// migration keeps the new topic.
 pub(super) fn info_cleanup(
     db: &Database,
     holds_topic: impl Fn(&TopicId) -> Result<bool, ExplorerError>,
@@ -87,54 +42,10 @@ pub(super) fn info_cleanup(
     if !holds_topic(&topics[1])? {
         return Ok(InfoCleanup::default());
     }
-    topic_rows(db, &topics, rows, |record| {
-        matches!(record.target, DocumentTarget::NodeInfo { .. })
+    topic_rows(db, &topics, rows, |value| {
+        let record = postcard::from_bytes::<DocumentOutboxRecord>(value);
+        record.is_ok_and(|record| matches!(record.target, DocumentTarget::NodeInfo { .. }))
     })
-}
-
-/// Collects the cursor, quarantine and `queued` outbox rows of `topics` in the node database.
-pub(super) fn topic_rows(
-    db: &Database,
-    topics: &[TopicId],
-    rows: InfoRows<'_>,
-    queued: impl Fn(&DocumentOutboxRecord) -> bool,
-) -> Result<InfoCleanup, ExplorerError> {
-    let read = db.snapshot();
-    let mut cleanup = InfoCleanup {
-        topics: topics.to_vec(),
-        ..InfoCleanup::default()
-    };
-    let mut usage = match read.get(rows.usage, QUARANTINE_USAGE_KEY)? {
-        Some(value) => SyncQuarantineUsage::from_bytes(&value)
-            .map_err(|error| ExplorerError::Decode(error.to_string()))?,
-        None => SyncQuarantineUsage::default(),
-    };
-    for topic_id in topics {
-        if read.get(rows.applied, cursor_key(topic_id))?.is_some() {
-            cleanup.cursors.push(cursor_key(topic_id));
-        }
-        for entry in read.prefix(rows.quarantine, topic_id.as_bytes()) {
-            let (key, value) = entry.into_inner()?;
-            usage.records = usage.records.saturating_sub(1);
-            usage.bytes = usage.bytes.saturating_sub(value.len() as u64);
-            cleanup.quarantine.push(key.to_vec());
-        }
-    }
-    if !cleanup.quarantine.is_empty() {
-        cleanup.usage = Some(
-            usage
-                .to_bytes()
-                .map_err(|error| ExplorerError::Decode(error.to_string()))?,
-        );
-    }
-    for entry in read.iter(rows.outbox) {
-        let (key, value) = entry.into_inner()?;
-        if postcard::from_bytes::<DocumentOutboxRecord>(&value).is_ok_and(|record| queued(&record))
-        {
-            cleanup.outbox.push(key.to_vec());
-        }
-    }
-    Ok(cleanup)
 }
 
 #[cfg(test)]
@@ -142,15 +53,14 @@ pub(super) mod tests {
     use super::super::tests::{node_state, read, write};
     use super::super::{migrate_output, run_steps};
     use super::*;
-    use aruna_core::document::{
-        DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentSyncRevision,
-    };
+    use crate::repair::topic_rows::cursor_key;
+    use crate::repair::topic_rows::tests::outbox;
     use aruna_core::keyspaces::{
         APPLIED_OPS_KEYSPACE, QUARANTINE_USAGE_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
         SYNC_QUARANTINE_KEYSPACE,
     };
     use aruna_core::structs::placement::record::PlacementRef;
-    use aruna_ops_identity::sync::outbox::record::new_identified_record;
+    use aruna_core::structs::sync_quarantine::{QUARANTINE_USAGE_KEY, SyncQuarantineUsage};
     use tempfile::tempdir;
     use ulid::Ulid;
 
@@ -158,34 +68,6 @@ pub(super) mod tests {
 
     pub(in crate::migrate) fn node(seed: u8) -> aruna_core::id::NodeId {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
-    }
-
-    pub(in crate::migrate) fn outbox(target: DocumentTarget) -> Vec<u8> {
-        let change = DocumentChange {
-            base: None,
-            current: DocumentSyncRevision {
-                generation: 1,
-                event_id: Ulid::from_bytes([1u8; 16]),
-                actor: node(1),
-                updated_at_ms: 1,
-            },
-            kind: DocumentChangeKind::Upsert,
-            placement: PlacementRef::NIL,
-        };
-        let event = DocumentOutboxEvent::Upsert {
-            bytes: vec![1],
-            change,
-        };
-        let record = new_identified_record(
-            Ulid::generate(),
-            node(1),
-            target,
-            Vec::new(),
-            event,
-            PlacementRef::NIL,
-            false,
-        );
-        postcard::to_allocvec(&record).unwrap()
     }
 
     #[test]

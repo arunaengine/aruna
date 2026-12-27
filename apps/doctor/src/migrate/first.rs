@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::explorer::ExplorerError;
+use crate::repair::topic_rows::InfoRows;
 use aruna_core::applet::record::{Applet, record_prefix as applet_record_prefix};
 use aruna_core::credential_encryption::{CredentialEncryptionKey, open_bytes, seal_bytes};
 use aruna_core::document::DocumentTarget;
@@ -496,7 +497,7 @@ pub(super) fn run_steps(
     let info = info_topics::info_cleanup(
         &db,
         holds_topic,
-        info_topics::InfoRows {
+        InfoRows {
             applied: &applied_rows,
             quarantine: &quarantine_rows,
             usage: &usage_rows,
@@ -1376,6 +1377,7 @@ mod tests {
         LegacyConflict, LegacyEnvelope, LegacyFamilyRecord, LegacyPending, LegacyResult,
         LegacyUpdate, migrate_output,
     };
+    pub(super) use crate::repair::tests::{node_state, read, write};
     use crate::tests::fixtures::open_database;
     use aruna_core::keyspaces::{CONNECTOR_SECRET_KEYSPACE, NODE_VAULT_KEYSPACE};
     use aruna_core::keyspaces::{
@@ -1440,16 +1442,6 @@ mod tests {
             .expect("record signs")
     }
 
-    pub(super) fn write(path: &Path, keyspace: &str, entries: Vec<(&[u8], Vec<u8>)>) {
-        let db = open_database(path);
-        let keyspace = db.keyspace(keyspace, KeyspaceOptions::default()).unwrap();
-        let mut txn = db.transaction().unwrap();
-        for (key, value) in entries {
-            txn.insert(keyspace.clone(), key, value);
-        }
-        txn.commit().unwrap();
-    }
-
     /// `bytes` with every copy of `current` cut by its last `removed` bytes: a nested value in
     /// a layout that lacked its trailing fields.
     pub(super) fn strip(bytes: &[u8], current: &[u8], removed: usize) -> Vec<u8> {
@@ -1461,18 +1453,6 @@ mod tests {
         }
         out.extend_from_slice(rest);
         out
-    }
-
-    pub(super) fn read(path: &Path, keyspace: &str) -> BTreeMap<Vec<u8>, Vec<u8>> {
-        let db = open_database(path);
-        let keyspace = db.keyspace(keyspace, KeyspaceOptions::default()).unwrap();
-        db.snapshot()
-            .iter(&keyspace)
-            .map(|entry| {
-                let (key, value) = entry.into_inner().unwrap();
-                (key.to_vec(), value.to_vec())
-            })
-            .collect()
     }
 
     #[test]
@@ -1662,38 +1642,6 @@ mod tests {
 
         assert!(error.to_string().contains(FAMILY_RECORD_KEYSPACE));
         assert!(error.to_string().contains(&hex::encode(b"bad")));
-    }
-
-    pub(super) fn node_state(path: &Path) {
-        use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
-        use aruna_core::structs::identity::node_state::{
-            BootOrigin, PersistedNodeIdentity, PersistedNodeState, PersistedNodeStatus,
-        };
-
-        let state = PersistedNodeState {
-            boot_origin: BootOrigin::Onboarded,
-            status: PersistedNodeStatus::PendingOnboarding,
-            realm_id: REALM,
-            net_secret_key: [11u8; 32],
-            onboarding_phase: None,
-            onboarding_sync_ticket: None,
-            identity: PersistedNodeIdentity::User {
-                owner: aruna_core::user::id::UserId::nil(REALM),
-            },
-        };
-        // Only the node_state row holds the identity; another row that decodes must not win.
-        let other = PersistedNodeState {
-            net_secret_key: [99u8; 32],
-            ..state.clone()
-        };
-        write(
-            path,
-            NODE_STATE_KEYSPACE,
-            vec![
-                (b"another", postcard::to_allocvec(&other).unwrap()),
-                (b"node_state", postcard::to_allocvec(&state).unwrap()),
-            ],
-        );
     }
 
     #[test]

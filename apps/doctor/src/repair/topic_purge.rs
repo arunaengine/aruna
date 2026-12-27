@@ -7,7 +7,7 @@ use super::node_layout::{open_stopped, refuse_newer, stored_layout};
 use super::topic_rows::{self, InfoRows};
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
-use aruna_core::document::DocumentOutboxEvent;
+use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord};
 use aruna_core::keyspaces::{
     APPLIED_OPS_KEYSPACE, QUARANTINE_USAGE_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_QUARANTINE_KEYSPACE,
 };
@@ -82,7 +82,10 @@ fn purge_output(
         outbox: &outbox,
     };
     let mut kept = 0;
-    let cleanup = topic_rows::topic_rows(&db, &[topic], rows, |record| {
+    let cleanup = topic_rows::topic_rows(&db, &[topic], rows, |value| {
+        let Ok(record) = postcard::from_bytes::<DocumentOutboxRecord>(value) else {
+            return false;
+        };
         let queued = record.target.sync_topic_id(realm_id, &record.placement) == topic;
         // Later changes name these by their numbers. They go out once the topic is back.
         let stays = queued
