@@ -29,6 +29,7 @@ use aruna_core::structs::storage::usage::BucketCounters;
 use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_ops_identity::groups::backends::backend_key;
+use aruna_ops_identity::groups::backends::place::connect_bucket;
 use aruna_ops_identity::groups::fence::group_fence_key;
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -539,7 +540,7 @@ impl OpenNextOperation {
             unused: true,
         };
         (self.number, self.name) = (number, name);
-        self.call(OpenStep::Ensure, IoCall::blob(ensure))
+        self.call(OpenStep::Ensure, connect_bucket(ensure))
     }
 
     fn ensured(&mut self, event: BlobEvent) -> Turn<bool> {

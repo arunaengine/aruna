@@ -353,6 +353,7 @@ impl From<CreateBackendError> for ServerError {
             CreateBackendError::GroupWrite(
                 error @ (GroupWriteError::Frozen | GroupWriteError::Deleted),
             ) => ServerError::Conflict(error.to_string()),
+            CreateBackendError::Taken => ServerError::Conflict(error.to_string()),
             CreateBackendError::Invalid(error) => ServerError::BadRequestMessage(error.to_string()),
             CreateBackendError::Unreachable(error) => {
                 ServerError::BadRequestMessage(error.reason())

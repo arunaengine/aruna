@@ -12,7 +12,9 @@ use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::group_delete::GroupWriteError;
 use aruna_core::structs::storage::blob::BackendRef;
 use aruna_core::structs::storage::cleanup::CleanupStrategy;
-use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage, valid_bucket};
+use aruna_core::structs::storage::group_backend::{
+    GroupBackendKind, GroupStorage, PLACE_STATE, valid_bucket,
+};
 use aruna_ops_data::blob::reclaim_sweep::BackendStatusOperation;
 use aruna_ops_identity::auth::checked_write::CheckedWrite;
 use aruna_ops_identity::groups::backends::create::{CreateBackendInput, CreateBackendOperation};
@@ -136,6 +138,9 @@ pub struct GroupBackendResponse {
     pub public_config: HashMap<String, String>,
     /// Writes are refused while this is set; reads keep working.
     pub disabled: bool,
+    /// Why files are not deleted for good at the provider for now; omitted when they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
     pub cleanup: CleanupPolicy,
 }
 
@@ -187,8 +192,14 @@ pub struct ImportRootsResponse {
 }
 
 impl From<GroupStorage> for GroupBackendResponse {
-    fn from(value: GroupStorage) -> Self {
+    fn from(mut value: GroupStorage) -> Self {
+        let notice = value.place_notice();
+        // The notice tells what the group may know of the other servers' answers.
+        value
+            .public_config
+            .retain(|key, _| !key.starts_with(PLACE_STATE));
         Self {
+            notice,
             backend_id: value.backend_id.to_string(),
             group_id: value.group_id.to_string(),
             name: value.name,
@@ -230,6 +241,12 @@ group's data, so the group write rights that suffice for objects are not enough.
   `bucket:<name>` with `created` or `found` for each bucket a rule checked.
 - `secret_config` is write-only: credentials are stored apart from the record, are never returned,
   and no field reports whether they are set.
+- A bucket, or a folder in it, can be connected only once in the realm. The node asks all servers of
+  the realm; when one of them has the same folder, a folder inside it or one around it, the
+  registration is refused with 409. Separate folders of one bucket can be connected separately.
+- When a server does not answer, the backend is registered and works, but files of linked folders
+  are not deleted for good at the provider until every server has answered. `notice` says so and
+  names the missing servers. The node asks them again every few minutes.
 - `cleanup` defaults to `retain`, which never deletes from tenant storage.
 - The backend is registered enabled, and the record is node-local: it stays on the node that served
   the request instead of replicating to the realm.
@@ -308,7 +325,11 @@ group's data, so the group write rights that suffice for objects are not enough.
             description = "Token from another realm, or no WRITE on the group admin path; a group that does not exist answers the same way",
             body = ErrorResponse
         ),
-        (status = 409, description = "The group is being deleted", body = ErrorResponse)
+        (
+            status = 409,
+            description = "The bucket or folder is already connected in this realm, or the group is being deleted",
+            body = ErrorResponse
+        )
     ),
     security(("bearer_auth" = []))
 )]

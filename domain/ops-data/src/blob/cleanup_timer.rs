@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::operation::Operation;
+use aruna_ops_identity::groups::backends::place::AskPlacesOperation;
 use tracing::warn;
 
 use crate::blob::cleanup::{
@@ -21,6 +22,7 @@ const NEXT_PASS_AFTER: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq)]
 enum CleanupStage {
+    Places,
     Drain,
     Sweep,
 }
@@ -45,7 +47,7 @@ impl CleanupTimerOperation {
             node,
             now_ms: input.now_ms,
             after: BLOB_CLEANUP_AFTER,
-            stage: CleanupStage::Drain,
+            stage: CleanupStage::Places,
         }
     }
 }
@@ -69,12 +71,20 @@ impl Operation for CleanupTimerOperation {
     type Error = IoError;
 
     fn first(&mut self) -> Result<Next<TimerPlan>, IoError> {
-        let drain = ProcessCleanupOperation::new(self.node.clone());
-        Ok(Next::Call(IoCall::child(drain)))
+        // Deletions at a provider wait for these answers.
+        Ok(Next::Call(IoCall::child(AskPlacesOperation::new(None))))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<TimerPlan>, IoError> {
         match self.stage {
+            CleanupStage::Places => {
+                if let Err(error) = result.child::<bool, IoError>()? {
+                    warn!(error = %error, "Failed to ask the servers about the storages here");
+                }
+                self.stage = CleanupStage::Drain;
+                let drain = ProcessCleanupOperation::new(self.node.clone());
+                Ok(Next::Call(IoCall::child(drain)))
+            }
             CleanupStage::Drain => {
                 self.after = drain_after(result.child::<BlobCleanupOutcome, MigrationError>()?);
                 self.stage = CleanupStage::Sweep;
@@ -110,7 +120,12 @@ mod tests {
     fn cleanup_timer_plans() {
         let plan = |drained: BlobCleanupOutcome| {
             let mut run = CleanupTimerOperation::new(&TimerInput::new(1_000, None));
-            run.first().unwrap();
+            // The servers are asked first; without their answers the rest goes on.
+            let asked = IoCall::child(AskPlacesOperation::new(None));
+            assert_eq!(run.first(), Ok(Next::Call(asked)));
+            let failed: Result<bool, _> = Err(IoError::Unfinished);
+            let failed = IoResult::Child(ChildOutcome::new(failed));
+            assert!(matches!(run.next(failed), Ok(Next::Call(_))));
             assert!(matches!(run.next(child(Ok(drained))), Ok(Next::Call(_))));
             let swept: Result<UploadSweepOutcome, _> = Err(MigrationError::failed("boom"));
             run.next(child(swept))

@@ -517,6 +517,7 @@ pub async fn get_group_routing(
 - A group storage without a fixed bucket takes Aruna's own layout in `bucket`. The bucket is found or
   created and tested with a write and a delete before anything is stored; the storage then lists it
   as `default_bucket` in its `public_config`. A later request without `bucket` keeps that bucket.
+  A bucket that another storage in the realm uses is refused with 400.
 - `bucket_template`, like `aruna-{group}-{bucket}`, gives each bucket created later its own
   provider bucket on that storage, linked whole with the naming `{dir}{name}`; `{group}` is the
   group's name in lowercase. Groups that share one S3 account need `{group}` in it, else their
