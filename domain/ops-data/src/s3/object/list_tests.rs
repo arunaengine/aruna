@@ -1295,3 +1295,113 @@ async fn bounds_limit_range() {
         .unwrap();
     assert_eq!(keys(before), vec!["b", "c", "d"]);
 }
+
+#[tokio::test]
+async fn strict_refuses_broken() {
+    let (_temp_handle, storage_handle) = test_storage();
+    let driver_ctx = test_context(storage_handle.clone());
+    let created_by = UserId::local(Ulid::generate(), RealmId([7u8; 32]));
+    seed_materialized_keys(&storage_handle, "bucket", &["ok"], created_by).await;
+
+    // A normal delete marker is still skipped under refuse_broken.
+    let deleted_id = Ulid::generate();
+    for (space, key, value) in [
+        (
+            BLOB_HEAD_KEYSPACE,
+            BlobHeadKey::new("bucket", "gone").to_bytes().unwrap(),
+            CurrentVersionPointer::new(deleted_id).to_bytes().unwrap(),
+        ),
+        (
+            BLOB_VERSIONS_KEYSPACE,
+            VersionKey::new("bucket", "gone", deleted_id)
+                .to_bytes()
+                .unwrap(),
+            BlobVersion::deleted(UNIX_EPOCH, created_by)
+                .to_bytes()
+                .unwrap(),
+        ),
+    ] {
+        let _ = storage_handle
+            .send_storage_effect(StorageEffect::Write {
+                key_space: space,
+                key: key.into(),
+                value: value.into(),
+                txn_id: None,
+            })
+            .await;
+    }
+
+    let list = |strict: bool| {
+        let op = ListBucketOperation::new(ListBucketInput {
+            bucket: "bucket".to_string(),
+            group_id: Ulid::generate(),
+            continuation_token: None,
+            max_keys: Some(10),
+            prefix: None,
+            delimiter: None,
+            start_after: None,
+        });
+        match strict {
+            true => op.refuse_broken(),
+            false => op,
+        }
+    };
+    let clean = drive(list(true), &driver_ctx).await.unwrap();
+    assert_eq!(clean.objects.len(), 1);
+
+    // Missing version row: hidden normally, refused under refuse_broken.
+    let broken_id = Ulid::generate();
+    let _ = storage_handle
+        .send_storage_effect(StorageEffect::Write {
+            key_space: BLOB_HEAD_KEYSPACE,
+            key: BlobHeadKey::new("bucket", "broken")
+                .to_bytes()
+                .unwrap()
+                .into(),
+            value: CurrentVersionPointer::new(broken_id)
+                .to_bytes()
+                .unwrap()
+                .into(),
+            txn_id: None,
+        })
+        .await;
+    assert_eq!(
+        drive(list(false), &driver_ctx).await.unwrap().objects.len(),
+        1
+    );
+    let missing_ver = drive(list(true), &driver_ctx).await;
+    assert!(matches!(
+        missing_ver,
+        Err(ListBucketError::StorageError(StorageError::ReadError(_)))
+    ));
+
+    // Missing location row: hidden normally, refused under refuse_broken.
+    let version = BlobVersion::materialized(
+        [9u8; 32],
+        BackendRef::node_default(),
+        EncodingClass::Raw,
+        UNIX_EPOCH,
+        created_by,
+        None,
+    );
+    let _ = storage_handle
+        .send_storage_effect(StorageEffect::Write {
+            key_space: BLOB_VERSIONS_KEYSPACE,
+            key: VersionKey::new("bucket", "broken", broken_id)
+                .to_bytes()
+                .unwrap()
+                .into(),
+            value: version.to_bytes().unwrap().into(),
+            txn_id: None,
+        })
+        .await;
+    assert_eq!(
+        drive(list(false), &driver_ctx).await.unwrap().objects.len(),
+        1
+    );
+    let missing_loc = drive(list(true), &driver_ctx).await;
+    assert!(matches!(
+        missing_loc,
+        Err(ListBucketError::StorageError(StorageError::ReadError(_)))
+    ));
+}

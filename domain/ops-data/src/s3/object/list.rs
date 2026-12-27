@@ -123,6 +123,8 @@ pub struct ListBucketOperation {
     /// The inclusive first head key of the first round, at the lower bound.
     first_key: Option<Vec<u8>>,
     upper_key: Option<Vec<u8>>,
+    /// Fail instead of hiding heads whose version or location row is missing.
+    refuse_broken: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -192,12 +194,19 @@ impl ListBucketOperation {
             bounds: None,
             first_key: None,
             upper_key: None,
+            refuse_broken: false,
         }
     }
 
     /// Lists only keys in `[lower, upper)`, one range of a distributed bucket.
     pub fn with_bounds(mut self, lower: String, upper: Option<String>) -> Self {
         self.bounds = Some((lower, upper));
+        self
+    }
+
+    /// Refuses missing version or location rows instead of hiding those objects.
+    pub fn refuse_broken(mut self) -> Self {
+        self.refuse_broken = true;
         self
     }
 
@@ -474,9 +483,12 @@ impl ListBucketOperation {
         let max_keys = self.max_keys();
         for ((head, version_id, key_bytes), value) in candidates.into_iter().zip(values) {
             let version = match value {
-                Some(value) => {
-                    let version = BlobVersion::from_bytes(value.as_ref())?;
-                    Some(version)
+                Some(value) => Some(BlobVersion::from_bytes(value.as_ref())?),
+                None if self.refuse_broken => {
+                    let message = format!("object {} is missing its version row", head.key);
+                    return Err(ListBucketError::StorageError(StorageError::ReadError(
+                        message,
+                    )));
                 }
                 None => None,
             };
@@ -636,8 +648,15 @@ impl ListBucketOperation {
                         },
                         None => None,
                     };
-                    // Objects without a stored backend location stay hidden.
+                    // Objects without a stored backend location stay hidden unless refused.
                     let Some(value) = value else {
+                        if self.refuse_broken {
+                            let message =
+                                format!("object {} is missing its location row", head.key);
+                            return Err(ListBucketError::StorageError(StorageError::ReadError(
+                                message,
+                            )));
+                        }
                         continue;
                     };
                     let location = BackendLocation::from_bytes(value.as_ref())?;
