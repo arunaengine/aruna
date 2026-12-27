@@ -270,8 +270,10 @@ impl PortalWrite {
         let mut reducer_state = previous_reducer_state
             .clone()
             .unwrap_or_else(|| AdminDocumentState::new(target));
-        let policy = (self.config.policy.clone())
-            .or_else(|| compute_runs(&document, self.config.features.as_ref()));
+        let policy = match self.config.policy.clone() {
+            Some(policy) => Some(explicit_runs(&document, policy)),
+            None => compute_runs(&document, self.config.features.as_ref()),
+        };
         let mut operations = Vec::new();
         if let Some(features) = &self.config.features {
             let features = features.clone();
@@ -337,6 +339,20 @@ fn apply_reducer_portal(document: &mut RealmConfigDocument, reducer_state: &Admi
     if let Some(features) = reducer_state.materialized_realm_features() {
         document.features = features;
     }
+}
+
+/// `policy` with a `runs` entry, taken from the older portal key `compute` if it names none. A change
+/// of that key at the same moment would otherwise decide about runs in a policy that it did not see.
+fn explicit_runs(
+    document: &RealmConfigDocument,
+    mut policy: BTreeMap<Feature, FeatureMode>,
+) -> BTreeMap<Feature, FeatureMode> {
+    if let Some(default) = document.portal_features.get("compute").copied() {
+        let groups = BTreeMap::new();
+        let runs = FeatureMode::Scoped { default, groups };
+        policy.entry(Feature::Runs).or_insert(runs);
+    }
+    policy
 }
 
 /// The policy with its `runs` default set from the older portal key `compute`, when the realm
@@ -451,6 +467,17 @@ mod tests {
         )
         .await
         .expect("portal features store");
+        // A policy without `runs` takes over what the older key said.
+        let mut config = portal_config(&actor, BTreeMap::new());
+        (config.features, config.policy) = (None, Some(BTreeMap::new()));
+        let stored = drive(SetPortalOperation::new(config), &ctx)
+            .await
+            .expect("an empty policy stores");
+        let off = FeatureMode::Scoped {
+            default: false,
+            groups: BTreeMap::new(),
+        };
+        assert_eq!(stored.features, BTreeMap::from([(Feature::Runs, off)]));
 
         let runs = FeatureMode::Scoped {
             default: true,
