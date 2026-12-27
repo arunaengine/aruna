@@ -3389,7 +3389,7 @@ async fn repeats_missing_folder() {
     use super::control::{Follow, FollowRunOperation};
     let runs = runs().await;
     seed_object(&runs, "results", "reads/a.txt", Ulid::from_bytes([76; 16])).await;
-    let values = json!({ "reads": "s3://results/reads/", "lane": "s3://results/reads/lane" });
+    let values = json!({ "reads": "s3://results/reads", "lane": "s3://results/reads/lane" });
     let started = runs
         .start(&runs.fixture.alice, runs.request(None, values))
         .await;
@@ -3402,6 +3402,7 @@ async fn repeats_missing_folder() {
         record.to_bytes().unwrap(),
     )
     .await;
+    seed_object(&runs, "results", "reads", Ulid::from_bytes([78; 16])).await;
     seed_object(
         &runs,
         "results",
@@ -3418,6 +3419,7 @@ async fn repeats_missing_folder() {
     let repeated = drive(follow, &runs.fixture.context).await.unwrap();
     assert_eq!(repeated.directory_pins, record.directory_pins);
     assert_eq!(repeated.directory_roots, record.directory_roots);
+    assert_eq!(repeated.values_json, record.values_json);
 }
 
 // A run that another node repeats reads a file pattern on the node of the first run.

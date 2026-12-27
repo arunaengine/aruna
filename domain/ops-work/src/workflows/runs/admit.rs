@@ -822,7 +822,9 @@ impl StartRunOperation {
     fn is_retained(&self, bucket: &str, key: &str) -> bool {
         let keep = self.lineage.resumes.is_some() || self.lineage.repeats.is_some();
         keep && self.directory_roots.iter().any(|root| {
-            root.source_node_id.is_none() && root.bucket == bucket && key.starts_with(&root.prefix)
+            root.source_node_id.is_none()
+                && root.bucket == bucket
+                && (key.starts_with(&root.prefix) || root.prefix.strip_suffix('/') == Some(key))
         })
     }
 
