@@ -35,7 +35,6 @@ use aruna_core::structs::identity::realm::{
     RealmAuthorizationDocument, RealmConfigDocument, RealmNodeKind,
 };
 use aruna_core::structs::identity::user::User;
-use aruna_core::structs::identity::user::vault::VaultRecords;
 use aruna_core::types::{RoleId, Value};
 use aruna_core::user::id::UserId;
 use aruna_core::user::validation::UserAttributeError;
@@ -48,11 +47,11 @@ use tracing::info;
 use self::stage::Batch;
 use crate::auth::epoch_due::DueMarks;
 use crate::auth::revoke_token::{
-    Revocation, RevokeTokenAdmission, RevokeTokenConfig, RevokeTokenError, RevokeTokenOperation,
+    Revocation, RevokeTokenAdmission, RevokeTokenConfig, RevokeTokenError,
 };
 use crate::secrets::owner::{OwnerSecretError, OwnerSecretsOperation};
 use crate::sync::outbox::record::schedule_drain_effect;
-use crate::users::vault::read::{ReadVaultConfig, ReadVaultOperation};
+use crate::users::vault::read::{AllHeadsOperation, ReadVaultConfig, live_digests};
 use aruna_core::link::{alias_claims_key, fresh_local};
 
 /// Group authorization documents read per scan page.
@@ -194,6 +193,10 @@ pub struct MergeUsersOperation {
     secrets: OwnerSecretsOperation,
     /// Payload digests of the merged account's vault that the checks found on the survivor.
     vault: Vec<[u8; 32]>,
+    repeated: bool,
+    cutoff_raised: bool,
+    cutoff_outbox: bool,
+    roles_changed: bool,
     now_ms: u64,
     ids: IdMint,
 }
@@ -210,8 +213,6 @@ enum MergeState {
     },
     /// The outer operation waits for the merge transaction.
     Transaction,
-    /// The cutoff of a repeat, alone in its own transaction.
-    Cutoff,
     /// The cutoff of a merge, written first inside the merge transaction.
     JoinedCutoff,
     /// The merged account's vault, read again after the cutoff inside the merge transaction.
@@ -291,6 +292,10 @@ impl MergeUsersOperation {
             revocation: None,
             marks: None,
             vault: Vec::new(),
+            repeated: false,
+            cutoff_raised: false,
+            cutoff_outbox: false,
+            roles_changed: false,
             now_ms: 0,
             ids: IdMint::default(),
         }
@@ -336,10 +341,8 @@ impl MergeUsersOperation {
     fn accept_accounts(&mut self, values: Vec<Option<Value>>) -> MergeTurn {
         let [survivor, merged] = parse_users(&values)?;
         if plan::check_accounts(&survivor, &merged)? {
-            self.outcome = Some(self.empty_outcome(true));
-            self.state = MergeState::Cutoff;
-            let cutoff = RevokeTokenOperation::new(self.cutoff_config());
-            return Ok(Next::Call(IoCall::child(cutoff)));
+            self.repeated = true;
+            return Ok(self.transaction());
         }
         if !self.config.merged_live {
             return Err(MergeError::TokenInvalid);
@@ -356,9 +359,9 @@ impl MergeUsersOperation {
         Ok(Next::Call(read))
     }
 
-    /// Reads the digests of a user's saved vault payloads from its holders.
+    /// Reads the live payload digests of a user's vault across every holder.
     fn read_vault(&self, user_id: UserId, auth_token: Option<AuthToken>) -> IoCall {
-        let read = ReadVaultOperation::new(ReadVaultConfig {
+        let read = AllHeadsOperation::new(ReadVaultConfig {
             node_id: self.config.actor.node_id,
             realm_id: self.config.actor.realm_id,
             user_id,
@@ -368,14 +371,7 @@ impl MergeUsersOperation {
         IoCall::Child(boxed_suboperation(read, |result| {
             Event::SubOperation(SubOperationEvent::VaultHeld {
                 result: result
-                    .map(|records| match records {
-                        VaultRecords::Heads(heads) => heads
-                            .iter()
-                            .filter_map(|head| head.payload.as_deref())
-                            .map(|payload| *blake3::hash(payload.as_bytes()).as_bytes())
-                            .collect(),
-                        VaultRecords::Keys(_) => Vec::new(),
-                    })
+                    .map(|heads| live_digests(&heads))
                     .map_err(|error| error.to_string()),
             })
         }))
@@ -386,6 +382,7 @@ impl MergeUsersOperation {
         self.state = MergeState::Transaction;
         let write = Self {
             phase: Phase::Write,
+            repeated: self.repeated,
             vault: self.vault.clone(),
             ..Self::new(self.config.clone())
         };
@@ -436,7 +433,8 @@ impl MergeUsersOperation {
     ) -> Result<Next<MergeOutcome>, MergeError> {
         let [survivor, merged] = parse_users(&values[..2.min(values.len())])?;
         // A merge that finished meanwhile is reported by the next request as a repeat.
-        if plan::check_accounts(&survivor, &merged)? {
+        let repeated = plan::check_accounts(&survivor, &merged)?;
+        if repeated != self.repeated || (self.repeated && survivor.is_deactivated()) {
             return Err(MergeError::Inactive);
         }
         let value = |index: usize| values.get(index).cloned().flatten();
@@ -503,21 +501,24 @@ impl MergeUsersOperation {
                 })
             })
             .collect();
-        for user_id in self.secondary_ids() {
-            reads.push(user_read(&user_id));
-            reads.push(state_read(&AdminDocumentTarget::User { user_id }));
-            reads.push((
-                SYNC_REVISION_KEYSPACE,
-                sync_revision_key(&DocumentTarget::User { user_id }),
-            ));
+        if !self.repeated {
+            for user_id in self.secondary_ids() {
+                reads.push(user_read(&user_id));
+                reads.push(state_read(&AdminDocumentTarget::User { user_id }));
+                reads.push((
+                    SYNC_REVISION_KEYSPACE,
+                    sync_revision_key(&DocumentTarget::User { user_id }),
+                ));
+            }
+            for subject_id in self.merged_subjects() {
+                let key = subject_index_key(&subject_id);
+                reads.push((SUBJECT_CLAIMS_KEYSPACE, key.clone()));
+                reads.push((SUBJECT_INDEX_KEYSPACE, key));
+            }
+            let logins = (self.documents.iter()).flat_map(|held| plan::linked_logins(&held.merged));
+            reads
+                .extend(logins.map(|alias| (FEDERATION_KEYSPACE, alias_claims_key(&alias).into())));
         }
-        for subject_id in self.merged_subjects() {
-            let key = subject_index_key(&subject_id);
-            reads.push((SUBJECT_CLAIMS_KEYSPACE, key.clone()));
-            reads.push((SUBJECT_INDEX_KEYSPACE, key));
-        }
-        let logins = (self.documents.iter()).flat_map(|held| plan::linked_logins(&held.merged));
-        reads.extend(logins.map(|alias| (FEDERATION_KEYSPACE, alias_claims_key(&alias).into())));
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
@@ -550,33 +551,36 @@ impl MergeUsersOperation {
         }
     }
 
-    fn after_write(&mut self) -> MergeTurn {
+    pub(super) fn after_write(&mut self) -> MergeTurn {
         if !self.batch.deletes.is_empty() {
             self.state = MergeState::DeleteStale;
             return Ok(Next::Call(IoCall::Delete(std::mem::take(
                 &mut self.batch.deletes,
             ))));
         }
-        Ok(self.read_fence())
+        self.read_fence()
     }
 
     /// Takes the buckets' fences inside the transaction, so a departing holder's close
     /// rejects or conflicts the merge.
-    fn read_fence(&mut self) -> Next<MergeOutcome> {
+    fn read_fence(&mut self) -> MergeTurn {
         if self.batch.fence.is_empty() {
             return self.mark();
         }
         self.state = MergeState::ReadFence;
-        Next::Call(IoCall::Read(self.batch.fence.reads()))
+        Ok(Next::Call(IoCall::Read(self.batch.fence.reads())))
     }
 
     /// The merged account loses READ everywhere, so encrypted buckets are marked for a new epoch.
-    fn mark(&mut self) -> Next<MergeOutcome> {
+    fn mark(&mut self) -> MergeTurn {
+        if self.repeated && !self.cutoff_raised && !self.roles_changed {
+            return self.committed();
+        }
         self.state = MergeState::Marks;
         let marks = DueMarks::new(None, self.now_ms);
         let first = marks.first();
         self.marks = Some(marks);
-        Next::Call(first)
+        Ok(Next::Call(first))
     }
 
     /// The cutoff of every credential of the merged account issued before the merge.
@@ -596,6 +600,9 @@ impl MergeUsersOperation {
     /// Wakes the outbox drain after the commit; a failed timer leaves the outbox retryable.
     fn committed(&mut self) -> MergeTurn {
         let output = self.outcome.take().ok_or(MergeError::NotFinished)?;
+        if self.repeated && !self.cutoff_outbox && !self.roles_changed {
+            return Ok(Next::Done(output));
+        }
         let calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
         Ok(Next::Then { output, calls })
     }
@@ -648,13 +655,6 @@ impl MergeUsersOperation {
                 self.vault = merged;
                 Ok(self.transaction())
             }
-            (MergeState::Cutoff, result) => {
-                result
-                    .child::<RealmConfigDocument, RevokeTokenError>()?
-                    .map_err(|error| MergeError::Cutoff(error.to_string()))?;
-                let outcome = self.outcome.take().ok_or(MergeError::NotFinished)?;
-                self.finish(outcome)
-            }
             (MergeState::Transaction, result) => {
                 let outcome = result.child::<MergeOutcome, MergeError>()??;
                 self.finish(outcome)
@@ -675,10 +675,13 @@ impl MergeUsersOperation {
                 if let Some(call) = revocation.next(result).map_err(cutoff)? {
                     return Ok(Next::Call(call));
                 }
-                revocation
-                    .outcome()
-                    .and_then(|revoked| revoked.result())
-                    .map_err(cutoff)?;
+                let revoked = revocation.outcome().map_err(cutoff)?;
+                self.cutoff_raised = revoked.cutoff_raised;
+                self.cutoff_outbox = revoked.outbox;
+                revoked.result().map_err(cutoff)?;
+                if self.repeated {
+                    return Ok(self.read_documents());
+                }
                 self.state = MergeState::RecheckVault;
                 let token = self.config.merged_token.clone();
                 Ok(Next::Call(self.read_vault(self.merged_id(), token)))
@@ -707,7 +710,7 @@ impl MergeUsersOperation {
             }
             (MergeState::DeleteStale, result) => {
                 result.done()?;
-                Ok(self.read_fence())
+                self.read_fence()
             }
             (MergeState::ReadFence, IoResult::Values(values)) => {
                 let keys = self.batch.fence.reads().into_iter().map(|(_, key)| key);
@@ -715,7 +718,7 @@ impl MergeUsersOperation {
                 if !self.batch.fence.admits(&rows) {
                     return Err(MergeError::PlacementFenced);
                 }
-                Ok(self.mark())
+                self.mark()
             }
             (MergeState::Marks, result) => {
                 let marks = self.marks.as_mut().ok_or(MergeError::NotFinished)?;

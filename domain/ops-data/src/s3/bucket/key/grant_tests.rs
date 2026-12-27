@@ -156,6 +156,41 @@ fn unlocked_grant_seals() {
 }
 
 #[test]
+fn merged_grantee_seals() {
+    // The grant names an account that was merged into user(9), whose key gets the copy.
+    let KeyLookup::Keys(mut records) = keys() else {
+        panic!("the grantee has a key");
+    };
+    records[0].user_id = user(9);
+    let lookup = KeyLookup::Merged(user(9), Box::new(KeyLookup::Keys(records)));
+    let (mut operation, turn) = started(lookup, true);
+    let Ok(Next::Call(IoCall::Effect(effect))) = &turn else {
+        panic!("expected sealing with the unlocked key, got {turn:?}");
+    };
+    let Some(BlobEffect::SealUnlocked { key, holders, .. }) = effect.as_blob() else {
+        panic!("expected sealing with the unlocked key, got {turn:?}");
+    };
+    assert_eq!(holders[0].user_id, user(9));
+    let copy = SealedCopy {
+        key: *key,
+        user_id: user(9),
+        key_record: holders[0].key_record,
+        key_id: holders[0].key_id.clone(),
+        enc: [0; 32],
+        ciphertext: vec![0; 48],
+        created_at_ms: 9,
+    };
+    let copies = vec![copy];
+    let event = Event::blob(BlobEvent::CopiesSealed { copies });
+    let (grant, copies) = written_grant(&sealed(&mut operation, event));
+    assert_eq!(
+        (grant.user_id, grant.state, copies),
+        (user(7), GrantState::Ready, 1)
+    );
+    assert_eq!(committed(operation).state, HolderState::Ready);
+}
+
+#[test]
 fn locked_grant_waits() {
     let (mut operation, _) = started(keys(), true);
     let locked = BlobError::BucketKey(BucketKeyError::Locked(BUCKET_ID));

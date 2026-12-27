@@ -202,6 +202,39 @@ fn merged_accounts_once() {
 }
 
 #[test]
+fn primary_copy_counts() {
+    // Only the older account holds the bucket, and the account it was merged into has the copy.
+    let (older, primary) = (user(1), user(2));
+    let records = |lookup| match lookup {
+        KeyLookup::Keys(records) => records,
+        other => panic!("no keys: {other:?}"),
+    };
+    let both = [keys(primary, false), keys(older, true)].map(records);
+    let answer = Box::new(KeyLookup::Keys(both.concat()));
+    let lookups = BTreeMap::from([(older, KeyLookup::Merged(primary, answer))]);
+    for copies in [vec![copy(primary)], vec![copy(older), copy(primary)]] {
+        let report = resolve_holders(older, &BTreeSet::new(), &[], &lookups, &copies);
+        assert_eq!(report.holder(older).unwrap().state, HolderState::Ready);
+        // The code of the older vault says nothing about the vault that is left.
+        let recovery = report.recovery;
+        assert_eq!(
+            (recovery.ready_holders, recovery.ready_with_recovery),
+            (1, 0)
+        );
+    }
+    // While the directory of the primary is silent, nobody knows whether its copy can be recovered.
+    let answer = Box::new(keys(older, true));
+    let lookups = BTreeMap::from([
+        (older, KeyLookup::Merged(primary, answer)),
+        (primary, KeyLookup::Unavailable),
+    ]);
+    let report = resolve_holders(older, &BTreeSet::new(), &[], &lookups, &[copy(primary)]);
+    assert_eq!(report.holder(older).unwrap().state, HolderState::Ready);
+    assert_eq!(report.recovery.state, RecoveryState::Unknown);
+    assert!(!report.complete);
+}
+
+#[test]
 fn recovery_needs_copy() {
     let creator = user(1);
     let KeyLookup::Keys(mut records) = keys(creator, false) else {

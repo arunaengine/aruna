@@ -19,7 +19,7 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::encryption::{
     BucketHolder, BucketKeyError, BucketKeyRef, GrantState, SealedCopy,
 };
-use aruna_core::structs::storage::holders::{KeyLookup, resolve_holders};
+use aruna_core::structs::storage::holders::{KeyLookup, person_of, resolve_holders};
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_core::user::id::UserId;
 use std::collections::{BTreeMap, BTreeSet};
@@ -81,6 +81,8 @@ pub struct SealMissingOperation {
     creator: Option<UserId>,
     admins: BTreeSet<UserId>,
     grants: Vec<BucketHolder>,
+    /// The accounts that have a copy of this generation.
+    copied: BTreeSet<UserId>,
     sealed: Vec<UserId>,
 }
 
@@ -102,6 +104,7 @@ impl SealMissingOperation {
             creator: None,
             admins: BTreeSet::new(),
             grants: Vec::new(),
+            copied: BTreeSet::new(),
             sealed: Vec::new(),
         }
     }
@@ -130,6 +133,7 @@ impl SealMissingOperation {
 
     /// Seals to every key of the holders that has no copy of this generation yet.
     fn seal(&mut self, copies: Vec<SealedCopy>) -> Step {
+        self.copied = copies.iter().map(|copy| copy.user_id).collect();
         let creator = self.creator.unwrap_or_default();
         let (admins, lookups) = (&self.admins, &self.input.lookups);
         let report = resolve_holders(creator, admins, &self.grants, lookups, &copies);
@@ -150,19 +154,22 @@ impl SealMissingOperation {
         Ok(Next::Call(IoCall::Effect(Box::new(seal))))
     }
 
-    /// Stores the copies and marks the explicit grants they made ready.
+    /// Stores the copies and marks the grants whose holder has one now, also from before.
     fn write(&mut self, copies: Vec<SealedCopy>) -> Step {
         if copies.iter().any(|copy| copy.key != self.input.key) {
             return Err(SealMissingError::OtherGeneration);
         }
         let users: BTreeSet<_> = copies.iter().map(|copy| copy.user_id).collect();
+        self.copied.extend(&users);
         let mut writes = Vec::new();
         for copy in &copies {
             let value = copy.to_bytes()?;
             writes.push((KEY_COPY_KEYSPACE, copy.key().into(), value.into()));
         }
         for grant in &mut self.grants {
-            if users.contains(&grant.user_id) && grant.state == GrantState::Pending {
+            let person = person_of(&self.input.lookups, grant.user_id);
+            let ready = [grant.user_id, person].map(|user| self.copied.contains(&user));
+            if ready.contains(&true) && grant.state == GrantState::Pending {
                 grant.state = GrantState::Ready;
                 let value = grant.to_bytes()?;
                 writes.push((BUCKET_HOLDER_KEYSPACE, grant.key().into(), value.into()));

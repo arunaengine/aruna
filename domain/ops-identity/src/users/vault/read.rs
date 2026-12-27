@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -12,12 +13,13 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::{Event, NetEvent, VaultFetchEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{USER_KEY_KEYSPACE, VAULT_REVISION_KEYSPACE};
+use aruna_core::metadata::AuthToken;
 use aruna_core::operation::{Operation, SubOperation, boxed_suboperation};
-use aruna_core::rows::values;
+use aruna_core::rows::{PrefixPages, values};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::identity::user::vault::{
     MAX_KEY_RECORDS, MAX_VAULT_HEADS, UserKeyRecord, VaultRecords, VaultRevision,
-    retain_newest_keys, user_record_prefix,
+    retain_newest_keys, user_record_key, user_record_prefix,
 };
 use aruna_core::types::{Key, Value};
 use aruna_core::user::id::UserId;
@@ -28,7 +30,10 @@ use aruna_core::placement::{
     PlacementResolveError, holds_placement, plan_target_placement, read_holder_sets,
 };
 
-use crate::forward::fetch::{Answer, Budget, Fetched, HolderFetchOperation, HolderRecord};
+use crate::forward::fetch::{
+    Answer, Budget, FanoutOperation, FetchError, Fetched, HolderFetchOperation, HolderRecord,
+    PeerAnswer,
+};
 use aruna_core::metadata::protocol::{MetadataReadError, MetadataTransportMessage};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -111,13 +116,7 @@ impl Operation for ReadVaultOperation {
     type Error = ReadVaultError;
 
     fn first(&mut self) -> ReadTurn {
-        let target = DocumentTarget::RealmConfig {
-            realm_id: self.config.realm_id,
-        };
-        Ok(Next::Call(IoCall::Read(vec![(
-            target.storage_keyspace(),
-            target.storage_key(),
-        )])))
+        Ok(Next::Call(config_read(self.config.realm_id)))
     }
 
     fn next(&mut self, result: IoResult) -> ReadTurn {
@@ -165,7 +164,10 @@ impl ReadVaultOperation {
     }
 
     fn reads_heads(&self) -> bool {
-        matches!(self.config.query, VaultQuery::Heads { .. })
+        matches!(
+            self.config.query,
+            VaultQuery::Heads { .. } | VaultQuery::HeadsPage { .. }
+        )
     }
 
     fn fetch_call(&self, holders: HolderList<MAX_FETCH_HOLDERS>) -> IoCall {
@@ -255,12 +257,9 @@ impl ReadVaultOperation {
             VaultFetchEvent::Fetched { records, .. } => {
                 let records = *records;
                 let fits = match (&records, self.reads_heads()) {
-                    (VaultRecords::Heads(heads), true) => heads.iter().all(|head| {
-                        head.user_id == user_id
-                            && head.realm_id == realm_id
-                            && head.validate().is_ok()
-                            && head.origin_signed()
-                    }),
+                    (VaultRecords::Heads(heads), true) => {
+                        heads.iter().all(|head| valid_head(head, realm_id, user_id))
+                    }
                     (VaultRecords::Keys(keys), false) => keys.iter().all(|key| {
                         key.user_id == user_id
                             && key.realm_id == realm_id
@@ -282,11 +281,247 @@ impl ReadVaultOperation {
     }
 }
 
+type AllTurn = Result<Next<Vec<VaultRevision>>, ReadVaultError>;
+
+/// Collects every vault head across all holders, paging locally and remotely; any holder
+/// failure aborts the read instead of returning a partial view.
+#[derive(Debug, PartialEq)]
+pub struct AllHeadsOperation {
+    config: ReadVaultConfig,
+    stage: AllStage,
+    pages: PrefixPages,
+    pending: Vec<(NodeId, Option<Ulid>)>,
+    started_ms: Option<u64>,
+    now_ms: u64,
+    heads: Vec<VaultRevision>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AllStage {
+    Config,
+    Local,
+    Peers,
+}
+
+impl Operation for AllHeadsOperation {
+    type Output = Vec<VaultRevision>;
+    type Error = ReadVaultError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        self.started_ms.get_or_insert(now_ms);
+    }
+
+    fn first(&mut self) -> AllTurn {
+        match self.stage {
+            AllStage::Peers => self.ask_peers(),
+            _ => Ok(Next::Call(config_read(self.config.realm_id))),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> AllTurn {
+        match self.stage {
+            AllStage::Config => {
+                let [value] = values::<1>(result)?;
+                self.route(value)
+            }
+            AllStage::Local => self.take_local(result),
+            AllStage::Peers => self.take_peers(result),
+        }
+    }
+}
+
+impl AllHeadsOperation {
+    pub fn new(config: ReadVaultConfig) -> Self {
+        let pages = PrefixPages::new(
+            VAULT_REVISION_KEYSPACE,
+            user_record_prefix(config.user_id),
+            MAX_VAULT_HEADS,
+        );
+        Self {
+            config,
+            stage: AllStage::Config,
+            pages,
+            pending: Vec::new(),
+            started_ms: None,
+            now_ms: 0,
+            heads: Vec::new(),
+        }
+    }
+
+    /// Reads every vault head from the named peer holders directly, without reading local rows.
+    pub fn from_peers(config: ReadVaultConfig, peers: Vec<NodeId>) -> Self {
+        Self {
+            stage: AllStage::Peers,
+            pending: peers.into_iter().map(|peer| (peer, None)).collect(),
+            ..Self::new(config)
+        }
+    }
+
+    fn auth_token(&self) -> Option<AuthToken> {
+        match &self.config.query {
+            VaultQuery::Heads { auth_token } | VaultQuery::HeadsPage { auth_token, .. } => {
+                auth_token.clone()
+            }
+            VaultQuery::Keys => None,
+        }
+    }
+
+    fn route(&mut self, value: Option<Value>) -> AllTurn {
+        let config =
+            RealmConfigDocument::from_bytes(&value.ok_or(ReadVaultError::RealmConfigMissing)?)?;
+        let target = DocumentTarget::VaultRevision {
+            realm_id: self.config.realm_id,
+            user_id: self.config.user_id,
+            revision_id: Ulid::nil(),
+        };
+        let plan = plan_target_placement(&config, &target, Default::default())?
+            .ok_or(ReadVaultError::PlacementUnavailable)?;
+        let node_id = self.config.node_id;
+        self.pending = plan
+            .holders
+            .into_iter()
+            .filter(|holder| *holder != node_id)
+            .map(|peer| (peer, None))
+            .collect();
+        if holds_placement(&config, &plan.placement, node_id) {
+            self.stage = AllStage::Local;
+            return Ok(Next::Call(self.pages.call()));
+        }
+        if self.pending.is_empty() {
+            return Err(ReadVaultError::Unavailable(
+                "the vault has no holder".to_string(),
+            ));
+        }
+        self.stage = AllStage::Peers;
+        self.ask_peers()
+    }
+
+    fn take_local(&mut self, result: IoResult) -> AllTurn {
+        for (_, value) in self.pages.take(result)? {
+            self.heads.push(VaultRevision::from_bytes(&value)?);
+        }
+        if !self.pages.done() {
+            return Ok(Next::Call(self.pages.call()));
+        }
+        self.stage = AllStage::Peers;
+        self.ask_peers()
+    }
+
+    fn ask_peers(&mut self) -> AllTurn {
+        if self.pending.is_empty() {
+            let mut heads = std::mem::take(&mut self.heads);
+            heads.sort_by_key(|head| head.revision_id);
+            heads.dedup();
+            return Ok(Next::Done(heads));
+        }
+        let elapsed = self
+            .started_ms
+            .map_or(0, |started| self.now_ms.saturating_sub(started));
+        let timeout = self
+            .config
+            .deadline
+            .saturating_sub(Duration::from_millis(elapsed));
+        if timeout.is_zero() {
+            return Err(ReadVaultError::Unavailable(
+                "vault read timed out".to_string(),
+            ));
+        }
+        let requests = self
+            .pending
+            .iter()
+            .map(|(peer, after)| {
+                let auth_token = self.auth_token();
+                let query = match after {
+                    None => VaultQuery::Heads { auth_token },
+                    Some(after) => VaultQuery::HeadsPage {
+                        auth_token,
+                        after: *after,
+                    },
+                };
+                let user_id = self.config.user_id;
+                (
+                    *peer,
+                    MetadataTransportMessage::FetchVaultRecords { user_id, query },
+                )
+            })
+            .collect();
+        Ok(Next::Call(IoCall::child(FanoutOperation::new(
+            requests,
+            MAX_FETCH_HOLDERS,
+            timeout,
+        ))))
+    }
+
+    fn take_peers(&mut self, result: IoResult) -> AllTurn {
+        let answers = result
+            .child::<Vec<PeerAnswer>, FetchError>()?
+            .map_err(|error| ReadVaultError::Unavailable(error.to_string()))?;
+        let pending = std::mem::take(&mut self.pending);
+        if answers.len() != pending.len() {
+            return Err(ReadVaultError::Unavailable(
+                "incomplete vault holder answers".to_string(),
+            ));
+        }
+        for ((expected, after), (peer, answer)) in pending.into_iter().zip(answers) {
+            if peer != expected {
+                return Err(ReadVaultError::Unavailable(
+                    "unexpected vault holder answer".to_string(),
+                ));
+            }
+            let heads = self.check_page(after, answer)?;
+            if heads.len() == MAX_VAULT_HEADS
+                && let Some(last) = heads.last()
+            {
+                self.pending.push((peer, Some(last.revision_id)));
+            }
+            self.heads.extend(heads);
+        }
+        self.ask_peers()
+    }
+
+    fn check_page(
+        &self,
+        after: Option<Ulid>,
+        answer: Result<MetadataTransportMessage, String>,
+    ) -> Result<Vec<VaultRevision>, ReadVaultError> {
+        let heads = match answer.map_err(ReadVaultError::Unavailable)? {
+            MetadataTransportMessage::FetchedVaultRecords {
+                result: Ok(VaultRecords::Heads(heads)),
+            } => heads,
+            MetadataTransportMessage::FetchedVaultRecords {
+                result: Err(MetadataReadError::Unauthorized | MetadataReadError::Forbidden),
+            } => return Err(ReadVaultError::Denied),
+            MetadataTransportMessage::FetchedVaultRecords {
+                result: Ok(VaultRecords::Keys(_)),
+            } => return Err(ReadVaultError::ForeignRecords),
+            _ => {
+                return Err(ReadVaultError::Unavailable(
+                    "a vault holder did not answer".to_string(),
+                ));
+            }
+        };
+        let mut cursor = after;
+        let valid = heads.len() <= MAX_VAULT_HEADS
+            && heads.iter().all(|head| {
+                let ok = valid_head(head, self.config.realm_id, self.config.user_id)
+                    && cursor.is_none_or(|prev| head.revision_id > prev);
+                cursor = Some(head.revision_id);
+                ok
+            });
+        if !valid {
+            return Err(ReadVaultError::ForeignRecords);
+        }
+        Ok(heads)
+    }
+}
+
 /// Reads one user's vault heads, or all its newest key records page by page, on this holder.
 #[derive(Debug, PartialEq)]
 pub struct LocalRecordsOperation {
     user_id: UserId,
     heads: bool,
+    after: Option<Key>,
     keys: Vec<UserKeyRecord>,
 }
 
@@ -295,7 +530,7 @@ impl Operation for LocalRecordsOperation {
     type Error = MetadataReadError;
 
     fn first(&mut self) -> Result<Next<VaultRecords>, MetadataReadError> {
-        Ok(self.page(None))
+        Ok(self.page(self.after.clone()))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<VaultRecords>, MetadataReadError> {
@@ -327,6 +562,17 @@ impl LocalRecordsOperation {
         Self {
             user_id,
             heads,
+            after: None,
+            keys: Vec::new(),
+        }
+    }
+
+    /// One page of vault heads strictly after `after`.
+    pub fn heads_after(user_id: UserId, after: Ulid) -> Self {
+        Self {
+            user_id,
+            heads: true,
+            after: Some(user_record_key(user_id, after)),
             keys: Vec::new(),
         }
     }
@@ -334,6 +580,35 @@ impl LocalRecordsOperation {
     fn page(&self, after: Option<Key>) -> Next<VaultRecords> {
         Next::Call(page_call(self.user_id, self.heads, after))
     }
+}
+
+/// Digests of payloads not retired by another observed head, deduplicated in sorted order.
+pub fn live_digests(heads: &[VaultRevision]) -> Vec<[u8; 32]> {
+    let retired: BTreeSet<Ulid> = heads
+        .iter()
+        .flat_map(|head| head.predecessors.iter().copied())
+        .collect();
+    let mut digests: Vec<[u8; 32]> = heads
+        .iter()
+        .filter(|head| !retired.contains(&head.revision_id))
+        .filter_map(|head| head.payload.as_deref())
+        .map(|payload| *blake3::hash(payload.as_bytes()).as_bytes())
+        .collect();
+    digests.sort_unstable();
+    digests.dedup();
+    digests
+}
+
+fn config_read(realm_id: RealmId) -> IoCall {
+    let target = DocumentTarget::RealmConfig { realm_id };
+    IoCall::Read(vec![(target.storage_keyspace(), target.storage_key())])
+}
+
+fn valid_head(head: &VaultRevision, realm_id: RealmId, user_id: UserId) -> bool {
+    head.user_id == user_id
+        && head.realm_id == realm_id
+        && head.validate().is_ok()
+        && head.origin_signed()
 }
 
 impl HolderRecord for VaultRecords {
