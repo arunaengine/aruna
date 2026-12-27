@@ -280,6 +280,61 @@ async fn poll_login_denied() {
     handle.abort();
 }
 
+// Only the answers that ask for patience keep the client polling.
+#[tokio::test]
+async fn poll_unknown_refused() {
+    for (answer, pending) in [
+        (r#"{"error":"authorization_pending"}"#, true),
+        (r#"{"error":"slow_down"}"#, true),
+        (r#"{"error":"invalid_client"}"#, false),
+        ("not json", false),
+    ] {
+        let router = Router::new().route(
+            "/api/accounts/deviceauth/token",
+            post(move || async move { (StatusCode::BAD_REQUEST, answer) }),
+        );
+        let (base_url, handle) = spawn_mock(router).await;
+        let (_dir, state, auth) = setup_state().await;
+        let state = Arc::new(state.with_chatgpt_urls(base_url.clone(), base_url.clone()));
+        let status = AssistantProviderStatus::PendingLogin;
+        let expires_at = unix_timestamp_secs() + 900;
+        let provider_id = seed_login(&state, &auth, base_url, status, expires_at).await;
+        let polled = poll_login(State(state), UnrestrictedAuth(auth), Path(provider_id)).await;
+        match polled {
+            Ok((_, Json(body))) => assert!(pending && body.status == "pending", "{answer}"),
+            Err(error) => {
+                assert!(!pending, "{answer}");
+                assert!(matches!(error, ServerError::BadGatewayReason(_)));
+            }
+        }
+        handle.abort();
+    }
+}
+
+// The clock stands still from the moment the issuer has the request, which it never answers.
+#[tokio::test]
+async fn silent_issuer_ends() {
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let seen = asked.clone();
+    let router = Router::new().route(
+        "/api/accounts/deviceauth/usercode",
+        post(move || async move {
+            seen.notify_one();
+            std::future::pending::<StatusCode>().await
+        }),
+    );
+    let (base_url, handle) = spawn_mock(router).await;
+    let (_dir, state, auth) = setup_state().await;
+    let state = Arc::new(state.with_chatgpt_urls(base_url.clone(), base_url));
+    let login = tokio::spawn(start_login(State(state), UnrestrictedAuth(auth), None));
+    asked.notified().await;
+    tokio::time::pause();
+    let ended = tokio::time::timeout(2 * ISSUER_TIMEOUT, login).await;
+    let error = ended.expect("the login ends").unwrap().unwrap_err();
+    assert!(matches!(error, ServerError::BadGatewayReason(_)));
+    handle.abort();
+}
+
 #[tokio::test]
 async fn poll_login_expired() {
     let (_dir, state, auth) = setup_state().await;
@@ -421,6 +476,10 @@ fn parses_interval_forms() {
     let from_other: IntervalWrapper =
         serde_json::from_value(serde_json::json!({ "interval": true })).unwrap();
     assert_eq!(from_other.interval, 5);
+    let omitted: DeviceCodeResponse =
+        serde_json::from_value(serde_json::json!({ "device_auth_id": "dev-1", "user_code": "A" }))
+            .unwrap();
+    assert_eq!(omitted.interval, 5);
 }
 
 #[test]
