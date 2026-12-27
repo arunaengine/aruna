@@ -249,7 +249,8 @@ or a restored backup, and `aruna-doctor sql-export` writes it to a file for SQLi
 
 On Linux, you can launch a three-node test realm as local processes with a test login server and a
 web portal for each node. Prerequisites: Rust (see [rust-toolchain.toml](rust-toolchain.toml)),
-[`just`](https://github.com/casey/just), `curl`, `ss`, and Docker (for the login server).
+`clang` and `mold` (on x86-64), [`just`](https://github.com/casey/just), `curl`, `ss`, and Docker
+(for the login server).
 
 ```bash
 just preview          # three nodes, a login server, and a portal per node
