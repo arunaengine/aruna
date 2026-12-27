@@ -403,15 +403,15 @@ async fn stage_failure_releases() {
             "{stage:?}: {error}"
         );
 
-        // Cleanup released every store handle: reopening the same root works. An aborted task may
-        // drop its handle a moment later.
+        // Cleanup released every store handle: reopening the same root works. This runtime drops an
+        // aborted task, and the handle in it, only once the test yields.
         let reopen = || aruna_storage::storage::worker::FjallStorage::open(&path);
         let mut reopened = reopen();
         for _ in 0..100 {
             if reopened.is_ok() {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
             reopened = reopen();
         }
         assert!(

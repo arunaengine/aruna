@@ -71,7 +71,7 @@ fn held(nodes: &[(u8, RealmNodeKind)]) -> (StartHoldOperation, HoldTurn) {
 // A node that was only switched off has no hold, and a restored one without others waits for
 // nobody: the only node of a realm and a device.
 #[test]
-fn alone_opens_at_once() {
+fn alone_opens_directly() {
     let mut started = StartHoldOperation::new(node(1), REALM);
     let mark = IoCall::Read(vec![hold_row()]);
     assert_eq!(started.first(), Ok(Next::Call(mark)));
