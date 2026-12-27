@@ -1296,6 +1296,28 @@ async fn bounds_limit_range() {
     assert_eq!(keys(before), vec!["b", "c", "d"]);
 }
 
+// A range that starts inside a listed folder never goes back to its lower bound after the folder.
+#[tokio::test]
+async fn bounds_after_group() {
+    let (_temp_handle, storage_handle) = test_storage();
+    let driver_ctx = test_context(storage_handle.clone());
+    let created_by = UserId::local(Ulid::generate(), RealmId([7u8; 32]));
+    seed_materialized_keys(&storage_handle, "bucket", &["d/z", "e", "f"], created_by).await;
+    seed_deleted_keys(&storage_handle, "bucket", &["e1", "e2", "e3"], created_by).await;
+    let token = ListContinuationToken {
+        last_key: BlobHeadKey::object_prefix("bucket", "d/").unwrap(),
+        last_common_prefix: Some("d/".to_string()),
+    };
+    let list = ListBucketOperation::new(delimiter_input(3, Some(token), Some("/")))
+        .with_bounds("d/m".to_string(), None);
+    let page = drive(list, &driver_ctx).await.unwrap();
+    assert!(page.common_prefixes.is_empty());
+    let keys: Vec<_> = (page.objects.iter())
+        .map(|object| object.head.key.as_str())
+        .collect();
+    assert_eq!(keys, ["e", "f"]);
+}
+
 #[tokio::test]
 async fn strict_refuses_broken() {
     let (_temp_handle, storage_handle) = test_storage();
