@@ -791,7 +791,7 @@ The bundle covers one node at one instant. It does not cover:
 - TLS certificates and keys, `PORTAL_LEGAL` files, `SPOOL_PATH`, `ARUNA_VFS_STAGE_DIR`, and
   `ARUNA_COMPUTE_STATE_ROOT`.
 - Changes the rest of the realm made after the bundle was written. The restored node catches up
-  through document sync once it runs again.
+  through document sync once it runs again. [Keep users away](#restoring-from-backup) until then.
 
 Stored blob locations name the blob folder they were written to. Restore the blobs to the same
 `CONTENT_DIR` path the node used before, and keep that path in the restored `.env`. The full text
@@ -877,12 +877,19 @@ the file. Add `--database sqlite` for a node with `ARUNA_DATABASE=sqlite`.
    be brought here with `aruna-doctor migrate`.
 
 3. Move `/srv/aruna/data-restored` into `/srv/aruna/data` (keeping the old directory aside until
-   verified) and start the node with `docker compose up -d`.
-4. On boot, Aruna runs a backing-file check across every bucket. Call
+   verified). Keep users away from the node, for example with a closed firewall for its public
+   ports, and start it with `docker compose up -d`. It must reach the other nodes. Until it has
+   caught up with them it answers with the rights, accounts, tokens, and datasets of the backup, so
+   what was closed or revoked since then can be read again. `/readyz` does not wait for this. Check
+   that the latest changes of the other nodes show here.
+4. Repeat what only this node knew, then let users in again. Files that were deleted and S3 keys
+   that were revoked on this node after the backup are back, so delete and revoke them again. New
+   files, and all changes that had not reached another node, are lost.
+5. On boot, Aruna runs a backing-file check across every bucket. Call
    `GET /api/v1/data/buckets/{bucket}/storage/check` once it has finished. Page by page (`next`, then
    `after`), it lists the current versions that you may read and whose object is missing. It does not
    look at older versions, and `progress.failed` counts those that it could not check.
-5. A restored node launches and resubmits no compute: it keeps its start fence, advertises compute
+6. A restored node launches and resubmits no compute: it keeps its start fence, advertises compute
    as draining and logs a warning at each start. An executor may have run a job after the backup,
    so its submitters first cancel each job that must not run again with
    `POST /api/v1/compute/jobs/{job_id}/cancel` and confirm it; the fence stays while that is open.
