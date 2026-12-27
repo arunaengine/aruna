@@ -523,6 +523,7 @@ mod call_tests {
             peers: Vec::new(),
             actor: iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
             generation: 3,
+            leaving: false,
         });
         let mut operation = PidTransitionOperation::new(route.clone(), document(), failure());
         operation.first().unwrap();

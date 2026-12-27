@@ -26,7 +26,6 @@ use aruna_core::types::{Key, Value};
 use byteview::ByteView;
 use ulid::Ulid;
 
-use aruna_core::placement::fence;
 use aruna_ops_data::metadata::id_mapping::MappingRoute;
 use aruna_ops_identity::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
@@ -174,9 +173,8 @@ impl Operation for ChangeLinkOperation {
         match (self.state, result) {
             (State::Read, result) => self.keep_rows(result),
             (State::Fence, result) => {
-                let [value] = values::<1>(result)?;
-                let generation = self.route.as_ref().map_or(0, |route| route.generation);
-                if !fence::admits(value.as_ref(), generation) {
+                let closed = result.values()?;
+                if !(self.route.as_ref()).is_none_or(|route| route.admits(&closed)) {
                     return Err(LinkError::Fenced);
                 }
                 let stored = self.stored.take();
@@ -230,10 +228,10 @@ impl ChangeLinkOperation {
         // A departing holder's close either rejects this write or conflicts with it.
         match self.route.as_ref().filter(|route| route.generation > 0) {
             Some(route) => {
-                let row = fence::fence_read(&route.realm_id, &route.placement);
+                let rows = route.fences();
                 self.stored = stored;
                 self.state = State::Fence;
-                Ok(Next::Call(IoCall::Read(vec![row])))
+                Ok(Next::Call(IoCall::Read(rows)))
             }
             None => self.plan(stored),
         }

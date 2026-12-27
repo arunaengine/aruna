@@ -17,14 +17,14 @@ use aruna_core::structs::persistent_id::{
     persistent_id_target, secondary_index_entries,
 };
 use aruna_core::structs::placement::record::PlacementRef;
-use aruna_core::types::TxnId;
+use aruna_core::types::{Key, TxnId, Value};
 use byteview::ByteView;
 use thiserror::Error;
 use ulid::Ulid;
 
 use crate::metadata::create_document::resolve_metadata_id;
-use aruna_core::placement::fence::{admits, fence_read};
-use aruna_core::placement::resolve_shard_holders;
+use aruna_core::placement::fence::{admits, document_fence_read, fence_read};
+use aruna_core::placement::{resolve_shard_holders, retained_departing_holder};
 use aruna_ops_identity::sync::outbox::record::{new_identified_record, outbox_write_entry};
 
 #[derive(Debug, Error, PartialEq)]
@@ -97,10 +97,7 @@ pub fn mapping_answer(result: IoResult) -> Result<Option<PersistentIdMapping>, P
 /// The read of the mapping bucket's write fence, when the route resolved at a fenced generation.
 pub fn fence_call(route: &Option<MappingRoute>) -> Option<IoCall> {
     let route = route.as_ref().filter(|route| route.generation > 0)?;
-    Some(IoCall::Read(vec![fence_read(
-        &route.realm_id,
-        &route.placement,
-    )]))
+    Some(IoCall::Read(route.fences()))
 }
 
 /// Checks a [`fence_call`] answer: a bucket closed past the route's generation refuses writes.
@@ -108,8 +105,8 @@ pub fn fence_answer(
     route: &Option<MappingRoute>,
     result: IoResult,
 ) -> Result<(), PersistentIdError> {
-    let generation = route.as_ref().map_or(0, |route| route.generation);
-    match admits(result.value()?.as_ref(), generation) {
+    let closed = result.values()?;
+    match route.as_ref().is_none_or(|route| route.admits(&closed)) {
         true => Ok(()),
         false => Err(PersistentIdError::PlacementFenced),
     }
@@ -127,6 +124,24 @@ pub struct MappingRoute {
     /// Activation generation the mapping's bucket resolved at. `0` means the
     /// realm has no activation yet, so no transition can be in flight.
     pub generation: u64,
+    /// Whether `actor` left the bucket and has not reported its last change yet.
+    pub leaving: bool,
+}
+
+impl MappingRoute {
+    /// The fences a write reads. A node that leaves also reads the one it closes before its report,
+    /// since what it publishes behind the report counts nowhere.
+    pub fn fences(&self) -> Vec<(&'static str, Key)> {
+        let mut rows = vec![fence_read(&self.realm_id, &self.placement)];
+        rows.extend((self.leaving).then(|| document_fence_read(&self.realm_id, &self.placement)));
+        rows
+    }
+
+    /// Whether the read `fences` admit the write.
+    pub fn admits(&self, fences: &[Option<Value>]) -> bool {
+        fences.len() == 1 + usize::from(self.leaving)
+            && (fences.iter()).all(|value| admits(value.as_ref(), self.generation))
+    }
 }
 
 /// The route for a caller that already holds the realm config, such as the delete
@@ -144,6 +159,7 @@ pub fn mapping_route_for(
         peers: resolve_shard_holders(config, &placement),
         actor,
         generation: aruna_core::placement::fence::write_generation(config, &placement).unwrap_or(0),
+        leaving: retained_departing_holder(config, &placement, actor),
     })
 }
 

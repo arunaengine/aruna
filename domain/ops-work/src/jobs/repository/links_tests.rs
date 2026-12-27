@@ -375,6 +375,7 @@ fn route(generation: u64) -> MappingRoute {
         peers: vec![iroh::SecretKey::from_bytes(&[9; 32]).public()],
         actor: link().owner_node,
         generation,
+        leaving: false,
     }
 }
 
@@ -456,6 +457,24 @@ fn closed_fence_refuses() {
     let mut op = operation(LinkChange::Patch(LinkPatch::default())).routed(Some(route(3)));
     let step = fenced(&mut op, Some(&link), Some(3));
     assert_eq!(outcome(step), Err(LinkError::Fenced));
+}
+
+// A server that left the shard closes a second fence before it reports its last change. A link
+// changed behind that report would count on some servers only.
+#[test]
+fn leaving_node_refuses() {
+    let link = link();
+    let mut route = route(3);
+    route.leaving = true;
+    for (closed, refused) in [(2u64, false), (3, true)] {
+        let change = LinkChange::Patch(LinkPatch::default());
+        let mut op = operation(change).routed(Some(route.clone()));
+        let step = read(&mut op, Some(&link));
+        assert!(matches!(&step, Ok(Next::Call(IoCall::Read(reads))) if reads.len() == 2));
+        let closed = ByteView::from(closed.to_be_bytes().to_vec());
+        let step = op.next(IoResult::Values(vec![None, Some(closed)]));
+        assert_eq!(step == Err(LinkError::Fenced), refused);
+    }
 }
 
 #[test]
