@@ -3674,10 +3674,10 @@ async fn delivers_to_distributed() {
     let row = read_value(handle, S3_BUCKET_KEYSPACE, name.clone()).await;
     let mut bucket = BucketInfo::from_bytes(&row.unwrap()).unwrap();
 
-    let deliver = async |create_only| {
+    let deliver = async |source_ref: &str, target: &str, create_only| {
         let request = HostRpcRequest::DeliverOutput {
-            source_ref: String::new(),
-            target_path: "made/".into(),
+            source_ref: source_ref.into(),
+            target_path: target.into(),
             create_only,
         };
         let call = AnswerCallOperation::new(run.clone(), runs.call_node(), 1, request);
@@ -3688,15 +3688,19 @@ async fn delivers_to_distributed() {
         bucket.distribution = Some(binding(&snapshot, member, 5));
         let row = bucket.to_bytes().unwrap();
         write(context, S3_BUCKET_KEYSPACE, name.clone(), row).await;
-        let first = deliver(false).await;
-        assert_eq!(
-            matches!(first, HostRpcResult::Delivered { .. }),
-            holds,
-            "{first:?}"
-        );
-        if holds {
-            assert_eq!(deliver(true).await, first);
-        }
+        let folder = match deliver("", "made/", false).await {
+            HostRpcResult::Delivered { location } => location,
+            other => {
+                assert!(!holds, "{other:?}");
+                continue;
+            }
+        };
+        assert!(holds, "{folder}");
+        // The address of a file names its version, which stays when the file must not be replaced.
+        let first = deliver(&folder, "a.txt", false).await;
+        assert!(format!("{first:?}").contains("a.txt?version="), "{first:?}");
+        assert_eq!(deliver(&folder, "a.txt", true).await, first);
+        assert_ne!(deliver(&folder, "a.txt", false).await, first);
     }
 
     for distribution in [None, bucket.distribution.clone()] {
