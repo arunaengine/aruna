@@ -74,21 +74,27 @@ pub enum NextStep {
 }
 
 /// The step of the node `local` after it got `parts`, its own among them. The management node with
-/// the lowest id decides, of all that the joined settings name.
-pub fn next_step(parts: &[NodePart], local: NodeId) -> Result<NextStep, DecisionError> {
+/// the lowest id decides, of all that the joined settings name and that are not `gone` for good.
+pub fn next_step(
+    parts: &[NodePart],
+    gone: &BTreeSet<NodeId>,
+    local: NodeId,
+) -> Result<NextStep, DecisionError> {
     let config = joined_config(parts)?;
     let members = config.sync_eligible_nodes();
     let members = members.map_err(|error| refused(error.to_string()))?;
     let managers = config.nodes.iter();
     let managers = managers.filter(|node| node.kind == RealmNodeKind::Management);
     let managers = managers.filter_map(|node| NodeId::from_str(&node.node_id).ok());
-    match managers.min() {
-        None => Err(refused("the realm has no management node".to_string())),
+    match managers.filter(|node| !gone.contains(node)).min() {
+        None => Err(refused(
+            "the realm has no management node left, and only such a node can decide".to_string(),
+        )),
         Some(first) if first != local => Ok(NextStep::Ask(first)),
         Some(_) => {
             let known: BTreeSet<_> = parts.iter().map(|part| part.node_id).collect();
             let missing: Vec<_> = (members.into_iter())
-                .filter(|node| !known.contains(node))
+                .filter(|node| !known.contains(node) && !gone.contains(node))
                 .collect();
             Ok(match missing.is_empty() {
                 true => NextStep::Decide,
@@ -119,10 +125,11 @@ pub fn joined_config(parts: &[NodePart]) -> Result<RealmConfigDocument, Decision
 }
 
 impl RealmDecision {
-    /// Decides over the `parts` of all nodes, as the node `decider` that holds the `key` of the
-    /// realm. `new_id` makes the ids of events.
+    /// Decides over the `parts` of all nodes but those that are `gone` for good, as the node
+    /// `decider` that holds the `key` of the realm. `new_id` makes the ids of events.
     pub fn of(
         mut parts: Vec<NodePart>,
+        gone: &BTreeSet<NodeId>,
         (decider, key): (NodeId, &NodeCapabilities),
         mut new_id: impl FnMut() -> Ulid,
     ) -> Result<Signed<Self>, DecisionError> {
@@ -135,7 +142,7 @@ impl RealmDecision {
             .iter()
             .map(sum)
             .collect::<Result<_, DecisionError>>()?;
-        let decision = Decision::of(&parts, decider, &mut new_id)?;
+        let decision = Decision::of(&parts, gone, decider, &mut new_id)?;
         let events = decision.sign(key, realm_id, &mut new_id)?;
         let config = decision
             .states
@@ -149,7 +156,8 @@ impl RealmDecision {
         let mut dropped = proven_saves(&parts, &decision.states)?;
         dropped.extend(writes.dropped);
         let told = decision.differences.to_string();
-        let mut report: Vec<_> = told.lines().map(str::to_string).collect();
+        let mut report: Vec<_> = gone.iter().map(gone_line).collect();
+        report.extend(told.lines().map(str::to_string));
         report.extend(writes.told);
         let decision = Self {
             realm_id,
@@ -182,7 +190,13 @@ impl RealmDecision {
         }
         let mut members = decision.members.iter();
         match members.find(|(node_id, _)| *node_id == own.node_id) {
-            None => return Err(refused("this node had no part in the decision".to_string())),
+            None => {
+                return Err(refused(
+                    "the realm decided without this node, so it stays closed. It can only join again \
+                     as a new node with an empty folder"
+                        .to_string(),
+                ));
+            }
             Some((_, sum)) if *sum != own.sum()? => {
                 return Err(refused(
                     "the realm decided with an earlier migration of this node. Migrate all its nodes \
@@ -203,6 +217,15 @@ impl RealmDecision {
         }
         Ok(held)
     }
+}
+
+/// What the report says about the node `gone`, whose part nobody has.
+fn gone_line(gone: &NodeId) -> String {
+    format!(
+        "Node {gone} was left out. So nobody could compare what only it knew: a right that it had \
+         taken back or refused can count again, and changes that it had not sent are lost. Remove it \
+         from the realm. If it comes back, it stays closed"
+    )
 }
 
 /// The replaced saves of vaults. Only a node that holds their shard by the decided `states` can
@@ -253,9 +276,11 @@ fn check_parts(parts: &[NodePart]) -> Result<(), DecisionError> {
 }
 
 impl Decision {
-    /// Joins what the `nodes` hold, as a decision of the node `decider`.
+    /// Joins what the `nodes` hold, as a decision of the node `decider`. Only nodes that are `gone`
+    /// may be missing.
     pub fn of(
         nodes: &[NodePart],
+        gone: &BTreeSet<NodeId>,
         decider: NodeId,
         new_id: &mut impl FnMut() -> Ulid,
     ) -> Result<Self, DecisionError> {
@@ -288,7 +313,7 @@ impl Decision {
         let config = states.iter().find_map(whole_config);
         let config =
             config.ok_or_else(|| refused("the realm has no readable settings".to_string()))?;
-        check_nodes(&config, nodes)?;
+        check_nodes(&config, nodes, gone)?;
         let mut changes = config.placement_transitions.iter();
         if changes.any(|change| !change.is_terminal()) {
             let reason =
@@ -351,14 +376,20 @@ impl Decision {
     }
 }
 
-/// Refuses a decision without a node of the realm, since nobody would see what it lacks.
-fn check_nodes(config: &RealmConfigDocument, nodes: &[NodePart]) -> Result<(), DecisionError> {
+/// Refuses a decision without a node of the realm that is not `gone`, since nobody would see what it
+/// lacks.
+fn check_nodes(
+    config: &RealmConfigDocument,
+    nodes: &[NodePart],
+    gone: &BTreeSet<NodeId>,
+) -> Result<(), DecisionError> {
     let members = config.sync_eligible_nodes();
     let members: BTreeSet<_> = (members.map_err(|error| refused(error.to_string()))?)
         .into_iter()
         .collect();
     let nodes: BTreeSet<_> = nodes.iter().map(|node| node.node_id).collect();
-    if let Some(node_id) = members.difference(&nodes).next() {
+    let mut missing = members.difference(&nodes);
+    if let Some(node_id) = missing.find(|node| !gone.contains(*node)) {
         return Err(refused(format!("the part of node {node_id} is missing")));
     }
     match nodes.difference(&members).next() {
@@ -438,7 +469,13 @@ fn withhold(
         let changes =
             changes.filter(|change| change.target == joined.target && change.cause.denies());
         let changes = changes.map(|change| change.event_id).collect();
-        denied.extend(joined.refused_paths(held.unwrap_or(&empty), &changes));
+        let held = held.unwrap_or(&empty);
+        // A node that gave the same membership by itself does not refuse it any more.
+        let gives = |path: &String| {
+            assignment(path).is_some() && matches!(held.live_values().get(path), Some(Some(_)))
+        };
+        let paths = joined.refused_paths(held, &changes).into_iter();
+        denied.extend(paths.filter(|path| !gives(path)));
     }
     let of_group = matches!(joined.target, AdminDocumentTarget::Group { .. });
     for path in &denied {
@@ -588,9 +625,11 @@ fn lost_administrator<'a>(
         // Nobody could take the role over, so the group stays as it is.
         (None, AdminDocumentTarget::Group { .. }) => Ok(None),
         _ => Err(refused(format!(
-            "{} would have no administrator with an active account any more, since the nodes \
-             removed, refused or switched off different ones. Start the old release on the old \
-             folders, make somebody an administrator there and migrate all nodes again",
+            "{} would have no administrator with an active account, since its nodes do not agree on \
+             one. Nothing was decided. Put the old release back on all nodes, as \
+             `before-migration/report.json` describes. There, on each node, let one of its \
+             administrators make the same person administrator, until every node lists that person. \
+             Then stop all nodes and migrate them again",
             document_name(joined)
         ))),
     }

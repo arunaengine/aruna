@@ -24,7 +24,7 @@ use ed25519_dalek::SigningKey;
 
 /// The decision of the node `decider`, whose events have ids in their order.
 fn decide(nodes: &[NodePart], decider: NodeId) -> Result<Decision, DecisionError> {
-    Decision::of(nodes, decider, &mut new_ids())
+    Decision::of(nodes, &BTreeSet::new(), decider, &mut new_ids())
 }
 
 fn new_ids() -> impl FnMut() -> Ulid {
@@ -173,7 +173,7 @@ fn denied_rights_go() {
             .unwrap();
         Vec::from_iter(roles.roles[&role_id].assigned_users.iter().copied())
     };
-    for states in [vec![settings()], vec![settings(), before]] {
+    for states in [vec![settings()], vec![settings(), before.clone()]] {
         let decision = decided(states.clone(), "no right");
         assert_eq!(holders(&decision), [user(1)], "{}", decision.differences);
         assert!(decision.differences.refused.is_empty());
@@ -192,6 +192,12 @@ fn denied_rights_go() {
             "{entry}"
         );
     }
+    // A node that gave the same membership by itself does not refuse it any more.
+    let mut given = before;
+    let grant = AdminDocumentOperation::GroupAssignmentAdded { role_id, user_id };
+    change(&mut given, 2, grant);
+    let decision = decided(vec![settings(), given], "no right");
+    assert_eq!(holders(&decision), [user_id], "{}", decision.differences);
 }
 
 // Where the nodes store different definitions of a role, only what all of them allow counts.
@@ -232,7 +238,7 @@ fn first_manager_decides() {
     };
     let step = |parts: &[NodeId], local| {
         let parts: Vec<_> = parts.iter().map(|node| part(*node)).collect();
-        next_step(&parts, local).unwrap()
+        next_step(&parts, &BTreeSet::new(), local).unwrap()
     };
     assert_eq!(step(&[second], second), NextStep::Ask(first));
     assert_eq!(step(&[first], first), NextStep::Gather(vec![second]));
@@ -246,9 +252,17 @@ fn first_manager_decides() {
     change(&mut larger.states[0], 2, ensure);
     let parts = [part(first), larger];
     assert_eq!(
-        next_step(&parts, first),
+        next_step(&parts, &BTreeSet::new(), first),
         Ok(NextStep::Gather(vec![node(3)]))
     );
+    // Nobody waits for a node that is gone for good, also if it was the one to decide.
+    let gone = BTreeSet::from([node(3)]);
+    assert_eq!(next_step(&parts, &gone, first), Ok(NextStep::Decide));
+    let gone = BTreeSet::from([first]);
+    let step = next_step(&[part(second)], &gone, second);
+    assert_eq!(step, Ok(NextStep::Decide));
+    let gone = BTreeSet::from([one, two]);
+    assert!(next_step(&[part(second)], &gone, second).is_err());
 }
 
 // Each node takes only a decision that the key of its realm signed and that knew its present part.
@@ -265,8 +279,9 @@ fn checks_the_decision() {
             ..holding(seed, vec![state])
         }
     });
-    let decided =
-        |parts: Vec<NodePart>| RealmDecision::of(parts, (node(1), &capabilities), new_ids());
+    let decided = |parts: Vec<NodePart>| {
+        RealmDecision::of(parts, &BTreeSet::new(), (node(1), &capabilities), new_ids())
+    };
     let signed = decided(parts.to_vec()).unwrap();
     let mut reversed = parts.to_vec();
     reversed.reverse();

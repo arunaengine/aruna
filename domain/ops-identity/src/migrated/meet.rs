@@ -25,11 +25,25 @@ use aruna_core::storage_entries::{sync_revision_entry, sync_revision_key};
 use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, MigratedValue};
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::types::{Key, KeySpace, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use ulid::Ulid;
 
 /// Rows of the outbox and of the shard manifest read at once.
 const PAGE_ROWS: usize = 1_024;
+/// The bytes of a node id in [`MIGRATION_ROW`].
+const ID_BYTES: usize = 32;
+
+/// The nodes that somebody named as gone for good, from the value of [`MIGRATION_ROW`].
+pub fn gone_nodes(row: &[u8]) -> Result<BTreeSet<NodeId>, DecisionError> {
+    let ids = row.chunks(ID_BYTES).map(NodeId::try_from);
+    ids.collect::<Result<_, _>>()
+        .map_err(|error| refused(format!("the nodes that are gone are unreadable: {error}")))
+}
+
+/// The value of [`MIGRATION_ROW`] that names these nodes.
+pub fn gone_row(gone: &BTreeSet<NodeId>) -> Vec<u8> {
+    gone.iter().flat_map(|node| *node.as_bytes()).collect()
+}
 
 /// Reads a [`MigratedValue`] of this node, or of `peer`, page by page. Answers nothing if the node
 /// does not have it yet, or why the peer did not answer.
