@@ -14,6 +14,7 @@ use crate::s3::object::lookup::{
 use crate::s3::object::metadata::{QueueRefreshOperation, ReferenceRefresh};
 use crate::s3::object::put::abe::keyed;
 use crate::s3::object::source::choice::{Candidate, choose_source};
+use crate::s3::purge_fence::{check_fence_row, fence_key};
 use crate::s3::usage::{RowChange, UsageCounterUpdate, UsageUpdateError};
 use aruna_core::id_mint::IdMint;
 use aruna_core::live_version::{LiveVersionInput, LiveVersionOperation};
@@ -30,7 +31,7 @@ use aruna_core::events::{BlobEvent, Event, StagingSourceEvent, SubOperationEvent
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
-    BUCKET_ENCRYPTION_KEYSPACE, S3_BUCKET_KEYSPACE, SOURCE_INDEX_KEYSPACE,
+    BUCKET_ENCRYPTION_KEYSPACE, PURGE_FENCE_KEYSPACE, S3_BUCKET_KEYSPACE, SOURCE_INDEX_KEYSPACE,
 };
 use aruna_core::managed_copy::ManagedCopyError;
 use aruna_core::operation::{Operation, TransactionMode, boxed_suboperation};
@@ -348,6 +349,8 @@ pub struct GetObjectOperation {
     restrictions: Option<Vec<PathRestriction>>,
     /// Original creator retained as successor attribution.
     reference_creator: Option<UserId>,
+    /// Automatic advances already recorded on the loaded reference version.
+    reference_advances: u16,
     /// Publisher-attested predecessor lineage for the successor.
     reference_advance: Option<ReferenceAdvance>,
     /// Injected wall clock for the advance interval check; tests set it.
@@ -356,6 +359,8 @@ pub struct GetObjectOperation {
     metadata: HashMap<String, String>,
     source_metadata: Option<SourceMetadata>,
     source_binding: Option<VersionSourceBinding>,
+    /// The version's binding as loaded, before any mirror promotion for drift.
+    loaded_binding: Option<VersionSourceBinding>,
     last_refresh: Option<SystemTime>,
     version_created_at: Option<SystemTime>,
     resolved_version_id: Option<Ulid>,
@@ -480,11 +485,13 @@ impl GetObjectOperation {
             drift_attempts: 0,
             restrictions: None,
             reference_creator: None,
+            reference_advances: 0,
             reference_advance: None,
             now_ms: 0,
             metadata: HashMap::new(),
             source_metadata: None,
             source_binding: None,
+            loaded_binding: None,
             last_refresh: None,
             version_created_at: None,
             resolved_version_id: None,
@@ -707,7 +714,7 @@ impl GetObjectOperation {
                 source,
                 cached_metadata,
                 last_refresh,
-                ..
+                advance_count,
             } => {
                 if source.descriptor.kind == SourceConnectorKind::ArunaLink {
                     let linked = LinkedVersion {
@@ -721,11 +728,13 @@ impl GetObjectOperation {
                 }
                 // Access-driven successor-on-drift (#256); verified cache,
                 // origin relay and sync polling stay deferred (#375/#380/#314).
-                self.source_binding = Some(source.clone());
+                self.loaded_binding = Some(source.clone());
+                self.source_binding = Some(source);
                 self.reference_cached = Some(cached_metadata);
                 self.reference_last_refresh = Some(last_refresh);
                 self.reference_explicit = explicit_version_request;
                 self.reference_creator = Some(version.created_by);
+                self.reference_advances = advance_count;
                 self.location = None;
                 self.reference_access = None;
                 self.source_metadata = None;
@@ -1479,11 +1488,13 @@ impl GetObjectOperation {
         ) else {
             return Err(GetObjectError::GetObjectFailed);
         };
+        let expected = (self.loaded_binding.clone()).unwrap_or_else(|| binding.clone());
         Ok(AdvanceReference {
             input: self.input.clone(),
             auth_context: self.auth_context(),
             headed,
             observation,
+            expected,
             binding,
             creator,
             metadata: self.metadata.clone(),
@@ -1583,6 +1594,7 @@ impl GetObjectOperation {
         self.reference_creator = None;
         self.reference_advance = None;
         self.source_metadata = None;
+        self.loaded_binding = None;
         self.advance_observation = None;
         self.resolved_version_id = None;
         self.reading = true;
@@ -1733,6 +1745,9 @@ impl GetObjectOperation {
     /// Queues a request to observe a source whose bound read failed, so the refresh worker
     /// records the change and retries the observation until it succeeds; the read fails.
     fn queue_changed_refresh(&mut self) -> Turn {
+        if self.reference_advances >= MAX_AUTO_ADVANCES {
+            return Err(GetObjectError::ReferenceAdvanceExhausted);
+        }
         let version_id = self.resolved_version_id.or(self.input.version_id);
         let version_id = version_id.ok_or(GetObjectError::ReferenceSourceChanged)?;
         let refresh = ReferenceRefresh {
@@ -1895,6 +1910,8 @@ struct AdvanceReference {
     /// The version the drifted read headed; the head must still name it.
     headed: Ulid,
     observation: SourceMetadata,
+    /// The binding the read loaded; an in-place source edit must not be overwritten.
+    expected: VersionSourceBinding,
     binding: VersionSourceBinding,
     creator: UserId,
     metadata: HashMap<String, String>,
@@ -1927,13 +1944,16 @@ impl Operation for AdvanceReference {
     type Error = GetObjectError;
 
     fn first(&mut self) -> AdvanceTurn {
-        let read = read_row(S3_BUCKET_KEYSPACE, self.input.bucket.as_bytes().to_vec());
-        self.read(AdvanceStep::ReadBucket, read)
+        let reads = vec![
+            (S3_BUCKET_KEYSPACE, self.input.bucket.as_bytes().into()),
+            (PURGE_FENCE_KEYSPACE, fence_key(&self.input.bucket)),
+        ];
+        self.read(AdvanceStep::ReadBucket, IoCall::Read(reads))
     }
 
     fn next(&mut self, result: IoResult) -> AdvanceTurn {
         match self.step {
-            AdvanceStep::ReadBucket => self.bucket_read(result.value()?),
+            AdvanceStep::ReadBucket => self.bucket_read(result.values()?),
             AdvanceStep::ReadHead => self.head_read(result.values()?),
             AdvanceStep::ReadVersion => self.version_read(result.value()?),
             AdvanceStep::WriteSuccessor | AdvanceStep::DeleteWatch => {
@@ -1978,8 +1998,13 @@ impl AdvanceReference {
 
     /// Source changes of a distributed bucket become successors only through the coordinated
     /// refresh, so a read there queues one durably and fails instead of advancing the binding.
-    fn bucket_read(&mut self, value: Option<Value>) -> AdvanceTurn {
-        let bucket = value
+    fn bucket_read(&mut self, values: Vec<Option<Value>>) -> AdvanceTurn {
+        let [bucket, fence] =
+            <[Option<Value>; 2]>::try_from(values).map_err(|_| GetObjectError::GetObjectFailed)?;
+        if check_fence_row(fence.as_deref(), &self.input.bucket, &self.input.key).is_err() {
+            return Err(GetObjectError::ReferenceSourceChanged);
+        }
+        let bucket = bucket
             .map(|value| BucketInfo::from_bytes(&value))
             .transpose()?;
         if bucket.is_some_and(|bucket| bucket.distribution.is_some()) {
@@ -2022,6 +2047,10 @@ impl AdvanceReference {
         let Some(advance_count) = current.advance_count() else {
             return Ok(Next::Done(AdvanceEnd::Conflict));
         };
+        // A finished source edit changed this version's sources in place: restart against them.
+        if current.source_binding() != Some(&self.expected) {
+            return Ok(Next::Done(AdvanceEnd::Conflict));
+        }
         self.released_bytes = current
             .offered_size(&self.input.bucket, &self.input.key)
             .unwrap_or(0);
