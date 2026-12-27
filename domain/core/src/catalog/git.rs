@@ -507,6 +507,9 @@ pub struct PushRequest {
     pub lfs: Vec<String>,
     /// Files the push changes, checked against other users' LFS locks.
     pub paths: Vec<String>,
+    /// The metadata document as a push to main would change it, judged like a write of it.
+    #[serde(default)]
+    pub graph: Option<String>,
 }
 
 /// A length-prefixed JSON request followed by the raw pack.

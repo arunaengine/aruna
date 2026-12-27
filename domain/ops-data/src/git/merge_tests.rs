@@ -107,6 +107,22 @@ fn unchanged_edit_unrecorded() {
     assert_eq!(run.step, EditStep::Log);
 }
 
+// A client's commit stays a client's commit when an edit changes nothing on it.
+#[test]
+fn unchanged_edit_untrusted() {
+    let mut run = edited();
+    let same = ran(GitEvent::Edited(Ok("old".to_string())));
+    run.next(same).unwrap();
+    let mut info = commit("old");
+    info.message = "Imported\n\nAruna-User: someone\n".to_string();
+    let logged = child(Ok::<_, GitError>(vec![info]));
+    assert!(asks_child(&run.next(logged)));
+    let Ok(Next::Done(shown)) = run.next(child(Ok::<_, GitError>(Vec::<Named>::new()))) else {
+        panic!("expected the version");
+    };
+    assert_eq!(shown.user_id, None);
+}
+
 // The snapshot carries the runner's time, not a clock read.
 #[test]
 fn edit_uses_stamp() {
@@ -173,6 +189,24 @@ fn into(refs: &[(&str, &str)], branch: &str, expected: Option<&str>) -> MergeInt
     )
 }
 
+/// A merge into main stepped to the verdict on its metadata.
+fn checking() -> MergeIntoOperation {
+    let mut run = merging();
+    let merged = MergeOutcome::Merged("new".to_string());
+    assert!(asks_child(&run.next(ran(GitEvent::Merged(merged)))));
+    assert!(asks_child(&run.next(changed("a.txt"))));
+    assert_eq!(run.step, IntoStep::Check);
+    run
+}
+
+// Metadata the document refuses refuses the merge into main before anything is recorded.
+#[test]
+fn invalid_merge_refused() {
+    let refused = GitError::Refused("profile".to_string());
+    let answer = checking().next(child(Err::<(), _>(refused)));
+    assert_eq!(answer, Err(GitError::Refused("profile".to_string())));
+}
+
 /// A merge into main stepped to the answer of the Git merge.
 fn merging() -> MergeIntoOperation {
     let mut run = into(&[("refs/heads/main", "target")], "main", None);
@@ -236,24 +270,46 @@ fn stale_target_refused() {
     assert_eq!(run.first(), Err(GitError::Stale));
 }
 
-// Properties both sides changed differently refuse the merge before Git runs.
-#[test]
-fn property_conflict_refused() {
+/// The metadata of one side, with `property` of the root set to `value`.
+fn side(property: &str, value: &str) -> IoResult {
+    let graph = json!({"@graph": [{"@id": "./", property: value}]});
+    child(Ok::<_, GitError>(Some(graph)))
+}
+
+/// A merge into main stepped to its answer about `property`, which the full graphs of both sides
+/// changed; the metadata derived from the ISA files has `name` where both changed `derived`.
+fn comparing(derived: &str, property: &str) -> MergeTurn {
     let mut run = into(&[("refs/heads/main", "target")], "main", None);
     run.first().unwrap();
-    assert!(asks_child(
-        &run.next(ran(GitEvent::Resolved(Some("base".to_string()))))
-    ));
-    let side = |name: &str| {
-        let graph = json!({"@graph": [{"@id": "./", "name": name}]});
-        child(Ok::<_, GitError>(Some(graph)))
+    let base = ran(GitEvent::Resolved(Some("base".to_string())));
+    assert!(asks_child(&run.next(base)));
+    for value in ["base", "ours", "theirs"] {
+        assert!(asks_child(&run.next(side(derived, value))));
+    }
+    assert!(asks_child(&run.next(side(property, "base"))));
+    assert!(asks_child(&run.next(side(property, "ours"))));
+    run.next(side(property, "theirs"))
+}
+
+// Properties both sides changed differently refuse the merge before Git runs, each named once.
+#[test]
+fn property_conflict_refused() {
+    let Err(GitError::MergeConflict(conflict)) = comparing("name", "name") else {
+        panic!("expected the conflict");
     };
-    assert!(asks_child(&run.next(side("base"))));
-    assert!(asks_child(&run.next(side("ours"))));
-    assert!(matches!(
-        run.next(side("theirs")),
-        Err(GitError::MergeConflict(_))
-    ));
+    assert_eq!(conflict.properties.len(), 1);
+}
+
+// The ISA files of an ARC do not hold every property, so its full graphs are compared too.
+#[test]
+fn graph_conflict_refused() {
+    let Err(GitError::MergeConflict(conflict)) = comparing("name", "custom") else {
+        panic!("expected the conflict");
+    };
+    let named: Vec<_> = (conflict.properties.iter())
+        .map(|found| found.property.as_str())
+        .collect();
+    assert_eq!(named, ["name", "custom"]);
 }
 
 // A side without readable metadata leaves the decision to Git.
@@ -263,9 +319,24 @@ fn unreadable_crate_merges() {
     run.first().unwrap();
     run.next(ran(GitEvent::Resolved(Some("base".to_string()))))
         .unwrap();
-    let none = child(Ok::<Option<Value>, GitError>(None));
-    assert!(asks_store(&run.next(none)));
+    let none = || child(Ok::<Option<Value>, GitError>(None));
+    assert!(asks_child(&run.next(none())));
+    assert!(asks_store(&run.next(none())));
     assert_eq!(run.step, IntoStep::Merge);
+}
+
+// Both sides may add files to the full graph, since the merge joins its list of parts.
+#[test]
+fn added_parts_merge() {
+    let mut run = into(&[("refs/heads/main", "target")], "main", None);
+    run.first().unwrap();
+    run.next(ran(GitEvent::Resolved(Some("base".to_string()))))
+        .unwrap();
+    let none = child(Ok::<Option<Value>, GitError>(None));
+    assert!(asks_child(&run.next(none)));
+    run.next(side("hasPart", "base")).unwrap();
+    run.next(side("hasPart", "ours")).unwrap();
+    assert!(asks_store(&run.next(side("hasPart", "theirs"))));
 }
 
 #[test]
@@ -291,10 +362,8 @@ fn current_target_finishes() {
 // A merge into main is recorded first, and its metadata follows without failing the merge.
 #[test]
 fn main_merge_applies() {
-    let mut run = merging();
-    let merged = MergeOutcome::Merged("new".to_string());
-    assert!(asks_child(&run.next(ran(GitEvent::Merged(merged)))));
-    assert!(asks_child(&run.next(changed("a.txt"))));
+    let mut run = checking();
+    assert!(asks_child(&run.next(child(Ok::<(), GitError>(())))));
     let pack = child(Ok::<_, GitError>(Bytes::from_static(b"pack")));
     assert!(asks_child(&run.next(pack)));
     assert!(asks_child(&run.next(published())));
