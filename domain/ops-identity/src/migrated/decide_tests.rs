@@ -1,129 +1,38 @@
-//! Tests the decision over the realm: joined documents, the list to agree to, and the signatures.
+//! Tests the decision over a migrated realm: who decides, what the joined documents hold and what
+//! the report tells.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::admin_events::{OpenCause, OpenChange};
-use super::super::export::tests::exported;
-use super::super::tests::OldFolder;
+use super::super::part::{OpenCause, OpenChange};
 use super::*;
 use aruna_core::admin_documents::AdminDocumentDot;
 use aruna_core::reducer::AdminAttributeVersion;
-use aruna_core::reducer::paths::{GROUP_DELETED_PATH, group_user_path};
-use aruna_core::state_event::verify_state;
+use aruna_core::reducer::paths::GROUP_DELETED_PATH;
 use aruna_core::structs::identity::features::resolve;
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::group_delete::{
     GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord,
 };
 use aruna_core::structs::identity::realm::{
-    MetadataReplicationConfig, RealmAuthorizationDocument, RealmDiscoveryConfig, RealmNodeKind,
+    MetadataReplicationConfig, RealmAuthorizationDocument, RealmDiscoveryConfig,
 };
 use aruna_core::structs::placement::record::{
     AffinityEffect, AffinityRule, LabelMatch, PlacementStrategy,
 };
 use aruna_core::structs::placement::transition::{BucketPlan, TransitionLimits, TransitionPlan};
-use aruna_core::user::validation::DEACTIVATED_ATTRIBUTE;
+use ed25519_dalek::SigningKey;
 
-/// The nodes of a packed realm after their export; the first one decides.
-fn packed_realm(numbers: [u8; 3]) -> ([(OldFolder, PathBuf); 3], DecideRequest) {
-    let nodes = numbers.map(exported);
-    let request = request_of(&nodes);
-    (nodes, request)
+/// The decision of the node `decider`, whose events have ids in their order.
+fn decide(nodes: &[NodePart], decider: NodeId) -> Result<Decision, DecisionError> {
+    Decision::of(nodes, decider, &mut new_ids())
 }
 
-fn request_of(nodes: &[(OldFolder, PathBuf); 3]) -> DecideRequest {
-    DecideRequest {
-        database_path: nodes[0].0.to.clone(),
-        files: nodes.iter().map(|(_, file)| file.clone()).collect(),
-        output: nodes[0].0.to.with_file_name("cut"),
-        confirm: None,
+fn new_ids() -> impl FnMut() -> Ulid {
+    let mut number = 0;
+    move || {
+        number += 1;
+        Ulid::from_parts(1_000_000 + number, 1)
     }
-}
-
-/// The nodes of a packed realm and the file with what they decided.
-pub(in crate::migrate) fn decided(numbers: [u8; 3]) -> ([(OldFolder, PathBuf); 3], PathBuf) {
-    decided_by(numbers.map(exported))
-}
-
-/// These nodes after their export and the file with what they decided.
-pub(in crate::migrate) fn decided_by(
-    nodes: [(OldFolder, PathBuf); 3],
-) -> ([(OldFolder, PathBuf); 3], PathBuf) {
-    let mut request = request_of(&nodes);
-    request.confirm = Some(code_of(&decide(&request).unwrap_err()));
-    decide(&request).unwrap();
-    (nodes, request.output)
-}
-
-/// The code that a refused decision names.
-fn code_of(error: &BackupError) -> String {
-    let error = error.to_string();
-    let (_, code) = error.split_once("--confirm ").expect(&error);
-    code[..8].to_string()
-}
-
-#[test]
-fn decides_packed_realm() {
-    let (nodes, mut request) = packed_realm([1, 2, 3]);
-    let error = decide(&request).unwrap_err();
-    assert!(!request.output.exists(), "nobody agreed yet");
-    request.files.reverse();
-    assert_eq!(code_of(&decide(&request).unwrap_err()), code_of(&error));
-    request.confirm = Some(code_of(&error));
-    let documents = decide(&request).unwrap();
-
-    let cut = RealmCut::open(&request.output).unwrap();
-    assert_eq!((cut.events.len(), cut.nodes.len()), (documents, 3));
-    let held: Vec<_> = (nodes.iter())
-        .map(|(_, file)| NodeStates::open(file).unwrap())
-        .collect();
-    // Ten groups of this realm are missing on one node each, and nothing else differs.
-    let node_id = cut.nodes[0].0;
-    let decision = Decision::new(&held, node_id).unwrap();
-    assert_eq!(decision.differences.others.len(), 10);
-    assert!(
-        decision
-            .differences
-            .others
-            .iter()
-            .all(|entry| entry.contains("which gets it"))
-    );
-    // Of one group that node also noted a refusal: the member of the administrator role.
-    let told = &decision.differences;
-    assert!(told.refused.len() == 1 && told.lost.is_empty(), "{told}");
-    assert!(
-        told.refused[0].contains("in the administrator role"),
-        "{told}"
-    );
-    let targets = |states: &mut dyn Iterator<Item = &AdminDocumentState>| {
-        let states = states.filter(|state| !state.unwritten());
-        BTreeSet::from_iter(states.map(|state| reducer_state_key(&state.target)))
-    };
-    let decided = targets(&mut cut.events.iter().map(|event| &event.payload.state));
-    let before = targets(&mut held.iter().flat_map(|node| &node.states));
-    assert_eq!(decided, before, "no document of a node gets lost");
-    for event in &cut.events {
-        assert_eq!(verify_state(event, cut.realm_id), Ok(()));
-        event.payload.document(0).unwrap();
-    }
-}
-
-#[test]
-fn refuses_missing_nodes() {
-    let (nodes, request) = packed_realm([1, 2, 3]);
-    let refusal = |request: DecideRequest| decide(&request).unwrap_err().to_string();
-    let files = request.files.clone();
-    let of = |files: Vec<PathBuf>| DecideRequest {
-        files,
-        ..request.clone()
-    };
-    assert!(refusal(of(files[..2].to_vec())).contains("is missing"));
-    assert!(refusal(of(files[1..].to_vec())).contains("the file of this node is missing"));
-    let twice = [&files[..], &files[..1]].concat();
-    assert!(refusal(of(twice)).contains("two files are of node"));
-    let mut server = request.clone();
-    server.database_path = nodes[2].0.to.clone();
-    assert!(refusal(server).contains("only a management node"));
 }
 
 fn node(seed: u8) -> NodeId {
@@ -213,20 +122,23 @@ fn members() -> (AdminDocumentState, Role) {
     (state, role)
 }
 
-fn holding(seed: u8, states: Vec<AdminDocumentState>) -> NodeStates {
-    NodeStates {
+fn holding(seed: u8, states: Vec<AdminDocumentState>) -> NodePart {
+    NodePart {
         realm_id: REALM,
         node_id: node(seed),
         states,
         roles: Vec::new(),
         open_changes: Vec::new(),
         replaced_saves: Vec::new(),
+        writes: None,
     }
 }
 
-// A right that one node had refused counts for all afterwards. It is told first and in plain words.
+// A right that one node had refused goes for all, also if that node lacks the whole group. As it
+// was that of the only administrator, the owner takes over. A node that had refused it only since it
+// lacked the group gets it.
 #[test]
-fn refused_rights_first() {
+fn denied_rights_go() {
     let (before, role) = members();
     let mut granted = before.clone();
     let (role_id, user_id) = (role.role_id, user(7));
@@ -235,46 +147,167 @@ fn refused_rights_first() {
     // The old release noted a refusal beside the document and not in its clock.
     let path = group_user_path(&role_id, &user_id);
     let dot = granted.user_subject_ids[&path].dot;
-    let refusal = OpenChange {
+    let refusal = |reason: &str| OpenChange {
         target: granted.target.clone(),
         event_id: dot.event_id,
         node_id: node(1),
         sequence: dot.origin_seq,
         user_id: user(1),
         kind: "GroupAssignmentAdded".to_string(),
-        paths: vec![path],
+        paths: vec![path.clone()],
         cause: OpenCause::Refused {
-            reason: "no right".to_string(),
+            reason: reason.to_string(),
             seen: false,
         },
     };
-    let decided = |states: Vec<AdminDocumentState>| {
+    let decided = |states: Vec<AdminDocumentState>, reason: &str| {
         let mut refusing = holding(2, states);
-        refusing.open_changes.push(refusal.clone());
+        refusing.open_changes.push(refusal(reason));
         let nodes = [holding(1, vec![settings(), granted.clone()]), refusing];
-        Decision::new(&nodes, node(1)).unwrap()
+        decide(&nodes, node(1)).unwrap()
     };
-    // It is told as well if that node lacks the whole group.
-    assert_eq!(decided(vec![settings()]).differences.refused.len(), 1);
-    let decision = decided(vec![settings(), before]);
-    assert!(decision.states.contains(&granted));
-    let list = decision.differences.to_string();
-    let [entry] = &decision.differences.refused[..] else {
-        panic!("{list}");
+    let holders = |decision: &Decision| {
+        let mut groups = decision.states.iter();
+        let (_, roles) = groups
+            .find_map(|state| state.whole_group(group()).ok())
+            .unwrap();
+        Vec::from_iter(roles.roles[&role_id].assigned_users.iter().copied())
     };
-    assert!(
-        entry.contains(&format!("user {user_id} in the administrator role")),
-        "{entry}"
+    for states in [vec![settings()], vec![settings(), before]] {
+        let decision = decided(states.clone(), "no right");
+        assert_eq!(holders(&decision), [user(1)], "{}", decision.differences);
+        assert!(decision.differences.refused.is_empty());
+        let list = decision.differences.to_string();
+        let gone =
+            format!("user {user_id} in the administrator role {role_id} (\"admin\") goes for all");
+        assert!(list.contains(&gone), "{list}");
+
+        let decision = decided(states, "group does not exist");
+        assert_eq!(holders(&decision), [user_id], "{}", decision.differences);
+        let [entry] = &decision.differences.refused[..] else {
+            panic!("{}", decision.differences);
+        };
+        assert!(
+            entry.contains(&format!("node {} had refused", node(2))),
+            "{entry}"
+        );
+    }
+}
+
+// Where the nodes store different definitions of a role, only what all of them allow counts.
+#[test]
+fn shares_role_permissions() {
+    let role = |permissions: &[(&str, Permission)]| {
+        let (_, mut role) = members();
+        let permissions = permissions.iter();
+        role.permissions = permissions
+            .map(|(path, permission)| (path.to_string(), permission.clone()))
+            .collect();
+        role
+    };
+    use Permission::{DENY, READ, WRITE};
+    let one = role(&[("a", WRITE), ("b", WRITE), ("c", READ), ("d", WRITE)]);
+    let other = role(&[
+        ("a", READ),
+        ("b", WRITE),
+        ("d", DENY),
+        ("e", WRITE),
+        ("f", DENY),
+    ]);
+    let expected = role(&[("a", READ), ("b", WRITE), ("d", DENY), ("f", DENY)]);
+    for roles in [[&one, &other], [&other, &one]] {
+        assert_eq!(shared_role(&roles).permissions, expected.permissions);
+    }
+}
+
+// The management node with the lowest id decides, once it has the parts of all nodes that any of
+// them names.
+#[test]
+fn first_manager_decides() {
+    let (one, two) = (node(1), node(2));
+    let (first, second) = (one.min(two), one.max(two));
+    let part = |node_id: NodeId| NodePart {
+        node_id,
+        ..holding(1, vec![settings()])
+    };
+    let step = |parts: &[NodeId], local| {
+        let parts: Vec<_> = parts.iter().map(|node| part(*node)).collect();
+        next_step(&parts, local).unwrap()
+    };
+    assert_eq!(step(&[second], second), NextStep::Ask(first));
+    assert_eq!(step(&[first], first), NextStep::Gather(vec![second]));
+    assert_eq!(step(&[first, second], first), NextStep::Decide);
+    // A node that only the other one knows.
+    let mut larger = part(second);
+    let ensure = AdminDocumentOperation::ConfigNodeEnsured {
+        node_id: node(3),
+        kind: RealmNodeKind::Server,
+    };
+    change(&mut larger.states[0], 2, ensure);
+    let parts = [part(first), larger];
+    assert_eq!(
+        next_step(&parts, first),
+        Ok(NextStep::Gather(vec![node(3)]))
     );
-    assert!(
-        entry.contains(&format!("node {} had refused", node(2))),
-        "{entry}"
+}
+
+// Each node takes only a decision that the key of its realm signed and that knew its present part.
+#[test]
+fn checks_the_decision() {
+    let key = SigningKey::from_bytes(&[5; 32]);
+    let realm_id = RealmId::from_bytes(key.verifying_key().to_bytes());
+    let capabilities = NodeCapabilities::management_node(key).unwrap();
+    let parts = [1, 2].map(|seed| {
+        let mut state = settings();
+        state.target = AdminDocumentTarget::RealmConfig { realm_id };
+        NodePart {
+            realm_id,
+            ..holding(seed, vec![state])
+        }
+    });
+    let decided =
+        |parts: Vec<NodePart>| RealmDecision::of(parts, (node(1), &capabilities), new_ids());
+    let signed = decided(parts.to_vec()).unwrap();
+    let mut reversed = parts.to_vec();
+    reversed.reverse();
+    assert_eq!(
+        decided(reversed).unwrap(),
+        signed,
+        "the order does not matter"
     );
+    assert_eq!(signed.payload.members.len(), 2);
+    for part in &parts {
+        assert_eq!(RealmDecision::checked(&signed, part).unwrap().len(), 1);
+    }
+    let refusal = |signed: &Signed<RealmDecision>, part: &NodePart| {
+        RealmDecision::checked(signed, part)
+            .unwrap_err()
+            .to_string()
+    };
+    let mut later = parts[1].clone();
+    later.states[0].revocation_floor += 1;
+    assert!(refusal(&signed, &later).contains("earlier migration of this node"));
+    let stranger = NodePart {
+        node_id: node(3),
+        ..parts[0].clone()
+    };
+    assert!(refusal(&signed, &stranger).contains("no part"));
+    let mut changed = signed.clone();
+    changed.payload.report.push("changed".to_string());
+    assert!(refusal(&changed, &parts[0]).contains("did not sign"));
+
+    let missing = decided(parts[..1].to_vec()).unwrap_err().to_string();
+    assert!(missing.contains("is missing"), "{missing}");
+    let twice = decided(vec![parts[0].clone(), parts[0].clone()]);
+    assert!(twice.unwrap_err().to_string().contains("two parts"));
+    let mut mixed = parts.to_vec();
+    mixed[1].writes = Some(Vec::new());
     assert!(
-        list.starts_with("Rights that will count on all nodes"),
-        "{list}"
+        decided(mixed)
+            .unwrap_err()
+            .to_string()
+            .contains("alpha.159")
     );
-    assert!(decision.differences.others.is_empty(), "{list}");
 }
 
 // What the old release left out is added once, with a line for each addition.
@@ -301,7 +334,7 @@ fn adds_what_lacks() {
     ];
     let target = AdminDocumentTarget::Group { group_id: group() };
     nodes[1].roles.push((target, vec![role.clone()]));
-    let decision = Decision::new(&nodes, node(2)).unwrap();
+    let decision = decide(&nodes, node(2)).unwrap();
     assert_eq!(
         decision.differences.added.len(),
         3,
@@ -330,7 +363,7 @@ fn tells_leaving_documents() {
         [1, 2].map(|seed| holding(seed, vec![config.clone(), group_state.clone()]))
     };
     let held_once = nodes(placed_settings(Some(1), Vec::new()));
-    let decision = Decision::new(&held_once, node(1)).unwrap();
+    let decision = decide(&held_once, node(1)).unwrap();
     let [entry] = &decision.differences.others[..] else {
         panic!("{}", decision.differences);
     };
@@ -345,7 +378,7 @@ fn tells_leaving_documents() {
     let off = switched(user(7), 1, Some("true"));
     let config = placed_settings(Some(1), Vec::new());
     let nodes_off = [1, 2].map(|seed| holding(seed, vec![config.clone(), off.clone()]));
-    let list = Decision::new(&nodes_off, node(1)).unwrap().differences;
+    let list = decide(&nodes_off, node(1)).unwrap().differences;
     let told = |entry: &&String| entry.contains("missing counts as active on node");
     assert_eq!(list.others.iter().filter(told).count(), 1, "{list}");
 
@@ -358,7 +391,7 @@ fn tells_leaving_documents() {
         effect: AffinityEffect::Filter,
     };
     let unheld = nodes(placed_settings(None, vec![nowhere]));
-    let error = Decision::new(&unheld, node(1)).err().unwrap().to_string();
+    let error = decide(&unheld, node(1)).err().unwrap().to_string();
     assert!(error.contains("is on no node afterwards"), "{error}");
 }
 
@@ -399,16 +432,26 @@ fn keeps_an_administrator() {
         state.user_subject_ids.retain(kept);
         holding(seed, vec![settings(), state])
     };
+    // The owner of the group, which node 1 had removed, keeps the role.
     let nodes = [removing(1, 1), removing(2, 2)];
-    let error = Decision::new(&nodes, node(1)).err().unwrap().to_string();
-    assert!(error.contains("would have no administrator"), "{error}");
+    let decision = decide(&nodes, node(1)).unwrap();
+    let mut groups = decision.states.iter();
+    let (_, roles) = groups
+        .find_map(|state| state.whole_group(group()).ok())
+        .unwrap();
+    assert_eq!(roles.roles[&role_id].assigned_users, [user(1)].into());
+    let list = decision.differences.to_string();
+    assert!(
+        list.contains("removed or switched off different administrators"),
+        "{list}"
+    );
     let nodes = [removing(1, 1), removing(2, 1)];
-    Decision::new(&nodes, node(1)).unwrap();
+    decide(&nodes, node(1)).unwrap();
     // Each node had one with an active account, also if it switched the other one off.
     let mut nodes = [removing(1, 1), removing(2, 2)];
     nodes[0].states.push(switched(user(1), 1, Some("true")));
     nodes[1].states.push(switched(user(2), 2, Some("true")));
-    assert!(Decision::new(&nodes, node(1)).is_err());
+    decide(&nodes, node(1)).unwrap();
 
     // One of them gets the role again beside the removal by the other node. The user stays the last
     // administrator, and the list says so.
@@ -418,7 +461,7 @@ fn keeps_an_administrator() {
     change(&mut again.states[1], 1, add);
     let kept = |path: &String, _: &mut _| !path.starts_with("replaced/");
     again.states[1].user_subject_ids.retain(kept);
-    let decision = Decision::new(&[again, removing(2, 1)], node(1)).unwrap();
+    let decision = decide(&[again, removing(2, 1)], node(1)).unwrap();
     let mut groups = decision.states.iter();
     let (_, roles) = groups
         .find_map(|state| state.whole_group(group()).ok())
@@ -436,7 +479,7 @@ fn keeps_an_administrator() {
         let account = switched(user_id, seed, (seed == 2).then_some("true"));
         holding(seed, vec![settings(), old.clone(), account])
     });
-    Decision::new(&nodes, node(1)).unwrap();
+    decide(&nodes, node(1)).unwrap();
 }
 
 // A refused member of the first list really gets the role. Here two changes contradict each other,
@@ -457,7 +500,7 @@ fn tells_counting_refusals() {
         holding(1, vec![settings(), granted]),
         holding(2, vec![settings(), removed]),
     ];
-    let decision = Decision::new(&nodes, node(1)).unwrap();
+    let decision = decide(&nodes, node(1)).unwrap();
     assert!(
         decision.differences.refused.is_empty(),
         "{}",
@@ -499,24 +542,18 @@ fn lists_disabled_account() {
         holding(1, vec![settings(), off]),
         holding(2, vec![settings()]),
     ];
-    let list = Decision::new(&lacks, node(1))
-        .unwrap()
-        .differences
-        .to_string();
+    let list = decide(&lacks, node(1)).unwrap().differences.to_string();
     let told = format!("gets switched off on node {}", node(2));
     assert!(list.contains(&told), "{list}");
     // Another node has settled it already.
-    let list = Decision::new(&nodes, node(1))
-        .unwrap()
-        .differences
-        .to_string();
+    let list = decide(&nodes, node(1)).unwrap().differences.to_string();
     let told = format!(
         "that the account is switched off counts for all. node {} had",
         node(1)
     );
     assert!(list.contains(&told), "{list}");
     let nodes = [1, 2].map(|seed| holding(seed, vec![settings(), old.clone()]));
-    let decision = Decision::new(&nodes, node(1)).unwrap();
+    let decision = decide(&nodes, node(1)).unwrap();
     let list = decision.differences.to_string();
     assert!(
         list.contains(&format!(
@@ -555,19 +592,16 @@ fn keeps_active_administrator() {
             holding(2, other),
         ]
     };
-    let error = Decision::new(&nodes(&before), node(1))
-        .err()
-        .unwrap()
-        .to_string();
+    let error = decide(&nodes(&before), node(1)).err().unwrap().to_string();
     assert!(
         error.contains("no administrator with an active account"),
         "{error}"
     );
     // The first node still had that account active. Where all have it off, nothing changes.
     let mut split = nodes(&given);
-    assert!(Decision::new(&split, node(1)).is_err());
+    assert!(decide(&split, node(1)).is_err());
     split[0].states.push(off.clone());
-    Decision::new(&split, node(1)).unwrap();
+    decide(&split, node(1)).unwrap();
     // If one node alone holds the account, only its word counts.
     let held_by = |holder: u8| {
         [1, 2].map(|seed| {
@@ -576,7 +610,7 @@ fn keeps_active_administrator() {
             holding(seed, states)
         })
     };
-    let decided = [1, 2].map(|holder| Decision::new(&held_by(holder), node(1)).is_ok());
+    let decided = [1, 2].map(|holder| decide(&held_by(holder), node(1)).is_ok());
     assert_ne!(decided[0], decided[1]);
 }
 
@@ -609,7 +643,7 @@ fn removed_role_goes() {
         holding(1, vec![settings(), granted]),
         holding(2, vec![settings(), base]),
     ];
-    let list = Decision::new(&nodes, node(1)).unwrap().differences;
+    let list = decide(&nodes, node(1)).unwrap().differences;
     let [entry] = &list.others[..] else {
         panic!("{list}");
     };
@@ -639,10 +673,7 @@ fn tells_hidden_profile() {
         holding(seed, vec![settings(), state])
     };
     let nodes = [shown(1, "public"), shown(2, "private")];
-    let list = Decision::new(&nodes, node(1))
-        .unwrap()
-        .differences
-        .to_string();
+    let list = decide(&nodes, node(1)).unwrap().differences.to_string();
     let hidden = format!(
         "profile.visibility.email` counts for all. node {} had",
         node(1)
@@ -685,7 +716,7 @@ fn tells_deleted_group() {
         holding(1, vec![settings(), state]),
         holding(2, vec![settings(), deleted]),
     ];
-    let list = Decision::new(&nodes, node(1)).unwrap().differences;
+    let list = decide(&nodes, node(1)).unwrap().differences;
     let [entry] = &list.others[..] else {
         panic!("{list}");
     };
@@ -706,27 +737,10 @@ fn names_new_owner() {
         change(&mut state, seed, created);
         holding(seed, vec![settings(), state])
     });
-    let decision = Decision::new(&nodes, node(1)).unwrap();
+    let decision = decide(&nodes, node(1)).unwrap();
     let list = decision.differences.to_string();
     let named = format!("user {} as its owner counts for all", user(2));
     assert!(list.contains(&named), "{list}");
-}
-
-// The list names a role without its permissions, so the code also covers the files.
-#[test]
-fn confirms_whole_files() {
-    let (_nodes, mut request) = packed_realm([1, 2, 3]);
-    let code = code_of(&decide(&request).unwrap_err());
-    let mut changed = NodeStates::open(&request.files[1]).unwrap();
-    let sum = changed.sum().unwrap();
-    let mut roles = changed.roles.iter_mut().flat_map(|(_, roles)| roles);
-    roles.next().unwrap().permissions.clear();
-    assert_ne!(changed.sum().unwrap(), sum);
-    let file = request.output.with_file_name("changed");
-    changed.write(&file).unwrap();
-    request.files[1] = file;
-    request.confirm = Some(code.clone());
-    assert_ne!(code_of(&decide(&request).unwrap_err()), code);
 }
 
 // Nobody ends a placement change that the old release left open.
@@ -750,7 +764,7 @@ fn refuses_unfinished_changes() {
     let started = AdminDocumentOperation::ConfigTransitionStarted { plan };
     change(&mut moving, 1, started);
     let nodes = [1, 2].map(|seed| holding(seed, vec![moving.clone()]));
-    let error = Decision::new(&nodes, node(1)).err().unwrap().to_string();
+    let error = decide(&nodes, node(1)).err().unwrap().to_string();
     assert!(
         error.contains("an unfinished change of the placement"),
         "{error}"
@@ -780,7 +794,7 @@ fn decides_other_settings() {
         change(&mut state, seed, set);
         holding(seed, vec![state])
     });
-    let decision = Decision::new(&nodes, node(1)).unwrap();
+    let decision = decide(&nodes, node(1)).unwrap();
     let config = decision.states.iter().find_map(whole_config).unwrap();
     assert_eq!(config.description, "realm of node 2");
     assert_eq!(config.family_strategy_id, Ulid::from_bytes([2; 16]));
@@ -820,7 +834,7 @@ fn tells_lost_changes() {
         change(lost, 40, OpenCause::Unsent),
     ];
     nodes[1].open_changes = vec![change(lost, 40, refused)];
-    let decision = Decision::new(&nodes, node(1)).unwrap();
+    let decision = decide(&nodes, node(1)).unwrap();
     let [entry] = &decision.differences.lost[..] else {
         panic!("{}", decision.differences);
     };
@@ -834,6 +848,6 @@ fn tells_lost_changes() {
     // Its number is taken in, so nobody can say whether it had an effect.
     nodes[0].open_changes = vec![change(lost, 1, OpenCause::Unsent)];
     nodes[1].open_changes.clear();
-    let decision = Decision::new(&nodes, node(1)).unwrap();
+    let decision = decide(&nodes, node(1)).unwrap();
     assert!(decision.differences.lost[0].contains("may have had no effect"));
 }
