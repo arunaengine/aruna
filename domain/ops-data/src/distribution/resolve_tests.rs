@@ -220,6 +220,43 @@ fn copy_miss_rechecked() {
     assert_eq!(silent, Ok(Next::Done((SetAnswer::Unknown, 2))));
 }
 
+// While a range moves, its next coordinator may hold the version already, so this node's own miss
+// as its former coordinator proves nothing.
+#[test]
+fn moving_range_unproven() {
+    use super::{AskSetOperation, MemberAnswer, SetAnswer, VersionKeyError};
+    use aruna_core::calls::{ChildOutcome, IoResult, Next};
+    use aruna_core::operation::Operation;
+    use aruna_core::structs::storage::distribution::request::TransferRole;
+    use aruna_core::structs::storage::distribution::snapshot::OpenTransfer;
+
+    let mut snapshot = ready_set();
+    let answered = |snapshot: &DistributionSnapshot| {
+        let ids = Some((
+            secret(1).public(),
+            crate::distribution::test_record::realm(),
+        ));
+        let mut ask = AskSetOperation::new(ids, snapshot.clone(), member(5), (0, None));
+        ask.probe_members(true).unwrap();
+        let miss = Ok::<_, VersionKeyError>(MemberAnswer::Key(None));
+        ask.next(IoResult::Child(ChildOutcome::new(miss)))
+    };
+    let absent = answered(&snapshot);
+    assert_eq!(absent, Ok(Next::Done((SetAnswer::Absent, 1))));
+    snapshot.lifecycle.transfers.push(OpenTransfer {
+        transfer_id: member(8),
+        range_id: snapshot.config.ranges[0].range_id,
+        from: member(1),
+        to: member(2),
+        epoch: 9,
+        role: TransferRole::Replica,
+        fenced: None,
+        completed: None,
+    });
+    let moving = answered(&snapshot);
+    assert_eq!(moving, Ok(Next::Done((SetAnswer::Unknown, 1))));
+}
+
 // A copy that is still filling answers for no file and serves none.
 #[test]
 fn filling_copy_excluded() {

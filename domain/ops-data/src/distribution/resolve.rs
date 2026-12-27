@@ -467,10 +467,13 @@ impl AskSetOperation {
         self.next_probe()
     }
 
-    /// Whether the coordinator of every range answered that it has no such version.
+    /// Whether the coordinator of every range answered that it has no such version. While a range
+    /// moves, its next coordinator may hold versions already, so nothing proves absence.
     fn coordinators_miss(&self) -> bool {
+        let moves = &self.snapshot.lifecycle.transfers;
         (self.snapshot.config.ranges.iter()).all(|range| {
-            let coordinator = self.snapshot.member(range.coordinator);
+            let moving = (moves.iter()).any(|open| open.range_id == range.range_id);
+            let coordinator = (self.snapshot.member(range.coordinator)).filter(|_| !moving);
             coordinator.is_some_and(|member| match self.ids {
                 Some((local, _)) if member.node_id == local => self.local_proves,
                 _ => self.walk.answered.get(&member.node_id) == Some(&true),
