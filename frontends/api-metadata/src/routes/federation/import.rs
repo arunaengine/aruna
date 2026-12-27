@@ -14,6 +14,7 @@ use crate::routes::rocrate_import::{
 };
 use crate::server::state::ServerState;
 use aruna_clock::{unix_timestamp_millis, unix_timestamp_secs};
+use aruna_core::errors::BlobError;
 use aruna_core::federation::Signed;
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::execution::job::input::{RoCrateMediaType, RoCrateUploadRecord};
@@ -28,7 +29,10 @@ use aruna_ops_work::federation::transfer::{
     AdmitTransferConfig, AdmitTransferOperation, IssueIntentConfig, IssueIntentOperation,
     TransferAdmitError,
 };
-use aruna_ops_work::jobs::import::upload::{CreateRoCrateConfig, CreateRoCrateOperation};
+use aruna_ops_work::jobs::import::upload::{
+    CreateRoCrateConfig, CreateRoCrateError, CreateRoCrateOperation,
+};
+use aruna_ops_work::jobs::import::upload_store::WriteUploadOperation;
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::State;
@@ -321,6 +325,7 @@ pub(crate) async fn bind_upload(
     if hex::encode(record.blake3) != expected.artifact_blake3
         || record.size != expected.artifact_size
     {
+        expire_upload(state, record).await?;
         return Err(gateway(
             "artifact_mismatch",
             "the artifact does not match its grant".to_string(),
@@ -338,18 +343,8 @@ pub(crate) async fn bind_upload(
     if bound == Ok(record.upload_id) {
         return Ok(record.clone());
     }
-    // An expired upload is removed by the next hidden sweep; a conflicting winner is a 409.
-    let losing = RoCrateUploadRecord {
-        expires_at_ms: 0,
-        ..record.clone()
-    };
-    aruna_runner::driver::drive(
-        aruna_ops_work::jobs::import::upload_store::WriteUploadOperation::new(losing.clone()),
-        &context,
-    )
-    .await
-    .map_err(|error| error.0)
-    .map_err(ServerError::ServiceUnavailableReason)?;
+    // A conflicting winner is a 409.
+    expire_upload(state, record).await?;
     let bound = bound.map_err(import_refused)?;
     aruna_runner::driver::drive(
         aruna_ops_work::jobs::import::upload_store::ReadUploadOperation::new(bound),
@@ -359,6 +354,17 @@ pub(crate) async fn bind_upload(
     .map_err(|error| error.0)
     .map_err(|error| ServerError::InternalError(error.into()))?
     .ok_or(ServerError::NotFound)
+}
+
+/// Expires an upload that no import will use, so the next hidden sweep removes it.
+async fn expire_upload(state: &ServerState, record: &RoCrateUploadRecord) -> ServerResult<()> {
+    let expired = RoCrateUploadRecord {
+        expires_at_ms: 0,
+        ..record.clone()
+    };
+    drive(WriteUploadOperation::new(expired), &state.get_ctx())
+        .await
+        .map_err(|error| ServerError::ServiceUnavailableReason(error.0))
 }
 
 /// A `Sync` byte stream over a response body, as the upload writer needs.
@@ -426,7 +432,21 @@ async fn pull_artifact(
     };
     drive(CreateRoCrateOperation::new(config), &context)
         .await
-        .map_err(ServerError::from)
+        .map_err(pull_failed)
+}
+
+/// The source ends a pull early or sends more than its grant names: both are its failures.
+fn pull_failed(error: CreateRoCrateError) -> ServerError {
+    match error {
+        CreateRoCrateError::Blob(BlobError::StreamFailed(message)) => {
+            import_refused(ImportError::Unreachable(message))
+        }
+        CreateRoCrateError::Blob(BlobError::SizeLimitExceeded { .. }) => gateway(
+            "artifact_mismatch",
+            "the artifact is larger than its grant".to_string(),
+        ),
+        error => error.into(),
+    }
 }
 
 /// Replaces the intent and grant of a bound upload with a fresh consent to the same transfer.
