@@ -1174,7 +1174,8 @@ async fn start_asks_owner() -> TestResult<()> {
 }
 
 /// A run holds the storage rules of such a file from its start on. A rule that does not allow the
-/// node of the run refuses the start and names the file, the rule and the node.
+/// node of the run refuses the start and names the file, the rule and the node. A pin of an older
+/// version replaces the name, so the rules of the newest one do not count.
 #[tokio::test]
 async fn start_keeps_rules() -> TestResult<()> {
     let split = SplitRun::start(3).await?;
@@ -1182,7 +1183,7 @@ async fn start_keeps_rules() -> TestResult<()> {
     let (group, both) = (split.group_id, [here, there]);
     let closed = seed_policy(&split.realm, group, &[there], &both).await?;
     let open = seed_policy(&split.realm, group, &both, &both).await?;
-    let mut starts = Vec::new();
+    let (mut starts, mut versions) = (Vec::new(), Vec::new());
     for policy in [open, closed] {
         split_bucket(both, "split", false).await?;
         let storage = &there.context.storage_handle;
@@ -1196,7 +1197,7 @@ async fn start_keeps_rules() -> TestResult<()> {
             info.to_bytes()?,
         )
         .await;
-        seed_blob(&split.realm, there, group, "split", FAR_KEY, 5).await?;
+        versions.push(seed_blob(&split.realm, there, group, "split", FAR_KEY, 5).await?);
         split_bucket(both, "split", true).await?;
         starts.push(split.begin("s3://split/z/two.txt").await);
     }
@@ -1208,5 +1209,22 @@ async fn start_keeps_rules() -> TestResult<()> {
     for part in [FAR_KEY, &rule, &node] {
         assert!(text.contains(part), "{part} is missing in: {text}");
     }
+    let workflow = (split.run.workflow_id, split.run.version);
+    let named = json!({ "reads": "s3://split/z/two.txt" });
+    let mut request = run_request(group, workflow, named);
+    let (bucket, version_id) = ("split".to_owned(), versions[0]);
+    let pin = json!({ "bucket": bucket, "key": FAR_KEY, "version_id": version_id.to_string() });
+    request.inputs_json = Some(json!({ "reads": pin }).to_string());
+    request.inputs = vec![PinnedInput {
+        name: "reads".to_owned(),
+        bucket,
+        key: FAR_KEY.to_owned(),
+        version_id,
+        source_node_id: None,
+    }];
+    let creator = split.realm.auth_for(split.person);
+    let start = StartRunOperation::new(&creator, split.serving(), request);
+    let pinned = drive(start, &split.ctx).await?.record;
+    assert_eq!(pinned.storage_rules, vec![open]);
     Ok(())
 }

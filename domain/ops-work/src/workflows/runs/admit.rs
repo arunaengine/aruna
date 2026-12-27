@@ -521,6 +521,7 @@ impl Operation for StartRunOperation {
             }
             AdmitStep::Encryption(view) => {
                 self.protected = self.protection(result)?;
+                self.drop_replaced()?;
                 self.next_part(*view)
             }
             AdmitStep::Config { view, protected } => self.check_node(view, protected, result),
@@ -738,6 +739,29 @@ impl StartRunOperation {
     fn reads_parts(&self) -> bool {
         let limited = self.auth.path_restrictions.is_some() || self.applet.is_some();
         !limited && self.automation.is_none() && !self.protected
+    }
+
+    /// Asks no node for a file whose address a pin replaces, as the run never reads it.
+    fn drop_replaced(&mut self) -> Result<(), CatalogError> {
+        let (values, inputs) = (self.request.values.to_string(), &self.request.inputs_json);
+        let mut refs = Vec::new();
+        let merged = merge_run_inputs(self.node.0, &values, inputs.as_deref())?;
+        value_refs(&merged, &mut refs).map_err(CatalogError::Invalid)?;
+        let is_read = |input: &PinnedInput| {
+            refs.iter().any(|(bucket, key, version, _)| {
+                let version = version.unwrap_or_else(Ulid::nil);
+                (bucket, key, version) == (&input.bucket, &input.key, input.version_id)
+            })
+        };
+        let parts = std::mem::take(&mut self.parts).into_iter();
+        let (read, replaced): (Vec<_>, Vec<_>) = parts.partition(is_read);
+        self.parts = read;
+        self.value_heads.retain(|(bucket, key)| {
+            !replaced.iter().any(|input| {
+                input.version_id.is_nil() && (&input.bucket, &input.key) == (bucket, key)
+            })
+        });
+        Ok(())
     }
 
     /// Asks the node that coordinates the next named file for its exact version and rules. This
