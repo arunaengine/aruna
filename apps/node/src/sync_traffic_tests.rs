@@ -356,6 +356,17 @@ async fn backlog_applies_fully() {
     };
     let topic = target.sync_topic_id(realm_id, &change.placement);
     net.ensure_sync_topics(&[topic], Vec::new()).await.unwrap();
+    // Documents of a shard wait until its holders are known.
+    let (holders, none) = (vec![node_id], Default::default());
+    net.reconcile_shard_membership(
+        &[topic],
+        holders.clone(),
+        holders,
+        &none,
+        &Default::default(),
+    )
+    .await
+    .unwrap();
     let publish = DocumentEffect::PublishDocuments {
         documents,
         peers: Vec::new(),
