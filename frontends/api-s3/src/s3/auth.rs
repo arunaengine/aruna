@@ -47,6 +47,7 @@ use aruna_ops_data::s3::session::get::GetS3Operation;
 use aruna_ops_data::s3::session::touch::{TouchS3Config, TouchS3Operation};
 use aruna_ops_data::staging::offered_directory::OfferedDirectoryError;
 use aruna_ops_data::transfer::admit_query::{AdmitQueryError, AdmitQueryOperation, QueryRequest};
+use aruna_ops_identity::auth::bearer_token::AccountDeactivatedOperation;
 use aruna_ops_identity::auth::enforcement::EnforcePolicyOperation;
 use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
@@ -778,6 +779,14 @@ impl AuthProvider {
             }
             Err(error) => return Err(denied(&error.to_string())),
         };
+        // No key was checked for a person without one, so the account is judged here.
+        if delegation.credential_id.is_empty() {
+            let status = AccountDeactivatedOperation::new(&delegation.user_id);
+            let status = drive(status, self.driver_ctx.as_ref()).await;
+            if status.map_err(|_| s3_error!(ServiceUnavailable, "Account state is unavailable"))? {
+                return Err(s3_error!(AccessDenied, "Account is deactivated"));
+            }
+        }
         // A peer signs the seconds, which may lie beyond what this platform's clock can hold.
         let expiry = Duration::from_secs(delegation.credential_expiry);
         let Some(expiry) = SystemTime::UNIX_EPOCH.checked_add(expiry) else {
