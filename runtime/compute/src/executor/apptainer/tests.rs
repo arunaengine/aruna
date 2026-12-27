@@ -501,7 +501,10 @@ fn accepts_disk_requests() {
     );
     spec.security.run_as = process_identity();
     spec.resources.disk_bytes = Some(1);
-    validate_spec(&context, &spec).unwrap();
+    assert_eq!(
+        validate_spec(&context, &spec).is_ok(),
+        !is_root(spec.security.run_as)
+    );
     assert_eq!(backend.granted(&spec).unwrap().disk_bytes, None);
 }
 
