@@ -2962,6 +2962,7 @@ async fn resumes_directory_values() {
                 blake3: [7; 32],
                 etag: None,
                 hashes: Default::default(),
+                policies: Vec::new(),
             },
         )))
     };
@@ -3218,6 +3219,7 @@ async fn resumes_directory_values() {
             blake3: [7; 32],
             etag: None,
             hashes: Default::default(),
+            policies: Vec::new(),
         },
     )));
     assert!(matches!(
@@ -3292,6 +3294,7 @@ async fn resumes_directory_values() {
             blake3: [7; 32],
             etag: None,
             hashes: Default::default(),
+            policies: Vec::new(),
         },
     )));
     assert!(matches!(
@@ -3832,6 +3835,35 @@ async fn delivers_to_distributed() {
     }
 }
 
+/// The run as one that never asks another node for a file: with path limits, of an applet, of an
+/// automation, protected.
+fn runs_left_out(run: &WorkflowRunRecord) -> [WorkflowRunRecord; 4] {
+    use aruna_core::structs::execution::workflow_run::AutomationOrigin;
+    use aruna_core::structs::identity::auth::PathRestriction;
+
+    let mut runs = std::array::from_fn(|_| run.clone());
+    runs[0].path_restrictions = Some(vec![PathRestriction {
+        pattern: "/**".into(),
+        permission: aruna_core::structs::identity::auth::Permission::READ,
+    }]);
+    runs[1].applet = Some(AppletOrigin {
+        applet_id: run.run_id,
+        outside_input: false,
+        visitor: None,
+    });
+    runs[2].automation = Some(AutomationOrigin {
+        automation_id: run.run_id,
+        firing_id: run.run_id,
+        stage: "one".into(),
+        applet_id: None,
+        visitor: None,
+        outside_input: false,
+        depth: 0,
+    });
+    runs[3].protected = true;
+    runs
+}
+
 // A member of a split bucket knows only the files of its own part. So no run sees a part of a
 // folder or takes a file as missing, and none starts whose results belong to another node.
 #[tokio::test]
@@ -3864,10 +3896,11 @@ async fn refuses_split_folders() {
         let row = bucket.to_bytes().unwrap();
         write(context, S3_BUCKET_KEYSPACE, name.clone(), row).await;
     };
-    let ask = async |call: DataCall| {
+    let ask_as = async |run: &WorkflowRunRecord, call: DataCall| {
         let read = ReadDataOperation::new(run.clone(), runs.fixture.node, call);
         drive(read, context).await.unwrap()
     };
+    let ask = async |call: DataCall| ask_as(&run, call).await;
     let list = |address: &str| DataCall::List {
         address: address.into(),
     };
@@ -3919,15 +3952,23 @@ async fn refuses_split_folders() {
         panic!("a missing file is downloaded");
     };
     assert!(gone.to_string().contains("does not exist"), "{gone}");
+    refused(ask(list("s3://results/")).await);
+    refused(ask(list("s3://results/z/")).await);
+    // A named file is asked of the other member, which this test has no network for.
+    let left_out = runs_left_out(&run);
     for call in [
         download("s3://results/z/two.txt"),
-        list("s3://results/"),
-        list("s3://results/z/"),
         stat("s3://results/z/two.txt"),
         stat(&format!("s3://results/z/two.txt?version={}", run.run_id)),
         stat("s3://results/z"),
     ] {
-        refused(ask(call).await);
+        let HostRpcResult::Failed(error) = ask(call.clone()).await else {
+            panic!("{call:?} is answered");
+        };
+        assert!(error.to_string().contains("does not answer"), "{error}");
+        for run in &left_out {
+            refused(ask_as(run, call.clone()).await);
+        }
     }
     start(json!({ "reads": "s3://results/a/" }), "hello")
         .await

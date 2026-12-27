@@ -348,6 +348,7 @@ fn ok_meta() -> IoResult {
             blake3: [7; 32],
             etag: None,
             hashes: Default::default(),
+            policies: Vec::new(),
         },
     )))
 }
@@ -1404,4 +1405,153 @@ fn reads_far_target() {
     copy.next(linked()).unwrap();
     let asked = prepare(&mut copy);
     assert!(far(&asked), "{asked:?}");
+}
+
+fn child<T, E>(result: Result<T, E>) -> IoResult
+where
+    T: Send + std::fmt::Debug + PartialEq + 'static,
+    E: Send + std::fmt::Debug + PartialEq + 'static,
+{
+    IoResult::Child(aruna_core::calls::ChildOutcome::new(result))
+}
+
+/// The search for the node of a name that starts with "z", up to the node that coordinates it.
+fn finding(version: Option<Ulid>) -> (FindPartOperation, PartNext) {
+    use aruna_ops_data::distribution::test_record::{binding, record};
+
+    let mut bucket = aruna_test_harness::s3::bucket_info(Ulid::from_parts(2, 2), user());
+    bucket.distribution = Some(binding(&record(true).0, 1, 5));
+    let target = Target {
+        bucket: "data".into(),
+        key: "z.txt".into(),
+        version,
+        owned: false,
+        node: None,
+    };
+    let mut find = FindPartOperation::new(creator_auth(&base_run()), target);
+    find.first().unwrap();
+    find.next(child(Ok::<_, GetBucketError>(bucket))).unwrap();
+    let routed = find.next(there(2));
+    (find, routed)
+}
+
+fn there(seed: u8) -> IoResult {
+    child(Ok::<_, GuardError>(Some((Ulid::nil(), node(seed)))))
+}
+
+// An exact version needs only the node. The current one is asked there, and a refusal is asked
+// again once at the node that coordinates the name by then.
+#[test]
+fn finds_coordinating_node() {
+    let version = Some(Ulid::from_parts(3, 1));
+    let (_, exact) = finding(version);
+    let Ok(Next::Done(PartAnswer::There(holder, target))) = exact else {
+        panic!("{exact:?}");
+    };
+    assert_eq!(
+        (holder, target.node, target.version),
+        (node(2), Some(node(2)), version)
+    );
+
+    let told = |version_id| LocationSummary {
+        version_id,
+        ..LocationSummary::absent()
+    };
+    let (mut gone, asked) = finding(None);
+    assert!(matches!(asked, Ok(Next::Call(IoCall::Child(_)))));
+    let missing = gone.next(child(Ok::<_, LocationSummaryError>(told(None))));
+    assert_eq!(missing, Ok(Next::Done(PartAnswer::Missing)));
+
+    let denied = || child(Err::<LocationSummary, _>(LocationSummaryError::Denied));
+    let (mut moved, _) = finding(None);
+    assert!(matches!(moved.next(denied()), Ok(Next::Call(_))));
+    moved.next(there(4)).unwrap();
+    let found = moved.next(child(Ok::<_, LocationSummaryError>(told(version))));
+    assert!(matches!(found, Ok(Next::Done(PartAnswer::There(holder, _))) if holder == node(4)));
+
+    let (mut refused, _) = finding(None);
+    refused.next(denied()).unwrap();
+    refused.next(there(2)).unwrap();
+    let Ok(Next::Done(PartAnswer::Refused(error))) = refused.next(denied()) else {
+        panic!("a second refusal stands");
+    };
+    assert!(
+        error.to_string().contains("does not show the file"),
+        "{error}"
+    );
+}
+
+// A run holds the storage rules of a file of another node before it learns anything about it, so
+// they choose the saved results that its tasks may take.
+#[test]
+fn stat_adds_rules() {
+    let (_, exact) = finding(Some(Ulid::from_parts(3, 1)));
+    let Ok(Next::Done(PartAnswer::There(holder, target))) = exact else {
+        panic!("{exact:?}");
+    };
+    let rule = aruna_core::structs::placement::policy::PlacementPolicyRef {
+        policy_id: Ulid::from_parts(5, 5),
+        digest: [5; 32],
+    };
+    let stat = DataCall::Stat {
+        address: "s3://data/z.txt".into(),
+    };
+    let governed = BaoReadOutput::Metadata {
+        size: 4,
+        blake3: [7; 32],
+        etag: None,
+        hashes: Default::default(),
+        policies: vec![rule],
+    };
+    let mut read = RemoteReadOperation::new(base_run(), target, holder, stat);
+    read.first().unwrap();
+    let adding = read.next(child(Ok::<_, BaoReadError>(governed)));
+    assert!(
+        matches!(adding, Ok(Next::Call(IoCall::Child(_)))),
+        "{adding:?}"
+    );
+    let told = read.next(child(Ok::<_, CatalogError>(vec![rule])));
+    assert!(matches!(
+        told,
+        Ok(Next::Done(HostRpcResult::StorageStat { entry: Some(entry) })) if entry.size == 4
+    ));
+}
+
+// A file that its node no longer has may only be moving, so it is an error and not a missing file.
+// One without a verified checksum would be copied to where others can read it.
+#[test]
+fn moved_file_fails() {
+    use super::super::data::ReadDataOperation;
+
+    let answered = |answer: HostRpcResult| {
+        use aruna_ops_data::distribution::test_record::{binding, record};
+        let mut bucket = aruna_test_harness::s3::bucket_info(Ulid::from_parts(2, 2), user());
+        bucket.distribution = Some(binding(&record(true).0, 1, 5));
+        let address = format!("s3://data/z.txt?version={}", Ulid::from_parts(3, 1));
+        let mut read = ReadDataOperation::new(base_run(), node(1), DataCall::Stat { address });
+        read.first().unwrap();
+        read.next(child(Ok::<_, CatalogError>(bucket))).unwrap();
+        let (_, exact) = finding(Some(Ulid::from_parts(3, 1)));
+        let Ok(Next::Done(found)) = exact else {
+            panic!("{exact:?}");
+        };
+        read.next(child(Ok::<_, CatalogError>(found))).unwrap();
+        read.next(child(Ok::<_, CatalogError>(answer))).unwrap()
+    };
+    let message = "gone".to_string();
+    let gone = answered(HostRpcResult::Failed(ContractError::NotFound { message }));
+    assert!(matches!(
+        gone,
+        Next::Done(HostRpcResult::Failed(ContractError::Internal { .. }))
+    ));
+    for (sha256, passed) in [(None, false), (Some("aa".to_string()), true)] {
+        let entry = Some(StorageEntry {
+            sha256,
+            directory: false,
+            ..super::super::data::folder_entry()
+        });
+        let told = answered(HostRpcResult::StorageStat { entry });
+        let refused = matches!(told, Next::Done(HostRpcResult::Failed(_)));
+        assert_eq!(refused, !passed, "{told:?}");
+    }
 }

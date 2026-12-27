@@ -3,9 +3,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 
+use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::Effect;
 use aruna_core::events::Event;
@@ -13,16 +14,24 @@ use aruna_core::id::NodeId;
 use aruna_core::jobs::{JobEffect, JobEvent};
 use aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE;
 use aruna_core::operation::Operation;
-use aruna_core::replication_protocol::{BaoReadRefusal, BaoReadRequest, BaoReadTarget};
+use aruna_core::replication_protocol::{
+    BaoReadRefusal, BaoReadRequest, BaoReadTarget, LocationSummary, LocationSummaryRequest,
+};
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::checksum::HASH_SHA256;
 use aruna_core::structs::execution::job::input::InputSource;
 use aruna_core::structs::execution::workflow_run::WorkflowRunRecord;
-use aruna_core::structs::identity::auth::Permission;
+use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::storage::blob::BucketInfo;
+use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_core::types::Key;
+use aruna_ops_data::distribution::guard::GuardError;
+use aruna_ops_data::distribution::routing::read_coordinator;
 use aruna_ops_data::replication::bao_read::{BaoReadError, BaoReadOutput};
+use aruna_ops_data::replication::locations::LocationSummaryError;
+use aruna_ops_data::replication::locations::remote::RemoteLocationOperation;
 use aruna_ops_data::replication::managed_read::ManagedReadOperation;
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
@@ -34,7 +43,7 @@ use bytes::Bytes;
 use ulid::Ulid;
 
 use super::creator_auth;
-use super::data::{DataCall, ObjectAccessOperation, Target, bucket_answer};
+use super::data::{DataCall, ObjectAccessOperation, Target, address_of, bucket_answer};
 use super::rules::{AddRulesOperation, refusal, rules_answer};
 use super::run::call_failure;
 use crate::workflows::CatalogError;
@@ -176,11 +185,35 @@ impl Operation for RemoteReadOperation {
             RemoteStep::PinCheck(PinPhase::LocalEncrypt(pin)) => self.pin_encryption(pin, result),
             RemoteStep::PinCheck(PinPhase::LocalHead) => self.pin_exists(result),
             RemoteStep::Head => match file_answer(result, &self.run, self.call.address())? {
-                Ok(BaoReadOutput::Metadata { size, hashes, .. })
-                | Ok(BaoReadOutput::Stream { size, hashes, .. }) => self.headed(size, &hashes),
+                Ok(BaoReadOutput::Metadata {
+                    size,
+                    hashes,
+                    policies,
+                    ..
+                })
+                | Ok(BaoReadOutput::Stream {
+                    size,
+                    hashes,
+                    policies,
+                    ..
+                }) => {
+                    // The rules of a file choose the saved results that a task may take.
+                    let file = (format!("the file {}", self.call.address()), policies);
+                    match AddRulesOperation::before(&self.run, vec![file]) {
+                        Some(add) => {
+                            self.step = RemoteStep::Stated(size, hashes);
+                            Ok(Next::Call(add))
+                        }
+                        None => self.headed(size, &hashes),
+                    }
+                }
                 Ok(BaoReadOutput::Authorized) => Err(IoError::Unfinished.into()),
                 Err(error) => Self::failed(error),
             },
+            RemoteStep::Stated(size, hashes) => {
+                self.run.storage_rules = rules_answer(result)?;
+                self.headed(size, &hashes)
+            }
             RemoteStep::Read => self.receive_chunk(result),
             RemoteStep::Rules(blob) => {
                 rules_answer(result)?;
@@ -296,11 +329,7 @@ impl RemoteReadOperation {
             .map(|version| version.to_string())
     }
 
-    fn headed(
-        &mut self,
-        size: u64,
-        hashes: &std::collections::HashMap<String, Vec<u8>>,
-    ) -> RemoteNext {
+    fn headed(&mut self, size: u64, hashes: &HashMap<String, Vec<u8>>) -> RemoteNext {
         self.size = size;
         let offset = match self.call {
             DataCall::Stat { .. } => {
@@ -640,10 +669,137 @@ enum PinPhase {
 enum RemoteStep {
     PinCheck(PinPhase),
     Head,
+    /// The storage rules of the file, before anything of it is told.
+    Stated(u64, HashMap<String, Vec<u8>>),
     Read,
     Rules(ChunkStream),
     Collect,
     AuthList(Box<AuthDir>),
+}
+
+/// Where a named file lies.
+#[derive(Debug, PartialEq)]
+pub(super) enum PartAnswer {
+    /// This node coordinates the name, or the bucket is not split.
+    Here,
+    /// The node that coordinates the name has no file of it.
+    Missing,
+    /// The exact version to read, with the node that coordinates its name.
+    There(NodeId, Target),
+    Refused(ContractError),
+}
+
+/// Finds the node that coordinates a named file of a split bucket, and asks it as a person for the
+/// current version of a name without one. A refusal is asked again once, as the file may move.
+#[derive(Debug, PartialEq)]
+pub(super) struct FindPartOperation {
+    auth: AuthContext,
+    target: Target,
+    binding: Option<DistributionBinding>,
+    asked: Option<NodeId>,
+    refused: bool,
+}
+
+type PartNext = Result<Next<PartAnswer>, CatalogError>;
+
+impl Operation for FindPartOperation {
+    type Output = PartAnswer;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> PartNext {
+        let bucket = GetBucketOperation::new(self.target.bucket.clone());
+        Ok(Next::Call(IoCall::child(bucket)))
+    }
+
+    fn next(&mut self, result: IoResult) -> PartNext {
+        if let Some(node) = self.asked.take() {
+            return self.answered(node, result.child()?);
+        }
+        if self.binding.is_some() {
+            return self.routed(result.child()?);
+        }
+        match result.child::<BucketInfo, GetBucketError>()? {
+            Ok(info) => self.binding = info.distribution,
+            Err(GetBucketError::NotFound) => {}
+            Err(error) => return Err(CatalogError::Storage(error.to_string())),
+        }
+        self.find_node()
+    }
+}
+
+impl FindPartOperation {
+    pub(super) fn new(auth: AuthContext, target: Target) -> Self {
+        Self {
+            auth,
+            target,
+            binding: None,
+            asked: None,
+            refused: false,
+        }
+    }
+
+    fn find_node(&self) -> PartNext {
+        Ok(match &self.binding {
+            Some(split) => Next::Call(IoCall::child(read_coordinator(split, &self.target.key))),
+            None => Next::Done(PartAnswer::Here),
+        })
+    }
+
+    fn routed(&mut self, route: Result<Option<(Ulid, NodeId)>, GuardError>) -> PartNext {
+        let route = route.map_err(|error| CatalogError::Unavailable(error.to_string()))?;
+        let Some((_, node)) = route else {
+            return Ok(Next::Done(PartAnswer::Here));
+        };
+        self.target.node = Some(node);
+        if self.target.version.is_some() {
+            return Ok(Next::Done(PartAnswer::There(node, self.target.clone())));
+        }
+        self.asked = Some(node);
+        let request = LocationSummaryRequest {
+            realm_id: self.auth.realm_id,
+            bucket: self.target.bucket.clone(),
+            key: self.target.key.clone(),
+            version_id: None,
+            auth_context: self.auth.clone(),
+        };
+        let ask = RemoteLocationOperation::new(node, request);
+        Ok(Next::Call(IoCall::child(ask)))
+    }
+
+    fn answered(
+        &mut self,
+        node: NodeId,
+        answer: Result<LocationSummary, LocationSummaryError>,
+    ) -> PartNext {
+        self.target.version = match answer {
+            Ok(summary) => summary.version_id,
+            Err(LocationSummaryError::Denied) if !self.refused => {
+                self.refused = true;
+                return self.find_node();
+            }
+            Err(LocationSummaryError::Denied) => {
+                let message = format!(
+                    "node {node} does not show the file {} to the run's creator, or the file moves \
+                     to another node",
+                    address_of(&self.target.bucket, &self.target.key, None)
+                );
+                let refusal = ContractError::Denied { message };
+                return Ok(Next::Done(PartAnswer::Refused(refusal)));
+            }
+            Err(error) => return Ok(Next::Done(PartAnswer::Refused(no_answer(&error)))),
+        };
+        Ok(Next::Done(match self.target.version {
+            Some(_) => PartAnswer::There(node, self.target.clone()),
+            None => PartAnswer::Missing,
+        }))
+    }
+}
+
+/// Whether a run reads named files in the parts of other nodes. Such a node knows neither path
+/// limits nor who is behind an applet or a firing, and a protected run may read encrypted files.
+pub(super) fn reads_parts(run: &WorkflowRunRecord) -> bool {
+    let limited = run.path_restrictions.is_some() || run.applet.is_some();
+    !limited && run.automation.is_none() && !run.protected
 }
 
 /// Attaches the admitted version for an unversioned directory child while keeping the original
@@ -938,9 +1094,13 @@ pub fn read_call(
 pub(super) fn refusal_error(refusal: BaoReadRefusal) -> ContractError {
     let message = format!("the holder refused the read: {refusal:?}");
     match refusal {
-        BaoReadRefusal::ReadDenied | BaoReadRefusal::BucketLocked(_) => {
-            ContractError::Denied { message }
-        }
+        BaoReadRefusal::ReadDenied => ContractError::Denied {
+            message:
+                "the node that keeps the file does not give it to this run: the run's creator \
+                      may not read it, the account is switched off, or the file is encrypted"
+                    .into(),
+        },
+        BaoReadRefusal::BucketLocked(_) => ContractError::Denied { message },
         BaoReadRefusal::NotFound => ContractError::NotFound { message },
         BaoReadRefusal::InvalidTarget => ContractError::Invalid { message },
         BaoReadRefusal::BackendFailure
@@ -982,8 +1142,13 @@ fn read_outcome(
 ) -> Result<BaoReadOutput, ContractError> {
     answer.map_err(|error| match error {
         BaoReadError::Refused(refusal) => refusal_error(refusal),
-        error => ContractError::internal(error.to_string()),
+        error => no_answer(&error),
     })
+}
+
+fn no_answer(error: &dyn std::fmt::Display) -> ContractError {
+    let text = format!("the node that keeps the file does not answer, try again later: {error}");
+    ContractError::internal(text)
 }
 
 #[cfg(test)]
