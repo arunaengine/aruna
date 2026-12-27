@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::HashMap;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
 use aruna_core::cursor::OBJECT_CURSOR_CONTEXT;
@@ -52,6 +52,8 @@ pub struct ObjectSearchOperation {
     plan: Option<ObjectSearchPlan>,
     ranged: bool,
     deadline_ms: Option<u64>,
+    /// The watermark of the search this one belongs to; its own start without one.
+    as_of: Option<SystemTime>,
     now_ms: u64,
     stage: ObjectStage,
 }
@@ -89,6 +91,7 @@ pub fn search_objects(
         plan: None,
         ranged,
         deadline_ms: None,
+        as_of: None,
         now_ms: 0,
         stage: ObjectStage::Start,
     }
@@ -249,7 +252,7 @@ impl ObjectSearchOperation {
         &mut self,
         nodes: (Vec<NodeId>, bool),
     ) -> Result<Next<ObjectExecution>, MetadataApiError> {
-        let as_of = UNIX_EPOCH + Duration::from_millis(self.now_ms);
+        let as_of = (self.as_of).unwrap_or(UNIX_EPOCH + Duration::from_millis(self.now_ms));
         let partitions = fresh_partitions(self.plan()?, self.local_node, nodes, as_of)?;
         self.fanout(partitions)
     }
@@ -264,7 +267,12 @@ impl ObjectSearchOperation {
     }
 
     /// The search of one skipped bucket, from where the cursor left it.
-    fn skipped(&self, plan: &ObjectSearchPlan, pending: &PendingBucket) -> Effect {
+    fn skipped(
+        &self,
+        plan: &ObjectSearchPlan,
+        as_of: SystemTime,
+        pending: &PendingBucket,
+    ) -> Effect {
         let request = SearchQueryRequest {
             auth: plan.auth.clone(),
             bearer_token: plan.bearer_token.clone(),
@@ -278,6 +286,7 @@ impl ObjectSearchOperation {
         };
         let mut search = search_objects(self.realm_id, self.local_node, request, self.ranged);
         search.deadline_ms = Some(self.deadline());
+        search.as_of = Some(as_of);
         Effect::SubOperation(boxed_suboperation(search, |result| {
             Event::Child(ChildOutcome::new(result))
         }))
@@ -290,7 +299,9 @@ impl ObjectSearchOperation {
     ) -> Result<Next<ObjectExecution>, MetadataApiError> {
         let mut queue = std::mem::take(&mut partitions.pending);
         for bucket in take_skipped(&mut parts) {
-            if !queue.iter().any(|pending| pending.bucket == bucket) {
+            // Another server may reach a bucket whose search began on an earlier page.
+            let began = partitions.layout.began(&bucket);
+            if !began && !queue.iter().any(|pending| pending.bucket == bucket) {
                 queue.push(PendingBucket {
                     bucket,
                     cursor: None,
@@ -310,7 +321,7 @@ impl ObjectSearchOperation {
         }
         let plan = self.plan()?;
         let members: Vec<_> = (answered.searched.iter())
-            .map(|pending| self.skipped(plan, pending))
+            .map(|pending| self.skipped(plan, answered.partitions.as_of, pending))
             .collect();
         let limit = members.len();
         self.stage = ObjectStage::Skipped(Box::new(answered));
@@ -341,6 +352,7 @@ impl ObjectSearchOperation {
                 .and_then(member_child::<ObjectExecution, MetadataApiError>)
             {
                 Some(Ok(page)) => {
+                    partitions.layout.begin(&pending.bucket);
                     if let Some(cursor) = page.next_cursor.clone() {
                         partitions.pending.push(PendingBucket {
                             bucket: pending.bucket,
