@@ -13,6 +13,7 @@ use aruna_core::placement::fence::WriteFence;
 use aruna_core::rows::read_row;
 use aruna_core::types::{Key, KeySpace, Value};
 use serde::{Serialize, de::DeserializeOwned};
+use tracing::warn;
 use ulid::Ulid;
 
 use super::GitError;
@@ -314,7 +315,16 @@ impl<T: Row> Operation for PrefixRowsOperation<T> {
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, GitError> {
         let (rows, next) = result.page()?;
         for (key, row) in rows {
-            self.rows.push((key.to_vec(), decode(&row)?));
+            match decode(&row) {
+                Ok(value) => self.rows.push((key.to_vec(), value)),
+                Err(_) => {
+                    warn!(
+                        space = self.space,
+                        key_len = key.len(),
+                        "Skipping unreadable Git row"
+                    );
+                }
+            }
         }
         match next {
             Some(_) => Ok(Next::Call(page(self.space, &self.prefix, next, 1024))),
@@ -471,5 +481,20 @@ mod tests {
             next: None,
         });
         assert_eq!(answer, Ok(Next::Done(vec![(vec![1, 2], 5)])));
+    }
+
+    // One damaged row on a prefix scan is skipped while healthy rows still come back.
+    #[test]
+    fn prefixed_skips_damaged() {
+        let mut rows = prefixed::<String>("space", vec![1]);
+        rows.first().unwrap();
+        let good = postcard::to_allocvec("ok").unwrap().into();
+        let bad = Value::from(vec![0xff]);
+        let page = vec![(Key::from(vec![1, 1]), bad), (Key::from(vec![1, 2]), good)];
+        let answer = rows.next(IoResult::Page {
+            rows: page,
+            next: None,
+        });
+        assert_eq!(answer, Ok(Next::Done(vec![(vec![1, 2], "ok".to_string())])));
     }
 }

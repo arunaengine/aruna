@@ -573,36 +573,29 @@ impl FeedWalk {
     /// Applies the next batch whose range has an index; rows of ranges without one settle.
     fn next_batch(&mut self) -> WalkNext {
         while let Some(((set_id, range_id), (changes, rows), state)) = self.pending.pop_front() {
-            let state = state
+            let Ok(state) = state
                 .map(|value| IndexState::from_bytes(&value))
-                .transpose()?;
+                .transpose()
+            else {
+                warn!(%set_id, %range_id, "Skipping unreadable search index state");
+                continue;
+            };
             let (generation, changes, rows) = match state {
                 // Without an index the build reads the current heads later.
                 None => {
                     self.settled.extend(rows);
                     continue;
                 }
-                Some(IndexState::Ready { generation }) => {
-                    self.batch = Some(Batch {
-                        set_id,
-                        range_id,
-                        generation,
-                        changes,
-                        rows,
-                    });
-                    let exists = index(IndexEffect::Exists {
-                        set_id,
-                        range_id,
-                        generation,
-                    });
-                    return self.call(FeedState::Exists, exists);
-                }
+                Some(IndexState::Ready { generation }) => (generation, changes, rows),
                 Some(IndexState::Building { generation, cursor }) => {
                     // The build reads the heads after its cursor itself, so their rows settle.
                     let read = |key: &Key| cursor.as_deref().is_some_and(|c| key.as_ref() <= c);
                     let (read, unread): (Vec<_>, Vec<_>) =
                         (changes.into_iter().zip(rows)).partition(|(_, (key, _))| read(key));
                     self.settled.extend(unread.into_iter().map(|(_, row)| row));
+                    if read.is_empty() {
+                        continue;
+                    }
                     let (changes, rows) = read.into_iter().unzip();
                     (generation, changes, rows)
                 }
@@ -614,7 +607,12 @@ impl FeedWalk {
                 changes,
                 rows,
             });
-            return self.describe();
+            let exists = index(IndexEffect::Exists {
+                set_id,
+                range_id,
+                generation,
+            });
+            return self.call(FeedState::Exists, exists);
         }
         self.settle()
     }
@@ -730,7 +728,10 @@ impl Operation for OpenWalk {
 
     fn first(&mut self) -> WalkNext {
         for (key, value) in std::mem::take(&mut self.rows) {
-            let account = RangeAccount::from_bytes(&value)?;
+            let Ok(account) = RangeAccount::from_bytes(&value) else {
+                warn!("Skipping unreadable range account while opening index");
+                continue;
+            };
             if !matches!(account.charge, Charge::Retired { .. }) {
                 self.live.push(key.to_vec());
             }
@@ -801,7 +802,10 @@ impl OpenWalk {
 
     fn next_key(&mut self) -> WalkNext {
         while let Some(key) = self.unopened.pop_front() {
-            let (set_id, range_id) = split_key(&key)?;
+            let Ok((set_id, range_id)) = split_key(&key) else {
+                warn!("Skipping range account with unreadable key");
+                continue;
+            };
             self.current = Some((key, set_id, range_id));
             match self.searched.get(&set_id) {
                 Some(true) => return self.prune(),
@@ -947,6 +951,7 @@ impl Operation for StateWalk {
             }
             StateStep::Outdated => match index_event(result)? {
                 IndexEvent::Outdated(outdated) => self.outdated(outdated),
+                IndexEvent::Exists(exists) => self.outdated(!exists),
                 other => Err(wrong_index(other)),
             },
             StateStep::BuildPage => {
@@ -1071,17 +1076,29 @@ impl StateWalk {
         if let Some(current) = self.current.take() {
             self.previous = Some(current.key);
         }
-        let Some(((key, state), account)) = self.pending.pop_front() else {
-            return Ok(Next::Done(StateEnd {
-                changed: self.changed,
-                cursor: self.next.take(),
-            }));
+        let (key, state, set_id, range_id, account) = loop {
+            let Some(((key, state), account)) = self.pending.pop_front() else {
+                return Ok(Next::Done(StateEnd {
+                    changed: self.changed,
+                    cursor: self.next.take(),
+                }));
+            };
+            let Ok((set_id, range_id)) = split_key(&key) else {
+                warn!("Skipping search index row with unreadable key");
+                self.previous = Some(key.to_vec());
+                continue;
+            };
+            let Ok(account) = account
+                .map(|value| RangeAccount::from_bytes(&value))
+                .transpose()
+            else {
+                warn!(%set_id, %range_id, "Skipping range with unreadable account");
+                self.previous = Some(key.to_vec());
+                continue;
+            };
+            let account = account.filter(|a| !matches!(a.charge, Charge::Retired { .. }));
+            break (key, state, set_id, range_id, account);
         };
-        let (set_id, range_id) = split_key(&key)?;
-        let account = account
-            .map(|value| RangeAccount::from_bytes(&value))
-            .transpose()?
-            .filter(|account| !matches!(account.charge, Charge::Retired { .. }));
         let live = account.is_some();
         self.current = Some(Current {
             key: key.to_vec(),
@@ -1106,7 +1123,14 @@ impl StateWalk {
         let current = self.current()?;
         let (set_id, range_id) = (current.set_id, current.range_id);
         let live = current.account.is_some();
-        match (live, IndexState::from_bytes(&current.state)?) {
+        let state = match IndexState::from_bytes(&current.state) {
+            Ok(state) => state,
+            Err(error) => {
+                warn!(%set_id, %range_id, %error, "Skipping unreadable search index state");
+                return self.next_range();
+            }
+        };
+        match (live, state) {
             (false, _) => {
                 let prune = index(IndexEffect::Prune {
                     set_id,
@@ -1116,13 +1140,22 @@ impl StateWalk {
                 self.call(StateStep::PruneGone, prune)
             }
             (true, IndexState::Building { generation, cursor }) => {
+                let started = cursor.is_some();
                 self.build = Some(Build::new(generation, cursor));
-                let outdated = index(IndexEffect::Outdated {
-                    set_id,
-                    range_id,
-                    generation,
-                });
-                self.call(StateStep::Outdated, outdated)
+                // A build past its first page needs its directory; a restored node lacks it.
+                let check = match started {
+                    true => IndexEffect::Exists {
+                        set_id,
+                        range_id,
+                        generation,
+                    },
+                    false => IndexEffect::Outdated {
+                        set_id,
+                        range_id,
+                        generation,
+                    },
+                };
+                self.call(StateStep::Outdated, index(check))
             }
             (true, IndexState::Ready { generation }) => {
                 self.build = Some(Build::new(generation, None));
@@ -1161,10 +1194,15 @@ impl StateWalk {
         let pages = self.limits.rebuild_pages.max(1);
         let build = self.build_mut()?;
         for (key, value) in &rows {
-            let position = Position::decode(key)?;
+            let Ok(position) = Position::decode(key) else {
+                warn!("Skipping unreadable inventory key during index build");
+                continue;
+            };
             if position.entry == Entry::Head {
-                let head = HeadEntry::from_bytes(value)?;
-                build.changes.push(change_of(position.key, Some(head)));
+                match HeadEntry::from_bytes(value) {
+                    Ok(head) => build.changes.push(change_of(position.key, Some(head))),
+                    Err(error) => warn!(key = %position.key, %error, "Skipping unreadable head"),
+                }
             }
         }
         build.pages += 1;
@@ -1230,7 +1268,7 @@ impl StateWalk {
         let account = current.account.as_ref().ok_or(FeedError::NotFinished)?;
         let (lower, end) = range_interval(current.set_id, &account.lower, account.upper.as_deref());
         let build = self.build_mut()?;
-        // A build begun with an older schema starts over in the next generation.
+        // A build with a missing directory or older schema starts over in the next generation.
         if outdated {
             build.generation += 1;
             build.cursor = None;
@@ -1330,7 +1368,11 @@ impl Describe {
             else {
                 continue;
             };
-            let (text, exact) = search_terms(&BlobVersion::from_bytes(&version)?.metadata);
+            let Ok(version) = BlobVersion::from_bytes(&version) else {
+                warn!(key = %put.key, "Skipping unreadable version metadata");
+                continue;
+            };
+            let (text, exact) = search_terms(&version.metadata);
             put.terms = Some(MetaTerms { text, exact });
         }
         Ok(Err(std::mem::take(&mut self.changes)))
@@ -1665,6 +1707,180 @@ mod tests {
             cursor: Some(vec![0]),
         };
         assert_eq!(walk.next(IoResult::Done), Ok(Next::Done(end)));
+    }
+
+    // A damaged state or inventory row is skipped with a log warning and stays in storage.
+    #[test]
+    fn skips_damaged_rows() {
+        let (set_id, bad_range) = (Ulid::from_bytes([3; 16]), Ulid::from_bytes([4; 16]));
+        let good_range = Ulid::from_bytes([5; 16]);
+        let bad_key = state_key(set_id, bad_range);
+        let good_key = state_key(set_id, good_range);
+        let building = IndexState::Building {
+            generation: 2,
+            cursor: None,
+        };
+        let account = RangeAccount::fresh(String::new(), None).to_bytes().unwrap();
+        let page = rows(vec![
+            (bad_key.clone(), vec![0xFF]),
+            (good_key.clone(), building.to_bytes().unwrap()),
+        ]);
+        let limits = FeedLimits {
+            rebuild_pages: 1,
+            ..FeedLimits::default()
+        };
+        let mut walk = StateWalk::new(limits, page, None, None);
+        walk.first().unwrap();
+        walk.next(read(vec![Some(account.clone()), Some(account)]))
+            .unwrap();
+        // Damaged state row is skipped without deleting it; next range proceeds to its build.
+        walk.next(read(vec![record_value(true)])).unwrap();
+        assert_eq!(walk.state, StateStep::Outdated);
+        assert_eq!(walk.current.as_ref().unwrap().range_id, good_range);
+        assert!(matches!(
+            walk.next(indexed(IndexEvent::Outdated(false))),
+            Ok(Next::Call(IoCall::Effect(_)))
+        ));
+        let damaged = IoResult::Page {
+            rows: vec![(Key::from(vec![0xFF]), Value::from(vec![0xFF]))],
+            next: None,
+        };
+        let apply = index(IndexEffect::Apply {
+            set_id,
+            range_id: good_range,
+            generation: 2,
+            changes: Vec::new(),
+        });
+        assert_eq!(walk.next(damaged), Ok(Next::Call(apply)));
+        let ready = IndexState::Ready { generation: 2 };
+        let write = put_row(SEARCH_INDEX_KEYSPACE, good_key, ready.to_bytes().unwrap());
+        assert_eq!(
+            walk.next(indexed(IndexEvent::Applied)),
+            Ok(Next::Call(write))
+        );
+    }
+
+    // A building range past its first page restarts from the start when its directory is gone.
+    #[test]
+    fn restored_build_restarts() {
+        let (set_id, range_id) = (Ulid::from_bytes([3; 16]), Ulid::from_bytes([4; 16]));
+        let key = state_key(set_id, range_id);
+        let building = IndexState::Building {
+            generation: 2,
+            cursor: Some(vec![5]),
+        };
+        let account = RangeAccount::fresh(String::new(), None).to_bytes().unwrap();
+        let page = rows(vec![(key.clone(), building.to_bytes().unwrap())]);
+        let mut walk = StateWalk::new(FeedLimits::default(), page, None, None);
+        walk.first().unwrap();
+        walk.next(read(vec![Some(account)])).unwrap();
+        let exists = index(IndexEffect::Exists {
+            set_id,
+            range_id,
+            generation: 2,
+        });
+        assert_eq!(
+            walk.next(read(vec![record_value(true)])),
+            Ok(Next::Call(exists))
+        );
+        let (lower, end) = range_interval(set_id, "", None);
+        let Ok(Next::Call(IoCall::Effect(effect))) = walk.next(indexed(IndexEvent::Exists(false)))
+        else {
+            panic!("expected the first inventory page");
+        };
+        assert!(matches!(
+            effect.as_ref(),
+            Effect::Storage(StorageEffect::IterRange {
+                start: IterStart::At(start),
+                end: IterEnd::Before(stop),
+                ..
+            }) if start.as_ref() == lower.as_slice() && stop.as_ref() == end.as_slice()
+        ));
+        let empty = IoResult::Page {
+            rows: Vec::new(),
+            next: None,
+        };
+        let apply = index(IndexEffect::Apply {
+            set_id,
+            range_id,
+            generation: 3,
+            changes: Vec::new(),
+        });
+        assert_eq!(walk.next(empty), Ok(Next::Call(apply)));
+        let ready = IndexState::Ready { generation: 3 };
+        let write = put_row(SEARCH_INDEX_KEYSPACE, key, ready.to_bytes().unwrap());
+        assert_eq!(
+            walk.next(indexed(IndexEvent::Applied)),
+            Ok(Next::Call(write))
+        );
+    }
+
+    // Feed rows on a building range never create a missing directory; read keys restart it.
+    #[test]
+    fn feed_restarts_missing() {
+        use aruna_core::structs::storage::distribution::accounting::slot_key;
+        use aruna_core::structs::storage::distribution::inventory::head_position;
+        use aruna_core::structs::storage::distribution::search::feed_value;
+
+        let (set_id, range_id) = (Ulid::from_bytes([3; 16]), Ulid::from_bytes([4; 16]));
+        let key_a = head_position(set_id, "a");
+        let key_z = head_position(set_id, "z");
+        let cursor = head_position(set_id, "m");
+        let value = feed_value(None).unwrap();
+        let slot = RangeSlot {
+            range_id,
+            lower: String::new(),
+        }
+        .to_bytes()
+        .unwrap();
+        let slot_row = (Key::from(slot_key(set_id, None)), Value::from(slot));
+        let building = IndexState::Building {
+            generation: 2,
+            cursor: Some(cursor),
+        }
+        .to_bytes()
+        .unwrap();
+
+        let mut walk = FeedWalk::new(rows(vec![(key_a, value.clone())]));
+        walk.first().unwrap();
+        walk.next(IoResult::Page {
+            rows: vec![slot_row.clone()],
+            next: None,
+        })
+        .unwrap();
+        let exists = index(IndexEffect::Exists {
+            set_id,
+            range_id,
+            generation: 2,
+        });
+        assert_eq!(
+            walk.next(read(vec![Some(building.clone())])),
+            Ok(Next::Call(exists))
+        );
+        let restarted = IndexState::Building {
+            generation: 3,
+            cursor: None,
+        };
+        let write = put_row(
+            SEARCH_INDEX_KEYSPACE,
+            state_key(set_id, range_id),
+            restarted.to_bytes().unwrap(),
+        );
+        assert_eq!(
+            walk.next(indexed(IndexEvent::Exists(false))),
+            Ok(Next::Call(write))
+        );
+        assert!(is_child(walk.next(IoResult::Done)));
+
+        let mut walk = FeedWalk::new(rows(vec![(key_z, value)]));
+        walk.first().unwrap();
+        walk.next(IoResult::Page {
+            rows: vec![slot_row],
+            next: None,
+        })
+        .unwrap();
+        assert!(is_child(walk.next(read(vec![Some(building)]))));
+        assert_eq!(walk.state, FeedState::Settle);
     }
 
     // An index failure fails a state walk.
