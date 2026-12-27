@@ -72,6 +72,26 @@ fn full_history_refuses() {
     assert_eq!(answer, Err(GitError::Full));
 }
 
+// On a slow clock an unlock still sorts after the lock it releases, but keeps its own time.
+#[test]
+fn unlock_follows_lock() {
+    let mut publish = publishing(Some(node(1)));
+    publish.seed(7);
+    publish.stamp(10);
+    publish.config = Some(config());
+    let lock = GitChange::Lock {
+        id: Ulid::from_bytes([3; 16]),
+        path: "a.bin".into(),
+    };
+    let mut claim = super::super::testing::record(1, lock);
+    claim.event_id = Ulid::from_parts(11, u128::MAX >> 48);
+    publish.build(std::slice::from_ref(&claim)).unwrap();
+    let unlock = publish.record.clone().unwrap();
+    assert_eq!(unlock.occurred_at_ms, 10);
+    let state = super::super::state::reduce(&[unlock, claim], &Default::default()).0;
+    assert!(state.locks.is_empty());
+}
+
 // A stored record makes later refreshes project again before replication is woken.
 #[test]
 fn stored_record_noted() {

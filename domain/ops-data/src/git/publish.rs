@@ -251,8 +251,11 @@ impl PublishRecordOperation {
         let config = self.config.as_ref().ok_or(IoError::Unfinished)?;
         let node_id = self.node.ok_or(GitError::Unavailable)?;
         let document = &self.document;
+        // Records apply in id order, so a slow clock must not sort this one before those it saw.
+        let seen = existing.iter().map(|record| record.event_id).max();
+        let after = seen.map_or(0, |newest| newest.timestamp_ms() + 1);
         let record = GitRecord {
-            event_id: self.mint.mint(self.now_ms),
+            event_id: self.mint.mint(self.now_ms.max(after)),
             realm_id: document.realm_id,
             group_id: document.group_id,
             document_id: document.document_id,
