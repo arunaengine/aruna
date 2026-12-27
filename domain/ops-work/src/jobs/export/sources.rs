@@ -327,6 +327,10 @@ struct ResolveEntityOperation {
 
 #[derive(Debug, PartialEq)]
 enum EntityStep {
+    /// The caller's READ on the named key, before anything about the key is looked up.
+    Readable {
+        omitted: bool,
+    },
     OmittedVersion,
     Current,
     Exact,
@@ -349,16 +353,32 @@ impl Operation for ResolveEntityOperation {
         let unnamed = entity.exact.is_none() && entity.hash.is_none();
         if self.spec().selection.is_some()
             && unnamed
-            && let Some(head) = self.head_call()
+            && let Some(check) = self.read_check()
         {
-            self.step = EntityStep::OmittedVersion;
-            return Ok(Next::Call(head));
+            self.step = EntityStep::Readable { omitted: true };
+            return Ok(Next::Call(check));
         }
         Ok(self.done())
     }
 
     fn next(&mut self, result: IoResult) -> EntityTurn {
         match self.step {
+            EntityStep::Readable { omitted } => {
+                let found = result.child::<ResolveResult, ResolveError>()?;
+                self.denied = found.map_err(export_failure)? == ResolveResult::Denied;
+                let head = self.head_call().filter(|_| !self.denied);
+                match (head, omitted) {
+                    (Some(head), _) => {
+                        self.step = match omitted {
+                            true => EntityStep::OmittedVersion,
+                            false => EntityStep::Current,
+                        };
+                        Ok(Next::Call(head))
+                    }
+                    (None, true) => Ok(self.done()),
+                    (None, false) => self.use_exact(),
+                }
+            }
             EntityStep::OmittedVersion => {
                 self.entity.exact = self.current_version(result)?;
                 Ok(self.done())
@@ -408,6 +428,17 @@ impl ResolveEntityOperation {
 
     fn realm_id(&self) -> RealmId {
         self.spec().auth_context.realm_id
+    }
+
+    /// Asks for READ on the entity's key as for an exact version; no object has the nil version.
+    fn read_check(&self) -> Option<IoCall> {
+        let location = self.entity.storage_key.as_ref()?;
+        let (realm_id, node_id) = (self.realm_id(), self.scope.owner_node);
+        let (bucket, key) = (&location.bucket, &location.key);
+        let arn = VersionedObjectArn::new(realm_id, node_id, bucket, key, Ulid::nil()).ok()?;
+        let auth = self.spec().auth_context.clone();
+        let resolve = ResolveLocalOperation::new(auth, LocalSource::Exact(arn));
+        Some(IoCall::child(resolve))
     }
 
     fn head_call(&self) -> Option<IoCall> {
@@ -467,10 +498,10 @@ impl ResolveEntityOperation {
         let local_exact = (entity.exact.as_ref()).is_some_and(|it| it.realm_id == realm_id);
         if !local_exact
             && self.hash.is_none()
-            && let Some(head) = self.head_call()
+            && let Some(check) = self.read_check()
         {
-            self.step = EntityStep::Current;
-            return Ok(Next::Call(head));
+            self.step = EntityStep::Readable { omitted: false };
+            return Ok(Next::Call(check));
         }
         self.use_exact()
     }
@@ -633,8 +664,9 @@ impl Operation for HashCandidatesOperation {
             HashStep::Alias => {
                 let resolved = result.child::<ResolveResult, ResolveError>()?;
                 match resolved.map_err(export_failure)? {
+                    // A keyed copy may be refused later, so it never takes a plain one's place.
                     ResolveResult::Candidate(candidate) => {
-                        if self.resolved.len() < MAX_LOCAL_CANDIDATES {
+                        if self.resolved_copies(is_plain(&candidate)) < MAX_LOCAL_CANDIDATES {
                             self.resolved.push(candidate);
                         }
                     }
@@ -773,8 +805,13 @@ impl HashCandidatesOperation {
         self.next_alias()
     }
 
+    fn resolved_copies(&self, plain: bool) -> usize {
+        let copies = self.resolved.iter();
+        copies.filter(|copy| is_plain(copy) == plain).count()
+    }
+
     fn next_alias(&mut self) -> HashTurn {
-        if self.resolved.len() >= MAX_LOCAL_CANDIDATES {
+        if self.resolved_copies(true) >= MAX_LOCAL_CANDIDATES {
             self.queue.clear();
             self.after = None;
         }
@@ -797,6 +834,7 @@ impl HashCandidatesOperation {
         if let Some(after) = self.after.take() {
             return self.read_places(Some(after));
         }
+        self.resolved.sort_by_key(|copy| !is_plain(copy));
         let found = (std::mem::take(&mut self.resolved), self.alias_denied);
         self.aliases.resolved.insert(self.hash, found);
         self.use_resolved()
@@ -834,6 +872,12 @@ impl HashCandidatesOperation {
         merge_candidates(&mut self.candidates, &found, REMOTE_ATTEMPTS);
         self.done(false)
     }
+}
+
+/// Whether the stored bytes of a local copy open without a bucket key.
+fn is_plain(candidate: &ExportCandidate) -> bool {
+    matches!(&candidate.source, CandidateSource::Local { location, .. }
+        if location.format.bucket_key().is_none())
 }
 
 fn lost_cache() -> ExportFailure {
