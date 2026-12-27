@@ -63,13 +63,14 @@ pub enum OpenCause {
 
 /// The reasons of the old releases for a change of rights that the node did not judge: it lacked what
 /// it needed for that, or the node that passed the change on was not the right one.
-const NOT_JUDGED: [&str; 8] = [
+const NOT_JUDGED: [&str; 9] = [
     "group does not exist",
     "group authorization state is unavailable",
     "realm authorization state is unavailable",
     "current realm config is unavailable",
     "membership request is unavailable",
     "deletion participant set has not synchronized",
+    "document sync target does not belong to the reconciled topic",
     "shard publisher is outside the current holder set",
     "relayed admin event publisher is not a realm relay node",
 ];

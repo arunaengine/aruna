@@ -32,9 +32,6 @@ use ulid::Ulid;
 
 /// How often this realm left its earlier events behind.
 const CUT: u64 = 1;
-/// How long in milliseconds the nodes of a realm take a decision together. Later the first ones went
-/// on with their work.
-const TAKEN_TOGETHER_MS: u64 = 60_000;
 
 /// The decided documents of a realm, for each of its nodes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -128,13 +125,6 @@ pub fn joined_config(parts: &[NodePart]) -> Result<RealmConfigDocument, Decision
 }
 
 impl RealmDecision {
-    /// Whether other nodes went on with this decision some time ago, at the time `now_ms`.
-    pub(super) fn is_old(&self, now_ms: u64) -> bool {
-        let made = self.events.first();
-        let made = made.map(|event| event.payload.event_id.timestamp_ms());
-        made.is_none_or(|made| now_ms.saturating_sub(made) > TAKEN_TOGETHER_MS)
-    }
-
     /// Decides over the `parts` of all nodes but those that are `gone` for good, as the node
     /// `decider` that holds the `key` of the realm. `new_id` makes the ids of events.
     pub fn of(
@@ -232,9 +222,9 @@ impl RealmDecision {
 /// What the report says about the node `gone`, whose part nobody has.
 fn gone_line(gone: &NodeId) -> String {
     format!(
-        "Node {gone} was left out. So nobody could compare what only it knew: a right that it had \
-         taken back or refused can count again, and changes that it had not sent are lost. Remove it \
-         from the realm. If it comes back, it stays closed"
+        "Node {gone} was left out and is no server of this realm any more. Nobody could compare what \
+         only it knew: a right that it had taken back or refused can count again, and changes that it \
+         had not sent are lost, as is every file that only it had. If it comes back, it stays closed"
     )
 }
 
@@ -324,6 +314,21 @@ impl Decision {
         let config =
             config.ok_or_else(|| refused("the realm has no readable settings".to_string()))?;
         check_nodes(&config, nodes, gone)?;
+        let left = states
+            .iter_mut()
+            .find(|state| whole_config(state).is_some());
+        if let Some(state) = left.filter(|_| !gone.is_empty()) {
+            state.drop_holders(gone);
+            for node_id in gone {
+                let op = AdminDocumentOperation::ConfigNodeRemoved {
+                    node_id: *node_id,
+                    cutoffs: Vec::new(),
+                };
+                let actor = decider_actor(decider, config.realm_id);
+                let removed = state.apply_operation(&actor, op, new_event());
+                removed.map_err(|error| refused(error.to_string()))?;
+            }
+        }
         let mut changes = config.placement_transitions.iter();
         if changes.any(|change| !change.is_terminal()) {
             let reason =
@@ -467,7 +472,8 @@ fn withhold(
     actor: &Actor,
     new_event: &mut impl FnMut() -> NewEvent,
 ) -> Result<BTreeSet<(RoleId, UserId)>, DecisionError> {
-    let empty = AdminDocumentState::new(joined.target.clone());
+    // An event that the clock of a node only passed was lost there, which refuses nothing.
+    let unheard = AdminDocumentState::new(joined.target.clone());
     let mut denied = BTreeSet::new();
     for node in nodes {
         let held = node
@@ -477,13 +483,16 @@ fn withhold(
         let changes = node.open_changes.iter();
         let changes =
             changes.filter(|change| change.target == joined.target && change.cause.denies());
-        let changes = changes.map(|change| change.event_id).collect();
-        let held = held.unwrap_or(&empty);
+        let held = held.unwrap_or(&unheard);
+        let changes = changes.map(|change| change.event_id);
+        let changes = changes
+            .filter(|id| !held.applied_event_ids.contains(id))
+            .collect();
         // A node that gave the same membership by itself does not refuse it any more.
         let gives = |path: &String| {
             assignment(path).is_some() && matches!(held.live_values().get(path), Some(Some(_)))
         };
-        let paths = joined.refused_paths(held, &changes).into_iter();
+        let paths = joined.refused_paths(&unheard, &changes).into_iter();
         denied.extend(paths.filter(|path| !gives(path)));
     }
     let of_group = matches!(joined.target, AdminDocumentTarget::Group { .. });
@@ -636,7 +645,7 @@ fn lost_administrator<'a>(
         _ => Err(refused(format!(
             "{} would have no administrator with an active account, since its nodes do not agree on \
              one. Nothing was decided. Put the old release back on all nodes, as \
-             `before-migration/report.json` describes. There, on each node, let one of its \
+             `before-migration/way-back.txt` describes. There, on each node, let one of its \
              administrators make the same person administrator, until every node lists that person. \
              Then stop all nodes and migrate them again",
             document_name(joined)

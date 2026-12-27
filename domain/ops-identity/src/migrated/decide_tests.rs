@@ -197,6 +197,16 @@ fn denied_rights_go() {
             );
         }
     }
+    // One that lost the event, while later ones moved its clock on, never refused it.
+    let mut passed = before.clone();
+    passed.clock.advance(node(1), dot.origin_seq);
+    let states = [granted.clone(), passed];
+    let [one, two] = [1, 2].map(|seed| {
+        let state = states[usize::from(seed) - 1].clone();
+        holding(seed, vec![settings(), state])
+    });
+    let decision = decide(&[one, two], node(1)).unwrap();
+    assert_eq!(holders(&decision), [user_id], "{}", decision.differences);
     // A node that gave the same membership by itself does not refuse it any more.
     let mut given = before;
     let grant = AdminDocumentOperation::GroupAssignmentAdded { role_id, user_id };
