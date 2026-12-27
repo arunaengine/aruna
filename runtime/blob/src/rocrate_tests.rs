@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use aruna_core::git::{GitSnapshot, LinkedObject, Refs};
+use aruna_core::git::{GitSnapshot, LinkedObject, MergeOutcome, Refs};
 use ulid::Ulid;
 
 async fn git(directory: &Path, args: &[&str]) -> String {
@@ -163,6 +163,31 @@ async fn merges_added_files() {
     );
     let merged = crate::arc::merge_metadata(path, (Some(&head), &head), &live, None).await;
     assert_eq!(merged.unwrap(), Ok(None));
+}
+
+// Git could join edits of distant lines, but both sides changed the file, so a user decides.
+#[tokio::test]
+async fn reports_shared_files() {
+    let (directory, _) = repository().await;
+    let path = directory.path();
+    let rules = |first: &str, last: &str| format!("{first}\n\n\n\n\n\n\n\n{last}\n");
+    let base = commit(path, &[(".gitignore", &rules("a", "b")), ("n", "1\n")], &[]).await;
+    let target = commit(path, &[(".gitignore", &rules("c", "b")), ("n", "2\n")], &[]).await;
+    git(path, &["checkout", "-q", &base]).await;
+    let source = commit(path, &[(".gitignore", &rules("a", "d")), ("n", "2\n")], &[]).await;
+    let merge = |source: String| {
+        let target = target.clone();
+        async move {
+            let message = "Merge".to_string();
+            crate::arc::merge(path, Ulid::nil(), &target, &source, message, 0).await
+        }
+    };
+    // The file both sides changed to the same content is no conflict.
+    let shared = MergeOutcome::Conflicts(vec![".gitignore".to_string()]);
+    assert_eq!(merge(source).await.unwrap(), shared);
+    let solved = commit(path, &[(".gitignore", &rules("c", "b"))], &[]).await;
+    let merged = merge(solved).await.unwrap();
+    assert!(matches!(merged, MergeOutcome::Merged(_)));
 }
 
 fn snapshot(jsonld: String) -> GitSnapshot {

@@ -71,6 +71,37 @@ fn failure_stored_status() {
     assert_eq!(finished(run.next(child(Ok::<(), GitError>(())))), ((), 1));
 }
 
+/// A generation stepped to the answer of its published record.
+fn publishing() -> GenerateOperation {
+    let mut run = generating(&[]);
+    assert!(asks_store(&run.next(generated(Some("m")))));
+    let pack = ran(GitEvent::Packed(Bytes::from_static(b"pack")));
+    assert!(asks_child(&run.next(pack)));
+    assert_eq!(run.step, GenerateStep::Publish);
+    run
+}
+
+// A graph whose snapshot never fits ends as its status, so later graphs go on.
+#[test]
+fn oversized_snapshot_ends() {
+    let mut run = generating(&[]);
+    assert!(asks_store(&run.next(generated(Some("m")))));
+    let pack = Bytes::from(vec![0; MAX_PACK_BYTES + 1]);
+    assert!(asks_child(&run.next(ran(GitEvent::Packed(pack)))));
+    assert_eq!(run.step, GenerateStep::Status);
+    let mut run = publishing();
+    let large = child(Err::<GitRecord, _>(GitError::Invalid));
+    assert!(asks_child(&run.next(large)));
+    assert_eq!(run.step, GenerateStep::Status);
+}
+
+// A store that fails for now keeps the graph for the next try.
+#[test]
+fn failed_publish_retried() {
+    let failed = child(Err::<GitRecord, _>(GitError::Unavailable));
+    assert_eq!(publishing().next(failed), Err(GitError::Unavailable));
+}
+
 // New commits are packed, published and noted as imported before the status is stored.
 #[test]
 fn snapshot_published() {

@@ -36,17 +36,32 @@ pub fn inspect(
     permission: Permission,
 ) -> InspectObjectOperation {
     InspectObjectOperation {
+        node,
         object: object.clone(),
         open: Some(RepositoryOperation::new(node, auth, id, permission)),
-        locating: false,
+        step: InspectStep::Open,
+        document: None,
+        found: None,
     }
 }
 
 #[derive(Debug, PartialEq)]
 pub struct InspectObjectOperation {
+    node: Option<NodeId>,
     object: LfsObject,
     open: Option<RepositoryOperation>,
-    locating: bool,
+    step: InspectStep,
+    document: Option<Document>,
+    found: Located,
+}
+
+/// What the pending call of an inspection answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InspectStep {
+    Open,
+    Locate,
+    Stored,
+    Copy,
 }
 
 impl Operation for InspectObjectOperation {
@@ -62,17 +77,57 @@ impl Operation for InspectObjectOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Located>, GitError> {
-        if !self.locating {
-            let (document, _) = result.child::<Repository, GitError>()??;
-            self.locating = true;
-            let locate = locate(&document, &self.object.oid);
-            return Ok(Next::Call(IoCall::child(locate)));
+        match self.step {
+            InspectStep::Open => {
+                let (document, _) = result.child::<Repository, GitError>()??;
+                let locate = locate(&document, &self.object.oid);
+                self.document = Some(document);
+                self.step = InspectStep::Locate;
+                Ok(Next::Call(IoCall::child(locate)))
+            }
+            InspectStep::Locate => {
+                let location = result.child::<Located, GitError>()??;
+                if (location.as_ref()).is_some_and(|location| location.size != self.object.size) {
+                    return Err(GitError::Invalid);
+                }
+                match location {
+                    Some(found) if Some(found.node_id) == self.node => self.check(found),
+                    location => Ok(Next::Done(location)),
+                }
+            }
+            InspectStep::Stored => {
+                // Only a proven absence counts; a store that fails for now still has the object.
+                if objects::stored_answer(result).unwrap_or(true) {
+                    return Ok(Next::Done(self.found.take()));
+                }
+                let document = self.document.as_ref().ok_or(IoError::Unfinished)?;
+                let copy = objects::copy(document, &self.object.oid);
+                self.step = InspectStep::Copy;
+                Ok(Next::Call(IoCall::child(copy)))
+            }
+            // Content uploaded again has a newer copy than the one its record names.
+            InspectStep::Copy => match result.child::<Located, GitError>()?? {
+                copy if copy == self.found => Ok(Next::Done(None)),
+                Some(copy) => self.check(copy),
+                None => Ok(Next::Done(None)),
+            },
         }
-        let location = result.child::<Located, GitError>()??;
-        if (location.as_ref()).is_some_and(|location| location.size != self.object.size) {
-            return Err(GitError::Invalid);
-        }
-        Ok(Next::Done(location))
+    }
+}
+
+impl InspectObjectOperation {
+    /// Also answers content whose version was deleted for good, as long as a record names it. A
+    /// push may keep such a file, or nobody could push to the dataset any more.
+    pub fn recorded(mut self) -> Self {
+        self.node = None;
+        self
+    }
+
+    fn check(&mut self, found: StoredObject) -> Result<Next<Located>, GitError> {
+        let call = objects::stored_call(&found);
+        self.found = Some(found);
+        self.step = InspectStep::Stored;
+        Ok(Next::Call(call))
     }
 }
 
@@ -95,6 +150,7 @@ pub fn upload(
         step: UploadStep::Open,
         document: None,
         bucket: None,
+        copy: None,
         target: None,
     }
 }
@@ -111,6 +167,8 @@ pub struct UploadObjectOperation {
     step: UploadStep,
     document: Option<Document>,
     bucket: Option<String>,
+    /// The copy the index names, while its version is looked for.
+    copy: Option<StoredObject>,
     target: Option<StoredObject>,
 }
 
@@ -121,6 +179,8 @@ type UploadTurn = Result<Next<()>, GitError>;
 enum UploadStep {
     Open,
     Copy,
+    Stored,
+    Forget,
     Permit,
     Store,
 }
@@ -141,18 +201,35 @@ impl Operation for UploadObjectOperation {
         match self.step {
             UploadStep::Open => {
                 let (document, repository) = result.child::<Repository, GitError>()??;
-                let copy = objects::copy(&document, &self.object.oid);
                 self.document = Some(document);
                 self.bucket = Some(repository.bucket);
-                self.step = UploadStep::Copy;
-                Ok(Next::Call(IoCall::child(copy)))
+                self.look_up()
             }
             UploadStep::Copy => {
-                if result.child::<Located, GitError>()??.is_some() {
+                let Some(copy) = result.child::<Located, GitError>()?? else {
+                    return self.permit();
+                };
+                self.step = UploadStep::Stored;
+                let stored = objects::stored_call(&copy);
+                self.copy = Some(copy);
+                Ok(Next::Call(stored))
+            }
+            UploadStep::Stored => {
+                if objects::stored_answer(result)? {
                     return Ok(Next::Done(()));
                 }
-                self.permit()
+                let document = self.document.as_ref().ok_or(IoError::Unfinished)?;
+                let gone = self.copy.take().ok_or(IoError::Unfinished)?;
+                let forget = objects::forget(document, gone);
+                self.step = UploadStep::Forget;
+                let seed = self.object.oid.as_bytes();
+                Ok(Next::Call(IoCall::retry(forget, seed)))
             }
+            UploadStep::Forget => match result.child::<bool, GitError>()?? {
+                true => self.permit(),
+                // Another upload was first, so its copy is looked at like any other.
+                false => self.look_up(),
+            },
             UploadStep::Permit => {
                 result.child::<(), GitError>()??;
                 self.store()
@@ -166,6 +243,13 @@ impl Operation for UploadObjectOperation {
 }
 
 impl UploadObjectOperation {
+    fn look_up(&mut self) -> UploadTurn {
+        let document = self.document.as_ref().ok_or(IoError::Unfinished)?;
+        let copy = objects::copy(document, &self.object.oid);
+        self.step = UploadStep::Copy;
+        Ok(Next::Call(IoCall::child(copy)))
+    }
+
     fn permit(&mut self) -> UploadTurn {
         let bucket = self.bucket.take().ok_or(IoError::Unfinished)?;
         let document = self.document.as_ref().ok_or(IoError::Unfinished)?;

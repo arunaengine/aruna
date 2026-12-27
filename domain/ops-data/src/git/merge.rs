@@ -17,12 +17,12 @@ use tracing::warn;
 use ulid::Ulid;
 
 use super::calls::{git_call, git_event, store_read};
-use super::changes::property_conflicts;
+use super::changes::{PropertyConflict, property_conflicts};
 use super::linked::linked;
 use super::push::{record_made, unlocked};
 use super::versions::{
-    Named, Version, WriteOptions, branch_ref, diff, expect, find_conflict, log, open, peeled_tags,
-    plain, protected, resolve, rocrate, version,
+    Named, Version, WriteOptions, branch_ref, diff, expect, find_conflict, graph, log, open,
+    peeled_tags, plain, protected, resolve, rocrate, version,
 };
 use super::{GitError, MergeConflict, pending};
 use aruna_core::git::GitNode;
@@ -310,7 +310,9 @@ impl Operation for EditOperation {
                 // The answer shows the state after the edit, which the projection does not know.
                 let mut after = self.opened()?.1.state.clone();
                 after.refs.insert(self.name.clone(), self.new.clone());
-                after.made.insert(self.new.clone());
+                if self.new != self.head {
+                    after.made.insert(self.new.clone());
+                }
                 Ok(Next::Done(version(info, &after, &tags)))
             }
         }
@@ -412,7 +414,11 @@ struct MergeIntoOperation {
     step: IntoStep,
     name: String,
     target: String,
+    base: String,
     crates: Vec<Value>,
+    /// Whether the full graphs are compared, after the metadata derived from the ISA files.
+    full: bool,
+    properties: Vec<PropertyConflict>,
     new: String,
     fast_forward: bool,
     bytes: Bytes,
@@ -428,6 +434,7 @@ enum IntoStep {
     TheirsCrate,
     Merge,
     Diff,
+    Check,
     Pack,
     Record,
     Pending,
@@ -461,7 +468,10 @@ impl Operation for MergeIntoOperation {
         match self.step {
             IntoStep::Start => Err(IoError::Unfinished.into()),
             IntoStep::Base => match git_event(result)? {
-                GitEvent::Resolved(Some(base)) => self.read_crate(IntoStep::BaseCrate, base),
+                GitEvent::Resolved(Some(base)) => {
+                    self.base.clone_from(&base);
+                    self.read_crate(IntoStep::BaseCrate, base)
+                }
                 _ => self.merge(),
             },
             IntoStep::BaseCrate => {
@@ -500,9 +510,16 @@ impl Operation for MergeIntoOperation {
                 let paths = changed_paths(result.child::<Vec<FileChange>, GitError>()??);
                 let scope = &self.scope;
                 unlocked(&scope.projection.state, &scope.auth, &paths)?;
-                let call = pack_call(&scope.auth, id, &scope.projection, &self.new);
-                self.step = IntoStep::Pack;
-                Ok(Next::Call(call))
+                let Some(merge) = self.pending() else {
+                    return self.pack();
+                };
+                self.step = IntoStep::Check;
+                let check = pending::check_merge(&scope.node, &scope.document, merge);
+                Ok(Next::Call(IoCall::child(check)))
+            }
+            IntoStep::Check => {
+                result.child::<(), GitError>()??;
+                self.pack()
             }
             IntoStep::Pack => {
                 self.bytes = result.child::<Bytes, GitError>()??;
@@ -540,8 +557,11 @@ impl MergeIntoOperation {
 
     fn read_crate(&mut self, step: IntoStep, commit: String) -> MergeTurn {
         self.step = step;
-        let read = rocrate(&self.scope.auth, self.id(), &commit);
-        Ok(Next::Call(IoCall::child(read)))
+        let (auth, id) = (&self.scope.auth, self.id());
+        Ok(Next::Call(match self.full {
+            true => IoCall::child(graph(auth, id, &commit)),
+            false => IoCall::child(rocrate(auth, id, &commit)),
+        }))
     }
 
     /// Asks Git to merge; called once the metadata of both sides raised no conflict.
@@ -565,11 +585,29 @@ impl MergeIntoOperation {
             .try_into()
             .map_err(|_| IoError::Unfinished)?;
         let [base, ours, theirs] = crates;
-        let properties = property_conflicts(&base, &theirs, &ours);
-        if !properties.is_empty() {
+        for found in property_conflicts(&base, &theirs, &ours) {
+            let known = |known: &PropertyConflict| {
+                known.entity == found.entity && known.property == found.property
+            };
+            // The parts of a full graph only list its files, which the merge joins.
+            let listing = self.full && found.property == "hasPart";
+            if !listing && !self.properties.iter().any(known) {
+                self.properties.push(found);
+            }
+        }
+        self.compared()
+    }
+
+    /// Compares the full graphs next, which hold more than the ISA files of an ARC, then merges.
+    fn compared(&mut self) -> MergeTurn {
+        self.crates.clear();
+        if !std::mem::replace(&mut self.full, true) {
+            return self.read_crate(IntoStep::BaseCrate, self.base.clone());
+        }
+        if !self.properties.is_empty() {
             return Err(GitError::MergeConflict(Box::new(MergeConflict {
                 files: Vec::new(),
-                properties,
+                properties: std::mem::take(&mut self.properties),
             })));
         }
         self.merge()
@@ -579,7 +617,7 @@ impl MergeIntoOperation {
     fn with_crate(&mut self, result: IoResult, next: Option<(IntoStep, String)>) -> MergeTurn {
         let found = result.child::<Option<Value>, GitError>()?.ok().flatten();
         let Some(value) = found else {
-            return self.merge();
+            return self.compared();
         };
         self.crates.push(value);
         match next {
@@ -597,12 +635,7 @@ impl MergeIntoOperation {
         if self.updates.is_empty() {
             return self.finish();
         }
-        let scope = &self.scope;
-        let merge = self.follows().then(|| PendingMerge {
-            user_id: scope.auth.user_id,
-            old: self.target.clone(),
-            new: self.new.clone(),
-        });
+        let (scope, merge) = (&self.scope, self.pending());
         let record = record_made(
             scope.node.node(),
             &scope.auth,
@@ -615,9 +648,24 @@ impl MergeIntoOperation {
         Ok(Next::Call(IoCall::child(record)))
     }
 
+    fn pack(&mut self) -> MergeTurn {
+        let scope = &self.scope;
+        let call = pack_call(&scope.auth, self.id(), &scope.projection, &self.new);
+        self.step = IntoStep::Pack;
+        Ok(Next::Call(call))
+    }
+
     /// Merged metadata follows the recorded merge, so a failed record changes nothing.
     fn follows(&self) -> bool {
         self.into == "main" && self.new != self.target
+    }
+
+    fn pending(&self) -> Option<PendingMerge> {
+        self.follows().then(|| PendingMerge {
+            user_id: self.scope.auth.user_id,
+            old: self.target.clone(),
+            new: self.new.clone(),
+        })
     }
 
     fn finish(&mut self) -> MergeTurn {
@@ -653,7 +701,10 @@ fn merge_into(
         step: IntoStep::Start,
         name: String::new(),
         target: String::new(),
+        base: String::new(),
         crates: Vec::new(),
+        full: false,
+        properties: Vec::new(),
         new: String::new(),
         fast_forward: false,
         bytes: Bytes::new(),

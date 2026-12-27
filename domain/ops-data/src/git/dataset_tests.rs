@@ -43,6 +43,7 @@ fn push_target(bucket: Option<BucketInfo>) -> PushTarget {
     PushTarget {
         location: location(),
         bucket,
+        files: BTreeSet::new(),
         changed: BTreeSet::from(["data/a.csv".to_string()]),
         stored: BTreeMap::new(),
     }
@@ -99,6 +100,37 @@ fn unwritable_location_tolerated() {
     };
     assert_eq!(found.bucket, None);
     assert_eq!(found.changed, BTreeSet::from(["data/a.csv".to_string()]));
+}
+
+// A check looks for no bucket, and names the changed files that the commit holds.
+#[test]
+fn planned_target_reads() {
+    let mut find = planned_target(&git_node(), &dataset(), &merge());
+    find.first().unwrap();
+    find.next(ran(GitEvent::Layout(Some(Layout::RoCrate))))
+        .unwrap();
+    let chosen = child(Ok::<_, GitError>((location(), true)));
+    assert!(asks_store(&find.next(chosen)));
+    let changes = || {
+        ran(GitEvent::Diff(vec![FileChange {
+            path: "data/a.csv".to_string(),
+            change: FileChangeKind::Added,
+        }]))
+    };
+    assert!(asks_store(&find.next(changes())));
+    let Ok(Next::Done(Some(found))) = find.next(changes()) else {
+        panic!("expected the target");
+    };
+    assert_eq!(found.files, found.changed);
+    assert_eq!((found.bucket.is_none(), found.changed.len()), (true, 1));
+    let graph = r#"{"@graph":[{"@id":"data/a.csv","@type":"File"}]}"#;
+    let named: Value = serde_json::from_str(&found.named(graph).unwrap()).unwrap();
+    let stored = format!(
+        "s3://{}/{}",
+        location().bucket,
+        location().key("data/a.csv")
+    );
+    assert_eq!(named["@graph"][0]["contentUrl"], stored);
 }
 
 // Without a bucket nothing is stored and the graph stays as it is.
