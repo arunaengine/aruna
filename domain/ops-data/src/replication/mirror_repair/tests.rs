@@ -566,6 +566,46 @@ async fn stored(context: &DriverContext, relationship: &SyncRelationship) {
 }
 
 #[tokio::test]
+async fn pause_keeps_progress() {
+    // A copy that ends between the read and the write of a pause keeps its counters and warning.
+    let (_dir, context) = storage_context();
+    let mut pause = relationship();
+    stored(&context, &pause).await;
+    let mut ended = pause.clone();
+    ended.status.counters.versions_synced = 1;
+    ended.status.last_error = Some("one linked file left out".into());
+    assert!(store_status(&context, &ended).await.unwrap());
+
+    pause.state = SyncState::Paused;
+    let store = StoreRelationshipOperation::update(pause.clone(), SyncState::Enabled);
+    let answered = drive(store, &context).await.unwrap();
+    let current = outgoing(&context, &pause).await.unwrap();
+    assert_eq!(current, answered);
+    assert_eq!(current.state, SyncState::Paused);
+    assert_eq!(current.status, ended.status);
+}
+
+#[tokio::test]
+async fn resume_clears_failure() {
+    let (_dir, context) = storage_context();
+    let mut failed = relationship();
+    failed.state = SyncState::Failed {
+        reason: "access_denied".to_string(),
+    };
+    failed.status.last_error = Some("access_denied".into());
+    failed.status.counters.consecutive_failures = 3;
+    stored(&context, &failed).await;
+
+    let mut resumed = failed.clone();
+    resumed.state = SyncState::Enabled;
+    let store = StoreRelationshipOperation::update(resumed, failed.state);
+    let current = drive(store, &context).await.unwrap();
+    assert_eq!(current.state, SyncState::Enabled);
+    assert_eq!(current.status.last_error, None);
+    assert_eq!(current.status.counters.consecutive_failures, 0);
+}
+
+#[tokio::test]
 async fn failure_journals_once() {
     // A relationship that stops as failed journals one `sync_failed` row with its status;
     // storing it failed again writes none, and a failure after a resume writes a second.
