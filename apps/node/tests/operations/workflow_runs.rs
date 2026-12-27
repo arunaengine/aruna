@@ -1173,10 +1173,9 @@ async fn start_asks_owner() -> TestResult<()> {
     Ok(())
 }
 
-/// A run holds the storage rules of such a file from its start on. A rule that does not allow the
-/// node of the run refuses the start and names the file, the rule and the node. A pin of an older
-/// version replaces the name, so the rules of the newest one do not count, nor does a file that the
-/// person cannot read.
+/// A run holds the storage rules of such a file from its start on. One that forbids the node of the
+/// run refuses the start and names the file, the rule and the node. A pin of an older version
+/// replaces a file with such a rule, or one that the person cannot read.
 #[tokio::test]
 async fn start_keeps_rules() -> TestResult<()> {
     let split = SplitRun::start(3).await?;
