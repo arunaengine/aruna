@@ -50,6 +50,25 @@ workflow {
 }
 "#;
 
+/// A task that reads a folder of a bucket, like the index of an aligner.
+pub const FOLDER_INPUT: &str = r#"process ALIGN {
+    container 'debian:stable-slim'
+
+    input:
+    path index
+
+    output:
+    path 'done.txt'
+
+    script:
+    "ls ${index} > done.txt"
+}
+
+workflow {
+    ALIGN(file(params.index))
+}
+"#;
+
 /// Two tasks, one after the other, whose files a third one reads.
 pub const EQUAL_FILES: &str = r#"process EARLY {
     container 'debian:stable-slim'
