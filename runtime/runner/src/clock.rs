@@ -19,6 +19,14 @@ pub fn stamp_time() -> u64 {
     RUN_CLOCK.now_ms()
 }
 
+/// The time a run is stamped with where new ids get `now`; see [`RunClock::judged_ms`].
+pub fn judged_time(now: u64, judges_ends: bool) -> u64 {
+    match judges_ends {
+        true => RUN_CLOCK.judged_ms(now),
+        false => now,
+    }
+}
+
 /// The entropy of a new run.
 pub fn next_entropy() -> u128 {
     RUN_CLOCK.entropy()
@@ -71,6 +79,12 @@ impl<E: IdEnvironment> RunClock<E> {
         let (wall, monotonic) = self.read_clocks();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         self.advance_ms(&mut state, wall, monotonic)
+    }
+
+    /// The time that ends of access are judged by: `now`, or the wall clock where it is ahead of
+    /// it, so a jump that new ids do not follow still ends what is over.
+    pub fn judged_ms(&self, now: u64) -> u64 {
+        now.max(self.env.now_ms())
     }
 
     /// The entropy of the next run: this process's bits and the next run slot. Slots repeat only
@@ -195,6 +209,20 @@ mod tests {
         clock.env.monotonic.set(20);
         clock.env.wall.set(1_020);
         assert_eq!(clock.now_ms(), 1_020);
+    }
+
+    // Ends of access follow a jump that ids do not follow, and no clock that is set back.
+    #[test]
+    fn ends_follow_jump() {
+        let clock = pinned(1_000, [0, 0]);
+        assert_eq!(clock.judged_ms(clock.now_ms()), 1_000);
+        clock.env.monotonic.set(10);
+        clock.env.wall.set(1_010 + 300_001);
+        assert_eq!(clock.now_ms(), 1_010);
+        assert_eq!(clock.judged_ms(clock.now_ms()), 301_011);
+        assert_eq!(clock.now_ms(), 1_010);
+        clock.env.wall.set(900);
+        assert_eq!(clock.judged_ms(clock.now_ms()), 1_010);
     }
 
     // Runs in one millisecond get rising slots, so their ids never meet and keep rising.
