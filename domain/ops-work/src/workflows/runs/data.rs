@@ -26,10 +26,14 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::hint::mint_version;
+use aruna_core::structs::storage::distribution::route::ReadRoute;
+use aruna_core::structs::storage::distribution::snapshot::DistributionView;
 use aruna_core::structs::storage::link::LinkTarget;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
 use aruna_core::structs::storage::origin::VersionOrigin;
 use aruna_core::structs::storage::routing::{NodeRouting, RoutingSnapshot};
+use aruna_ops_data::distribution::guard::GuardError;
+use aruna_ops_data::distribution::routing::bound_view;
 use aruna_ops_data::replication::bao_read::BaoReadOutput;
 use aruna_ops_data::s3::object::get::{
     GetObjectError, GetObjectInput, GetObjectOperation, GetObjectResult, LinkedVersion,
@@ -410,6 +414,42 @@ pub(crate) fn refusal(error: CatalogError, address: &str) -> Result<ContractErro
     }
 }
 
+/// Refuses a folder of a distributed bucket unless this node knows every file below it, so that
+/// a run never goes on with a part of them.
+pub(super) fn whole_folder(
+    route: Result<ReadRoute, GuardError>,
+    address: &str,
+) -> Result<(), CatalogError> {
+    match route {
+        Ok(ReadRoute::Local { catching_up: false }) => Ok(()),
+        Ok(ReadRoute::Local { catching_up: true }) => Err(CatalogError::Unavailable(format!(
+            "This node still copies the list of {address}. Try again later."
+        ))),
+        Ok(ReadRoute::Holder { .. }) => Err(CatalogError::Unsupported(format!(
+            "Files of {address} lie on other nodes. A run cannot read them yet."
+        ))),
+        Err(error) => Err(CatalogError::Unavailable(error.to_string())),
+    }
+}
+
+/// Who knows the `file` named `key`, and with `below` the folder of its name. In a split bucket a cut
+/// may lie between the two.
+pub(super) fn known_part(
+    view: &DistributionView,
+    member: Ulid,
+    key: &str,
+    (file, below): (bool, bool),
+) -> Result<ReadRoute, GuardError> {
+    let snapshot = view.snapshot();
+    if file {
+        let route = snapshot.read_route(member, key, false)?;
+        if !below || matches!(route, ReadRoute::Holder { .. }) {
+            return Ok(route);
+        }
+    }
+    Ok(snapshot.read_route(member, &folder(key), true)?)
+}
+
 /// A read-only data call of the coordinator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataCall {
@@ -436,6 +476,8 @@ pub struct ReadDataOperation {
     call: DataCall,
     reported_version: Option<Ulid>,
     entries: Vec<ListEntry>,
+    /// This node knows every file of the folder, as asked for a distributed bucket.
+    whole: bool,
     step: Option<ReadStep>,
 }
 
@@ -458,10 +500,11 @@ enum ReadStep {
     Access(Target),
     Encryption(Target, Box<BucketInfo>),
     Head(Target, Box<BucketInfo>),
+    Whole(Target, Box<BucketInfo>),
     Folder(Target, Box<BucketInfo>),
     List(Target, Box<BucketInfo>),
     Filter(Box<ListState>),
-    Get(Target),
+    Get(Target, Box<BucketInfo>),
     /// The storage rules of a link, before its target is read.
     Link(Target),
     Rules(Box<GetObjectResult>),
@@ -606,10 +649,33 @@ impl Operation for ReadDataOperation {
                 self.accessed(target, *info)
             }
             ReadStep::Head(target, info) => self.headed(target, *info, result),
+            ReadStep::Whole(target, info) => {
+                let member = info.distribution.as_ref().map(|binding| binding.member_id);
+                let asked = match &self.call {
+                    DataCall::List { .. } => (false, true),
+                    DataCall::Stat { .. } => (true, target.version.is_none()),
+                    DataCall::Download { .. } => (true, false),
+                };
+                let route = result
+                    .child::<DistributionView, GuardError>()?
+                    .and_then(|view| {
+                        known_part(&view, member.unwrap_or_default(), &target.key, asked)
+                    });
+                match whole_folder(route, self.call.address()) {
+                    Ok(()) => {
+                        self.whole = true;
+                        self.accessed(target, *info)
+                    }
+                    Err(CatalogError::Unsupported(text)) => {
+                        Self::failed(ContractError::unsupported(text))
+                    }
+                    Err(error) => Err(error),
+                }
+            }
             ReadStep::Folder(target, info) => self.listed(target, *info, true, result),
             ReadStep::List(target, info) => self.listed(target, *info, false, result),
             ReadStep::Filter(state) => self.filtered(*state, result),
-            ReadStep::Get(target) => self.got(target, result),
+            ReadStep::Get(target, info) => self.got(target, *info, result),
             ReadStep::Link(target) => {
                 rules_answer(result)?;
                 self.read_linked(target)
@@ -641,8 +707,18 @@ impl ReadDataOperation {
             call,
             reported_version: None,
             entries: Vec::new(),
+            whole: false,
             step: None,
         }
+    }
+
+    /// Asks once whether this node knows what lies at the target and below it, which a distributed
+    /// bucket may keep on other nodes.
+    fn ask_whole(&mut self, target: &Target, info: &BucketInfo) -> Option<IoCall> {
+        let binding = info.distribution.as_ref();
+        let binding = binding.filter(|_| !target.owned && !self.whole)?;
+        self.step = Some(ReadStep::Whole(target.clone(), Box::new(info.clone())));
+        Some(IoCall::child(bound_view(binding)))
     }
 
     fn failed(error: ContractError) -> ReadNext {
@@ -661,6 +737,9 @@ impl ReadDataOperation {
                 Ok(Next::Call(IoCall::child(head)))
             }
             DataCall::List { .. } => {
+                if let Some(ask) = self.ask_whole(&target, &info) {
+                    return Ok(Next::Call(ask));
+                }
                 if !target.owned
                     && remote::has_captured_dir(
                         &self.run,
@@ -703,7 +782,7 @@ impl ReadDataOperation {
                     node_id: self.node_id,
                 })
                 .with_disallow_encrypted(!self.run.protected && !target.owned);
-                self.step = Some(ReadStep::Get(target));
+                self.step = Some(ReadStep::Get(target, Box::new(info)));
                 Ok(Next::Call(IoCall::child(get)))
             }
         }
@@ -736,7 +815,17 @@ impl ReadDataOperation {
     }
 
     fn headed(&mut self, target: Target, info: BucketInfo, result: IoResult) -> ReadNext {
-        match result.child::<HeadObjectResult, HeadObjectError>()? {
+        let head = result.child::<HeadObjectResult, HeadObjectError>()?;
+        let missing = matches!(
+            head,
+            Err(HeadObjectError::NoSuchKey
+                | HeadObjectError::NoSuchVersion
+                | HeadObjectError::DeleteMarker)
+        );
+        if missing && let Some(ask) = self.ask_whole(&target, &info) {
+            return Ok(Next::Call(ask));
+        }
+        match head {
             Ok(_) if target.key.ends_with('/') => Ok(Next::Done(HostRpcResult::StorageStat {
                 entry: Some(Self::folder_entry()),
             })),
@@ -963,7 +1052,7 @@ impl ReadDataOperation {
         self.check_next(state)
     }
 
-    fn got(&mut self, target: Target, result: IoResult) -> ReadNext {
+    fn got(&mut self, target: Target, info: BucketInfo, result: IoResult) -> ReadNext {
         let object = match result.child::<GetObjectResult, GetObjectError>()? {
             Ok(object) => object,
             Err(GetObjectError::InvalidRange) => {
@@ -978,6 +1067,9 @@ impl ReadDataOperation {
                 }));
             }
             Err(GetObjectError::NoSuchKey | GetObjectError::NoSuchVersion) => {
+                if let Some(ask) = self.ask_whole(&target, &info) {
+                    return Ok(Next::Call(ask));
+                }
                 return Self::failed(not_found(format!("{} does not exist", target.key)));
             }
             Err(GetObjectError::EncryptedDisallowed) => {
