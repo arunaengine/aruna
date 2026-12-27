@@ -397,7 +397,9 @@ impl Operation for VfsDispositionOperation {
                     if let Ok(Some(record)) = record_of::<PendingCloseRecord>(Some(&value))
                         && record.instance_id == self.input.instance_id
                         && record.boot_generation == self.boot_generation
-                        && (record.delete_pending != self.delete_pending
+                        // A running retry may have read the old state and save it later.
+                        && (record.lease_until_ms != 0
+                            || record.delete_pending != self.delete_pending
                             || record.disposition_owner != self.disposition_owner)
                     {
                         self.clear_opens.push_back(record.open_id);

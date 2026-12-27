@@ -1075,6 +1075,61 @@ fn clear_disposition_disarms() {
 }
 
 #[test]
+fn cancel_beats_retry() {
+    // A retry read a deletion that is cancelled before the retry saves its row. The row never got
+    // the mark, yet the cancel must change it, or the retry would bring the deletion back.
+    use crate::vfs::io::{DispositionInput, VfsDispositionOperation};
+    let rows = |record: &PendingCloseRecord| {
+        IoResult::Values(vec![Some(Value::from(record.to_bytes().expect("encodes")))])
+    };
+    let mut leased = sample_record(None);
+    (leased.generation, leased.lease_until_ms) = (3, 900);
+    let cleared = |record: &PendingCloseRecord| {
+        let (scope, open_id) = (record.scope.clone(), record.open_id);
+        let mut clear = SyncDeleteOperation::new(scope, open_id, 4, false, None);
+        clear.first().unwrap();
+        clear.next(rows(record)).unwrap()
+    };
+    let Next::Call(IoCall::Write(written)) = cleared(&leased) else {
+        panic!("expected the row of the running retry to change");
+    };
+    let cancelled = PendingCloseRecord::from_bytes(written[0].2.as_ref()).expect("decodes");
+    assert_eq!(cancelled.generation, 4);
+    assert_eq!(cleared(&sample_record(None)), Next::Done(false));
+
+    let mut retried = leased.clone();
+    retried.delete_pending = true;
+    let mut save = SaveCloseOperation::new(retried, leased.generation);
+    save.first().unwrap();
+    assert_eq!(save.next(rows(&cancelled)), Err(VfsError::Conflict));
+
+    let mut cancel = VfsDispositionOperation::new(DispositionInput {
+        context: smb_context(serving(), &leased, 600),
+        key: leased.key.clone(),
+        kind: HandleKind::File,
+        instance_id: leased.instance_id,
+        open_id: Ulid::from_parts(99, 99),
+        pending: false,
+        owner: None,
+    });
+    cancel.first().unwrap();
+    cancel.next(granted()).unwrap();
+    let permit_id = Ulid::from_parts(21, 21);
+    cancel
+        .next(vfs_result(VfsEvent::PermitAcquired { permit_id }))
+        .unwrap();
+    let kept = VfsEvent::Instance(Some(sample_summary(false)));
+    cancel.next(vfs_result(kept)).unwrap();
+    cancel.next(IoResult::Values(vec![boot_value(4)])).unwrap();
+    let row = Value::from(leased.to_bytes().expect("encodes"));
+    let turn = cancel.next(IoResult::Page {
+        rows: vec![(Key::from(vec![1u8]), row)],
+        next: None,
+    });
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+}
+
+#[test]
 fn dirty_delete_seals() {
     // Dirty last writer handed off under cancellable delete_pending still seals a checkpoint, so
     // clearing disposition before restart recovers the dirty bytes instead of losing them.
