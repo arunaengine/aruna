@@ -199,6 +199,30 @@ mod refused {
         assert_eq!(handle.fault(), Some(StorageFault::WritesRefused));
     }
 
+    // The write that met the full disk names it, and later ones only find a closed database.
+    #[test]
+    fn full_disk_named() {
+        let metrics = StorageMetrics::default();
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        metrics.refuse_writes(&fjall::Error::Io(full));
+        metrics.refuse_writes(&fjall::Error::Poisoned);
+        let fault = metrics.fault_at(std::time::Instant::now());
+        assert_eq!(fault, Some(StorageFault::DiskFull));
+    }
+
+    // A request learns that one of its own calls got no answer, and only then.
+    #[tokio::test]
+    async fn unanswered_call_told() {
+        use crate::storage::{faults::Fault, memory::MemoryStorage};
+        let handle = MemoryStorage::open();
+        let call = || handle.watch_request(handle.send_storage_effect(write(b"late")));
+        assert_eq!(call().await.1, None);
+        MemoryStorage::watch(&handle, Some((0, Fault::Lost { applied: true })));
+        assert_eq!(call().await.1, Some(StorageFault::Unanswered));
+        assert_eq!(call().await.1, None);
+        assert_eq!(handle.fault(), None);
+    }
+
     // An idle node writes nothing, so the write check of `/readyz` finds the fault.
     #[tokio::test]
     async fn write_check_latches() {

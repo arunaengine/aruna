@@ -169,19 +169,8 @@ fn strict_discovery_refused() {
     ));
 }
 
-#[test]
-fn skipped_buckets_searched() {
-    let mut search = started(request(ObjectQueryMode::Local, None));
-    search.first().unwrap();
-    let skipped = SearchNodePage {
-        incomplete_ranges: 1,
-        skipped_buckets: vec!["sharded".to_string()],
-        ..page(&[], None)
-    };
-    let Ok(Next::Call(IoCall::Group(group))) = search.next(fanout(vec![skipped])) else {
-        panic!("expected the skipped bucket search");
-    };
-    assert_eq!(group.members.len(), 1);
+/// The answer of one skipped bucket search that found "b" and ended.
+fn bucket_found(search: &ObjectSearchOperation) -> IoResult {
     let (found, _) = assemble_object_execution(
         (search.plan.as_ref().unwrap(), node(1)),
         fresh_partitions(
@@ -199,7 +188,85 @@ fn skipped_buckets_searched() {
     let results = vec![GroupResult::Done(Box::new(Event::Child(
         ChildOutcome::new(answer),
     )))];
-    let finished = IoResult::Group(GroupEvent::Finished { results });
+    IoResult::Group(GroupEvent::Finished { results })
+}
+
+/// A page whose scan reached the distributed bucket "sharded".
+fn reached(keys: &[&str], next: Option<&str>) -> SearchNodePage {
+    SearchNodePage {
+        incomplete_ranges: 1,
+        skipped_buckets: vec!["sharded".to_string()],
+        ..page(keys, next)
+    }
+}
+
+// A bucket that was searched is not searched again when a later page reaches it.
+#[test]
+fn searches_bucket_once() {
+    let mut search = started(request(ObjectQueryMode::Local, None));
+    search.first().unwrap();
+    let first = search.next(fanout(vec![reached(&["a"], Some("a"))]));
+    assert!(matches!(first, Ok(Next::Call(IoCall::Group(_)))));
+    let found = bucket_found(&search);
+    search.next(found).unwrap();
+    let ObjectStage::Sign(signing) = &mut search.stage else {
+        panic!("expected the cursor signature");
+    };
+    let bytes = signing.1.signing_bytes(OBJECT_CURSOR_CONTEXT).unwrap();
+    signing.1.signature = secret(1).sign(&bytes);
+    let cursor = signing.1.encode().unwrap();
+
+    let mut search = started(request(ObjectQueryMode::Local, Some(cursor)));
+    search.first().unwrap();
+    let last = search.next(fanout(vec![reached(&["c"], None)]));
+    let Ok(Next::Done(execution)) = last else {
+        panic!("expected no second search of the bucket: {last:?}");
+    };
+    assert_eq!(execution.hits.len(), 1);
+    assert!(execution.complete);
+}
+
+// A bucket reached on a later page is searched as of the start of the whole search.
+#[test]
+fn skipped_keeps_watermark() {
+    let mut search = started(request(ObjectQueryMode::Local, None));
+    search.first().unwrap();
+    let Ok(Next::Call(IoCall::Group(group))) =
+        search.next(fanout(vec![reached(&["a"], Some("a"))]))
+    else {
+        panic!("expected the skipped bucket search");
+    };
+    let Some(Effect::SubOperation(mut bucket)) = group.members.into_iter().next() else {
+        panic!("expected a bucket search");
+    };
+    bucket.stamp(2_000);
+    let _ = bucket.start();
+    let IoResult::Child(rows) = fanout(vec![page(&[], None)]) else {
+        panic!("expected the fanout answer");
+    };
+    let _ = bucket.step(Event::Child(rows));
+    let Event::Child(result) = bucket.finalize() else {
+        panic!("expected the bucket result");
+    };
+    let nested = result.take::<ObjectExecution, MetadataApiError>();
+    let nested = nested.unwrap().unwrap();
+    assert_eq!(nested.as_of, UNIX_EPOCH + Duration::from_millis(1_000));
+}
+
+#[test]
+fn skipped_buckets_searched() {
+    let mut search = started(request(ObjectQueryMode::Local, None));
+    search.first().unwrap();
+    let skipped = SearchNodePage {
+        incomplete_ranges: 1,
+        skipped_buckets: vec!["sharded".to_string()],
+        ..page(&[], None)
+    };
+    let Ok(Next::Call(IoCall::Group(group))) = search.next(fanout(vec![skipped])) else {
+        panic!("expected the skipped bucket search");
+    };
+    assert_eq!(group.members.len(), 1);
+    let finished = bucket_found(&search);
     let Ok(Next::Done(execution)) = search.next(finished) else {
         panic!("expected the merged page");
     };

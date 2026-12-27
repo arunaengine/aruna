@@ -389,6 +389,17 @@ mod pure_tests {
                 key: "default_bucket".to_string(),
             })
         );
+        // Nor may a request say that the servers confirmed a place.
+        for key in ["place:", "place:lab"] {
+            let mut public = s3_public();
+            public.insert(key.to_string(), "{}".to_string());
+            let refused =
+                validate_backend_input("lab", GroupBackendKind::S3, &public, &s3_secret());
+            assert!(matches!(
+                refused,
+                Err(GroupBackendError::UnknownPublicKey { .. })
+            ));
+        }
     }
 
     #[test]

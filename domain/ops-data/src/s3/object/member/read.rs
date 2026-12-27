@@ -35,6 +35,9 @@ use crate::distribution::guard::GuardError;
 use crate::distribution::resolve::key_holders;
 use crate::distribution::routing::{copy_readers, read_coordinator, route_read};
 use crate::holder_choice::{HolderCandidate, HolderChoiceError, HolderChoiceOperation, pick};
+use crate::s3::object::head::{
+    HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
+};
 use crate::s3::object::member::rest::{RestAnswer, RestAsk, RestCallOperation};
 use crate::s3::object::range_list::DelegatedCaller;
 
@@ -618,6 +621,8 @@ enum ReadAccess {
 enum ReadStep {
     Coordinator,
     Route,
+    /// Whether the named version already lies here while this node catches up.
+    Named,
     Holders,
     Choice,
     /// The chosen holder; on a miss at a replica the coordinator is asked.
@@ -672,7 +677,16 @@ impl Operation for MemberReadOperation {
                     };
                     Ok(Next::Call(IoCall::child(holders)))
                 }
-                // A named version never changes, so only the current one may be behind here.
+                // A named version never changes, but it may still be missing here.
+                Ok(ReadRoute::Local { catching_up: true }) if self.pinned() && !self.is_rest() => {
+                    self.step = ReadStep::Named;
+                    let head = HeadObjectOperation::new(HeadObjectInput {
+                        bucket: self.object.bucket.clone(),
+                        key: self.object.key.clone(),
+                        version_id: self.object.version,
+                    });
+                    Ok(Next::Call(IoCall::child(head)))
+                }
                 Ok(ReadRoute::Local { catching_up }) if !catching_up || self.pinned() => {
                     Ok(Next::Done(MemberRead::Local(None)))
                 }
@@ -682,6 +696,15 @@ impl Operation for MemberReadOperation {
                     Ok(Next::Call(IoCall::child(read)))
                 }
                 Err(error) => self.failed(MemberRefusal::Route(error)),
+            },
+            ReadStep::Named => match result.child::<HeadObjectResult, HeadObjectError>()? {
+                Err(HeadObjectError::NoSuchKey | HeadObjectError::NoSuchVersion) => {
+                    self.origin = ReadOrigin::AfterMiss { delegated: false };
+                    self.step = ReadStep::Coordinator;
+                    let read = read_coordinator(&self.binding, &self.object.key);
+                    Ok(Next::Call(IoCall::child(read)))
+                }
+                _ => Ok(Next::Done(MemberRead::Local(None))),
             },
             ReadStep::RestHolders => {
                 let holders = result.child::<Vec<NodeId>, IoError>()?.unwrap_or_default();

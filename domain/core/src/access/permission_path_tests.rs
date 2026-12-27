@@ -222,6 +222,41 @@ fn deny_removes_root() {
     assert!(readable_roots(&granted, None, BUCKET).is_empty());
 }
 
+// A deny of exactly the bucket closes the bucket itself, and the folder below stays reachable.
+#[test]
+fn exact_deny_narrow() {
+    let folder = format!("{BUCKET}/imaging/**");
+    let role = granted(&[("/realm/g/group/data/**", Permission::READ)]);
+    let roots = |pattern: &str| {
+        let restrictions = [
+            (folder.as_str(), Permission::READ),
+            (pattern, Permission::DENY),
+        ]
+        .map(|(pattern, permission)| PathRestriction {
+            pattern: pattern.to_string(),
+            permission,
+        });
+        let own = granted(&[(&folder, Permission::READ), (pattern, Permission::DENY)]);
+        let narrowed = readable_roots(&role, Some(&restrictions), BUCKET);
+        assert_eq!(narrowed, readable_roots(&own, None, BUCKET), "{pattern}");
+        narrowed
+    };
+    assert_eq!(roots(BUCKET), vec![format!("{BUCKET}/imaging")]);
+
+    // The denied path itself stays closed, and a wildcard keeps its whole effect.
+    let whole = format!("{BUCKET}/**");
+    let denied = [format!("{BUCKET}/imaging"), whole, folder.clone()];
+    for pattern in denied.iter().map(String::as_str) {
+        assert!(roots(pattern).is_empty(), "{pattern}");
+    }
+    assert!(roots("/realm/g/group/data/*/study").is_empty());
+    let whole_bucket = granted(&[
+        ("/realm/g/group/data/**", Permission::READ),
+        (BUCKET, Permission::DENY),
+    ]);
+    assert!(readable_roots(&whole_bucket, None, BUCKET).is_empty());
+}
+
 #[test]
 fn restrictions_narrow_roots() {
     // A credential restricted deeper than the role keeps only its own scope.

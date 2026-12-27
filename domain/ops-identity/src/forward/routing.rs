@@ -4,8 +4,9 @@
 
 use super::fetch::PeerFrame;
 use aruna_core::calls::{IoError, IoResult, Next};
-use aruna_core::events::PeerRequestError;
+use aruna_core::events::PeerRequestError::{self, Failed, NotSent};
 use aruna_core::id::NodeId;
+use aruna_core::metadata::MetadataError;
 use aruna_core::metadata::protocol::{
     MetadataTransportMessage, WriteAuthError, peer_call, peer_reply,
 };
@@ -90,6 +91,9 @@ pub enum HolderWriteError {
     NotFound,
     #[error("metadata write is undeliverable: {0}")]
     Undeliverable(String),
+    /// The answer of a holder was lost, so the write may be stored.
+    #[error("metadata write is undeliverable: {0}")]
+    Uncertain(String),
 }
 
 impl From<IoError> for HolderWriteError {
@@ -227,11 +231,11 @@ impl ForwardHoldersOperation {
     fn failed(&mut self, holder: NodeId, error: PeerRequestError) -> HolderTurn {
         warn!(holder = %holder, error = ?error, "Failed to forward a metadata write to holder");
         match error {
-            PeerRequestError::NotSent(error) => {
+            NotSent(error) | Failed(error @ MetadataError::HandleMissing) => {
                 self.failures.push(format!("{holder}: {error}"));
                 self.ask()
             }
-            error => Err(HolderWriteError::Undeliverable(format!(
+            error => Err(HolderWriteError::Uncertain(format!(
                 "forward to holder `{holder}` may have applied the metadata write before failing; refusing to replay it: {error:?}"
             ))),
         }

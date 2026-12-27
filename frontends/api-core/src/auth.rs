@@ -640,22 +640,35 @@ pub enum AuthorizationError {
     ReqwestError(#[from] reqwest::Error),
 }
 
-/// The caller a bearer token names now, checked in full: signature, expiry and revocation.
+/// The caller a bearer token names now, checked in full: signature, expiry and revocation. `None`
+/// for a token that names nobody; an error while the state of revoked tokens cannot be read.
 pub async fn bearer_auth(
     state: &ServerState,
     token: &str,
-) -> Option<(AuthContext, ValidatedBearer)> {
-    let claims = handle_token(state, token).await.ok()?;
+) -> ServerResult<Option<(AuthContext, ValidatedBearer)>> {
+    let claims = match handle_token(state, token).await {
+        Ok(claims) => claims,
+        Err(TokenError::RevocationUnavailable) => return Err(unchecked_login()),
+        Err(_) => return Ok(None),
+    };
     let expires_at_secs = claims.exp;
-    let auth_context: AuthContext = claims.try_into().ok()?;
+    let Ok(auth_context) = AuthContext::try_from(claims) else {
+        return Ok(None);
+    };
     // Reject tokens whose restriction set exceeds the fail-closed size limits so
     // an oversized delegation never reaches the permission evaluator.
     if let Some(restrictions) = auth_context.path_restrictions.as_deref()
         && aruna_core::permission_path::validate_restriction_limits(restrictions).is_err()
     {
-        return None;
+        return Ok(None);
     }
-    Some((auth_context, ValidatedBearer::new(token, expires_at_secs)))
+    let bearer = ValidatedBearer::new(token, expires_at_secs);
+    Ok(Some((auth_context, bearer)))
+}
+
+fn unchecked_login() -> ServerError {
+    let reason = "the login could not be checked right now; try again";
+    ServerError::ServiceUnavailableReason(reason.to_string())
 }
 
 pub async fn handle_token(state: &ServerState, token: &str) -> Result<TokenClaims, TokenError> {
@@ -677,15 +690,18 @@ pub async fn auth_middleware(
     next: Next,
 ) -> Response {
     // Extract and validate token, getting Option<AuthContext>.
-    let (auth_ctx, bearer_token) =
-        time_stage("auth", extract_auth_parts(&state, request.headers())).await;
+    let parts = time_stage("auth", extract_auth_parts(&state, request.headers())).await;
+    let (auth_ctx, bearer_token) = match parts {
+        Ok(parts) => parts,
+        // Going on without a caller would answer a valid login as a stranger.
+        Err(error) => return error.into_response(),
+    };
     record_auth_context(auth_ctx.as_ref());
 
     // Always insert (Some or None) - handlers decide if auth is required
     request.extensions_mut().insert(auth_ctx);
     request.extensions_mut().insert(bearer_token);
 
-    // Always continue to handler
     next.run(request).await
 }
 
@@ -700,14 +716,11 @@ async fn time_stage<F: Future>(name: &'static str, future: F) -> F::Output {
 async fn extract_auth_parts(
     state: &ServerState,
     headers: &HeaderMap,
-) -> (Option<AuthContext>, Option<ValidatedBearer>) {
+) -> ServerResult<(Option<AuthContext>, Option<ValidatedBearer>)> {
     let Some(token) = bearer_token(headers) else {
-        return (None, None);
+        return Ok((None, None));
     };
-    match bearer_auth(state, token).await {
-        Some((auth_context, bearer)) => (Some(auth_context), Some(bearer)),
-        None => (None, None),
-    }
+    Ok(bearer_auth(state, token).await?.unzip())
 }
 
 pub fn parse_group_id(group_id: &str) -> ServerResult<Ulid> {
@@ -1071,16 +1084,17 @@ pub async fn bearer_auth_time(
     bearer: Option<ValidatedBearer>,
 ) -> ServerResult<Option<u64>> {
     let bearer = bearer.ok_or(ServerError::Unauthorized)?;
-    let claims = state
-        .decode_token(bearer.as_str())
-        .await
-        .map_err(|_| ServerError::Unauthorized)?;
+    let claims = handle_token(state, bearer.as_str()).await;
+    let claims = claims.map_err(|error| match error {
+        TokenError::RevocationUnavailable => unchecked_login(),
+        _ => ServerError::Unauthorized,
+    })?;
     Ok(claims.auth_time)
 }
 
 #[cfg(test)]
 async fn extract_auth_context(state: &ServerState, headers: &HeaderMap) -> Option<AuthContext> {
-    extract_auth_parts(state, headers).await.0
+    extract_auth_parts(state, headers).await.ok()?.0
 }
 
 #[cfg(test)]

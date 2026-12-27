@@ -83,7 +83,8 @@ management node serves the call and every other node relays it to one.
 
 **Behavior**
 - The body replaces the stored map. Features absent from it fall back to on.
-- When the realm feature policy sets `runs`, `compute` also sets its realm default.
+- When the realm feature policy sets `runs`, that policy decides `compute`, also when the body omits
+  it. A `compute` in the body then sets the realm default of a `scoped` `runs`; `forced_off` stays.
 
 **Limits**
 - At most 64 features. Names hold 1 to 64 characters of `a-z`, `0-9` and `-`."#,

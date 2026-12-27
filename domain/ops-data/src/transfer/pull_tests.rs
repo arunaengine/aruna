@@ -262,6 +262,29 @@ async fn asks_range_holders() {
     );
 }
 
+// An edge that keeps what was read there is asked after the coordinator of the range.
+#[test]
+fn asks_keeping_edges() {
+    use crate::distribution::test_record::{member, realm};
+    use aruna_core::structs::storage::distribution::snapshot::SignedSnapshot;
+
+    let (mut snapshot, _) = replicated(true, 0);
+    let mut edge = snapshot.config.members[0].clone();
+    edge.member_id = member(3);
+    edge.node_id = secret(3).public();
+    edge.coverage = MetadataCoverage::All;
+    edge.strategy = DataStrategy::CopyOnUse;
+    snapshot.config.members.push(edge);
+    let view = DistributionView {
+        head: SignedSnapshot::sign(snapshot, realm(), &secret(1)).unwrap(),
+        conflict: None,
+    };
+    let mut pull = PullMemberOperation::new(pull_request(9));
+    pull.recorded(&view.to_bytes().unwrap(), member(1)).unwrap();
+    let holders = &pull.member.as_ref().unwrap().holders;
+    assert_eq!(*holders, [secret(2).public(), secret(3).public()]);
+}
+
 fn pull_request(size: u64) -> PullRequest {
     let realm_id = RealmId::from_bytes([9; 32]);
     PullRequest {
@@ -346,13 +369,20 @@ fn avoids_failed_holder() {
     assert!(read.avoiding);
 }
 
-// A claim is deleted outside any transaction, and a failure leaves it to go stale.
+// A claim is freed in a transaction of its own, and a failure leaves it to go stale.
 #[test]
 fn release_tolerates_failure() {
-    let mut release = ReleaseClaimOperation::new(vec![1]);
+    let mut release = ReleaseClaimOperation::new(no_claim());
     assert!(matches!(release.first(), Ok(Next::Call(IoCall::Child(_)))));
-    let failed = child(Err::<IoResult, _>(IoError::Unfinished));
+    let failed = child(Err::<(), _>(KeepError::NotFinished));
     assert_eq!(release.next(failed), Ok(Next::Done(())));
+}
+
+fn no_claim() -> HeldClaim {
+    HeldClaim {
+        key: vec![1],
+        claim_id: Ulid::nil(),
+    }
 }
 
 // A kept copy's stream is handed to the blob backend, which holds it while it is read.
@@ -382,7 +412,7 @@ fn held_copy_spared() {
     let mut keep = KeepCopyOperation {
         copy: None,
         location: location.clone(),
-        claim: Vec::new(),
+        claim: no_claim(),
         step: KeepStep::Publish,
         evicted: VecDeque::from([location.clone(), location.clone()]),
         asked: None,

@@ -16,7 +16,7 @@ use aruna_core::structs::storage::backends::ImportRoot;
 use aruna_core::structs::storage::blob::{Backend, BackendConfig, BackendRef};
 use aruna_core::structs::storage::group_backend::{
     BUCKET_BYTES, BUCKET_DELETE, BUCKET_OBJECTS, BUCKET_STATE, BUCKET_TEMPLATE, GroupBackendKind,
-    GroupStorage, GroupStorageSecret, LAYOUT_BUCKET, PARTS_PREFIX, PROBE_PREFIX,
+    GroupStorage, GroupStorageSecret, LAYOUT_BUCKET, PARTS_PREFIX, PLACE_STATE, PROBE_PREFIX,
 };
 use aruna_core::types::Key;
 use futures::TryStreamExt;
@@ -346,6 +346,7 @@ pub(super) fn group_entry(
     service_config.retain(|key, _| {
         !key.starts_with(BUCKET_STATE)
             && !key.starts_with(LAYOUT_BUCKET)
+            && !key.starts_with(PLACE_STATE)
             && !own.contains(&key.as_str())
     });
     service_config.extend(secret.secret_config.clone());

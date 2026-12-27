@@ -1071,6 +1071,29 @@ deny = ["169.254.0.0/16"]
 Group admins can register their own S3 endpoint and credentials under the group's **Storage** tab
 without setting up rules yet, then attach buckets in either of two ways.
 
+A bucket, or a folder in it, can be connected only once in a realm. When a group registers a storage
+with a fixed bucket, the node asks every server of the realm. The registration is refused when one of
+them uses the same folder, a folder inside it or one around it. Separate folders of one bucket can be
+connected separately. Aruna writes nothing into the bucket for this. A server that does not answer
+stops nobody: the storage works, but files of linked folders are not deleted for good at the provider
+until every server has answered. The storage page names the missing servers, and the node asks them
+again every five minutes. A server that was removed from the realm is not asked.
+
+No server can ask a personal computer, as it is often off. So a personal computer never deletes files of
+linked folders for good at a provider, and its storages give way: a server does not wait for them. Do
+not connect a folder on a personal computer that a storage of a server uses as well.
+
+Two storages can still end up with the same folder when their servers could not reach each other. Once
+they do, neither deletes files of linked folders for good at the provider until one of the two is
+removed. What is deleted in Aruna meanwhile stays at the provider. A storage that every server confirmed
+stays on, otherwise the older one. The other one is switched off and says why. Storages without any
+answers yet, as after an upgrade or a restore, always stay on.
+
+On a storage without a fixed bucket each bucket is checked on its own when a link or the default rule
+first uses it, and a bucket that another storage uses is refused. Such a storage always stays on. A
+few minutes after the last link to a bucket is gone, others can connect it. A bucket that ever held
+the default rule stays with its storage, as Aruna's own files are in it.
+
 A default rule (`PUT /data/groups/{group_id}/storage/routing`) sends new uploads for all buckets in
 the group into one external S3 bucket under Aruna's own object layout, without scanning existing
 files in that bucket. At most one default rule can exist per group. Selecting **Use as default** on
@@ -1422,6 +1445,8 @@ require workflows). Node operators can hard-disable features per node with `ARUN
 1. Mint a one-time server onboarding secret as a realm admin in the portal or via the API.
 2. On the new node with an empty `DATABASE_DIR`, set `ONBOARDING_SECRET=<secret>` plus optional
    `ARUNA_NODE_LOCATION`, `ARUNA_NODE_WEIGHT`, and `ARUNA_NODE_LABELS` (`k=v,...`) before boot.
+   The realm keeps the location and labels of the first try, also when the join is repeated. An
+   administrator changes them later in the placement settings of the realm.
 3. Start the node, wait for sync to complete, and remove `ONBOARDING_SECRET` from `aruna.env` once
    it has joined.
 

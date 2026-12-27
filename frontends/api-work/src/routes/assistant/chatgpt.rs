@@ -22,12 +22,15 @@ use base64::Engine;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 use ulid::Ulid;
 use utoipa::ToSchema;
 
 const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const LOGIN_TTL_SECONDS: u64 = 15 * 60;
 const REFRESH_AGE_SECONDS: u64 = 8 * 24 * 60 * 60;
+/// One request with its whole answer. A poll sends two, which stay below the limit of REST calls.
+const ISSUER_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
 pub struct ChatgptLoginResponse {
@@ -71,7 +74,7 @@ refused. The provider is registered for the calling user alone.
 
 **Limits**
 - The login window is the one the issuer dictates, 15 minutes when it names none.
-- `interval_seconds` is the shortest polling interval the issuer accepts."#,
+- `interval_seconds` is the shortest polling interval the issuer accepts, 5 when it names none."#,
     request_body(
         content = StartLoginRequest,
         description = "Optional provider label",
@@ -115,6 +118,7 @@ pub async fn start_login(
         .json(&DeviceCodeRequest {
             client_id: CODEX_CLIENT_ID,
         })
+        .timeout(ISSUER_TIMEOUT)
         .send()
         .await
         .map_err(|_| ServerError::BadGatewayReason("ChatGPT login unavailable".to_string()))?;
@@ -261,6 +265,7 @@ pub async fn poll_login(
             device_auth_id: device_auth_id.expose(),
             user_code: user_code.expose(),
         })
+        .timeout(ISSUER_TIMEOUT)
         .send()
         .await
         .map_err(|_| ServerError::BadGatewayReason("ChatGPT login unavailable".to_string()))?;
@@ -284,7 +289,12 @@ pub async fn poll_login(
         let status = match error {
             Some("access_denied" | "authorization_declined") => "denied",
             Some("expired_token") => "expired",
-            _ => "pending",
+            Some("authorization_pending" | "slow_down") => "pending",
+            _ => {
+                return Err(ServerError::BadGatewayReason(
+                    "ChatGPT login poll failed".to_string(),
+                ));
+            }
         };
         return Ok((
             StatusCode::OK,
@@ -340,7 +350,10 @@ struct DeviceCodeResponse {
     device_auth_id: String,
     #[serde(alias = "user_code", alias = "usercode")]
     user_code: String,
-    #[serde(default, deserialize_with = "deserialize_interval")]
+    #[serde(
+        default = "default_interval",
+        deserialize_with = "deserialize_interval"
+    )]
     interval: u64,
     #[serde(default = "default_login_ttl")]
     expires_in: u64,
@@ -383,6 +396,10 @@ fn default_login_ttl() -> u64 {
     LOGIN_TTL_SECONDS
 }
 
+fn default_interval() -> u64 {
+    5
+}
+
 fn deserialize_interval<'de, D>(deserializer: D) -> Result<u64, D::Error>
 where
     D: Deserializer<'de>,
@@ -393,7 +410,7 @@ where
         serde_json::Value::Number(number) => number
             .as_u64()
             .ok_or_else(|| serde::de::Error::custom("invalid interval")),
-        _ => Ok(5),
+        _ => Ok(default_interval()),
     }
 }
 
@@ -437,6 +454,7 @@ async fn exchange_tokens(
         .post(format!("{}/oauth/token", state.chatgpt_issuer()))
         .header("content-type", "application/x-www-form-urlencoded")
         .body(body)
+        .timeout(ISSUER_TIMEOUT)
         .send()
         .await
         .map_err(|_| ServerError::BadGatewayReason("ChatGPT login unavailable".to_string()))?;
@@ -511,6 +529,7 @@ pub(super) async fn refresh_provider(
             grant_type: "refresh_token",
             refresh_token: refresh_token.expose(),
         })
+        .timeout(ISSUER_TIMEOUT)
         .send()
         .await
         .map_err(|_| ServerError::BadGatewayReason("ChatGPT refresh unavailable".to_string()))?;

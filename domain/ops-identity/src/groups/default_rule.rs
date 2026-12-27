@@ -4,6 +4,7 @@
 
 use crate::auth::check_permissions::CheckPermissionsConfig;
 use crate::auth::checked_write::CheckedWrite;
+use crate::groups::backends::place::connect_bucket;
 use crate::groups::backends::{backend_key, record_writes};
 use crate::groups::fence::group_fence_key;
 use crate::groups::storage_routing::{GroupInputsOperation, PutGroupError, routing_key};
@@ -215,7 +216,7 @@ impl PutDefaultOperation {
                     unused: false,
                 };
                 self.checked = Some((bucket, None));
-                Ok(Next::Call(IoCall::blob(effect)))
+                Ok(Next::Call(connect_bucket(effect)))
             }
             (bucket, _) => {
                 self.checked = bucket.map(|bucket| (bucket, None));
@@ -668,13 +669,12 @@ mod tests {
     fn writes_default_bucket() {
         let record = storage(&[("endpoint", "https://s3.lab")]);
         let (mut operation, turn) = read(Some("lab-default"), record.clone(), Vec::new());
-        let Ok(Next::Call(IoCall::Effect(ensure))) = turn else {
-            panic!("expected a bucket check");
-        };
-        let Ok(BlobEffect::EnsureBucket { bucket, .. }) = (*ensure).into_blob() else {
-            panic!("expected a bucket check");
-        };
-        assert_eq!(bucket, "lab-default");
+        let ensure = connect_bucket(BlobEffect::EnsureBucket {
+            backend: BackendRef::Group(backend()),
+            bucket: "lab-default".to_string(),
+            unused: false,
+        });
+        assert_eq!(turn, Ok(Next::Call(ensure)));
 
         let write = operation.next(event(Event::blob(BlobEvent::BucketReady {
             created: true,

@@ -283,6 +283,18 @@ fn deletes_every_link() {
     assert_eq!(deletes.iter().filter(|row| **row == limits).count(), 1);
 }
 
+// A folder of the provider bucket that a rule of another bucket uses keeps the provider bucket.
+#[test]
+fn shared_provider_stays() {
+    let mut other = rule();
+    other.import_id = Ulid::from_parts(4, 4);
+    (other.bucket, other.backend_prefix) = ("y".to_string(), "team-a-x/raw/".to_string());
+    let (writes, deletes, _) = delete_links("delete_empty", &[rule(), other.clone()]);
+    assert!(deletes.contains(&(BACKEND_IMPORT_KEYSPACE, rule().key())));
+    assert!(!deletes.contains(&(BACKEND_IMPORT_KEYSPACE, other.key())));
+    assert_eq!(mark_cleanup(&writes), None);
+}
+
 #[test]
 fn keeps_provider_bucket() {
     let (writes, deletes, _) = delete("keep");

@@ -242,7 +242,8 @@ async fn run_node_owned(
             return Ok(cancellation_outcome(&cleanup));
         }
         Err(error) => {
-            // Release the acquired subset, then report the initiating failure.
+            // Logged first, as a release that hangs ends the process before `main` prints it.
+            tracing::error!(error = %error, "The node could not start");
             release_unready(signals, resources, None).await;
             return Err(error);
         }
@@ -268,6 +269,7 @@ async fn run_node_owned(
         Err(error) => {
             // `bind` already aborted any listener it started; release the
             // acquired resources and report the initiating failure.
+            tracing::error!(error = %error, "The node could not start");
             release_unready(signals, resources, None).await;
             return Err(error);
         }

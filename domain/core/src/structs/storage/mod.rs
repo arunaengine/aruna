@@ -35,6 +35,7 @@ pub mod origin;
 pub mod outboard;
 pub mod overflow;
 pub mod pithos;
+pub mod place;
 pub mod proof;
 pub mod read_grant;
 pub mod release;

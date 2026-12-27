@@ -2,7 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use aruna_core::effects::StorageEffect;
@@ -10,7 +11,7 @@ use aruna_core::errors::StorageError;
 use aruna_core::events::StorageEvent;
 
 use super::handle::StorageHandle;
-use super::metrics::StorageFault;
+use super::metrics::{StorageFault, UNANSWERED};
 
 impl StorageHandle {
     /// Closes the store and waits until the worker released it, including the
@@ -57,6 +58,19 @@ impl StorageHandle {
     /// disk alone is no fault.
     pub fn fault(&self) -> Option<StorageFault> {
         self.metrics.fault_at(Instant::now())
+    }
+
+    /// Runs the work of one request and tells why a write of it failed, if storage is the cause: it
+    /// takes no more writes, or it left a call of this work without an answer.
+    pub async fn watch_request<T>(
+        &self,
+        work: impl Future<Output = T>,
+    ) -> (T, Option<StorageFault>) {
+        let unanswered = Arc::new(AtomicBool::new(false));
+        let done = UNANSWERED.scope(unanswered.clone(), work).await;
+        let late = unanswered.load(Ordering::Relaxed);
+        let fault = (self.metrics.refused()).or(late.then_some(StorageFault::Unanswered));
+        (done, fault)
     }
 
     /// Closes the write path before the final sync. Every mutating effect that

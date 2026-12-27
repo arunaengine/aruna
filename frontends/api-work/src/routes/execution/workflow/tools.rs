@@ -201,7 +201,7 @@ pub async fn get_tool(
 
 **Behavior**
 - Copies in catalogs the caller only reads stay.
-- A second delete answers 404."#,
+- A second delete answers 404, or 403 while a catalog the caller only reads still holds a copy."#,
     params(
         ("tool_id" = String, Path, description = "Tool id, as its definition names it"),
         ("version" = String, Path, description = "Tool version, as its definition names it")

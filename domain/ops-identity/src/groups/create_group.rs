@@ -66,6 +66,8 @@ pub enum CreateGroupError {
     PlacementFenced,
     #[error("owned group limit reached ({limit})")]
     GroupLimitReached { limit: u32 },
+    #[error("only an account of this realm can own a group")]
+    ForeignOwner,
     #[error("group name must be non-empty and at most {MAX_NAME_LEN} bytes")]
     InvalidDisplayName,
     #[error("Creating Group did not finish")]
@@ -110,6 +112,10 @@ impl Operation for CreateGroupOperation {
         let trimmed = normalize_group_name(&self.config.display_name)
             .ok_or(CreateGroupError::InvalidDisplayName)?;
         self.config.display_name = trimmed;
+        // Every other node refuses a group whose owner is an account of another realm.
+        if self.config.actor.user_id.realm_id != self.config.actor.realm_id {
+            return Err(CreateGroupError::ForeignOwner);
+        }
         let config = self.config.clone();
         let seed = self.config.actor.user_id.to_bytes();
         let build = move || GroupCreate::new(config.clone());

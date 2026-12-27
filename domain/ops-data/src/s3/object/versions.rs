@@ -614,6 +614,9 @@ impl ListVersionsOperation {
         if let Some((key, version_id)) = self.last_marker.clone() {
             self.next_key_marker = Some(key);
             self.next_version_marker = version_id;
+        } else if let Some(head) = &self.last_head_key {
+            // Only skipped keys so far: without a marker the next page would start over.
+            self.next_key_marker = BlobHeadKey::from_bytes(head).ok().map(|head| head.key);
         }
     }
 

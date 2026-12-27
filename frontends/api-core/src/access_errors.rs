@@ -364,6 +364,7 @@ impl From<VaultRouteError> for ServerError {
             }
             VaultRouteError::Forward(HolderWriteError::Unauthorized) => ServerError::Unauthorized,
             VaultRouteError::Forward(HolderWriteError::Forbidden) => ServerError::Forbidden,
+            VaultRouteError::Forward(HolderWriteError::Uncertain(_)) => ServerError::RelayFailed,
             VaultRouteError::Forward(_)
             | VaultRouteError::Append(
                 AppendVaultError::PlacementResolve(_)

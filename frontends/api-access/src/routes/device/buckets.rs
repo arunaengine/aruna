@@ -30,7 +30,8 @@ pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateBucketRequest {
-    /// Bucket name: 3 to 63 lowercase letters, digits, dots or hyphens.
+    /// Bucket name: 3 to 63 lowercase letters, digits, dots or hyphens. It starts and ends with a
+    /// letter or digit and holds no two dots in a row.
     pub name: String,
     /// Group the bucket belongs to, as a ULID.
     pub group_id: String,
@@ -98,8 +99,8 @@ pub(super) async fn create_device_bucket(
         .map_err(|_| ServerError::BadRequestReason("node_id is not a node id".to_string()))?;
     if !valid_bucket(&request.name) {
         return Err(ServerError::BadRequestReason(
-            "a bucket name has 3 to 63 lowercase letters, digits, dots or hyphens and starts and \
-             ends with a letter or digit"
+            "a bucket name has 3 to 63 lowercase letters, digits, dots or hyphens, starts and ends \
+             with a letter or digit and holds no two dots in a row"
                 .to_string(),
         ));
     }

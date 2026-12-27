@@ -7,6 +7,7 @@ use aruna_core::errors::BlobError;
 use aruna_core::errors::SourceResolutionError;
 use aruna_core::errors::StagingSourceError;
 use aruna_core::errors::StorageError;
+use aruna_core::structs::identity::group_delete::GroupWriteError;
 use aruna_core::structs::placement::policy::PlacementPolicyError;
 use aruna_core::structs::storage::distribution::request::PublishRefusal;
 use aruna_core::structs::storage::routing::RoutingError;
@@ -349,6 +350,10 @@ impl From<CreateBackendError> for ServerError {
         match error {
             CreateBackendError::NotFound => ServerError::NotFound,
             CreateBackendError::Unauthorized => ServerError::Forbidden,
+            CreateBackendError::GroupWrite(
+                error @ (GroupWriteError::Frozen | GroupWriteError::Deleted),
+            ) => ServerError::Conflict(error.to_string()),
+            CreateBackendError::Taken => ServerError::Conflict(error.to_string()),
             CreateBackendError::Invalid(error) => ServerError::BadRequestMessage(error.to_string()),
             CreateBackendError::Unreachable(error) => {
                 ServerError::BadRequestMessage(error.reason())

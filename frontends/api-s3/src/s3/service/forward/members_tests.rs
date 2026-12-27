@@ -1432,6 +1432,29 @@ async fn listing_groups_prefixes() {
     assert_eq!(*error.code(), s3s::S3ErrorCode::InvalidArgument);
 }
 
+// A folder that lies in two ranges is listed once, and the files after it follow.
+#[tokio::test]
+async fn resumes_split_folder() {
+    let members = members(2, &["d/m"], 0).await;
+    for key in ["d/a", "d/z", "e"] {
+        put(&members, 0, key, key.as_bytes()).await;
+    }
+    for on in [0, 1] {
+        let input = |token| s3s::dto::ListObjectsV2Input {
+            delimiter: Some("/".to_string()),
+            continuation_token: token,
+            ..list_input(1)
+        };
+        let (_, prefixes, token) = page(&members, on, input(None)).await.unwrap();
+        assert_eq!(prefixes, ["d/"]);
+        assert!(token.is_some());
+        let (keys, prefixes, next) = page(&members, on, input(token)).await.unwrap();
+        assert_eq!(keys, ["e"]);
+        assert!(prefixes.is_empty());
+        assert!(next.is_none());
+    }
+}
+
 // A limit of zero finishes immediately with no continuation token or markers.
 #[tokio::test]
 async fn zero_limit_completes() {

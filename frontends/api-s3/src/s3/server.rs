@@ -21,8 +21,8 @@ use self::classification::RequestClassification;
 use self::keepalive::{HandlerOutcome, await_handler, keepalive_response};
 use self::response::{
     apply_response_cors, connection_error, invalid_bucket_response, invalid_token_response,
-    long_expiry_response, oversized_delete_response, preflight_response, slow_down_response,
-    stream_timeout_response,
+    long_expiry_response, name_fault, oversized_delete_response, preflight_response,
+    slow_down_response, stream_timeout_response,
 };
 use super::auth::AuthProvider;
 use super::service::ArunaS3Service;
@@ -765,6 +765,8 @@ impl PreparedRequest {
             return self.trace.respond("long_expiry", long_expiry_response()?);
         }
         let token = super::auth::request_token(request.headers(), request.uri());
+        let context = self.service.driver_ctx.clone();
+        let method = self.classification.method.clone();
         let mut handler: BoxFuture<'static, Result<HttpResponse, HttpError>> =
             Box::pin(async move {
                 let form_token = match post::prepare(&mut request).await {
@@ -781,11 +783,18 @@ impl PreparedRequest {
                         async move { shared.call(request).await },
                     )
                     .instrument(span);
-                if form_token {
-                    handler.with_subscriber(post::safe_dispatch()).await
-                } else {
-                    handler.await
+                let handler = async move {
+                    if form_token {
+                        handler.with_subscriber(post::safe_dispatch()).await
+                    } else {
+                        handler.await
+                    }
+                };
+                let (mut answer, fault) = context.storage_handle.watch_request(handler).await;
+                if let (Ok(response), Some(fault)) = (&mut answer, fault) {
+                    name_fault(&method, fault, response);
                 }
+                answer
             });
         let connection = self.connection.clone();
         let stream = self.stream.clone();
