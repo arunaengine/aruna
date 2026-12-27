@@ -11,6 +11,7 @@ use aruna_core::id::NodeId;
 use aruna_core::node::state::hold_row;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_ops_data::timer::TimerMemory;
+use aruna_ops_identity::shard::restore::RestoreTopicsOperation;
 use aruna_ops_work::node::outbox::rotation_run::RotationRunOperation;
 use aruna_ops_work::node::start_hold::{StartGap, StartHoldOperation};
 use aruna_runner::driver::{DriverContext, drive};
@@ -70,6 +71,16 @@ pub(crate) async fn await_start(
                 return;
             }
             Ok(Some(gap)) => {
+                // Others can only begin a history with the answer of this node, and some only this
+                // node begins.
+                let restore = RestoreTopicsOperation::new(node_id, realm_id);
+                let restored = tokio::select! {
+                    _ = stop.cancelled() => return,
+                    restored = drive(restore, driver_ctx) => restored,
+                };
+                if let Err(error) = restored {
+                    warn!(error = %error, "The topics of the restored node are not ready");
+                }
                 // A change of this node that nobody has yet keeps its shard different, so it goes
                 // out now. Its timer runs only once the ports are open.
                 if matches!(gap, StartGap::Shards(_)) {
