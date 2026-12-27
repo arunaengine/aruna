@@ -4,12 +4,13 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoResult, Next};
-use aruna_core::keyspaces::{RUN_LOG_KEYSPACE, WORKFLOW_CACHE_KEYSPACE};
+use aruna_core::keyspaces::{RUN_LOG_KEYSPACE, WORKFLOW_CACHE_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::workflow_run::{
-    CacheScope, RunFile, WorkflowCacheRecord, WorkflowRunRecord, cache_row, waiting_key,
+    CacheScope, RunFile, WorkflowCacheRecord, WorkflowRunRecord, cache_row, run_key, waiting_key,
 };
 use aruna_core::structs::identity::auth::Permission;
+use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::types::{Key, KeySpace, Value};
 use aruna_ops_data::replication::bao_read::{BaoReadError, BaoReadOutput};
@@ -63,6 +64,26 @@ pub fn namespaces(run: &WorkflowRunRecord, scope: CacheScope) -> Vec<String> {
     }
 }
 
+/// The places of a scope in the cache. The ones shared with other runs also name the storage rules
+/// their results were written with, so no result brings a rule into a run or loses one.
+fn shelves(
+    run: &WorkflowRunRecord,
+    scope: CacheScope,
+    rules: &[PlacementPolicyRef],
+) -> Vec<String> {
+    let mut shelves = namespaces(run, scope);
+    if scope != CacheScope::Run && !rules.is_empty() {
+        let mut hasher = blake3::Hasher::new();
+        for rule in rules {
+            hasher.update(&rule.policy_id.to_bytes());
+            hasher.update(&rule.digest);
+        }
+        let mark = format!("+rules:{}", hasher.finalize().to_hex());
+        shelves.iter_mut().for_each(|shelf| shelf.push_str(&mark));
+    }
+    shelves
+}
+
 /// A cached result the caller may reuse. `foreign` marks a result of another group, whose
 /// outputs must be copied so that nothing of the producer shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,7 +119,7 @@ type LookupNext = Result<Next<Option<CacheHit>>, CatalogError>;
 
 impl LookupCacheOperation {
     pub fn new(run: &WorkflowRunRecord, scope: CacheScope, task_key: &str) -> Self {
-        let rows = namespaces(run, scope).into_iter().rev();
+        let rows = shelves(run, scope, &run.storage_rules).into_iter().rev();
         Self {
             run: run.clone(),
             task_key: task_key.to_owned(),
@@ -270,6 +291,7 @@ pub struct CacheEntry {
     pub stderr_tail: Vec<u8>,
     pub deterministic: bool,
     pub has_secrets: bool,
+    pub storage_rules: Vec<PlacementPolicyRef>,
 }
 
 impl StoreCacheOperation {
@@ -291,6 +313,7 @@ impl StoreCacheOperation {
             producer_run_id: run.run_id,
             deterministic: entry.deterministic,
             has_secrets: entry.has_secrets,
+            storage_rules: entry.storage_rules,
         };
         Self {
             row: Some(waiting_key(run.run_id, run.attempts, attempt.0, attempt.1)),
@@ -421,16 +444,23 @@ impl Operation for VerdictOperation {
     }
 
     fn first(&mut self) -> VerdictNext {
+        let run = (WORKFLOW_RUN_KEYSPACE, run_key(self.run.run_id));
         let row = (RUN_LOG_KEYSPACE, self.row.clone());
-        Ok(Next::Call(IoCall::Read(vec![row])))
+        Ok(Next::Call(IoCall::Read(vec![row, run])))
     }
 
     fn next(&mut self, result: IoResult) -> VerdictNext {
         match std::mem::replace(&mut self.step, VerdictStep::Delete) {
-            VerdictStep::Waiting => match result.value()? {
-                Some(value) => self.judge(value),
-                None => Ok(Next::Done(())),
-            },
+            VerdictStep::Waiting => {
+                let mut rows = result.values()?.into_iter();
+                let Some(value) = rows.next().flatten() else {
+                    return Ok(Next::Done(()));
+                };
+                if let Some(run) = rows.next().flatten() {
+                    self.run.storage_rules = WorkflowRunRecord::from_bytes(&run)?.storage_rules;
+                }
+                self.judge(value)
+            }
             VerdictStep::Shared(key, read) => {
                 let same = result.value()?.is_some_and(|value| value == read);
                 self.delete(same.then_some((WORKFLOW_CACHE_KEYSPACE, key)))
@@ -474,10 +504,13 @@ impl VerdictOperation {
     }
 
     fn share(&mut self, mut record: WorkflowCacheRecord) -> VerdictNext {
-        let scope = result_scope(&self.run, record.deterministic && !record.has_secrets);
+        // A run that got another rule meanwhile keeps the result to itself.
+        let same = record.storage_rules == self.run.storage_rules;
+        let sound = record.deterministic && !record.has_secrets && same;
+        let scope = result_scope(&self.run, sound);
         record.created_at_ms = self.now_ms;
         let mut writes = Vec::new();
-        for namespace in namespaces(&self.run, scope) {
+        for namespace in shelves(&self.run, scope, &record.storage_rules) {
             let key = cache_row(&namespace, &record.task_key);
             record.scope_namespace = namespace;
             let value = ByteView::from(record.to_bytes()?);

@@ -247,7 +247,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Start a run of one workflow version on this node. The body is that of POST /compute/workflow-runs: group_id, workflow_id, version as text, values (an object of the workflow's form), optionally inputs (pinned objects by input name), output (bucket and prefix, required), placement and provenance. Answers the queued run; follow it with get_workflow_run.",
+        description = "Start a run of one workflow version on this node. The body is that of POST /compute/workflow-runs: group_id, workflow_id, version as text, values (an object of the workflow's form), optionally inputs (pinned objects by input name), output (bucket and prefix, required), placement and provenance. The files of the run take over the storage rules of all files it reads; contradicting rules refuse the start with the file, the rule and the node. Answers the queued run; follow it with get_workflow_run.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

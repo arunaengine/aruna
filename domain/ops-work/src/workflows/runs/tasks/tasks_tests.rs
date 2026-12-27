@@ -1556,6 +1556,103 @@ fn follows_remote_child() {
     assert!(matches!(task.step, TaskStep::Control(_)), "{:?}", task.step);
 }
 
+// A task takes the storage rules the stored run holds, not those of its coordinator's older copy,
+// and its job carries them; the job of a run without rules has no such tag.
+#[test]
+fn carries_run_rules() {
+    use aruna_core::structs::execution::job::input::{WORKFLOW_RULES_TAG, parse_workflow_rules};
+
+    let rule = |seed: u8| PlacementPolicyRef {
+        policy_id: Ulid::from_bytes([seed; 16]),
+        digest: [seed; 32],
+    };
+    let run = sample_run();
+    for rules in [vec![rule(1), rule(2)], Vec::new()] {
+        let stored = WorkflowRunRecord {
+            storage_rules: rules.clone(),
+            ..run.clone()
+        };
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start_task()));
+        task.first().expect("reads its rows");
+        let row = stored.to_bytes().expect("a run row");
+        task.next(IoResult::Values(vec![None, Some(row.into())]))
+            .expect("asks for a saved result");
+        let spec = task_spec(&task.run, &task.request, &task.task_key).expect("a child spec");
+        assert_eq!(parse_workflow_rules(&spec.tags).expect("rules"), rules);
+        assert_eq!(
+            spec.tags.contains_key(WORKFLOW_RULES_TAG),
+            !rules.is_empty()
+        );
+    }
+}
+
+// The storage rules of the inputs of an ended job join the run before its control files are read,
+// also when the record of the job names them only by pages. A refusal ends the task for good.
+#[test]
+fn adds_input_rules() {
+    use crate::jobs::records::project::ProjectedFamily;
+    use aruna_core::structs::execution::job::pages::PageManifest;
+
+    let rule = PlacementPolicyRef {
+        policy_id: Ulid::from_bytes([7; 16]),
+        digest: [7; 32],
+    };
+    let fixture = Family::new([1; 32]);
+    let run = sample_run();
+    let mut spec = fixture.spec();
+    spec.payload = task_spec(&run, &start_task(), "key").expect("a child spec");
+    let file = (spec.payload.inputs.iter()).find(|input| !input.source.is_inline());
+    let mut captured = captured_input(file.expect("an object input"), node(4));
+    captured.policies = vec![rule];
+    spec.captured_inputs = vec![captured];
+    for paged in [false, true] {
+        let mut read = spec.clone();
+        if paged {
+            read.input_pages = Some(PageManifest {
+                count: 1,
+                pages: 1,
+                first: [1; 32],
+            });
+            read.captured_inputs.clear();
+        }
+        let projected = ProjectedFamily {
+            family: fixture.family(),
+            revision: 0,
+            projection: Some(projection(&fixture, node(4), Vec::new())),
+            truncated: false,
+            cached: false,
+        };
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start_task()));
+        let view = child(Ok::<_, JobRouteError>(Some((projected, read))));
+        task.polled(JobId::from_bytes([9; 16]), view)
+            .expect("goes on");
+        if paged {
+            assert!(matches!(task.step, TaskStep::Inputs(..)), "{:?}", task.step);
+            task.next(child(Ok::<_, PageReadError>(spec.clone())))
+                .expect("goes on");
+        }
+        assert!(matches!(task.step, TaskStep::Rules(_)), "{:?}", task.step);
+        assert_eq!(task.written, vec![rule]);
+        if paged {
+            let refusal = CatalogError::StorageRules("not here".into());
+            task.next(child(Err::<Vec<PlacementPolicyRef>, _>(refusal)))
+                .expect("ends the task");
+            let TaskStep::Finished(ended) = &task.step else {
+                panic!("the task ends: {:?}", task.step);
+            };
+            assert_eq!(
+                (ended.error.as_deref(), ended.retryable),
+                (Some("not here"), false)
+            );
+        } else {
+            task.next(child(Ok::<_, CatalogError>(vec![rule])))
+                .expect("reads the control files");
+            assert!(matches!(task.step, TaskStep::Control(_)), "{:?}", task.step);
+            assert_eq!(task.run.storage_rules, vec![rule]);
+        }
+    }
+}
+
 // A device task waits while its local child is queued. A child that spent its attempts without a
 // verdict, or whose record is gone, also one adopted after a restart, ends the task failed with an
 // unknown outcome.
@@ -1821,10 +1918,10 @@ fn keeps_normal_run() {
     let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
     assert_eq!(
         task.first(),
-        Ok(Next::Call(IoCall::Read(vec![(
-            WORKFLOW_TASK_KEYSPACE,
-            task_key(run.run_id, 7),
-        )])))
+        Ok(Next::Call(IoCall::Read(vec![
+            (WORKFLOW_TASK_KEYSPACE, task_key(run.run_id, 7)),
+            (WORKFLOW_RUN_KEYSPACE, run_key(run.run_id)),
+        ])))
     );
     let lookup = task.next(IoResult::Values(vec![None]));
     assert!(matches!(lookup, Ok(Next::Call(IoCall::Child(_)))));
@@ -2147,6 +2244,7 @@ fn skips_saved_results() {
                 stderr_tail: Vec::new(),
                 deterministic: false,
                 has_secrets: false,
+                storage_rules: Vec::new(),
             },
         );
         if saved_results == SavedResults::Ignore {
@@ -2236,6 +2334,7 @@ fn skips_cut_stdout() {
             producer_run_id: run.run_id,
             deterministic: true,
             has_secrets: false,
+            storage_rules: Vec::new(),
         };
         let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start));
         task.step = TaskStep::Lookup;
@@ -2436,6 +2535,7 @@ fn recovers_pruned_job() {
                 producer_run_id: run.run_id,
                 deterministic: true,
                 has_secrets: false,
+                storage_rules: Vec::new(),
             },
             foreign: false,
         };

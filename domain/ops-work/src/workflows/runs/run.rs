@@ -1089,6 +1089,7 @@ pub fn call_failure(error: CatalogError) -> ContractError {
             ContractError::invalid(message)
         }
         CatalogError::Unsupported(message) => ContractError::unsupported(message),
+        CatalogError::StorageRules(message) => ContractError::Denied { message },
         other => ContractError::internal(other.to_string()),
     }
 }

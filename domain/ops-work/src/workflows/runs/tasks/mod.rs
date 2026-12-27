@@ -28,6 +28,7 @@ use super::data::{
     ObjectAccessOperation, STAGING_SCHEME, Target, WriteBody, WriteObjectOperation, address_of,
     address_on, area_of, bucket_answer, file_address, resolve,
 };
+use super::rules::{AddRulesOperation, Carrier, rules_answer};
 use super::{RunChange, changed, creator_auth, start_call};
 use crate::jobs::lifecycle::admit::here::AcceptedSubmission;
 use crate::jobs::lifecycle::family_reads::{FamilyProjectionOperation, FamilyView};
@@ -37,10 +38,11 @@ use crate::jobs::lifecycle::submit_external::{
 };
 use crate::jobs::local_run::{LocalExecutionConfig, LocalExecutionError, LocalRunOperation};
 use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
+use crate::jobs::records::pages::{PageReadError, SpecInputsOperation};
 use crate::jobs::route::JobRouteError;
 use crate::jobs::store::mutation_error::JobMutationError;
 use crate::jobs::store::row_calls;
-use crate::jobs::workflow::outputs::CONTROL_LIMIT;
+use crate::jobs::workflow::outputs::{CONTROL_LIMIT, input_refs};
 use crate::workflows::CatalogError;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::NetEffect;
@@ -48,7 +50,9 @@ use aruna_core::events::{Event, NetEvent};
 use aruna_core::heartbeat::{HeartbeatEffect, HeartbeatEvent, MAX_HEARTBEAT_AGE};
 use aruna_core::id::NodeId;
 use aruna_core::job_request::{SubmissionScope, SubmitJobError, SubmitJobResult};
-use aruna_core::keyspaces::{BUCKET_ENCRYPTION_KEYSPACE, RUN_LOG_KEYSPACE, WORKFLOW_TASK_KEYSPACE};
+use aruna_core::keyspaces::{
+    BUCKET_ENCRYPTION_KEYSPACE, RUN_LOG_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
+};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::family::{
     JobFamilyId, JobProjection, LogicalJobSpec, LogicalJobState,
@@ -61,12 +65,13 @@ use aruna_core::structs::execution::job::local::{
     JobRecord, JobResultPayload, OutputObject, WorkspaceMode,
 };
 use aruna_core::structs::execution::workflow_run::{
-    CacheScope, RunFile, RunState, WorkflowRunRecord, WorkflowTaskRecord, dir_page_key, task_key,
-    waiting_key,
+    CacheScope, RunFile, RunState, WorkflowRunRecord, WorkflowTaskRecord, dir_page_key, run_key,
+    task_key, waiting_key,
 };
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::routing::NodeRouting;
@@ -117,6 +122,8 @@ pub struct RunTaskOperation {
     key_origin: Option<(u64, u32)>,
     /// The `(started_at_ms, finished_at_ms)` kept from an adopted side or stored task row.
     prior_times: Option<(Option<u64>, Option<u64>)>,
+    /// The storage rules that the files of the ended child were written with.
+    written: Vec<PlacementPolicyRef>,
     waits: u32,
     pulls: usize,
     started: bool,
@@ -154,6 +161,10 @@ enum TaskStep {
     Pull(JobId),
     Wait(JobId),
     Started(JobId),
+    /// The inputs of the ended child, when its record names them only by their pages.
+    Inputs(JobId, Box<ChildSummary>),
+    /// The storage rules of those inputs, before the workflow learns what the child made.
+    Rules(Box<ChildSummary>),
     Control(Box<ChildSummary>),
     Manifest(Box<(WorkflowTaskRecord, TaskFinished)>),
     Pin(Box<(WorkflowTaskRecord, TaskFinished)>),
@@ -181,19 +192,23 @@ impl Operation for RunTaskOperation {
     fn first(&mut self) -> TaskNext {
         let key = task_key(self.run.run_id, self.task_id);
         self.step = TaskStep::Stored;
-        Ok(Next::Call(IoCall::Read(vec![(
-            WORKFLOW_TASK_KEYSPACE,
-            key,
-        )])))
+        Ok(Next::Call(IoCall::Read(vec![
+            (WORKFLOW_TASK_KEYSPACE, key),
+            (WORKFLOW_RUN_KEYSPACE, run_key(self.run.run_id)),
+        ])))
     }
 
     fn next(&mut self, result: IoResult) -> TaskNext {
         match std::mem::replace(&mut self.step, TaskStep::Queued) {
             TaskStep::Stored => {
-                let stored = (result
-                    .value()?
-                    .map(|value| WorkflowTaskRecord::from_bytes(&value)))
-                .transpose()?;
+                let mut rows = result.values()?.into_iter();
+                let stored = (rows.next().flatten())
+                    .map(|value| WorkflowTaskRecord::from_bytes(&value))
+                    .transpose()?;
+                // The task knows nothing that the run reads later, so these rules stay its own.
+                if let Some(run) = rows.next().flatten() {
+                    self.run.storage_rules = WorkflowRunRecord::from_bytes(&run)?.storage_rules;
+                }
                 // A stored row belongs to the current start: adopt its child or keep its job name.
                 if let Some(task) = stored
                     && task.attempt == self.request.attempt
@@ -328,6 +343,23 @@ impl Operation for RunTaskOperation {
                 result.child::<(), IoError>()??;
                 self.wait(job_id)
             }
+            TaskStep::Inputs(job_id, summary) => {
+                match result.child::<LogicalJobSpec, PageReadError>()? {
+                    Ok(spec) => self.take_rules(summary, &spec),
+                    Err(error) => {
+                        warn!(%error, run = %self.run.run_id, "a child job's inputs could not be read; waiting");
+                        self.wait(job_id)
+                    }
+                }
+            }
+            TaskStep::Rules(summary) => match rules_answer(result) {
+                Ok(rules) => {
+                    self.run.storage_rules = rules;
+                    self.read_control(*summary)
+                }
+                Err(CatalogError::StorageRules(reason)) => self.refuse(reason, false),
+                Err(error) => Err(error),
+            },
             TaskStep::Control(projection) => {
                 let files = result.child::<BTreeMap<String, Vec<u8>>, CatalogError>()??;
                 self.collected(*projection, files)
@@ -367,6 +399,7 @@ impl RunTaskOperation {
             placed: None,
             key_origin: None,
             prior_times: None,
+            written: Vec::new(),
             waits: 0,
             pulls: 0,
             started: false,
@@ -618,6 +651,7 @@ impl RunTaskOperation {
             stderr_tail: task.stderr_tail.clone(),
             deterministic: deterministic(&self.request),
             has_secrets: !self.request.secret_placeholders.is_empty(),
+            storage_rules: self.written.clone(),
         };
         let attempt = (self.task_id, self.request.attempt);
         let mut store = StoreCacheOperation::new(&self.run, attempt, entry);
@@ -1058,8 +1092,43 @@ impl RunTaskOperation {
                 self.refuse("the node that ran the task left the realm".into(), true)
             }
             LogicalJobState::Succeeded | LogicalJobState::Failed => {
-                self.read_control(ChildSummary::from_projection(&projection))
+                let summary = Box::new(ChildSummary::from_projection(&projection));
+                if spec.input_pages.is_none() {
+                    return self.take_rules(summary, &spec);
+                }
+                self.step = TaskStep::Inputs(job_id, summary);
+                let node = Some((self.run.node_id, self.run.realm_id));
+                let read = SpecInputsOperation::new(&spec, node);
+                Ok(Next::Call(IoCall::child(read)))
             }
+        }
+    }
+
+    /// Adds the storage rules of the ended child's inputs to the run before anything the child
+    /// made of them is read.
+    fn take_rules(&mut self, summary: Box<ChildSummary>, spec: &LogicalJobSpec) -> TaskNext {
+        self.written = match input_refs(&spec.payload, &spec.captured_inputs) {
+            Ok(written) => written,
+            Err(error) => return self.refuse(error.message, false),
+        };
+        let files: Vec<Carrier> = (spec.captured_inputs.iter())
+            .filter(|captured| !captured.policies.is_empty())
+            .map(|captured| {
+                let mut inputs = spec.payload.inputs.iter();
+                let input = inputs.find(|input| input.dest_key == captured.destination_key);
+                let name = match input.map(|input| &input.source) {
+                    Some(InputSource::S3 { bucket, key, .. }) => address_of(bucket, key, None),
+                    _ => captured.destination_key.clone(),
+                };
+                (format!("the file {name}"), captured.policies.clone())
+            })
+            .collect();
+        match AddRulesOperation::before(&self.run, files) {
+            Some(add) => {
+                self.step = TaskStep::Rules(summary);
+                Ok(Next::Call(add))
+            }
+            None => self.read_control(*summary),
         }
     }
 

@@ -14,6 +14,7 @@ use aruna_core::jobs::{JobEffect, JobEvent};
 use aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::replication_protocol::{BaoReadRefusal, BaoReadRequest, BaoReadTarget};
+use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::checksum::HASH_SHA256;
 use aruna_core::structs::execution::job::input::InputSource;
 use aruna_core::structs::execution::workflow_run::WorkflowRunRecord;
@@ -26,12 +27,16 @@ use aruna_ops_data::replication::managed_read::ManagedReadOperation;
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
+use aruna_ops_identity::placement::policy::gate::PolicyGateError;
 use aruna_workflow_contract::host::{ListEntry, StorageEntry};
 use aruna_workflow_contract::{ContractError, DATA_CHUNK_BYTES, HostRpcResult};
+use bytes::Bytes;
 use ulid::Ulid;
 
 use super::creator_auth;
 use super::data::{DataCall, ObjectAccessOperation, Target, bucket_answer};
+use super::rules::{AddRulesOperation, refusal, rules_answer};
+use super::run::call_failure;
 use crate::workflows::CatalogError;
 
 /// Answers a stat or a chunk read of an object another node holds; a listing there is refused.
@@ -52,6 +57,7 @@ pub struct RemoteReadOperation {
 }
 
 type RemoteNext = Result<Next<HostRpcResult>, CatalogError>;
+type ChunkStream = BackendStream<Result<Bytes, StreamError>>;
 
 impl RemoteReadOperation {
     pub fn new(run: WorkflowRunRecord, target: Target, node: NodeId, call: DataCall) -> Self {
@@ -167,13 +173,17 @@ impl Operation for RemoteReadOperation {
             RemoteStep::PinCheck(PinPhase::LocalAccess(pin)) => self.pin_access(pin, result),
             RemoteStep::PinCheck(PinPhase::LocalEncrypt(pin)) => self.pin_encryption(pin, result),
             RemoteStep::PinCheck(PinPhase::LocalHead) => self.pin_exists(result),
-            RemoteStep::Head => match read_answer(result)? {
+            RemoteStep::Head => match file_answer(result, &self.run, self.call.address())? {
                 Ok(BaoReadOutput::Metadata { size, hashes, .. })
                 | Ok(BaoReadOutput::Stream { size, hashes, .. }) => self.headed(size, &hashes),
                 Ok(BaoReadOutput::Authorized) => Err(IoError::Unfinished.into()),
                 Err(error) => Self::failed(error),
             },
-            RemoteStep::Read => self.collect_chunk(result),
+            RemoteStep::Read => self.receive_chunk(result),
+            RemoteStep::Rules(blob) => {
+                rules_answer(result)?;
+                self.collect_chunk(blob)
+            }
             RemoteStep::Collect => self.answer_chunk(result),
             RemoteStep::AuthList(state) => self.check_entry(*state, result),
         }
@@ -326,22 +336,30 @@ impl RemoteReadOperation {
         Ok(Next::Call(read.ok_or(IoError::Unfinished)?))
     }
 
-    /// Collects the chunk the holder streams back.
-    fn collect_chunk(&mut self, result: IoResult) -> RemoteNext {
-        match read_answer(result)? {
-            Ok(BaoReadOutput::Stream { blob, .. }) => {
-                let collect = JobEffect::CollectUpTo {
-                    stream: blob,
-                    limit: DATA_CHUNK_BYTES as u64,
+    /// Takes the chunk the holder streams back once the run holds the storage rules of the file.
+    fn receive_chunk(&mut self, result: IoResult) -> RemoteNext {
+        let address = self.call.address();
+        match file_answer(result, &self.run, address)? {
+            Ok(BaoReadOutput::Stream { blob, policies, .. }) => {
+                let file = (format!("the file {address}"), policies);
+                let Some(add) = AddRulesOperation::before(&self.run, vec![file]) else {
+                    return self.collect_chunk(blob);
                 };
-                self.step = RemoteStep::Collect;
-                Ok(Next::Call(IoCall::Effect(Box::new(Effect::Job(collect)))))
+                self.step = RemoteStep::Rules(blob);
+                Ok(Next::Call(add))
             }
             Ok(BaoReadOutput::Metadata { .. } | BaoReadOutput::Authorized) => {
                 Err(IoError::Unfinished.into())
             }
             Err(error) => Self::failed(error),
         }
+    }
+
+    fn collect_chunk(&mut self, stream: ChunkStream) -> RemoteNext {
+        let limit = DATA_CHUNK_BYTES as u64;
+        self.step = RemoteStep::Collect;
+        let collect = JobEffect::CollectUpTo { stream, limit };
+        Ok(Next::Call(IoCall::Effect(Box::new(Effect::Job(collect)))))
     }
 
     /// Answers the collected chunk; it ends the object when it reaches the object's size.
@@ -621,6 +639,7 @@ enum RemoteStep {
     PinCheck(PinPhase),
     Head,
     Read,
+    Rules(ChunkStream),
     Collect,
     AuthList(Box<AuthDir>),
 }
@@ -938,10 +957,37 @@ pub(super) fn refusal_error(refusal: BaoReadRefusal) -> ContractError {
 
 /// The answer of a [`read_call`], or the refusal the coordinator reads.
 pub fn read_answer(result: IoResult) -> Result<Result<BaoReadOutput, ContractError>, CatalogError> {
-    Ok(match result.child::<BaoReadOutput, BaoReadError>()? {
-        Ok(output) => Ok(output),
-        Err(BaoReadError::Refused(refusal)) => Err(refusal_error(refusal)),
-        Err(error) => Err(ContractError::internal(error.to_string())),
+    Ok(read_outcome(result.child::<BaoReadOutput, BaoReadError>()?))
+}
+
+/// As [`read_answer`], and says which storage rule of the file keeps it from the run's node.
+pub(super) fn file_answer(
+    result: IoResult,
+    run: &WorkflowRunRecord,
+    address: &str,
+) -> Result<Result<BaoReadOutput, ContractError>, CatalogError> {
+    let error = match result.child::<BaoReadOutput, BaoReadError>()? {
+        Err(BaoReadError::Gate(error)) => error,
+        Err(BaoReadError::PolicyDenied { policy_ids }) => PolicyGateError::Denied { policy_ids },
+        Err(BaoReadError::NoDestination | BaoReadError::GovernedUnavailable) => {
+            PolicyGateError::NoSubject
+        }
+        answer => return Ok(read_outcome(answer)),
+    };
+    let name = format!("the file {address}");
+    Ok(Err(call_failure(refusal(
+        run.node_id,
+        |_| name.as_str(),
+        error,
+    ))))
+}
+
+fn read_outcome(
+    answer: Result<BaoReadOutput, BaoReadError>,
+) -> Result<BaoReadOutput, ContractError> {
+    answer.map_err(|error| match error {
+        BaoReadError::Refused(refusal) => refusal_error(refusal),
+        error => ContractError::internal(error.to_string()),
     })
 }
 

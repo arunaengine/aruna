@@ -815,6 +815,10 @@ fn job_rows() -> Vec<Sample> {
         automation: None,
         applet: None,
         session: Some(session.clone()),
+        storage_rules: vec![PlacementPolicyRef {
+            policy_id: POLICY,
+            digest: [0x5a; 32],
+        }],
     };
     let created_at = 1_790_005_100_000;
     let mut record = JobRecord::new(

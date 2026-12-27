@@ -17,12 +17,12 @@ use aruna_core::structs::execution::workflow_run::PrecapturedInput;
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
-use aruna_core::structs::storage::replication::VersionedObjectArn;
 
 use super::admit::here::placement_failure;
 use super::input_capture::{CaptureCaller, CaptureInputsOperation};
 use super::input_walk::{
-    ExpandDirectoryOperation, FollowLinkOperation, InputCaller, RangeHolderOperation,
+    ExpandDirectoryOperation, FollowLinkOperation, Followed, InputCaller, RangeHolderOperation,
+    WalkedLink,
 };
 use super::output_policies::OutputPoliciesOperation;
 use super::remote_inputs::{RemoteInputsOperation, ResolveCaller};
@@ -123,7 +123,7 @@ pub(super) struct ResolveInputsOperation {
     files: Vec<InputSelection>,
     here: Vec<InputSelection>,
     remote: BTreeMap<NodeId, Vec<InputSelection>>,
-    links: BTreeMap<String, VersionedObjectArn>,
+    links: BTreeMap<String, WalkedLink>,
     captured: Vec<CapturedInput>,
     answered: Vec<InputSelection>,
     /// A plugin task's inline bytes, which name no object and are never resolved.
@@ -141,7 +141,6 @@ enum ResolveStep {
 }
 
 type ResolveNext = Result<Next<ResolvedInputs>, SubmitJobError>;
-type Followed = (InputSelection, Option<VersionedObjectArn>);
 type Answers = Vec<(InputSelection, CapturedInput)>;
 
 impl Operation for ResolveInputsOperation {
@@ -208,7 +207,7 @@ impl Operation for ResolveInputsOperation {
             ResolveStep::Policies => {
                 let policies = result.child::<Vec<PlacementPolicyRef>, SubmitJobError>()?;
                 let policies = policies.map_err(placement_failure)?;
-                Ok(Next::Done(self.finish(policies)))
+                Ok(Next::Done(self.finish(policies)?))
             }
         }
     }
@@ -329,7 +328,10 @@ impl ResolveInputsOperation {
     }
 
     /// The captures in input order, each with the first link its walk met, here or remotely.
-    fn finish(&mut self, policies: Vec<PlacementPolicyRef>) -> ResolvedInputs {
+    fn finish(
+        &mut self,
+        policies: Vec<PlacementPolicyRef>,
+    ) -> Result<ResolvedInputs, SubmitJobError> {
         let mut by_key: BTreeMap<String, CapturedInput> = std::mem::take(&mut self.captured)
             .into_iter()
             .map(|captured| (captured.destination_key.clone(), captured))
@@ -341,16 +343,20 @@ impl ResolveInputsOperation {
             .iter()
             .filter_map(|input| by_key.remove(&input.dest_key))
             .map(|mut captured| {
-                let link = self.links.remove(&captured.destination_key);
-                captured.link = link.or(captured.link);
-                captured
+                if let Some(link) = self.links.remove(&captured.destination_key) {
+                    let key = captured.destination_key.clone();
+                    link.mark(&mut captured).map_err(|error| {
+                        SubmitJobError::InvalidWorkspace(format!("{key}: {error}"))
+                    })?;
+                }
+                Ok::<_, SubmitJobError>(captured)
             })
-            .collect();
-        ResolvedInputs {
+            .collect::<Result<_, _>>()?;
+        Ok(ResolvedInputs {
             inputs,
             captured,
             policies,
-        }
+        })
     }
 }
 
@@ -360,6 +366,7 @@ mod tests {
     use crate::tests::records::{REALM, captured_input, node, payload, user};
     use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::execution::job::input::{InputMode, InputSource};
+    use aruna_core::structs::storage::replication::VersionedObjectArn;
     use ulid::Ulid;
 
     fn input(key: &str, version: Option<&str>, holder: Option<NodeId>) -> InputSelection {
@@ -455,7 +462,15 @@ mod tests {
         let mut resolve = operation(vec![remote.clone(), local.clone()]);
         calls_child(resolve.first());
         assert_eq!(resolve.step, ResolveStep::Follow);
-        calls_child(resolve.next(child((local.clone(), Some(arn("target"))))));
+        let rule = PlacementPolicyRef {
+            policy_id: Ulid::from_bytes([7; 16]),
+            digest: [7; 32],
+        };
+        let link = WalkedLink {
+            first: arn("target"),
+            rules: vec![rule],
+        };
+        calls_child(resolve.next(child((local.clone(), Some(link)))));
         assert_eq!(resolve.step, ResolveStep::Range);
         calls_child(resolve.next(child(local.clone())));
         assert_eq!(resolve.step, ResolveStep::Capture);
@@ -471,6 +486,7 @@ mod tests {
         };
         assert_eq!(resolved.inputs, vec![local, remote]);
         assert_eq!(resolved.captured[0].link, Some(arn("target")));
+        assert_eq!(resolved.captured[0].policies, vec![rule]);
         assert_eq!(resolved.captured[1].source_node_id, node(2));
     }
 

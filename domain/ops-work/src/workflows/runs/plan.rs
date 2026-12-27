@@ -342,6 +342,7 @@ impl PlanRunOperation {
             automation: None,
             applet: None,
             session: self.auth.session.as_ref().map(SessionRef::id_and_kind),
+            storage_rules: Vec::new(),
         }
     }
 

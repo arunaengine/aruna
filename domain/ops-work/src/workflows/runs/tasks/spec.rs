@@ -11,8 +11,9 @@ use aruna_core::compute::valid_vault_env;
 use aruna_core::job_request::LABEL_TAG_PREFIX;
 use aruna_core::structs::execution::job::input::{
     ComputeResources, ExecutionSpec, InputMode, InputSelection, InputSource, OutputDestination,
-    OutputSelection, TaskSecretBinding, WORKFLOW_CONTROL_TAG, WORKFLOW_RUN_TAG,
-    WORKFLOW_SECRETS_TAG, WORKFLOW_TASK_TAG, WORKFLOW_UNPROTECTED_TAG, encode_workflow_secrets,
+    OutputSelection, TaskSecretBinding, WORKFLOW_CONTROL_TAG, WORKFLOW_RULES_TAG, WORKFLOW_RUN_TAG,
+    WORKFLOW_SECRETS_TAG, WORKFLOW_TASK_TAG, WORKFLOW_UNPROTECTED_TAG, encode_workflow_rules,
+    encode_workflow_secrets,
 };
 use aruna_core::structs::execution::workflow_run::{
     RunFile, RunState, WorkflowRunRecord, WorkflowTaskRecord, named_task,
@@ -269,6 +270,11 @@ pub fn task_spec(
     ]);
     if !record.protected {
         tags.insert(WORKFLOW_UNPROTECTED_TAG.to_owned(), "1".to_owned());
+    }
+    if !record.storage_rules.is_empty() {
+        let encoded = encode_workflow_rules(&record.storage_rules)
+            .map_err(|error| ContractError::internal(error.to_string()))?;
+        tags.insert(WORKFLOW_RULES_TAG.to_owned(), encoded);
     }
     if request.network_allowed {
         tags.insert(NETWORK_TAG_KEY.to_owned(), "open".to_owned());

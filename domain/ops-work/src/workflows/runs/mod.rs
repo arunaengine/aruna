@@ -22,6 +22,7 @@ pub mod recover;
 pub mod remote;
 pub mod replica;
 pub mod reports;
+mod rules;
 pub mod run;
 pub mod tasks;
 
@@ -40,6 +41,7 @@ use aruna_core::structs::execution::workflow_run::{
     run_key, side_prefix, task_key,
 };
 use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::types::{Key, KeySpace, Value};
 use byteview::ByteView;
 use ulid::Ulid;
@@ -167,6 +169,8 @@ pub enum RunChange {
     },
     /// Resolved `(tool_id, version)` pairs a composed workflow lowered against.
     Tools(Vec<(String, String)>),
+    /// The storage rules of a file the run reads, which join the ones it holds.
+    Rules(Vec<PlacementPolicyRef>),
 }
 
 /// Applies changes to a run, its tasks and its event rows in one write transaction, so the
@@ -248,7 +252,11 @@ impl ChangeRunOperation {
                 other => change_run(&mut record, other, self.now_ms, &mut writes)?,
             }
         }
-        writes.push(run_row(&record)?);
+        let row = run_row(&record)?;
+        if writes.is_empty() && row.2 == run {
+            return Ok(Next::Done(record));
+        }
+        writes.push(row);
         self.record = Some(record);
         Ok(Next::Call(IoCall::Write(writes)))
     }
@@ -393,6 +401,10 @@ fn change_run(
         }
         RunChange::Tools(tools) => {
             record.used_tools = tools;
+            Ok(())
+        }
+        RunChange::Rules(more) => {
+            record.storage_rules = rules::join_rules(&record.storage_rules, &more)?;
             Ok(())
         }
         RunChange::Task(_) | RunChange::ReplaceTask(_) => Ok(()),

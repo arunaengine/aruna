@@ -20,8 +20,8 @@ use aruna_core::operation::Operation;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::execution::job::family::MAX_EXECUTION_OUTPUTS;
 use aruna_core::structs::execution::job::input::{
-    ExecutionSpec, OutputSelection, WORKFLOW_CONTROL_TAG, WORKFLOW_RUN_TAG, WORKFLOW_SECRETS_TAG,
-    is_run_area,
+    CapturedInput, ExecutionSpec, OutputSelection, WORKFLOW_CONTROL_TAG, WORKFLOW_RUN_TAG,
+    WORKFLOW_SECRETS_TAG, is_run_area, parse_workflow_rules,
 };
 use aruna_core::structs::execution::job::local::{
     AttemptControl, JobError, JobRecord, OutputObject,
@@ -73,6 +73,7 @@ use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation
 use aruna_ops_identity::groups::routing::{
     BucketRules, QuotaOperation, RoutingInputsError, SnapshotOperation,
 };
+use aruna_ops_identity::placement::policy::gate::union_refs;
 use aruna_ops_identity::placement::policy::gate::{GateContext, GateContextError, GateOperation};
 
 /// What an output capture works with.
@@ -414,7 +415,7 @@ impl CaptureOutputsOperation {
     }
 
     fn inherit(&mut self) -> CaptureNext {
-        self.inherited = input_refs(&self.scope.spec, &self.scope.record)?;
+        self.inherited = input_refs(&self.scope.spec, &self.scope.record.captured_inputs)?;
         self.next_output()
     }
 
@@ -1077,20 +1078,21 @@ pub(super) fn uncaptured_input<'a>(spec: &'a ExecutionSpec, record: &JobRecord) 
         .map(|input| input.dest_key.as_str())
 }
 
-/// Union of the refs the captured inputs carry, so an output is never less constrained than what
-/// produced it, also on a node that holds no copy of an input.
-pub(super) fn input_refs(
+/// Union of the refs of the job's workflow run and of its captured inputs, so an output is never
+/// less constrained than what produced it, also on a node that holds no copy of an input.
+pub(crate) fn input_refs(
     spec: &ExecutionSpec,
-    record: &JobRecord,
+    captured: &[CapturedInput],
 ) -> Result<Vec<PlacementPolicyRef>, JobError> {
-    let refs: Vec<PlacementPolicyRef> = (record.captured_inputs.iter())
+    let invalid =
+        |error: String| JobError::permanent(format!("input policy refs invalid: {error}"));
+    let run = parse_workflow_rules(&spec.tags).map_err(|error| invalid(error.to_string()))?;
+    (captured.iter())
         .filter(|captured| {
             (spec.inputs.iter()).any(|input| input.dest_key == captured.destination_key)
         })
-        .flat_map(|captured| captured.policies.iter().copied())
-        .collect();
-    PlacementPolicyRef::canonical_set(&refs)
-        .map_err(|error| JobError::permanent(format!("input policy refs invalid: {error}")))
+        .try_fold(run, |refs, captured| union_refs(&refs, &captured.policies))
+        .map_err(|error| invalid(error.to_string()))
 }
 
 #[cfg(test)]

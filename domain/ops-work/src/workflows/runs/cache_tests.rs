@@ -14,6 +14,7 @@ use aruna_core::structs::execution::workflow_run::{
     waiting_key,
 };
 use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_ops_data::s3::object::put::{PutObjectError, PutObjectOperation, PutObjectResult};
 use aruna_ops_data::testing_objects::put_config;
@@ -92,6 +93,7 @@ fn entry(task_key: &str, outputs: Vec<RunFile>) -> CacheEntry {
         stderr_tail: Vec::new(),
         deterministic: true,
         has_secrets: false,
+        storage_rules: Vec::new(),
     }
 }
 
@@ -325,6 +327,7 @@ async fn reuses_group_results() {
         producer_run_id: first.run_id,
         deterministic: true,
         has_secrets: false,
+        storage_rules: Vec::new(),
     };
     let row = cache_row(&namespace, "k3").to_vec();
     write(
@@ -348,6 +351,74 @@ async fn reuses_group_results() {
     )
     .await;
     assert_eq!(lookup(context, &other, CacheScope::Group, "k4").await, None);
+}
+
+/// Saves an accepted result of `run`, whose files were written with `rules`.
+async fn saved_with(
+    runs: &Runs,
+    context: &DriverContext,
+    (run, key, task): (&WorkflowRunRecord, &str, u64),
+    rules: &[PlacementPolicyRef],
+) {
+    let mut result = entry(key, vec![output("hello/out.txt", None)]);
+    result.storage_rules = rules.to_vec();
+    let store = StoreCacheOperation::new(run, (task, 1), result);
+    drive(store, context).await.unwrap();
+    judge(runs, run, task, (task, 1), true).await;
+}
+
+// Runs with the same storage rules share their saved results, and no run gets one of a run with
+// other rules. A run that found a rule after a step was sent keeps the result to itself. What the
+// coordinator is told of the cache stays, so a resumed run repeats nothing.
+#[tokio::test]
+async fn separates_ruled_results() {
+    let rule = |seed: u8| PlacementPolicyRef {
+        policy_id: Ulid::from_bytes([seed; 16]),
+        digest: [seed; 32],
+    };
+    let runs = runs().await;
+    let root = tempfile::tempdir().unwrap();
+    let context = &blobs(&runs, root.path()).await;
+    put(&runs, context, ("results", "hello/out.txt"), b"hello").await;
+    let run = runs.started().await;
+    let change = ChangeRunOperation::new(run.run_id, vec![RunChange::Rules(vec![rule(1)])]);
+    let ruled = drive(change, context).await.unwrap();
+    let reader = |rules: &[PlacementPolicyRef]| WorkflowRunRecord {
+        storage_rules: rules.to_vec(),
+        ..run_of(&run, &runs.fixture.alice, run.group_id)
+    };
+    // The coordinator's older copy of the run knows nothing of the rule.
+    saved_with(&runs, context, (&run, "k1", 1), &[rule(1)]).await;
+    saved_with(&runs, context, (&run, "k2", 2), &[]).await;
+    for (key, rules, shared) in [
+        ("k1", vec![rule(1)], true),
+        ("k1", vec![], false),
+        ("k1", vec![rule(1), rule(2)], false),
+        ("k2", vec![], false),
+        ("k2", vec![rule(1)], false),
+    ] {
+        let hit = lookup(context, &reader(&rules), CacheScope::Group, key).await;
+        assert_eq!(hit.is_some(), shared, "{key} with {rules:?}");
+    }
+    let own = lookup(context, &ruled, CacheScope::Run, "k2").await;
+    assert!(own.is_some());
+
+    let plain = runs.started().await;
+    saved_with(&runs, context, (&plain, "k3", 1), &[]).await;
+    let row = cache_row(&format!("group:{}", run.group_id), "k3").to_vec();
+    let stored = read_value(&context.storage_handle, WORKFLOW_CACHE_KEYSPACE, row).await;
+    assert!(stored.is_some(), "a run without rules saves where it did");
+
+    next_start(&runs, &ruled).await;
+    let namespace = runs
+        .host
+        .sent()
+        .into_iter()
+        .find_map(|message| match message {
+            HostToCoordinator::RunStart(start) => start.cache_namespace,
+            _ => None,
+        });
+    assert_eq!(namespace, Some(format!("group:{}", run.group_id)));
 }
 
 // A result that ended well for its job reaches the group only once the workflow accepted it, and
@@ -606,6 +677,7 @@ async fn hides_foreign_producer() {
         producer_run_id: producer,
         deterministic: true,
         has_secrets: false,
+        storage_rules: Vec::new(),
     };
     let row = cache_row("realm", &key).to_vec();
     write(
@@ -809,6 +881,7 @@ fn checks_local_cache() {
         producer_run_id: run.run_id,
         deterministic: true,
         has_secrets: false,
+        storage_rules: Vec::new(),
     };
     let info = BucketInfo {
         group_id: run.group_id,
@@ -997,6 +1070,7 @@ fn checks_remote_cache() {
         producer_run_id: run.run_id,
         deterministic: true,
         has_secrets: false,
+        storage_rules: Vec::new(),
     };
     let mut op = LookupCacheOperation::new(&run, CacheScope::Group, "k-remote");
     assert!(matches!(op.first(), Ok(Next::Call(IoCall::Read(_)))));
