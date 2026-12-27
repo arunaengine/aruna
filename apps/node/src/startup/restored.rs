@@ -10,6 +10,7 @@ use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::node::state::hold_row;
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_ops_data::timer::TimerMemory;
 use aruna_ops_work::node::outbox::rotation_run::RotationRunOperation;
 use aruna_ops_work::node::start_hold::{StartGap, StartHoldOperation};
 use aruna_runner::driver::{DriverContext, drive};
@@ -54,6 +55,7 @@ pub(crate) async fn await_start(
         "This restored node opens no port until it caught up with the other nodes"
     );
     let mut told: Option<(StartGap, Instant)> = None;
+    let mut memory = TimerMemory::default();
     loop {
         let hold = StartHoldOperation::new(node_id, realm_id);
         let gap = tokio::select! {
@@ -70,9 +72,13 @@ pub(crate) async fn await_start(
                 // A change of this node that nobody has yet keeps its shard different, so it goes
                 // out now. Its timer runs only once the ports are open.
                 if matches!(gap, StartGap::Shards(_)) {
-                    let publish = RotationRunOperation::once(Some((node_id, realm_id)));
-                    if let Err(error) = drive(publish, driver_ctx).await {
-                        warn!(error = %error, "Waiting changes of the restored node were not sent");
+                    let serving = Some((node_id, realm_id));
+                    let publish = RotationRunOperation::resumed(serving, &memory);
+                    match drive(publish, driver_ctx).await {
+                        Ok(plan) => memory = plan.memory,
+                        Err(error) => {
+                            warn!(error = %error, "Waiting changes of the restored node were not sent");
+                        }
                     }
                 }
                 let repeats =
