@@ -4,7 +4,9 @@
 
 use aruna_core::id::NodeId;
 use aruna_core::stream::BackendStream;
+use aruna_core::structs::execution::job::family::SubmissionId;
 use aruna_core::structs::execution::job::input::{InputContent, InputMode};
+use aruna_core::structs::storage::read_grant::{GrantScope, ReadGrant, SignedGrant};
 
 use super::super::fixtures::{child, claimed, is_child, job, node, realm, record, spec, token};
 use super::*;
@@ -53,8 +55,32 @@ fn captured(content: InputContent) -> CapturedInput {
         database: None,
         releases: Vec::new(),
         releases_complete: false,
-        grant: None,
+        grant: Some(grant()),
     }
+}
+
+/// What the holder gave to the submitter, without which only the holder itself is asked.
+fn grant() -> SignedGrant {
+    let secret = iroh::SecretKey::from_bytes(&[9; 32]);
+    let version = VersionedObjectArn {
+        realm_id: realm(),
+        node_id: holder(),
+        bucket: "in".to_string(),
+        key: "a.txt".to_string(),
+        version: version(),
+    };
+    let grant = ReadGrant {
+        realm_id: realm(),
+        issuer: holder(),
+        submission_id: SubmissionId([1; 32]),
+        user_id: record().created_by,
+        restrictions: None,
+        scope: GrantScope::Version(version),
+        operations: vec![READ_OPERATION.to_string()],
+        expires_at: 1,
+        session: None,
+    };
+    grant.sign(&secret).unwrap()
 }
 
 fn hashed() -> CapturedInput {
@@ -189,7 +215,9 @@ fn captured_holder_staged() {
 #[test]
 fn reference_needs_grant() {
     let selected = input(Some(holder()), Some(version()));
-    let mut find = find(with_input(reference()), selected);
+    let mut ungranted = reference();
+    ungranted.grant = None;
+    let mut find = find(with_input(ungranted), selected);
     assert_eq!(
         find.first().unwrap_err(),
         JobError::permanent("a reference input on another node has no read grant")
@@ -242,10 +270,26 @@ fn copy_ignores_name() {
     assert_eq!(find.next(none), Ok(Next::Call(stage_call(&job, &source))));
 }
 
+// An input without a grant is read at the node that admitted it. Other copies of the same bytes are
+// never looked for, whichever node the plan names.
+#[test]
+fn ungranted_asks_owner() {
+    let mut captured = hashed();
+    captured.grant = None;
+    let job = with_input(captured);
+    let source = input(Some(holder()), Some(version()));
+    for planned in [Some(holder()), Some(node()), None] {
+        let mut find = find(job.clone(), input(planned, Some(version())));
+        assert_eq!(find.first(), Ok(Next::Call(stage_call(&job, &source))));
+    }
+}
+
 // When no holder serves either, the local read's error says the most.
 #[test]
 fn local_failure_reported() {
-    let mut find = find(with_input(reference()), input(None, Some(version())));
+    let mut ungranted = reference();
+    ungranted.grant = None;
+    let mut find = find(with_input(ungranted), input(None, Some(version())));
     find.step = SourceStep::Read;
     let failed = child(Err::<GetObjectResult, _>(GetObjectError::NoSuchKey));
     assert_eq!(
