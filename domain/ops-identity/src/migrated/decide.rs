@@ -1,147 +1,216 @@
-//! Decides over the documents of a realm from what all its nodes hold, and signs the result.
+//! Decides over the documents of a migrated realm from what all its nodes hold. What one node closed
+//! is closed for all, and what one node has is kept.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::export::{NodeFile, NodeStates, read_checked, write_checked};
 use super::join::{Differences, Values, assignment, document_name, holds, new_values, old_values};
-use super::registers::{check_agreed, writer_view};
-use super::release::Release;
-use crate::bundle::{check_target_path, node_id};
-use crate::error::CliError;
-use crate::migrate::refused;
-use crate::repair::node_layout::open_stopped;
-use crate::repair::node_state;
+use super::part::NodePart;
+use super::registers::{RegisterWrite, settle_writes, writer_view};
+use super::{DecisionError, refused};
 use aruna_core::admin_documents::{
     AdminDocumentOperation, AdminDocumentTarget, AdminRoleDefinition,
 };
 use aruna_core::document::DocumentTarget;
-use aruna_core::federation::Signed;
+use aruna_core::federation::{Signable, Signed, Signer};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::NewEvent;
 use aruna_core::reducer::AdminDocumentState;
+use aruna_core::reducer::paths::{group_user_path, parse_group_role};
 use aruna_core::state_event::{StateEvent, StatedDocument};
 use aruna_core::storage_entries::reducer_state_key;
-use aruna_core::structs::identity::auth::{Actor, NodeCapabilities, Role};
+use aruna_core::structs::identity::auth::{Actor, NodeCapabilities, Permission, Role};
 use aruna_core::structs::identity::features::{Feature, FeatureMode};
-use aruna_core::structs::identity::node_state::PersistedNodeIdentity;
-use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::identity::user::User;
-use aruna_core::types::Key;
+use aruna_core::types::{Key, RoleId};
 use aruna_core::user::id::UserId;
 use aruna_core::user::validation::DEACTIVATED_ATTRIBUTE;
-use commonstorage::backup::BackupError;
-use commonstorage::{Database, OpenOptions};
-use ed25519_dalek::SigningKey;
-use ed25519_dalek::pkcs8::DecodePrivateKey;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use ulid::Ulid;
 
-/// The first bytes of a file with the decided documents of a realm.
-const CUT_FORM: &[u8] = b"aruna-realm-cut-v1\n";
 /// How often this realm left its earlier events behind.
 const CUT: u64 = 1;
 
-/// One `realm decide` invocation.
-#[derive(Clone, Debug)]
-pub struct DecideRequest {
-    /// Folder of the stopped management node that decides.
-    pub database_path: PathBuf,
-    /// What `realm export` wrote on each node.
-    pub files: Vec<PathBuf>,
-    /// The new file for `realm take`.
-    pub output: PathBuf,
-    /// The code of the list of differences, once somebody has agreed to it.
-    pub confirm: Option<String>,
-}
-
 /// The decided documents of a realm, for each of its nodes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(super) struct RealmCut {
-    pub(super) realm_id: RealmId,
-    /// The nodes that had a part in it, each with the sum of the states it held.
-    pub(super) nodes: Vec<(NodeId, [u8; 32])>,
-    pub(super) events: Vec<Signed<StateEvent>>,
-    /// The saves of vaults that nobody needs any more, as a holder of their shard proves.
-    pub(super) replaced_saves: Vec<DocumentTarget>,
+pub struct RealmDecision {
+    pub realm_id: RealmId,
+    /// The nodes that had a part in it, each with the sum of its part.
+    pub members: Vec<(NodeId, [u8; 32])>,
+    pub events: Vec<Signed<StateEvent>>,
+    /// The last writes of secrets and settings that some node lacks.
+    pub writes: Vec<RegisterWrite>,
+    /// What every node deletes: replaced saves of vaults and older writes of secrets.
+    pub dropped: Vec<DocumentTarget>,
+    /// What an operator has to know, in plain words.
+    pub report: Vec<String>,
 }
 
-impl RealmCut {
-    pub(super) fn open(path: &Path) -> Result<Self, BackupError> {
-        read_checked(path, CUT_FORM)
-    }
-
-    pub(super) fn write(&self, path: &Path) -> Result<(), BackupError> {
-        write_checked(path, CUT_FORM, self)
+impl Signable for RealmDecision {
+    const DOMAIN: &'static str = "aruna-realm-decision-v1";
+    fn realm_id(&self) -> RealmId {
+        self.realm_id
     }
 }
 
 /// The joined documents and what they change.
 #[derive(Debug, PartialEq)]
-struct Decision {
-    states: Vec<AdminDocumentState>,
-    differences: Differences,
+pub struct Decision {
+    pub states: Vec<AdminDocumentState>,
+    pub differences: Differences,
 }
 
-pub async fn decide_realm(request: DecideRequest) -> Result<(), CliError> {
-    let output = request.output.display().to_string();
-    let run = move || decide(&request);
-    let documents = tokio::task::spawn_blocking(run).await??;
-    println!(
-        "{output} holds {documents} documents, signed with the key of the realm. It holds personal \
-         data and sealed secrets. Every node of the realm needs it for `realm take`."
-    );
-    Ok(())
+/// What a node does next, by the parts that it knows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NextStep {
+    /// Another node decides.
+    Ask(NodeId),
+    /// This node decides and still lacks the parts of these.
+    Gather(Vec<NodeId>),
+    /// This node decides and has all parts.
+    Decide,
 }
 
-/// Answers how many documents it signed. Without the right code it writes nothing.
-fn decide(request: &DecideRequest) -> Result<usize, BackupError> {
-    check_target_path(&[&request.database_path], &request.output)?;
-    let database = open_stopped(&request.database_path, OpenOptions::new().read_only(true))?;
-    let (key, decider) = realm_key(&database)?;
-    let files = read_nodes(&request.files)?;
-    let release = common_release(&files)?;
-    let sum = |file: &NodeFile| Ok((file.states.node_id, file.sum()?));
-    let members: Vec<_> = files.iter().map(sum).collect::<Result<_, BackupError>>()?;
-    let nodes: Vec<NodeStates> = files.iter().map(|file| file.states.clone()).collect();
-    let decision = Decision::of_release(&nodes, decider, release)?;
-    check_writes(&files, &decision.states)?;
-    let events = decision.sign(&key, nodes[0].realm_id)?;
-    if !decision.differences.is_empty() {
-        let list = decision.differences.to_string();
-        print!("{list}");
-        // It also names the files, since not all that they hold is in the list.
-        let mut sums: Vec<_> = members.iter().map(|(_, sum)| *sum).collect();
-        sums.sort_unstable();
-        let code = blake3::hash(&[list.as_bytes(), sums.as_flattened()].concat());
-        let code = code.to_hex()[..8].to_string();
-        if request.confirm.as_ref() != Some(&code) {
-            return Err(refused(format!(
-                "nothing was written, since somebody has to agree to this list first. If it is \
-                 right, run this command again with `--confirm {code}`. If an entry is wrong, \
-                 either confirm, start the nodes and make that change once more as an ordinary one, \
-                 or do not confirm and solve it on the old release first. For a right that must not \
-                 come back even for a moment only the second way is safe"
-            )));
+/// The step of the node `local` after it got `parts`, its own among them. The management node with
+/// the lowest id decides, of all that the joined settings name.
+pub fn next_step(parts: &[NodePart], local: NodeId) -> Result<NextStep, DecisionError> {
+    let config = joined_config(parts)?;
+    let members = config.sync_eligible_nodes();
+    let members = members.map_err(|error| refused(error.to_string()))?;
+    let managers = config.nodes.iter();
+    let managers = managers.filter(|node| node.kind == RealmNodeKind::Management);
+    let managers = managers.filter_map(|node| NodeId::from_str(&node.node_id).ok());
+    match managers.min() {
+        None => Err(refused("the realm has no management node".to_string())),
+        Some(first) if first != local => Ok(NextStep::Ask(first)),
+        Some(_) => {
+            let known: BTreeSet<_> = parts.iter().map(|part| part.node_id).collect();
+            let missing: Vec<_> = (members.into_iter())
+                .filter(|node| !known.contains(node))
+                .collect();
+            Ok(match missing.is_empty() {
+                true => NextStep::Decide,
+                false => NextStep::Gather(missing),
+            })
         }
     }
-    let cut = RealmCut {
-        realm_id: nodes[0].realm_id,
-        nodes: members,
-        events,
-        replaced_saves: proven_saves(&nodes, &decision.states)?,
+}
+
+/// The settings that the nodes of `parts` hold together.
+pub fn joined_config(parts: &[NodePart]) -> Result<RealmConfigDocument, DecisionError> {
+    let is_config = |state: &&AdminDocumentState| {
+        matches!(state.target, AdminDocumentTarget::RealmConfig { .. })
     };
-    cut.write(&request.output)?;
-    Ok(cut.events.len())
+    let states = parts.iter().flat_map(|part| &part.states).filter(is_config);
+    let states: Vec<_> = states.cloned().collect();
+    let mut joined = AdminDocumentState::joined(&states);
+    // Two values side by side say nothing about the nodes.
+    if let (Some(state), Some(part)) = (&mut joined, parts.first()) {
+        let event = || NewEvent {
+            id: Ulid::nil(),
+            series: 0,
+        };
+        while state.settle(part.node_id, event()).is_some() {}
+    }
+    (joined.as_ref().and_then(whole_config))
+        .ok_or_else(|| refused("the realm has no readable settings".to_string()))
+}
+
+impl RealmDecision {
+    /// Decides over the `parts` of all nodes, as the node `decider` that holds the `key` of the
+    /// realm. `new_id` makes the ids of events.
+    pub fn of(
+        mut parts: Vec<NodePart>,
+        (decider, key): (NodeId, &NodeCapabilities),
+        mut new_id: impl FnMut() -> Ulid,
+    ) -> Result<Signed<Self>, DecisionError> {
+        // The order of the parts must not matter.
+        parts.sort_by_key(|part| part.node_id);
+        check_parts(&parts)?;
+        let realm_id = parts[0].realm_id;
+        let sum = |part: &NodePart| Ok((part.node_id, part.sum()?));
+        let members = parts
+            .iter()
+            .map(sum)
+            .collect::<Result<_, DecisionError>>()?;
+        let decision = Decision::of(&parts, decider, &mut new_id)?;
+        let events = decision.sign(key, realm_id, &mut new_id)?;
+        let config = decision
+            .states
+            .iter()
+            .find(|state| whole_config(state).is_some());
+        let view = config.map(writer_view).unwrap_or_default();
+        let servers = parts
+            .iter()
+            .filter_map(|part| Some((part.node_id, part.writes.as_deref()?)));
+        let writes = settle_writes(&servers.collect::<Vec<_>>(), &view);
+        let mut dropped = proven_saves(&parts, &decision.states)?;
+        dropped.extend(writes.dropped);
+        let told = decision.differences.to_string();
+        let mut report: Vec<_> = told.lines().map(str::to_string).collect();
+        report.extend(writes.told);
+        let decision = Self {
+            realm_id,
+            members,
+            events,
+            writes: writes.stored,
+            dropped,
+            report,
+        };
+        let signed = Signed::sign(decision, key).map_err(|error| refused(error.to_string()))?;
+        match signed.signer {
+            Signer::Realm => Ok(signed),
+            _ => Err(refused(
+                "only a management node holds the key of the realm".to_string(),
+            )),
+        }
+    }
+
+    /// What the node of `own` takes from the `signed` decision: the documents of the whole realm and
+    /// of its own shards. Refuses one that another realm made, or that did not know this part.
+    pub fn checked(
+        signed: &Signed<Self>,
+        own: &NodePart,
+    ) -> Result<Vec<Signed<StateEvent>>, DecisionError> {
+        let decision = &signed.payload;
+        if signed.signer != Signer::Realm || signed.verify(&own.realm_id).is_err() {
+            return Err(refused(
+                "the key of the realm did not sign the decision".to_string(),
+            ));
+        }
+        let mut members = decision.members.iter();
+        match members.find(|(node_id, _)| *node_id == own.node_id) {
+            None => return Err(refused("this node had no part in the decision".to_string())),
+            Some((_, sum)) if *sum != own.sum()? => {
+                return Err(refused(
+                    "the realm decided with an earlier migration of this node. Migrate all its nodes \
+                     again"
+                        .to_string(),
+                ));
+            }
+            Some(_) => {}
+        }
+        let mut states = decision.events.iter().map(|event| &event.payload.state);
+        let config = states.find_map(whole_config);
+        let config = config.ok_or_else(|| refused("the decision holds no settings".to_string()))?;
+        let mut held = Vec::new();
+        for event in &decision.events {
+            if holds(&config, &event.payload.sync_target(), own.node_id)? {
+                held.push(event.clone());
+            }
+        }
+        Ok(held)
+    }
 }
 
 /// The replaced saves of vaults. Only a node that holds their shard by the decided `states` can
 /// publish the later save, so the word of another one counts for nothing.
 fn proven_saves(
-    nodes: &[NodeStates],
+    nodes: &[NodePart],
     states: &[AdminDocumentState],
-) -> Result<Vec<DocumentTarget>, BackupError> {
+) -> Result<Vec<DocumentTarget>, DecisionError> {
     let config = states.iter().find_map(whole_config);
     let config = config.ok_or_else(|| refused("the decision holds no settings".to_string()))?;
     let mut proven = Vec::new();
@@ -155,95 +224,48 @@ fn proven_saves(
     Ok(proven)
 }
 
-/// The key of the realm and the id of the node that holds it.
-pub(super) fn realm_key(node: &Database) -> Result<(NodeCapabilities, NodeId), BackupError> {
-    let state = node_state(node)?.ok_or_else(|| refused("the node has no realm".to_string()))?;
-    let PersistedNodeIdentity::Management { realm_private_pem } = &state.identity else {
-        return Err(refused(
-            "only a management node holds the key of the realm".to_string(),
-        ));
+/// Refuses parts that do not belong together.
+fn check_parts(parts: &[NodePart]) -> Result<(), DecisionError> {
+    let Some(first) = parts.first() else {
+        return Err(refused("no node brought its part".to_string()));
     };
-    let key = SigningKey::from_pkcs8_pem(realm_private_pem).map_err(std::io::Error::other)?;
-    let key = NodeCapabilities::management_node(key).map_err(std::io::Error::other)?;
-    let node_id = NodeId::from_bytes(&node_id(node)?).map_err(std::io::Error::other)?;
-    Ok((key, node_id))
-}
-
-fn read_nodes(files: &[PathBuf]) -> Result<Vec<NodeFile>, BackupError> {
-    let mut nodes = Vec::new();
-    for file in files {
-        nodes.push(NodeFile::open(file)?);
-    }
-    // The order of the files must not matter, not even for the code of the list.
-    nodes.sort_by_key(|node| node.states.node_id);
-    for pair in nodes.windows(2) {
-        let pair = [&pair[0].states, &pair[1].states];
+    for pair in parts.windows(2) {
         if pair[0].realm_id != pair[1].realm_id {
-            return Err(refused("the files are of different realms".to_string()));
+            return Err(refused("the nodes are of different realms".to_string()));
         }
         if pair[0].node_id == pair[1].node_id {
-            let node_id = pair[0].node_id;
-            return Err(refused(format!("two files are of node {node_id}")));
+            return Err(refused(format!(
+                "two parts are of node {}",
+                pair[0].node_id
+            )));
         }
     }
-    match nodes.is_empty() {
-        true => Err(refused("no file was named".to_string())),
-        false => Ok(nodes),
-    }
-}
-
-/// The release that all nodes come from. Its rights and settings mean the same on each of them.
-fn common_release(files: &[NodeFile]) -> Result<Release, BackupError> {
-    let release = |file: &NodeFile| {
-        let later = file.later.as_ref();
-        later.map_or(Release::Alpha159, |later| later.release)
-    };
-    let first = files.first().map_or(Release::Alpha159, release);
-    match files.iter().find(|file| release(file) != first) {
-        None => Ok(first),
+    let mut parts = parts.iter();
+    match parts.find(|part| part.writes.is_some() != first.writes.is_some()) {
+        None => Ok(()),
+        // Its rights and settings mean something else.
         Some(other) => Err(refused(format!(
-            "node {} comes from release {} and node {} from release {}. Migrate each of them again \
-             and name its release",
-            files[0].states.node_id,
-            first,
-            other.states.node_id,
-            release(other)
+            "one of the nodes {} and {} comes from release 3.0.0-alpha.159 and the other one from a \
+             later one",
+            first.node_id, other.node_id
         ))),
     }
 }
 
-/// Refuses nodes that do not agree about secrets and notification settings.
-fn check_writes(files: &[NodeFile], joined: &[AdminDocumentState]) -> Result<(), BackupError> {
-    let view = |states: &[AdminDocumentState]| {
-        let is_config = |state: &&AdminDocumentState| {
-            matches!(state.target, AdminDocumentTarget::RealmConfig { .. })
-        };
-        states.iter().find(is_config).map(writer_view)
-    };
-    let servers = files.iter().filter_map(|file| {
-        let writes = file.later.as_ref()?.writes.as_slice();
-        let own = view(&file.states.states).unwrap_or_default();
-        Some((file.states.node_id, own, writes))
-    });
-    let servers: Vec<_> = servers.collect();
-    check_agreed(&servers, &view(joined).unwrap_or_default())
-}
-
 impl Decision {
-    #[cfg(test)]
-    fn new(nodes: &[NodeStates], decider: NodeId) -> Result<Self, BackupError> {
-        Self::of_release(nodes, decider, Release::Alpha159)
-    }
-
-    /// Joins what the `nodes` of `release` hold, as a decision of the node `decider`.
-    fn of_release(
-        nodes: &[NodeStates],
+    /// Joins what the `nodes` hold, as a decision of the node `decider`.
+    pub fn of(
+        nodes: &[NodePart],
         decider: NodeId,
-        release: Release,
-    ) -> Result<Self, BackupError> {
+        new_id: &mut impl FnMut() -> Ulid,
+    ) -> Result<Self, DecisionError> {
         if !nodes.iter().any(|node| node.node_id == decider) {
-            return Err(refused("the file of this node is missing".to_string()));
+            return Err(refused("the part of this node is missing".to_string()));
         }
+        let mut new_event = || NewEvent {
+            id: new_id(),
+            series: 0,
+        };
         let mut documents: BTreeMap<Key, Vec<AdminDocumentState>> = BTreeMap::new();
         for state in nodes.iter().flat_map(|node| &node.states) {
             let states = documents
@@ -285,11 +307,22 @@ impl Decision {
             let joined = state.clone();
             complete(state, nodes, &mut differences.added);
             // For the later release a hidden compute page meant a realm without runs already.
-            if release == Release::Alpha159 {
-                keep_runs(state, decider, &mut differences.added)?;
+            if nodes.iter().all(|node| node.writes.is_none()) {
+                keep_runs(state, decider, new_event(), &mut differences.added)?;
+            }
+            let actor = decider_actor(decider, config.realm_id);
+            withhold(state, nodes, &actor, &mut new_event)?;
+            let nodes_before = nodes.iter().zip(&before);
+            if let Some(op) = lost_administrator(state, &off, nodes_before)? {
+                let applied = state.apply_operation(&actor, op, new_event());
+                applied.map_err(|error| refused(error.to_string()))?;
+                differences.added.push(format!(
+                    "{}: the nodes removed or switched off different administrators, so its owner or \
+                     the one appointed last keeps the role",
+                    document_name(state)
+                ));
             }
             differences.compare(&joined, state, nodes, &config)?;
-            check_administrators(state, &off, nodes.iter().zip(&before))?;
         }
         differences.find_lost(&states, nodes);
         Ok(Self {
@@ -302,10 +335,11 @@ impl Decision {
         &self,
         key: &NodeCapabilities,
         realm_id: RealmId,
-    ) -> Result<Vec<Signed<StateEvent>>, BackupError> {
+        new_id: &mut impl FnMut() -> Ulid,
+    ) -> Result<Vec<Signed<StateEvent>>, DecisionError> {
         let sign = |state: &AdminDocumentState| {
             let event = StateEvent {
-                event_id: Ulid::generate(),
+                event_id: new_id(),
                 realm_id,
                 cut: CUT,
                 state: state.clone(),
@@ -318,14 +352,14 @@ impl Decision {
 }
 
 /// Refuses a decision without a node of the realm, since nobody would see what it lacks.
-fn check_nodes(config: &RealmConfigDocument, nodes: &[NodeStates]) -> Result<(), BackupError> {
+fn check_nodes(config: &RealmConfigDocument, nodes: &[NodePart]) -> Result<(), DecisionError> {
     let members = config.sync_eligible_nodes();
-    let members: BTreeSet<_> = (members.map_err(std::io::Error::other)?)
+    let members: BTreeSet<_> = (members.map_err(|error| refused(error.to_string()))?)
         .into_iter()
         .collect();
     let nodes: BTreeSet<_> = nodes.iter().map(|node| node.node_id).collect();
     if let Some(node_id) = members.difference(&nodes).next() {
-        return Err(refused(format!("the file of node {node_id} is missing")));
+        return Err(refused(format!("the part of node {node_id} is missing")));
     }
     match nodes.difference(&members).next() {
         Some(node_id) => Err(refused(format!("node {node_id} is not in this realm"))),
@@ -334,26 +368,101 @@ fn check_nodes(config: &RealmConfigDocument, nodes: &[NodeStates]) -> Result<(),
 }
 
 /// Gives a joined document what the old release left out, each time with a line about it.
-fn complete(joined: &mut AdminDocumentState, nodes: &[NodeStates], added: &mut Vec<String>) {
+fn complete(joined: &mut AdminDocumentState, nodes: &[NodePart], added: &mut Vec<String>) {
     let roles = nodes.iter().flat_map(|node| &node.roles);
     let roles = roles.filter(|(target, _)| *target == joined.target);
-    let roles: Vec<&Role> = roles.flat_map(|(_, roles)| roles).collect();
-    for role in &roles {
-        if joined.define_role(role) {
-            let other = |other: &&Role| {
-                other.role_id == role.role_id
-                    && AdminRoleDefinition::from(*other) != AdminRoleDefinition::from(*role)
+    let mut stored: BTreeMap<RoleId, Vec<&Role>> = BTreeMap::new();
+    for role in roles.flat_map(|(_, roles)| roles) {
+        stored.entry(role.role_id).or_default().push(role);
+    }
+    for (role_id, roles) in stored {
+        let first = AdminRoleDefinition::from(roles[0]);
+        let is_same = roles
+            .iter()
+            .all(|role| AdminRoleDefinition::from(*role) == first);
+        if joined.define_role(&shared_role(&roles)) {
+            let differ = match is_same {
+                true => "",
+                false => "; the nodes store different ones, and only what all of them allow counts",
             };
-            let differ = match roles.iter().any(other) {
-                true => "; the nodes store different ones, and that of the first node counts",
-                false => "",
-            };
-            let (document, name) = (document_name(joined), &role.name);
+            let (document, name) = (document_name(joined), &first.name);
             added.push(format!(
-                "{document}: the role {} ({name:?}) gets the definition stored beside it{differ}",
-                role.role_id
+                "{document}: the role {role_id} ({name:?}) gets the definition stored beside it{differ}"
             ));
         }
+    }
+}
+
+/// The first of the definitions `roles` of one role, with only what all of them allow.
+fn shared_role(roles: &[&Role]) -> Role {
+    let mut shared = roles[0].clone();
+    for role in roles {
+        let denied = role.permissions.iter();
+        let denied = denied.filter(|(_, permission)| **permission == Permission::DENY);
+        let denied = denied.map(|(path, permission)| (path.clone(), permission.clone()));
+        shared.permissions.extend(denied);
+    }
+    for role in roles {
+        shared.permissions.retain(|path, permission| {
+            match (&*permission, role.permissions.get(path)) {
+                (Permission::DENY, _) => true,
+                (_, None | Some(Permission::DENY)) => false,
+                (_, Some(Permission::READ)) => {
+                    *permission = Permission::READ;
+                    true
+                }
+                (_, Some(Permission::WRITE)) => true,
+            }
+        });
+    }
+    shared
+}
+
+/// Takes back each role and membership that a node had refused, unless that node only lacked the
+/// group. The owner of a group and the nodes of the realm stay, and the report names them.
+fn withhold(
+    joined: &mut AdminDocumentState,
+    nodes: &[NodePart],
+    actor: &Actor,
+    new_event: &mut impl FnMut() -> NewEvent,
+) -> Result<(), DecisionError> {
+    let empty = AdminDocumentState::new(joined.target.clone());
+    let mut denied = BTreeSet::new();
+    for node in nodes {
+        let held = node
+            .states
+            .iter()
+            .find(|state| state.target == joined.target);
+        let changes = node.open_changes.iter();
+        let changes =
+            changes.filter(|change| change.target == joined.target && change.cause.denies());
+        let changes = changes.map(|change| change.event_id).collect();
+        denied.extend(joined.refused_paths(held.unwrap_or(&empty), &changes));
+    }
+    let of_group = matches!(joined.target, AdminDocumentTarget::Group { .. });
+    for path in denied {
+        let op = match (assignment(&path), parse_group_role(&path)) {
+            (Some((role_id, user_id)), _) if of_group => {
+                AdminDocumentOperation::GroupAssignmentRemoved { role_id, user_id }
+            }
+            (Some((role_id, user_id)), _) => {
+                AdminDocumentOperation::RealmAssignmentRemoved { role_id, user_id }
+            }
+            (None, Some(role_id)) => AdminDocumentOperation::GroupRoleRemoved { role_id },
+            (None, None) => continue,
+        };
+        (joined.apply_operation(actor, op, new_event()))
+            .map_err(|error| refused(error.to_string()))?;
+    }
+    Ok(())
+}
+
+/// The node `decider` as the author of what the decision adds.
+fn decider_actor(decider: NodeId, realm_id: RealmId) -> Actor {
+    Actor {
+        node_id: decider,
+        user_id: UserId::nil(realm_id),
+        realm_id,
     }
 }
 
@@ -362,21 +471,18 @@ fn complete(joined: &mut AdminDocumentState, nodes: &[NodeStates], added: &mut V
 fn keep_runs(
     joined: &mut AdminDocumentState,
     decider: NodeId,
+    event: NewEvent,
     added: &mut Vec<String>,
-) -> Result<(), BackupError> {
+) -> Result<(), DecisionError> {
     let Some(config) = whole_config(joined) else {
         return Ok(());
     };
     if hides_compute(&config) && !config.features.contains_key(&Feature::Runs) {
         let mut features = config.features;
         features.insert(Feature::Runs, KEPT_RUNS);
-        let actor = Actor {
-            node_id: decider,
-            user_id: UserId::nil(config.realm_id),
-            realm_id: config.realm_id,
-        };
+        let actor = decider_actor(decider, config.realm_id);
         let op = AdminDocumentOperation::ConfigFeaturesSet { features };
-        (joined.apply_operation(&actor, op, new_event())).map_err(std::io::Error::other)?;
+        (joined.apply_operation(&actor, op, event)).map_err(|error| refused(error.to_string()))?;
         added.push(
             "The portal of this realm hides the compute page. This release would read that as no \
              runs, so runs were kept on. To turn them off, set `runs` to `forced_off` in \
@@ -388,29 +494,22 @@ fn keep_runs(
 }
 
 /// The policy that keeps the runs of a realm whose portal hides the compute page.
-pub(super) const KEPT_RUNS: FeatureMode = FeatureMode::Scoped {
+pub const KEPT_RUNS: FeatureMode = FeatureMode::Scoped {
     default: true,
     groups: BTreeMap::new(),
 };
 
-pub(super) fn hides_compute(config: &RealmConfigDocument) -> bool {
+pub fn hides_compute(config: &RealmConfigDocument) -> bool {
     config.portal_features.get("compute") == Some(&false)
-}
-
-fn new_event() -> NewEvent {
-    NewEvent {
-        id: Ulid::generate(),
-        series: 0,
-    }
 }
 
 /// The accounts that were switched off for this node. Contradicting changes left one active in the
 /// old release. Of an account in the shard of others the node may know nothing, so `off` counts.
 fn off_before(
-    node: &NodeStates,
+    node: &NodePart,
     off: &BTreeSet<UserId>,
     config: &RealmConfigDocument,
-) -> Result<BTreeSet<UserId>, BackupError> {
+) -> Result<BTreeSet<UserId>, DecisionError> {
     let mut before = BTreeSet::new();
     for state in &node.states {
         if let AdminDocumentTarget::User { user_id } = state.target
@@ -430,39 +529,69 @@ fn off_before(
     Ok(before)
 }
 
-/// Refuses a document that nobody could administer any more, where accounts that are `off` do not
-/// count. Each node kept an administrator, but the old release did not note whom a removal took, so
-/// none of them can stay by the joining. Beside each node stand the accounts that were off there.
-fn check_administrators<'a>(
+/// The change that keeps an administrator for a group that would have none any more, where accounts
+/// that are `off` do not count. Each node kept one, but the old release did not note whom a removal
+/// took, so none of them stays by the joining. Refuses this for the realm itself: its administrator
+/// is found on the old release. Beside each node stand the accounts that were off there.
+fn lost_administrator<'a>(
     joined: &AdminDocumentState,
     off: &BTreeSet<UserId>,
-    mut nodes: impl Iterator<Item = (&'a NodeStates, &'a BTreeSet<UserId>)>,
-) -> Result<(), BackupError> {
-    let administered = |values: Values, off: &BTreeSet<UserId>| {
+    nodes: impl Iterator<Item = (&'a NodePart, &'a BTreeSet<UserId>)>,
+) -> Result<Option<AdminDocumentOperation>, DecisionError> {
+    let administrators = |values: Values, off: &BTreeSet<UserId>| -> Vec<(RoleId, UserId)> {
         let live = values.iter().filter(|(_, value)| value.is_some());
-        let mut assigned = live.filter_map(|(path, _)| assignment(path));
-        assigned.any(|(role_id, user_id)| {
-            joined.administrator_role(role_id, None) && !off.contains(&user_id)
-        })
+        let assigned = live.filter_map(|(path, _)| assignment(path));
+        let of_role = assigned.filter(|(role_id, user_id)| {
+            joined.administrator_role(*role_id, None) && !off.contains(user_id)
+        });
+        of_role.collect()
     };
-    let mut had_one = nodes.any(|(node, before)| {
-        let mut held = node.states.iter();
-        held.any(|state| state.target == joined.target && administered(old_values(state), before))
-    });
-    had_one &= joined.group_deletion().is_none();
-    let lost = had_one && !administered(new_values(joined, joined), off);
-    match lost {
-        true => Err(refused(format!(
+    let mut earlier = Vec::new();
+    for (node, before) in nodes {
+        for state in node
+            .states
+            .iter()
+            .filter(|state| state.target == joined.target)
+        {
+            for (role_id, user_id) in administrators(old_values(state), before) {
+                let path = group_user_path(&role_id, &user_id);
+                let since = state.user_subject_ids.get(&path);
+                let since = since.map(|version| version.dot.event_id);
+                earlier.push((since, role_id, user_id));
+            }
+        }
+    }
+    let is_lost = joined.group_deletion().is_none()
+        && !earlier.is_empty()
+        && administrators(new_values(joined, joined), off).is_empty();
+    if !is_lost {
+        return Ok(None);
+    }
+    earlier.retain(|(_, _, user_id)| !off.contains(user_id));
+    let owner = joined.materialized_group_owner();
+    let last = earlier
+        .into_iter()
+        .max_by_key(|(since, role_id, user_id)| (Some(*user_id) == owner, *since, *role_id));
+    match (last, &joined.target) {
+        (Some((_, role_id, user_id)), AdminDocumentTarget::Group { .. }) => {
+            Ok(Some(AdminDocumentOperation::GroupAssignmentAdded {
+                role_id,
+                user_id,
+            }))
+        }
+        // All of them are switched off, so the group stays as it is.
+        (None, AdminDocumentTarget::Group { .. }) => Ok(None),
+        _ => Err(refused(format!(
             "{} would have no administrator with an active account any more, since the nodes \
-             removed or switched off different ones",
+             removed or switched off different ones. Start the old release on the old folders, make \
+             somebody an administrator there and migrate all nodes again",
             document_name(joined)
         ))),
-        false => Ok(()),
     }
 }
 
 /// The settings of the realm, if `state` is their document.
-pub(super) fn whole_config(state: &AdminDocumentState) -> Option<RealmConfigDocument> {
+pub fn whole_config(state: &AdminDocumentState) -> Option<RealmConfigDocument> {
     let AdminDocumentTarget::RealmConfig { realm_id } = state.target else {
         return None;
     };
@@ -477,7 +606,3 @@ pub(super) fn whole_config(state: &AdminDocumentState) -> Option<RealmConfigDocu
         _ => None,
     }
 }
-
-#[cfg(test)]
-#[path = "decide_tests.rs"]
-pub(super) mod tests;
