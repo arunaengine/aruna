@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::inbound::initialize_net_holder;
+use crate::inbound::initialize_held_holder;
 use crate::tasks::incoming::TaskQueues;
 use crate::tasks::incoming::restore::install_with_retention;
 use aruna_api::monitoring::{MonitoringState, Readiness, serve_ops};
@@ -690,13 +690,15 @@ async fn fill(
     if let Err(error) = drive(policy, &driver_ctx).await {
         warn!(%error, "Shard publishers were not prepared before the first peer stream");
     }
+    super::restored::note_hold(&driver_ctx, &acquired.readiness).await;
     // Release inbound application streams after local storage recovery and before task recovery.
-    initialize_net_holder(
+    initialize_held_holder(
         driver_ctx.clone(),
         config.rocrate_limits.clone(),
         config.disabled_features.clone(),
         acquired.jobs_runtime.clone(),
         &acquired.shutdown,
+        acquired.readiness.clone(),
     );
     let retention = (
         vfs.tombstone_retention_secs.saturating_mul(1000),

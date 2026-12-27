@@ -154,10 +154,19 @@ impl Operation for RotationRunOperation {
 impl RotationRunOperation {
     pub fn new(input: &TimerInput) -> Self {
         Self {
-            serving: input.serving,
             limits: input.outbox,
-            rotation: input.memory.rotation.clone(),
-            published: input.memory.published.clone(),
+            ..Self::resumed(input.serving, &input.memory)
+        }
+    }
+
+    /// One run of the node and realm in `serving` that goes on where the `memory` of the last one
+    /// stopped.
+    pub fn resumed(serving: Option<(NodeId, RealmId)>, memory: &TimerMemory) -> Self {
+        Self {
+            serving,
+            limits: OutboxLimits::default(),
+            rotation: memory.rotation.clone(),
+            published: memory.published.clone(),
             config: None,
             invocation: None,
             before: None,

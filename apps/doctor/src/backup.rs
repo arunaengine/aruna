@@ -8,7 +8,7 @@ use crate::bundle::{NO_UPGRADE, check_bundle, config_root, content_root};
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
 use crate::repair::floor_repair::clock_floor;
-use crate::repair::node_layout::{refuse_newer, stored_layout};
+use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
 use crate::repair::node_state;
 use crate::storage::{STAGING_PREFIX, ensure_target_path, path_taken};
 use aruna_core::document::{DocumentOutboxRecord, DocumentTarget};
@@ -20,7 +20,7 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::metadata::MetadataActor;
 use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, decode_floor, encode_floor, restored_row};
-use aruna_core::node::state::{RESTORE_TIME_KEY, author_series_row};
+use aruna_core::node::state::{RESTORE_TIME_KEY, START_HOLD_KEY, author_series_row, hold_row};
 use aruna_core::structs::storage::broken::StorageCheck;
 use aruna_core::structs::storage::group_backend::{GroupStorage, PLACE_STATE};
 use aruna_core::structs::storage::node_info::{NodeInfoDocument, node_info_key};
@@ -69,15 +69,24 @@ pub async fn backup(storage_path: String, target_path: String) -> Result<(), Cli
     Ok(())
 }
 
+/// Restores `backup_path` as `target_path`. With `no_wait` the node does not catch up before it
+/// serves, and without a target `backup_path` is the folder of a node restored before.
 pub async fn restore(
     backup_path: String,
-    target_path: String,
+    target_path: Option<String>,
     kind: DatabaseKind,
+    no_wait: bool,
 ) -> Result<(), CliError> {
     let backup = PathBuf::from(backup_path);
-    let target = PathBuf::from(target_path);
+    let Some(target) = target_path.map(PathBuf::from) else {
+        return release_start(&backup);
+    };
+    let folder = target.clone();
     let restored =
-        tokio::task::spawn_blocking(move || restore_backup(&backup, &target, kind)).await??;
+        tokio::task::spawn_blocking(move || restore_backup(&backup, &folder, kind)).await??;
+    if no_wait {
+        release_start(&target)?;
+    }
     let stats = restored.stats;
     println!(
         "Backup restored: keyspaces={}, entries={}, created_at={}",
@@ -256,6 +265,21 @@ fn restore_into(
     Ok(bundle)
 }
 
+/// Lets the stopped node of `folder` serve at its next start without catching up first.
+fn release_start(folder: &Path) -> Result<(), CliError> {
+    let main = open_stopped(folder, OpenOptions::new())?;
+    let (space, key) = hold_row();
+    let rows = main.keyspace(space, KeyspaceOptions::default());
+    let rows = rows.map_err(BackupError::from)?;
+    rows.remove(&*key).map_err(BackupError::from)?;
+    main.sync(Durability::SyncAll).map_err(BackupError::from)?;
+    println!(
+        "The node serves at once after its start. What was closed or revoked after its backup is \
+         open until it caught up."
+    );
+    Ok(())
+}
+
 /// Refuses a backup that a newer release wrote, before this release adds its own records to it.
 /// A backup from before layout numbers restores as it is.
 fn refuse_newer_backup(main: &Database) -> Result<(), BackupError> {
@@ -288,14 +312,15 @@ fn queue_checks(main: &Database) -> Result<(), BackupError> {
     Ok(())
 }
 
-/// Records when this restore ran. A backup holds no executor state, so the node keeps its compute
-/// start fence until an operator undrains compute.
+/// Records when this restore ran and holds the next start. A backup holds no executor state, so the
+/// node keeps its compute start fence until an operator undrains compute.
 fn mark_restored(main: &Database) -> Result<(), BackupError> {
     let (space, key) = restored_row();
     let rows = main.keyspace(space, KeyspaceOptions::default())?;
     let now = aruna_clock::unix_timestamp_millis().to_be_bytes();
     rows.insert(&*key, now)?;
     rows.insert(RESTORE_TIME_KEY, now)?;
+    rows.insert(START_HOLD_KEY, now)?;
     Ok(())
 }
 
@@ -473,7 +498,7 @@ mod tests {
     use super::{
         COMPUTE_DEPARTURE_KEYSPACE, HEARTBEAT_FLOOR_KEY, clock_floor, decode_floor, encode_floor,
     };
-    use super::{DatabaseKind, restore_backup};
+    use super::{DatabaseKind, hold_row, restore, restore_backup};
     use crate::bundle::tests::{identity, insert};
     use crate::tests::fixtures::{built_kinds, named_kind};
     use crate::tests::fixtures::{open_database, open_graphs};
@@ -586,6 +611,8 @@ mod tests {
         // The same time stays when an operator undrains the node, which deletes the mark.
         let key = std::str::from_utf8(super::RESTORE_TIME_KEY).unwrap();
         assert_eq!(read_value(&main, space, key), mark);
+        let key = std::str::from_utf8(super::START_HOLD_KEY).unwrap();
+        assert_eq!(read_value(&main, space, key), mark, "the start is held");
         assert_eq!(read_value(&main, SYNC_ROWS, "key").unwrap(), b"sync");
         assert!(!target.join("document-sync").exists() && !target.join("craqle/store").exists());
         let graphs = open_graphs(&main, &target.join("craqle"));
@@ -603,6 +630,36 @@ mod tests {
         );
         assert!(repo.join("objects").is_dir());
         assert!(!repo.join("index.lock").exists());
+    }
+
+    // Only a node whose restore says so serves without catching up: at once, or later by its
+    // folder. Its compute stays fenced either way.
+    #[tokio::test]
+    async fn serves_without_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        let file = dir.path().join("node.backup");
+        std::fs::write(&file, backup_bytes(&root, &open_source(&root))).unwrap();
+        let file = file.display().to_string();
+        let held = |folder: &str| {
+            let (space, key) = hold_row();
+            let main = open_database(folder);
+            let restored = std::str::from_utf8(super::RESTORE_TIME_KEY).unwrap();
+            assert!(read_value(&main, space, restored).is_some());
+            read_value(&main, space, std::str::from_utf8(&key).unwrap()).is_some()
+        };
+        for no_wait in [true, false] {
+            let target = dir.path().join(format!("restored-{no_wait}"));
+            let target = target.display().to_string();
+            let run = restore(file.clone(), Some(target.clone()), named_kind(), no_wait);
+            run.await.unwrap();
+            assert_eq!(held(&target), !no_wait);
+            restore(target.clone(), None, named_kind(), true)
+                .await
+                .unwrap();
+            assert!(!held(&target));
+        }
+        assert!(restore(file, None, named_kind(), true).await.is_err());
     }
 
     // Another server may have connected a place since the backup, so all servers are asked again,
