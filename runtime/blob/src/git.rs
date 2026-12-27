@@ -300,6 +300,7 @@ impl GitStore {
                     &[
                         "init",
                         "--bare",
+                        "--template=",
                         "--object-format=sha1",
                         "--initial-branch=main",
                         &format!("{id}.git"),
