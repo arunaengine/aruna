@@ -180,6 +180,17 @@ pub(crate) fn parse_address(
     Ok((bucket.to_owned(), key, version, node))
 }
 
+/// Parses an address among the values of a run. There a `?` before no `name=value` is part of the
+/// name, as in a file pattern.
+pub(crate) fn parse_value(
+    text: &str,
+) -> Result<(String, String, Option<Ulid>, Option<NodeId>), ContractError> {
+    match text.split_once('?') {
+        Some((_, rest)) if !rest.contains('=') => parse_address(&text.replace('?', "%3F")),
+        _ => parse_address(text),
+    }
+}
+
 /// The address of a file of a run as seen from `local`: it names its node only when another
 /// node holds the exact version.
 pub fn file_address(local: NodeId, file: &RunFile) -> Option<String> {
@@ -771,9 +782,16 @@ impl ReadDataOperation {
                         &target.key,
                     );
                     if pending.is_empty() {
-                        // Admitted empty root; ObjectAccessOperation already checked folder READ.
+                        // An admitted empty root is a folder, whose READ is checked already. Nothing
+                        // else without entries was there when the run started.
+                        let prefix = folder(&target.key);
+                        let root = self.run.directory_roots.iter().any(|root| {
+                            root.source_node_id.is_none_or(|node| node == self.node_id)
+                                && root.bucket == target.bucket
+                                && root.prefix == prefix
+                        });
                         return Ok(Next::Done(HostRpcResult::StorageStat {
-                            entry: Some(Self::folder_entry()),
+                            entry: root.then(Self::folder_entry),
                         }));
                     }
                     return self.check_next(ListState {
