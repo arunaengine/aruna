@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,9 +14,12 @@ use aruna_core::document_apply::ApplyError;
 use aruna_core::effects::ShardNetEffect;
 use aruna_core::errors::StorageError;
 use aruna_core::events::ShardNetEvent;
+use aruna_core::git::PENDING;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::{FAMILY_OUTBOX_KEYSPACE, NODE_STATE_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
+use aruna_core::keyspaces::{
+    DOCUMENT_INDEX_KEYSPACE, FAMILY_OUTBOX_KEYSPACE, NODE_STATE_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::fence::{fence_read, stored_generation};
 use aruna_core::placement::holds_placement;
@@ -31,8 +35,9 @@ use aruna_core::structs::placement::record::{PlacementRef, shard_for_subject};
 use aruna_core::structs::placement::transition::{
     PlacementTransition, ProofClaim, TransitionLimits, TransitionStatus,
 };
+use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::task::{TaskEffect, TaskKey};
-use aruna_core::types::{Key, KeySpace};
+use aruna_core::types::{Key, KeySpace, Value};
 use aruna_core::user::id::UserId;
 use tracing::{debug, warn};
 
@@ -627,7 +632,8 @@ impl FamilyBlockerOperation {
     }
 }
 
-/// Freezes this old holder's frontier for the bucket, once.
+/// Freezes this old holder's frontier for the bucket, once. A leaving holder first applies the
+/// pushes it accepted, since no other node knows that their metadata still waits.
 #[derive(Debug, PartialEq)]
 struct BarrierStepOperation {
     realm_id: RealmId,
@@ -635,6 +641,9 @@ struct BarrierStepOperation {
     transition_id: ulid::Ulid,
     placement: PlacementRef,
     reported: bool,
+    departing: bool,
+    grace_ms: u64,
+    now_ms: u64,
 }
 
 impl Operation for BarrierStepOperation {
@@ -645,11 +654,31 @@ impl Operation for BarrierStepOperation {
         if self.reported {
             return Ok(Next::Done(StepPlan::Done));
         }
-        let assemble = AssembleManifestOperation::new(self.realm_id, self.placement);
-        Ok(Next::Call(IoCall::child(assemble)))
+        if self.departing {
+            let since_ms = self.now_ms.saturating_sub(self.grace_ms);
+            let waiting = WaitingMergesOperation::new(self.placement, since_ms);
+            return Ok(Next::Call(IoCall::child(waiting)));
+        }
+        Ok(self.assemble())
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<StepPlan>, IoError> {
+        if std::mem::take(&mut self.departing) {
+            let waits = result.child::<bool, IoError>()??;
+            debug!(
+                waits,
+                bucket = self.placement.shard,
+                "Looked for waiting Git merges"
+            );
+            return Ok(match waits {
+                true => Next::Done(StepPlan::Pending),
+                false => self.assemble(),
+            });
+        }
         Ok(Next::Done(
             match result.child::<ShardManifest, ManifestError>()? {
                 Ok(manifest) => StepPlan::Ready(RealmPlacementMutation::ReportBarrier {
@@ -678,12 +707,83 @@ impl BarrierStepOperation {
             .barriers
             .iter()
             .any(|barrier| barrier.bucket == placement.shard && barrier.reported_by == local);
+        let bucket = transition.plan.bucket_plan(placement.shard);
         Self {
             realm_id,
             local,
             transition_id: transition.plan.transition_id,
             placement: *placement,
             reported,
+            departing: bucket.is_some_and(|bucket| !bucket.target_holders.contains(&local)),
+            grace_ms: transition.plan.limits.grace_ms,
+            now_ms: 0,
+        }
+    }
+
+    fn assemble(&self) -> Next<StepPlan> {
+        let assemble = AssembleManifestOperation::new(self.realm_id, self.placement);
+        Next::Call(IoCall::child(assemble))
+    }
+}
+
+/// Whether a push accepted here since `since_ms` still waits to change a document of `placement`.
+/// An older one waits for something only a person can change, which must not hold up a move.
+#[derive(Debug, PartialEq)]
+struct WaitingMergesOperation {
+    placement: PlacementRef,
+    since_ms: u64,
+    pages: PrefixPages,
+    reading: bool,
+}
+
+impl Operation for WaitingMergesOperation {
+    type Output = bool;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<bool>, IoError> {
+        Ok(Next::Call(self.pages.call()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
+        if std::mem::take(&mut self.reading) {
+            let moves = |row: &Value| {
+                postcard::from_bytes::<MetadataRegistryRecord>(row)
+                    .is_ok_and(|record| record.placement == self.placement)
+            };
+            if result.values()?.iter().flatten().any(moves) {
+                return Ok(Next::Done(true));
+            }
+        } else {
+            // A row is keyed by its document and the id that its push got when it was accepted.
+            let rows = self.pages.take(result)?;
+            let young = |key: &Key| {
+                let accepted = <[u8; 16]>::try_from(key.get(16..32)?).ok()?;
+                let accepted = ulid::Ulid::from_bytes(accepted).timestamp_ms();
+                (accepted >= self.since_ms).then(|| Key::from(&key[..16]))
+            };
+            let documents: BTreeSet<Key> = rows.iter().filter_map(|(key, _)| young(key)).collect();
+            if !documents.is_empty() {
+                self.reading = true;
+                let reads = documents
+                    .into_iter()
+                    .map(|key| (DOCUMENT_INDEX_KEYSPACE, key));
+                return Ok(Next::Call(IoCall::Read(reads.collect())));
+            }
+        }
+        match self.pages.done() {
+            true => Ok(Next::Done(false)),
+            false => Ok(Next::Call(self.pages.call())),
+        }
+    }
+}
+
+impl WaitingMergesOperation {
+    fn new(placement: PlacementRef, since_ms: u64) -> Self {
+        Self {
+            placement,
+            since_ms,
+            pages: PrefixPages::new(PENDING, Vec::new(), OUTBOX_PAGE_SIZE),
+            reading: false,
         }
     }
 }

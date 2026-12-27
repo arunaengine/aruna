@@ -393,9 +393,64 @@ fn reported_barrier_done() {
     );
 }
 
+// A leaving holder reports its barrier only after the pushes it accepted are applied.
+#[test]
+fn merges_hold_barrier() {
+    let looked = |waits: bool| {
+        let mut operation = barrier_step(&transition(vec![node(1)], vec![node(2)]));
+        assert!(runs_child(operation.first()));
+        operation.next(child(Ok::<_, IoError>(waits)))
+    };
+    assert_eq!(looked(true), Ok(Next::Done(StepPlan::Pending)));
+    assert!(runs_child(looked(false)));
+}
+
+/// The look for merges since time 50 after a push at `accepted_ms`, and its document's row.
+fn waiting_merges(accepted_ms: u64) -> (Result<Next<bool>, IoError>, WaitingMergesOperation) {
+    let mut look = WaitingMergesOperation::new(placement(), 50);
+    look.first().unwrap();
+    let mut key = Ulid::from_bytes([6; 16]).to_bytes().to_vec();
+    key.extend(Ulid::from_parts(accepted_ms, 1).to_bytes());
+    let answer = look.next(IoResult::Page {
+        rows: vec![(Key::from(key), Value::from(Vec::new()))],
+        next: None,
+    });
+    (answer, look)
+}
+
+// Only a push of late that waits for a document of the moving bucket counts.
+#[test]
+fn waiting_merges_found() {
+    let found = |placement: PlacementRef| {
+        let (answer, mut look) = waiting_merges(50);
+        assert!(matches!(called(answer), IoCall::Read(reads) if reads.len() == 1));
+        let document_id = Ulid::from_bytes([6; 16]);
+        let record = MetadataRegistryRecord {
+            realm_id: realm(),
+            group_id: Ulid::from_bytes([2; 16]),
+            document_id,
+            document_path: "datasets/one".into(),
+            graph_iri: MetadataRegistryRecord::graph_iri_for(document_id),
+            public: false,
+            permission_path: "datasets/one".into(),
+            placement,
+            holder_node_ids: Vec::new(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            establishing_event_id: Ulid::from(1),
+            last_event_id: Ulid::from(1),
+        };
+        let row = Value::from(postcard::to_allocvec(&record).unwrap());
+        look.next(IoResult::Values(vec![Some(row)]))
+    };
+    assert_eq!(found(placement()), Ok(Next::Done(true)));
+    assert_eq!(found(PlacementRef::NIL), Ok(Next::Done(false)));
+    assert_eq!(waiting_merges(49).0, Ok(Next::Done(false)));
+}
+
 #[test]
 fn barrier_reports_cursor() {
-    let mut operation = barrier_step(&transition(vec![node(1)], vec![node(2)]));
+    let mut operation = barrier_step(&transition(vec![node(1)], vec![node(1), node(2)]));
     assert!(runs_child(operation.first()));
     assert_eq!(
         operation.next(child(Ok::<_, ManifestError>(manifest()))),
@@ -414,6 +469,7 @@ fn barrier_reports_cursor() {
 fn barrier_waits_manifest() {
     let mut operation = barrier_step(&transition(vec![node(1)], vec![node(2)]));
     operation.first().unwrap();
+    operation.next(child(Ok::<_, IoError>(false))).unwrap();
     let failed = Err::<ShardManifest, _>(ManifestError("no net".to_string()));
     assert_eq!(
         operation.next(child(failed)),
