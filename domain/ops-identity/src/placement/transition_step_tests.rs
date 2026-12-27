@@ -623,7 +623,11 @@ async fn drain_fences_first() {
     let (document, placement) = departing_config(realm_id);
     let transition = &document.placement_transitions[0];
     store_config(&context, &document).await;
-    let step = || DrainStepOperation::new(realm_id, transition, &placement, node(1));
+    let step = || {
+        let mut step = DrainStepOperation::new(realm_id, transition, &placement, node(1));
+        step.present = Some(3);
+        step
+    };
     for (generation, seed) in [(1, 21), (2, 22), (3, 23)] {
         let row = write_outbox_row(&context, placement, generation, seed).await;
         let blocked = drive(step(), &context).await.unwrap();
@@ -631,7 +635,12 @@ async fn drain_fences_first() {
             matches!(blocked, StepPlan::Pending),
             "an undrained row of generation {generation} blocks the report"
         );
+        // Groups and accounts can still be passed on, documents cannot be changed any more.
         assert_eq!(closed_generation(&context, realm_id, &placement).await, 1);
+        let (space, key) = fence::document_fence_read(&realm_id, &placement);
+        let storage = &context.storage_handle;
+        let closed = aruna_runner::testing::read_value(storage, space, key.to_vec()).await;
+        assert_eq!(fence::stored_generation(closed.as_ref()), Some(3));
         let delete = crate::sync::document_outbox::DeleteOutboxPlan { keys: vec![row] };
         drive(aruna_core::row_plan::PlanOperation::new(delete), &context)
             .await

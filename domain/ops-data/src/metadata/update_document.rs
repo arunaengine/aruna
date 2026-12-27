@@ -22,6 +22,7 @@ use aruna_core::metadata::{
     ProfileValidationStatus, RAW_BYTES_LIMIT, RawOriginBudget, raw_quotas,
 };
 use aruna_core::operation::{AfterConflict, Operation, TransactionMode};
+use aruna_core::placement::fence::WriteFence;
 use aruna_core::plugin_runs::{SourceEvent, SourceKind, audited_entries};
 use aruna_core::rows::read_row;
 use aruna_core::storage_entries::{
@@ -31,7 +32,6 @@ use aruna_core::storage_entries::{
     shard_revision_entry, shard_revision_read, shard_revision_value, stale_index_deletes,
 };
 use aruna_core::structs::identity::realm::RealmConfigDocument;
-use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::{
     MetadataAuditRecord, MetadataRegistryRecord,
 };
@@ -483,7 +483,7 @@ impl UpdateDocumentOperation {
             revision: None,
             window: None,
             opening: None,
-            fenced: Vec::new(),
+            fence: WriteFence::default(),
             stage: CommitStage::Registry,
             now_ms: 0,
         })
@@ -526,9 +526,9 @@ pub struct UpdateCommitOperation {
     window: Option<Ulid>,
     /// That checkpoint's event, which sets the window's quota.
     opening: Option<MetadataEventRecord>,
-    /// Buckets this update publishes onto and the activation generation each
+    /// The bucket this update publishes onto and the activation generation it
     /// resolved at, read as a fence inside the write transaction.
-    fenced: Vec<(PlacementRef, u64)>,
+    fence: WriteFence,
     stage: CommitStage,
     now_ms: u64,
 }
@@ -671,21 +671,13 @@ impl UpdateCommitOperation {
     /// The buckets this update publishes onto and the generation each resolves
     /// at. Empty before the realm's first candidate map, where no activation
     /// exists and no transition can be in flight.
-    fn fenced_buckets(&self, record: &MetadataRegistryRecord) -> Vec<(PlacementRef, u64)> {
-        let Some(config) = self.realm_config.as_ref() else {
-            return Vec::new();
-        };
-        aruna_core::placement::fence::write_generation(config, &record.placement)
-            .map(|generation| (record.placement, generation))
-            .into_iter()
-            .collect()
-    }
-
-    fn generation_of(&self, placement: &PlacementRef) -> u64 {
-        self.fenced
-            .iter()
-            .find(|(bucket, _)| bucket == placement)
-            .map_or(0, |(_, generation)| *generation)
+    fn document_fence(&self, record: &MetadataRegistryRecord) -> WriteFence {
+        let mut fence = WriteFence::default();
+        if let Some(config) = self.realm_config.as_ref() {
+            let node_id = self.config.actor.node_id;
+            fence.add_document(record.realm_id, config, node_id, record.placement);
+        }
+        fence
     }
 
     fn update_rows(&self) -> Result<Vec<(&'static str, Key, Value)>, UpdateDocumentError> {
@@ -697,7 +689,9 @@ impl UpdateCommitOperation {
         let message = self.message.as_deref();
         let lifecycle_outbox =
             create_outbox_record(event, (message, None), self.realm_config.as_ref(), false)
-                .fenced_at(self.generation_of(&event.record.placement));
+                .fenced_at(
+                    (self.fence).generation(&event.record.realm_id, &event.record.placement),
+                );
         let outbox = (!event.record.holder_node_ids.is_empty()).then_some(&lifecycle_outbox);
         let status = MaterializationStatusRecord::pending(event, now);
         let job = MetadataMaterializationRecord::new(event, now);
@@ -994,7 +988,7 @@ impl UpdateCommitOperation {
         let mut record = self.updated_record(stored.clone());
         record.public = public;
         self.update_event = Some(self.update_event_record(&record)?);
-        self.fenced = self.fenced_buckets(&record);
+        self.fence = self.document_fence(&record);
         self.stage = CommitStage::Window;
         let last = StorageEffect::Last {
             key_space: METADATA_CHECKPOINT_KEYSPACE,
@@ -1016,7 +1010,6 @@ impl UpdateCommitOperation {
             None => None,
         };
         let record = &self.update_event()?.record;
-        let realm_id = record.realm_id;
         let mut reads = vec![
             (
                 EVENT_LOG_KEYSPACE,
@@ -1026,11 +1019,7 @@ impl UpdateCommitOperation {
         ];
         // The fence joins this transaction's read set, so a
         // departing holder's close conflicts an uncommitted write.
-        reads.extend(
-            self.fenced.iter().map(|(placement, _)| {
-                aruna_core::placement::fence::fence_read(&realm_id, placement)
-            }),
-        );
+        reads.extend(self.fence.reads());
         reads.extend(self.window.map(|checkpoint| {
             (
                 EVENT_LOG_KEYSPACE,
@@ -1067,20 +1056,15 @@ impl UpdateCommitOperation {
                 _ => return Err(UpdateDocumentError::RawLimit),
             };
         }
-        if fences.len() != self.fenced.len() {
+        let keys = self.fence.reads().into_iter().map(|(_, key)| key);
+        let rows: Vec<_> = keys.zip(fences.iter().cloned()).collect();
+        if fences.len() != rows.len() {
             return Err(UpdateDocumentError::Io(IoError::Unexpected {
                 expected: "one fence value per fenced bucket",
                 got: "another count of fence values",
             }));
         }
-        let admitted = self
-            .fenced
-            .iter()
-            .zip(fences)
-            .all(|((_, generation), value)| {
-                aruna_core::placement::fence::admits(value.as_ref(), *generation)
-            });
-        if !admitted {
+        if !self.fence.admits(&rows) {
             return Err(UpdateDocumentError::PlacementFenced);
         }
         let create: MetadataEventRecord = accepted_create

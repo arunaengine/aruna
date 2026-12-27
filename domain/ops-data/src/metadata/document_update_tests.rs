@@ -20,6 +20,7 @@ use aruna_core::metadata::{EventSize, MetadataLifecycleRecord};
 use aruna_core::storage_entries::{shard_revision_read, shard_revision_value};
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::placement::record::PlacementRef;
 
 use crate::metadata::checkpoint_window::{CheckpointWindowOperation, due};
 
@@ -649,6 +650,28 @@ fn fenced_commit(
     );
     let turn = commit.next(IoResult::Values(values));
     (commit, record, turn)
+}
+
+// A server that gave the shard away changes its documents until it closes them for its last report.
+// What it holds is never asked for that fence.
+#[test]
+fn left_documents_close() {
+    for (closed, is_open) in [(None, true), (Some(1), false)] {
+        let mut record = record(&actor());
+        let realm = activated_config(&mut record);
+        let mut commit = commit(&record, upsert());
+        commit.config.actor.node_id = iroh::SecretKey::from_bytes(&[77; 32]).public();
+        commit.realm_config = Some(realm);
+        let Ok(Next::Call(IoCall::Read(reads))) = to_sidecars(&mut commit, &record) else {
+            panic!("expected the sidecar and fence reads");
+        };
+        assert_eq!(reads.len(), 4, "both fences are read");
+        let mut values = sidecars(&record);
+        let closed = closed.map(|generation: u64| Value::from(generation.to_be_bytes().to_vec()));
+        values.extend([None, closed]);
+        let turn = commit.next(IoResult::Values(values));
+        assert_eq!(turn != Err(UpdateDocumentError::PlacementFenced), is_open);
+    }
 }
 
 #[test]

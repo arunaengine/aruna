@@ -255,7 +255,8 @@ impl DeleteDocumentOperation {
         // The deletion rides the bucket its create stamped, so it lands on the document's own topic.
         self.holder_peers = resolve_shard_holders(config, &record.placement);
         self.document_placement_ref = record.placement;
-        (self.fence).add(record.realm_id, config, [record.placement]);
+        let (realm_id, node_id) = (record.realm_id, self.actor.node_id);
+        (self.fence).add_document(realm_id, config, node_id, record.placement);
         Ok(())
     }
 

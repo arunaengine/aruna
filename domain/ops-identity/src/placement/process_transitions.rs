@@ -17,7 +17,9 @@ use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{FAMILY_OUTBOX_KEYSPACE, NODE_STATE_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::placement::fence::{fence_read, stored_generation};
+use aruna_core::placement::fence::{
+    document_fence_read, fence_read, stored_generation, write_generation,
+};
 use aruna_core::placement::holds_placement;
 use aruna_core::placement::transition::{
     TransitionRequest, expansion_buckets, holders_in_map, plan_transition,
@@ -256,6 +258,7 @@ impl ProcessTransitionsOperation {
                 let mut step = DrainStepOperation::new(realm_id, &transition, &placement, local);
                 step.families = FamilyBlockerOperation::new(&self.config, &transition, &placement);
                 step.held = holds_placement(&self.config, &placement, local);
+                step.present = write_generation(&self.config, &placement);
                 Ok(Next::Call(IoCall::child(step)))
             }
             Some(BucketWork::Barrier(index, placement)) => {
@@ -300,6 +303,8 @@ pub struct CloseFenceOperation {
     realm_id: RealmId,
     placement: PlacementRef,
     generation: u64,
+    /// Whether it is the second fence, for changes of documents alone.
+    documents: bool,
     attempts: usize,
 }
 
@@ -325,13 +330,25 @@ impl CloseFenceOperation {
             realm_id,
             placement,
             generation,
+            documents: false,
             attempts: 0,
+        }
+    }
+
+    /// Closes the bucket for changes of documents on a node that left it.
+    fn of_documents(realm_id: RealmId, placement: PlacementRef, generation: u64) -> Self {
+        Self {
+            documents: true,
+            ..Self::new(realm_id, placement, generation)
         }
     }
 
     fn attempt(&mut self) -> Next<()> {
         self.attempts += 1;
-        let (key_space, key) = fence_read(&self.realm_id, &self.placement);
+        let (key_space, key) = match self.documents {
+            true => document_fence_read(&self.realm_id, &self.placement),
+            false => fence_read(&self.realm_id, &self.placement),
+        };
         Next::Call(IoCall::child(FenceAttemptOperation {
             key_space,
             key,
@@ -355,6 +372,8 @@ struct DrainStepOperation {
     /// Whether a later cutover gave the bucket back. A holder publishes what a lost chain leaves,
     /// so its topic stays open for the winning one.
     held: bool,
+    /// The activation this node knows.
+    present: Option<u64>,
     /// The check of a bucket that holds job families, after the one of the document outbox.
     families: Option<FamilyBlockerOperation>,
     /// The frontier this node reported as its barrier; empty if a forced cutover did without.
@@ -368,6 +387,7 @@ enum DrainStage {
     Topic,
     Forget,
     Records,
+    Documents,
     Blocker,
     Position,
 }
@@ -433,9 +453,23 @@ impl Operation for DrainStepOperation {
                 Ok(Next::Call(IoCall::child(records)))
             }
             DrainStage::Records => match result.child::<bool, IoError>()? {
-                Ok(true) => Ok(self.blocker()),
+                // A change that began before the cutover may read the settings after it.
+                Ok(true) => {
+                    self.stage = DrainStage::Documents;
+                    let last = self.present.max(self.closed).unwrap_or_default();
+                    let ids = (self.realm_id, self.placement);
+                    let close = CloseFenceOperation::of_documents(ids.0, ids.1, last);
+                    Ok(Next::Call(IoCall::child(close)))
+                }
                 waits => {
                     debug!(?waits, "Transition drain waits for an accepted document");
+                    Ok(Next::Done(StepPlan::Pending))
+                }
+            },
+            DrainStage::Documents => match result.child::<(), IoError>()? {
+                Ok(()) => Ok(self.blocker()),
+                Err(error) => {
+                    debug!(%error, "Transition drain could not close the shard for documents");
                     Ok(Next::Done(StepPlan::Pending))
                 }
             },
@@ -494,6 +528,7 @@ impl DrainStepOperation {
             local,
             closed: bucket.map(|bucket| bucket.predecessor_epoch),
             held: false,
+            present: None,
             families: None,
             barrier: (transition.barriers.iter())
                 .find(|barrier| barrier.bucket == placement.shard && barrier.reported_by == local)
