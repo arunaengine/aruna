@@ -34,9 +34,12 @@ use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::blob::{BucketInfo, VersionKey, object_permission_path};
+use aruna_core::structs::storage::distribution::snapshot::DistributionView;
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::table_bucket::TableBucket;
 use aruna_core::types::{GroupId, Key};
+use aruna_ops_data::distribution::guard::GuardError;
+use aruna_ops_data::distribution::routing::{bound_view, lists_interval};
 use aruna_ops_data::s3::bucket::table::{ReadTableError, ReadTableOperation};
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
@@ -52,7 +55,7 @@ use byteview::ByteView;
 use serde_json::Value;
 use ulid::Ulid;
 
-use super::data::{ObjectAccessOperation, address_on};
+use super::data::{ObjectAccessOperation, address_on, known_part, whole_folder};
 use super::rules::{RESUMED_FILE, StartRulesOperation, bucket_name, rules_answer};
 use super::run::merge_run_inputs;
 use super::{RunChange, change_call, changed, events};
@@ -466,6 +469,18 @@ impl Operation for StartRunOperation {
                 version_id,
             } => self.check_retained(view, bucket, key, version_id, result),
             AdmitStep::DirBucket { view, bucket, key } => self.open_dir(view, bucket, key, result),
+            AdmitStep::DirWhole { view, scan, member } => {
+                // A name without `/` at its end may be a file of another node.
+                let name = match scan.folder {
+                    true => scan.prefix.as_str(),
+                    false => scan.prefix.trim_end_matches('/'),
+                };
+                let route = result
+                    .child::<DistributionView, GuardError>()?
+                    .and_then(|split| known_part(&split, member, name, (true, true)));
+                whole_folder(route, &format!("{}/{name}", scan.bucket))?;
+                self.list_dir(*view, *scan)
+            }
             AdmitStep::DirList { view, scan } => self.queue_listed(view, *scan, result),
             AdmitStep::DirAuth { view, scan } => self.check_entry(view, *scan, result),
             AdmitStep::Owner(view) => {
@@ -473,7 +488,14 @@ impl Operation for StartRunOperation {
                 self.next_input(*view)
             }
             AdmitStep::Output(view) => {
-                require_bucket(result, MISSING_OUTPUT)?;
+                let info = require_bucket(result, MISSING_OUTPUT)?;
+                self.check_ranges(*view, &info)
+            }
+            AdmitStep::OutputWhole(view) => {
+                let whole = result.child::<bool, GuardError>()?;
+                if !whole.map_err(|error| CatalogError::Unavailable(error.to_string()))? {
+                    return Err(CatalogError::Invalid(FAR_OUTPUT.into()));
+                }
                 self.check_table(*view)
             }
             AdmitStep::Table { view, bucket } => {
@@ -539,6 +561,7 @@ impl Operation for StartRunOperation {
                 | CatalogError::Forbidden
                 | CatalogError::FeatureOff(..)
                 | CatalogError::Invalid(_)
+                | CatalogError::Unsupported(_)
                 | CatalogError::Conflict(_)
                 | CatalogError::Capacity(_)
                 | CatalogError::TableBucket(_)
@@ -845,6 +868,22 @@ impl StartRunOperation {
         Ok(Next::Call(IoCall::child(access)))
     }
 
+    /// Asks whether this node takes every write below the output of a distributed bucket, as a run
+    /// writes its results and its own files there itself.
+    fn check_ranges(&mut self, view: VersionView, info: &BucketInfo) -> AdmitNext {
+        let output = self.request.output.as_ref();
+        let Some((binding, output)) = info.distribution.as_ref().zip(output) else {
+            return self.check_table(view);
+        };
+        let ask = match output.prefix.trim_end_matches('/') {
+            "" => lists_interval(binding, "", None),
+            // `0` is the character after `/`, so the bounds hold every key of the folder.
+            base => lists_interval(binding, &format!("{base}/"), Some(&format!("{base}0"))),
+        };
+        self.step = AdmitStep::OutputWhole(Box::new(view));
+        Ok(Next::Call(IoCall::child(ask)))
+    }
+
     /// Reads whether the output bucket is a table bucket, only once the caller may write the
     /// output, so the answer never tells another caller what the bucket is.
     fn check_table(&mut self, view: VersionView) -> AdmitNext {
@@ -898,7 +937,13 @@ impl StartRunOperation {
             checking: None,
             next_token: None,
         };
-        self.list_dir(*view, scan)
+        let Some(binding) = &info.distribution else {
+            return self.list_dir(*view, scan);
+        };
+        let (ask, member) = (bound_view(binding), binding.member_id);
+        let scan = Box::new(scan);
+        self.step = AdmitStep::DirWhole { view, scan, member };
+        Ok(Next::Call(IoCall::child(ask)))
     }
 
     fn list_dir(&mut self, view: VersionView, mut scan: DirScan) -> AdmitNext {
@@ -1529,6 +1574,8 @@ const MAX_DIR_PINS: usize = 4096;
 const DIR_LIST_PAGE: usize = 256;
 /// The refusal of an output bucket that is missing or of another group.
 const MISSING_OUTPUT: &str = "the output bucket does not exist";
+const FAR_OUTPUT: &str = "This node cannot write the whole output folder. Choose another folder, or \
+                          start the run on the node that holds it.";
 
 #[derive(Debug, PartialEq)]
 struct DirScan {
@@ -1569,6 +1616,11 @@ enum AdmitStep {
         bucket: String,
         key: String,
     },
+    DirWhole {
+        view: Box<VersionView>,
+        scan: Box<DirScan>,
+        member: Ulid,
+    },
     DirList {
         view: Box<VersionView>,
         scan: Box<DirScan>,
@@ -1579,6 +1631,7 @@ enum AdmitStep {
     },
     Owner(Box<VersionView>),
     Output(Box<VersionView>),
+    OutputWhole(Box<VersionView>),
     Table {
         view: Box<VersionView>,
         bucket: String,
@@ -1697,12 +1750,11 @@ fn gone() -> CatalogError {
 }
 
 /// A bucket answer; a missing bucket makes the request invalid with `missing` as the reason.
-fn require_bucket(result: IoResult, missing: &str) -> Result<(), CatalogError> {
+fn require_bucket(result: IoResult, missing: &str) -> Result<BucketInfo, CatalogError> {
     super::data::bucket_answer(result).map_err(|error| match error {
         CatalogError::NotFound => CatalogError::Invalid(missing.into()),
         other => other,
-    })?;
-    Ok(())
+    })
 }
 
 /// The owner answer of the output bucket; one of another group is refused as a missing one.
