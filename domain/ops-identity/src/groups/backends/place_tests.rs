@@ -685,6 +685,51 @@ async fn silent_server_links() {
 }
 
 #[tokio::test]
+async fn other_link_keeps() {
+    // Server 0 linked a bucket of server 1 while nobody answered. It hears of the overlap, and that
+    // it does not know every server. A link to another bucket then leaves the first one alone.
+    let mut realm = Realm::new(4).await;
+    let (owner, late) = (split(11), split(12));
+    realm.put(1, &owner).await;
+    realm.link(1, &owner, "lab").await.unwrap();
+    realm.save(1, &owner, "lab").await;
+    realm.put(0, &late).await;
+    (realm.servers[1].silent, realm.servers[2].silent) = (true, true);
+    realm.link(0, &late, "lab").await.unwrap();
+    realm.save(0, &late, "lab").await;
+    (realm.servers[1].silent, realm.servers[2].silent) = (false, false);
+    realm.configure_one(0, &[3]).await;
+    realm.pass(0).await;
+    assert_eq!(realm.link(0, &late, "raw").await, Ok(()));
+    let late = realm.get(0, &late).await.unwrap();
+    assert!(late.places().contains_key("lab"));
+    assert_eq!(late.may_delete("lab/raw/a.csv"), None);
+    realm.pass(1).await;
+    let owner = realm.get(1, &owner).await.unwrap();
+    assert_eq!(owner.may_delete("lab/raw/a.csv"), None);
+}
+
+#[tokio::test]
+async fn each_try_counts() {
+    // An answer after the first try may still be on its way when the second one is refused.
+    let mut realm = Realm::new(2).await;
+    let first = realm.connect(0, "raw").await.unwrap();
+    let asks = vec![PlaceAsk {
+        place: first.places().remove("").unwrap().0,
+        backend_id: Ulid::from_parts(NOW_MS, 5),
+        connecting: true,
+    }];
+    let mut rounds = Vec::new();
+    for _ in 0..2 {
+        let servers = [node(1), node(2)].into();
+        let answer = AnswerPlacesOperation::new(REALM, node(2), asks.clone(), servers);
+        realm.run(0, answer).await.unwrap();
+        rounds.push(realm.state(0, &first).await.round);
+    }
+    assert!(rounds[0] < rounds[1]);
+}
+
+#[tokio::test]
 async fn last_link_frees() {
     let mut realm = Realm::new(2).await;
     let (first, second) = (split(11), split(12));

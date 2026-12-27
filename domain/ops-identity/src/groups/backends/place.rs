@@ -196,8 +196,13 @@ impl AskPlacesOperation {
                     record.forget_place(&bucket);
                     continue;
                 }
+                // Only the new bucket is asked about, and only when no link asked for it before.
                 // Another server may have noted its own try here, which answers no question.
-                if self.connecting.is_some() && (state.kept || state.waiting.is_some()) {
+                let new = (self.connecting.as_ref()).is_none_or(|(_, name)| {
+                    let asked = state.waiting.is_some() || !state.asked.is_empty();
+                    *name == bucket && !state.kept && !asked
+                });
+                if !new {
                     continue;
                 }
                 let waiting = state.waiting.get_or_insert_with(|| self.servers.clone());
@@ -477,7 +482,7 @@ impl AnswerPlacesOperation {
     fn compare(&mut self, record: &mut GroupStorage) -> bool {
         let mut changed = false;
         for (bucket, (place, mut state)) in record.places() {
-            let (mut met, mut loses) = (None, false);
+            let (mut met, mut loses, mut tried) = (None, false, false);
             for (ask, found) in self.asks.iter().zip(&mut self.found) {
                 if ask.backend_id == record.backend_id || !place.overlaps(&ask.place) {
                     continue;
@@ -490,12 +495,14 @@ impl AnswerPlacesOperation {
                 };
                 *found = own.max(*found);
                 met = met.max(Some(!ask.connecting));
+                tried |= ask.connecting;
                 loses |= !ask.connecting && !stays;
             }
             // A personal computer gives way, and nobody can ask it whether it has left.
+            // Each try counts, as the peer's answer after its last one may still be on its way.
             let known = state.taken.get(&self.peer).copied();
-            let mut new = !self.device && known < met;
-            if let Some(met) = met.filter(|_| new) {
+            let mut new = !self.device && (known < met || tried);
+            if let Some(met) = known.max(met).filter(|_| new) {
                 state.taken.insert(self.peer, met);
             }
             if let Some(waiting) = state.waiting.as_mut().filter(|_| loses) {
