@@ -32,6 +32,7 @@ use aruna_core::user::id::UserId;
 use aruna_ops_work::federation::import::{
     BoundUploadOperation, GRANT_HEADER, ReadImportOperation, WriteImportOperation,
 };
+use aruna_ops_work::jobs::import::upload_store::ReadUploadOperation;
 use aruna_p2p::NetHandle;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 use aruna_runner::driver::DriverContext;
@@ -629,6 +630,39 @@ async fn losing_spool_discarded() {
     .unwrap()
     .unwrap();
     assert_eq!(discarded.expires_at_ms, 0);
+}
+
+#[tokio::test]
+async fn mismatched_spool_discarded() {
+    // A transfer that sent another artifact than its grant names leaves no file behind.
+    let fixture = fixture(false).await;
+    let intent = intent(&fixture, fixture.user);
+    let grant = grant(&intent, b"another artifact");
+    let key = import_key(&grant.payload, &intent.payload.destination).unwrap();
+    let upload = Ulid::generate();
+    seed_upload(&fixture, upload).await;
+    let context = fixture.state.get_ctx();
+    let read = || drive(ReadUploadOperation::new(upload), context.as_ref());
+    let sent = read().await.unwrap().unwrap();
+    let refused = bind_upload(&fixture.state, &intent, &grant, &key, &sent).await;
+    assert!(matches!(
+        refused,
+        Err(ServerError::Refused(_, "artifact_mismatch", _))
+    ));
+    assert_eq!(read().await.unwrap().unwrap().expires_at_ms, 0);
+}
+
+#[test]
+fn broken_pull_reported() {
+    let code = |error: BlobError| match pull_failed(CreateRoCrateError::Blob(error)) {
+        ServerError::Refused(StatusCode::BAD_GATEWAY, code, _) => Some(code),
+        _ => None,
+    };
+    let broken = BlobError::StreamFailed("connection closed".into());
+    assert_eq!(code(broken), Some("pull_unreachable"));
+    let longer = BlobError::SizeLimitExceeded { limit: 4 };
+    assert_eq!(code(longer), Some("artifact_mismatch"));
+    assert_eq!(code(BlobError::HandleMissing), None);
 }
 
 #[tokio::test]

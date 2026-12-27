@@ -344,6 +344,7 @@ impl ApplyChangeOperation {
             change,
             time_of(self.now_ms),
         )
+        .observed(self.link.sequence)
         .routed(self.route.take());
         Ok(Next::Call(IoCall::child(operation)))
     }

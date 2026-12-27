@@ -474,7 +474,11 @@ impl Operation for LatestVersionOperation {
             }
             LatestStep::Versions(local) => {
                 let page = source_read(result)?;
-                Self::found(&page["hits"]["hits"][0], local)
+                // The held record exists, so an empty answer is a search index that lags.
+                let latest = page["hits"]["hits"].get(0).ok_or_else(|| {
+                    TransferError::Retryable("the version search found no record".into())
+                })?;
+                Self::found(latest, local)
             }
         }
     }

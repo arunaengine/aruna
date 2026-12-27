@@ -852,6 +852,9 @@ pub struct ExportReportDetail {
 pub type ImportReportRow = JobReportRow<ImportReportDetail>;
 pub type ExportReportRow = JobReportRow<ExportReportDetail>;
 
+/// The version of a reported input whose copy record could not be read.
+pub const UNKNOWN_VERSION: &str = "unknown";
+
 /// What one line of a session job's report says.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionReportDetail {

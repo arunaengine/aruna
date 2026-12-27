@@ -877,17 +877,15 @@ pub async fn update_sync(
         let _ = drive(KickRepairOperation::new(), &context).await;
         return Err(error);
     }
-    let updated = match store_relationship(
-        &state,
-        relationship.clone(),
-        SyncRelationshipDirection::Outgoing,
-    )
-    .await
-    {
+    let store = StoreRelationshipOperation::update(relationship, before);
+    let updated = match drive(store, &context).await {
         Ok(updated) => updated,
         Err(error) => {
             let _ = drive(KickRepairOperation::new(), &context).await;
-            return Err(error);
+            return Err(match error {
+                SyncRelationshipError::NotFound => ServerError::NotFound,
+                error => ServerError::InternalError(error.into()),
+            });
         }
     };
     clear_repair(&state, &updated, SyncMirrorIntent::Reconcile).await;

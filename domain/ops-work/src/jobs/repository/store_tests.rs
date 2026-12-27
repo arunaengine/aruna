@@ -130,7 +130,8 @@ fn local_change_writes() {
         stored.link_id,
         LinkChange::Delete,
         time_of(NOW_MS),
-    );
+    )
+    .observed(stored.sequence);
     assert_eq!(operation.first(), Ok(Next::Call(IoCall::child(expected))));
     let answer = child::<Option<RepositoryLink>, LinkError>(Ok(None));
     assert_eq!(operation.next(answer), Ok(Next::Done(None)));

@@ -2,10 +2,13 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::tests::{plain_entity, source_scope, stored_candidate};
+use super::super::tests::{plain_entity, selected_scope, source_scope, stored_candidate};
 use super::*;
 use crate::jobs::import::job_call;
 use crate::jobs::repository::test_support::child;
+use aruna_core::archive_path::StorageKey;
+use aruna_core::structs::storage::encryption::BucketKeyRef;
+use aruna_core::structs::storage::format::{PithosLayout, StoredFormat};
 
 fn stops(cancelled: bool, shutdown: bool) -> IoResult {
     let stops = JobStops {
@@ -85,6 +88,59 @@ fn enough_copies_stop() {
     lookup.after = Some(Key::from(vec![1]));
     lookup.next_alias().unwrap();
     assert_eq!(lookup.step, HashStep::Holders);
+}
+
+/// A local copy whose stored bytes need a bucket key.
+fn keyed_candidate() -> ExportCandidate {
+    let mut keyed = stored_candidate();
+    let CandidateSource::Local { location, .. } = &mut keyed.source else {
+        panic!("a stored candidate is local");
+    };
+    let layout = PithosLayout {
+        stored_size: 9,
+        metadata_digest: [3; 32],
+        storage_generation: 1,
+    };
+    let key = BucketKeyRef::new(Ulid::from_bytes([1; 16]), 1);
+    location.format = StoredFormat::pithos(layout, key);
+    keyed
+}
+
+// The bucket of a plain copy may ask for a key by now, so a keyed copy that the caller may read
+// stays among those whose consent is checked.
+#[test]
+fn consent_sees_keyed() {
+    let (scope, state) = (selected_scope(), AliasState::default());
+    let mut lookup = HashCandidatesOperation::new(scope, [1; 32], None, Vec::new(), state);
+    let versions = (0..=MAX_LOCAL_CANDIDATES as u8).map(|id| Some(Ulid::from_bytes([id; 16])));
+    let mut copies: Vec<_> = (versions.map(|resolved_version| ExportCandidate {
+        resolved_version,
+        ..stored_candidate()
+    }))
+    .collect();
+    copies[0].source = keyed_candidate().source;
+    lookup.resolved = copies;
+    let Ok(Next::Done(found)) = lookup.next_alias() else {
+        panic!("an export into another realm asks no holders");
+    };
+    let keyed = found.candidates.iter().filter(|copy| !is_plain(copy));
+    assert_eq!(keyed.count(), 1);
+}
+
+// Copies that need a bucket key never hide a plain one behind them, which is tried first.
+#[test]
+fn keyed_copies_yield() {
+    let mut lookup = lookup(AliasState::default());
+    lookup.resolved = vec![keyed_candidate(); MAX_LOCAL_CANDIDATES];
+    lookup.after = Some(Key::from(vec![1]));
+    lookup.next_alias().unwrap();
+    assert_eq!(lookup.step, HashStep::Paths);
+    lookup.step = HashStep::Alias;
+    let plain = ResolveResult::Candidate(stored_candidate());
+    lookup
+        .next(child::<ResolveResult, ResolveError>(Ok(plain)))
+        .unwrap();
+    assert_eq!(lookup.candidates[0], stored_candidate());
 }
 
 // A known hash reuses its aliases and then asks for holders.
@@ -183,6 +239,54 @@ fn omitted_entity_skipped() {
     assert_eq!(
         resolve.first(),
         Ok(Next::Done((entity, AliasState::default())))
+    );
+}
+
+fn named_entity() -> ExportEntity {
+    let mut entity = plain_entity("s3://lab/a.txt");
+    entity.storage_key = Some(StorageKey {
+        bucket: "lab".into(),
+        key: "a.txt".into(),
+    });
+    entity
+}
+
+fn read_answer(found: ResolveResult) -> IoResult {
+    child::<ResolveResult, ResolveError>(Ok(found))
+}
+
+// A caller without READ learns nothing about a named key: it is never looked up.
+#[test]
+fn unreadable_key_denied() {
+    let aliases = AliasState::default();
+    let mut resolve = ResolveEntityOperation::new(source_scope(), named_entity(), aliases);
+    resolve.first().unwrap();
+    let Ok(Next::Done((entity, _))) = resolve.next(read_answer(ResolveResult::Denied)) else {
+        panic!("expected the entity without a lookup of its key");
+    };
+    assert_eq!(entity.omission, Some(ReasonCode::Denied));
+
+    let mut left_out = named_entity();
+    left_out.omission = Some(ReasonCode::External);
+    let aliases = AliasState::default();
+    let mut resolve = ResolveEntityOperation::new(selected_scope(), left_out.clone(), aliases);
+    resolve.first().unwrap();
+    assert_eq!(
+        resolve.next(read_answer(ResolveResult::Denied)),
+        Ok(Next::Done((left_out, AliasState::default())))
+    );
+}
+
+// A readable key without an exact version is looked up as before.
+#[test]
+fn readable_key_found() {
+    let aliases = AliasState::default();
+    let mut resolve = ResolveEntityOperation::new(source_scope(), named_entity(), aliases);
+    resolve.first().unwrap();
+    let head = resolve.head_call().unwrap();
+    assert_eq!(
+        resolve.next(read_answer(ResolveResult::Missing { hash: None })),
+        Ok(Next::Call(head))
     );
 }
 

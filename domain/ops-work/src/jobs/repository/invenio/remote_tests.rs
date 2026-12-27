@@ -289,6 +289,16 @@ fn older_record_lists() {
 }
 
 #[test]
+fn empty_listing_retries() {
+    let mut operation = after_connect();
+    operation.next(body(record(true))).unwrap();
+    assert!(matches!(
+        operation.next(body(json!({"hits": {"hits": []}}))),
+        Err(TransferError::Retryable(_))
+    ));
+}
+
+#[test]
 fn withdrawn_record_refused() {
     let mut operation = after_connect();
     assert_eq!(
