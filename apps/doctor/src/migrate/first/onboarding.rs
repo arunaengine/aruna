@@ -8,16 +8,16 @@ use crate::explorer::ExplorerError;
 use aruna_core::keyspaces::ONBOARDING_KEYSPACE;
 use aruna_core::onboarding::OnboardingSecretRecord;
 use aruna_ops_identity::onboarding::create_secret::{SECRET_RECORD_PREFIX, secret_expiry_key};
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, Readable};
 
 /// The index rows the stored secrets lack, with how many secrets were read. A secret that does
 /// not decode is added to `unknown` and gets no row.
 pub(super) fn expiry_rows(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     unknown: &mut Vec<String>,
 ) -> Result<Rewrites, ExplorerError> {
-    let read = db.read_tx();
+    let read = db.snapshot();
     let (mut scanned, mut rows) = (0, Vec::new());
     for entry in read.prefix(keyspace, SECRET_RECORD_PREFIX) {
         let (key, value) = entry.into_inner()?;

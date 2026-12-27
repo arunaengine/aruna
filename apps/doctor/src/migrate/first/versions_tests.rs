@@ -5,6 +5,7 @@
 use super::super::migrate_output;
 use super::super::tests::{read, strip, write};
 use super::*;
+use crate::tests::fixtures::open_database;
 use aruna_core::keyspaces::{BLOB_VERSIONS_KEYSPACE, CONNECTOR_REFERENCE_KEYSPACE};
 use aruna_core::structs::execution::source_connector::SourceConnectorKind;
 use aruna_core::structs::execution::staging::{PortableSourceDescriptor, StagingStrategy};
@@ -513,14 +514,14 @@ fn imported(path: &str) -> BlobVersion {
 fn write_imported(path: &std::path::Path, count: usize) {
     use aruna_core::keyspaces::BLOB_HEAD_KEYSPACE;
     use aruna_core::structs::storage::blob::{BlobHeadKey, CurrentVersionPointer};
-    use fjall::KeyspaceCreateOptions;
-    let db = fjall::OptimisticTxDatabase::builder(path).open().unwrap();
-    let open = |name| db.keyspace(name, KeyspaceCreateOptions::default).unwrap();
+    use commonstorage::KeyspaceOptions;
+    let db = open_database(path);
+    let open = |name| db.keyspace(name, KeyspaceOptions::default()).unwrap();
     let versions = open(BLOB_VERSIONS_KEYSPACE);
     let index = open(CONNECTOR_REFERENCE_KEYSPACE);
     let heads = open(BLOB_HEAD_KEYSPACE);
     for chunk in (0..count).collect::<Vec<_>>().chunks(50_000) {
-        let mut txn = db.write_tx().unwrap();
+        let mut txn = db.transaction().unwrap();
         for &at in chunk {
             let name = format!("genomes/{at:09}.gff");
             let id = ulid::Ulid::from_parts(at as u64, 7);
@@ -534,7 +535,7 @@ fn write_imported(path: &std::path::Path, count: usize) {
             let pointer = CurrentVersionPointer::new(id).to_bytes().unwrap();
             txn.insert(&heads, head, pointer);
         }
-        txn.commit().unwrap().unwrap();
+        txn.commit().unwrap();
     }
 }
 

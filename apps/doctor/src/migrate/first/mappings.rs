@@ -9,7 +9,7 @@ use super::{Rewrites, decode_error};
 use crate::explorer::ExplorerError;
 use aruna_core::document::DocumentTarget;
 use aruna_core::structs::persistent_id::{PersistentIdMapping, secondary_index_entries};
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, Readable};
 use std::collections::BTreeMap;
 
 /// Identifier index rows to write and to remove so the index matches the mappings.
@@ -23,14 +23,14 @@ type Rewrite = fn(&[u8]) -> Result<Option<Vec<u8>>, postcard::Error>;
 /// Queued publishes carry the row bytes, so a legacy row of a `kind` target inside one is
 /// re-encoded with `rewrite`.
 pub(super) fn outbox_rows(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     name: &str,
     (kind, rewrite): (fn(&DocumentTarget) -> bool, Rewrite),
 ) -> Result<Rewrites, ExplorerError> {
     let mut scanned = 0;
     let mut rows = Vec::new();
-    for entry in db.read_tx().iter(keyspace) {
+    for entry in db.snapshot().iter(keyspace) {
         let (key, value) = entry.into_inner()?;
         scanned += 1;
         let mut record = outbox_record(&value).map_err(|error| decode_error(name, &key, error))?;
@@ -54,10 +54,10 @@ pub(super) fn outbox_rows(
 
 /// Compares the index with the rows the mappings need, reading `rewrites` over stored rows.
 pub(super) fn index_rebuild(
-    db: &OptimisticTxDatabase,
-    mappings: &OptimisticTxKeyspace,
+    db: &Database,
+    mappings: &Keyspace,
     rewrites: &[(Vec<u8>, Vec<u8>)],
-    index: &OptimisticTxKeyspace,
+    index: &Keyspace,
     name: &str,
 ) -> Result<IndexRebuild, ExplorerError> {
     let rewrites: BTreeMap<&[u8], &[u8]> = rewrites
@@ -65,7 +65,7 @@ pub(super) fn index_rebuild(
         .map(|(key, value)| (key.as_slice(), value.as_slice()))
         .collect();
     let mut wanted = BTreeMap::new();
-    for entry in db.read_tx().iter(mappings) {
+    for entry in db.snapshot().iter(mappings) {
         let (key, stored) = entry.into_inner()?;
         let value = rewrites.get(key.as_ref()).copied().unwrap_or(&stored);
         let mapping = PersistentIdMapping::from_bytes(value)
@@ -75,7 +75,7 @@ pub(super) fn index_rebuild(
         }
     }
     let mut removes = Vec::new();
-    for entry in db.read_tx().iter(index) {
+    for entry in db.snapshot().iter(index) {
         let (key, value) = entry.into_inner()?;
         match wanted.get(key.as_ref()) {
             Some(expected) if expected.as_slice() == value.as_ref() => {

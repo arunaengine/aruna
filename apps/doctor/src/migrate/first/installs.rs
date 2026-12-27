@@ -11,7 +11,7 @@ use aruna_core::plugin_installs::{InstallState, PluginInstall, Prerequisite, Wid
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::types::{GroupId, RoleId};
 use aruna_core::user::id::UserId;
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, Readable};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use ulid::Ulid;
@@ -46,13 +46,13 @@ pub(super) fn queued_install(value: &[u8]) -> Option<DocumentOutboxRecord> {
 /// Queued install writes this node originated, in the current shape. This node signs them when
 /// it publishes; a relayed one keeps the origin signature over its old bytes and stops the run.
 pub(super) fn outbox_rows(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     name: &str,
 ) -> Result<Rewrites, ExplorerError> {
     let mut scanned = 0;
     let mut rows = Vec::new();
-    for entry in db.read_tx().iter(keyspace) {
+    for entry in db.snapshot().iter(keyspace) {
         let (key, value) = entry.into_inner()?;
         scanned += 1;
         if postcard::from_bytes::<DocumentOutboxRecord>(&value).is_ok() {

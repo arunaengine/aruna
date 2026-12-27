@@ -10,7 +10,7 @@ use crate::explorer::ExplorerError;
 use aruna_core::keyspaces::{UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE};
 use aruna_core::structs::storage::blob::BlobCleanupWork;
 use aruna_core::structs::storage::multipart::{MultipartPart, MultipartPartKey, MultipartUpload};
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, Readable};
 use std::collections::BTreeSet;
 use ulid::Ulid;
 
@@ -58,13 +58,13 @@ fn older_upload(value: &[u8]) -> bool {
 /// such an upload; no blob of either is queued. A numbered database holds current rows only, so
 /// there a row that reads as an older layout is a torn one and stays too.
 pub(super) fn stale_uploads(
-    db: &OptimisticTxDatabase,
-    uploads: &OptimisticTxKeyspace,
-    parts: &OptimisticTxKeyspace,
+    db: &Database,
+    uploads: &Keyspace,
+    parts: &Keyspace,
     unnumbered: bool,
     unknown: &mut Vec<String>,
 ) -> Result<UploadCleanup, ExplorerError> {
-    let read = db.read_tx();
+    let read = db.snapshot();
     let mut cleanup = UploadCleanup {
         scanned: 0,
         uploads: Vec::new(),

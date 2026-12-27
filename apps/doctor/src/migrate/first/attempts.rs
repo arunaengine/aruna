@@ -11,7 +11,7 @@ use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::job::local::{
     AttemptControl, AttemptIntent, attempt_control_key,
 };
-use fjall::{OptimisticTxDatabase, Readable};
+use commonstorage::{Database, Readable};
 
 use super::families::Removal;
 use super::{compute, existing, jobs};
@@ -24,16 +24,13 @@ const REMOVING_EXECUTOR: &str = "docker";
 /// One line per attempt that a job of `removal` holds on an outside executor and that has not
 /// finished: an execution that ran or may run there, or, once it settled, the cleanup it owes
 /// until it succeeded or a tombstone removed the attempt. Each attempt epoch is listed once.
-pub(super) fn left_behind(
-    db: &OptimisticTxDatabase,
-    removal: &Removal,
-) -> Result<Vec<String>, ExplorerError> {
+pub(super) fn left_behind(db: &Database, removal: &Removal) -> Result<Vec<String>, ExplorerError> {
     let mut left = Vec::new();
     let mut listed = BTreeSet::new();
     let Some(keyspace) = existing(db, JOB_KEYSPACE)? else {
         return Ok(left);
     };
-    for entry in db.read_tx().iter(&keyspace) {
+    for entry in db.snapshot().iter(&keyspace) {
         let (_, value) = entry.into_inner()?;
         let Some(record) = jobs::any_record(&value) else {
             continue;
@@ -94,12 +91,12 @@ pub(super) fn refusal(left: &[String]) -> ExplorerError {
 
 /// Whether the attempt control row of `job_id` at `epoch` holds the tombstone a cleanup records
 /// once the attempt is gone from its executor.
-fn tombstoned(db: &OptimisticTxDatabase, job_id: JobId, epoch: u64) -> Result<bool, ExplorerError> {
+fn tombstoned(db: &Database, job_id: JobId, epoch: u64) -> Result<bool, ExplorerError> {
     let Some(rows) = existing(db, ATTEMPT_CONTROL_KEYSPACE)? else {
         return Ok(false);
     };
     let Some(value) = db
-        .read_tx()
+        .snapshot()
         .get(&rows, attempt_control_key(job_id, epoch))?
     else {
         return Ok(false);

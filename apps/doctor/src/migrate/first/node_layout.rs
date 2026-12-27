@@ -7,16 +7,16 @@ use crate::explorer::ExplorerError;
 use crate::migrate::PREPARED_LAYOUT;
 use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
 use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, decode_layout, encode_layout};
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, PersistMode, Readable};
+use commonstorage::{Database, Durability, KeyspaceOptions, Readable};
 
 /// The stored layout number, or `None` when the database holds none yet.
-pub(crate) fn stored_layout(db: &OptimisticTxDatabase) -> Result<Option<u32>, ExplorerError> {
+pub(crate) fn stored_layout(db: &Database) -> Result<Option<u32>, ExplorerError> {
     // Opening a missing keyspace would create it.
-    if !db.keyspace_exists(NODE_STATE_KEYSPACE) {
+    if !db.keyspace_exists(NODE_STATE_KEYSPACE)? {
         return Ok(None);
     }
-    let rows = db.keyspace(NODE_STATE_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let Some(value) = db.read_tx().get(&rows, LAYOUT_ROW)? else {
+    let rows = db.keyspace(NODE_STATE_KEYSPACE, KeyspaceOptions::default())?;
+    let Some(value) = db.snapshot().get(&rows, LAYOUT_ROW)? else {
         return Ok(None);
     };
     decode_layout(&value)
@@ -26,24 +26,19 @@ pub(crate) fn stored_layout(db: &OptimisticTxDatabase) -> Result<Option<u32>, Ex
 
 /// Marks the database with the layout number of the first steps, synced to disk before the run reports.
 /// A database that already holds it is left alone.
-pub(super) fn write_layout(
-    db: &OptimisticTxDatabase,
-    stored: Option<u32>,
-) -> Result<u32, ExplorerError> {
+pub(super) fn write_layout(db: &Database, stored: Option<u32>) -> Result<u32, ExplorerError> {
     if stored == Some(PREPARED_LAYOUT) {
         return Ok(PREPARED_LAYOUT);
     }
-    let rows = db.keyspace(NODE_STATE_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let mut txn = db.write_tx()?;
+    let rows = db.keyspace(NODE_STATE_KEYSPACE, KeyspaceOptions::default())?;
+    let mut txn = db.transaction()?;
     txn.insert(
         rows.clone(),
         LAYOUT_ROW,
         encode_layout(PREPARED_LAYOUT).to_vec(),
     );
-    txn.commit()?.map_err(|_| {
-        ExplorerError::Decode("migration conflicted with a running node".to_string())
-    })?;
-    db.persist(PersistMode::SyncAll)?;
+    txn.commit()?;
+    db.sync(Durability::SyncAll)?;
     Ok(PREPARED_LAYOUT)
 }
 
@@ -52,8 +47,9 @@ pub(super) mod tests {
     use super::super::migrate_output;
     use super::super::tests::{node_state, read, write};
     use super::*;
+    use crate::copy::tests::node_rows;
+    use crate::tests::fixtures::open_database;
     use aruna_core::keyspaces::{ADMIN_AUDIT_KEYSPACE, FAMILY_RECORD_KEYSPACE};
-    use std::collections::BTreeMap;
     use std::path::Path;
     use tempfile::tempdir;
 
@@ -62,33 +58,8 @@ pub(super) mod tests {
         read(path, NODE_STATE_KEYSPACE).remove(LAYOUT_ROW)
     }
 
-    /// The keyspace names, sorted, so a run that created an empty keyspace shows.
     pub(crate) fn keyspace_names(path: &Path) -> Vec<String> {
-        let db = OptimisticTxDatabase::builder(path).open().unwrap();
-        let mut names: Vec<String> = db
-            .list_keyspace_names()
-            .into_iter()
-            .map(|name| String::from(&*name))
-            .collect();
-        names.sort();
-        names
-    }
-
-    /// Every row of every keyspace, so a refused run can be shown to have written nothing.
-    fn all_rows(path: &Path) -> BTreeMap<(String, Vec<u8>), Vec<u8>> {
-        let db = OptimisticTxDatabase::builder(path).open().unwrap();
-        let mut rows = BTreeMap::new();
-        for name in db.list_keyspace_names() {
-            let keyspace = db
-                .inner()
-                .keyspace(&name, KeyspaceCreateOptions::default)
-                .unwrap();
-            for guard in keyspace.iter() {
-                let (key, value) = guard.into_inner().unwrap();
-                rows.insert((String::from(&*name), key.to_vec()), value.to_vec());
-            }
-        }
-        rows
+        open_database(path).keyspace_names().unwrap()
     }
 
     #[test]
@@ -135,7 +106,7 @@ pub(super) mod tests {
         let path = temp.path().join("db");
         node_state(&path);
         write(&path, NODE_STATE_KEYSPACE, vec![(LAYOUT_ROW, vec![1])]);
-        let before = all_rows(&path);
+        let before = node_rows(&path);
         let names = keyspace_names(&path);
 
         let error = migrate_output(path.to_str().unwrap()).unwrap_err();
@@ -146,7 +117,7 @@ pub(super) mod tests {
             hex::encode(LAYOUT_ROW)
         );
         assert_eq!(error.to_string(), expected);
-        assert_eq!(all_rows(&path), before);
+        assert_eq!(node_rows(&path), before);
         assert_eq!(keyspace_names(&path), names);
     }
 

@@ -31,7 +31,7 @@ use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
 use aruna_ops_work::jobs::export::ExportCheckpoint;
 use aruna_ops_work::jobs::import::ImportCheckpoint;
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, Readable};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use ulid::Ulid;
@@ -40,14 +40,14 @@ use ulid::Ulid;
 /// spec gets the plan digest of its rewritten payload, so a retry with the same idempotency key
 /// still matches. A staging spec stored before layout 1 takes the identity of its local bucket.
 pub(super) fn job_rows(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     name: &str,
     buckets: &BTreeMap<String, BucketIdentity>,
 ) -> Result<Rewrites, ExplorerError> {
     let mut scanned = 0;
     let mut rows = Vec::new();
-    for entry in db.read_tx().iter(keyspace) {
+    for entry in db.snapshot().iter(keyspace) {
         let (key, value) = entry.into_inner()?;
         scanned += 1;
         if reads_whole::<JobRecord>(&value) {
@@ -141,8 +141,8 @@ fn input_record(old: InputJob) -> JobRecord {
 
 /// Dedup rows that name a rewritten job with another plan digest than the job now has.
 pub(super) fn dedup_rows(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     jobs: &[(Vec<u8>, Vec<u8>)],
     name: &str,
 ) -> Result<Rewrites, ExplorerError> {
@@ -156,7 +156,7 @@ pub(super) fn dedup_rows(
     }
     let mut scanned = 0;
     let mut rows = Vec::new();
-    for entry in db.read_tx().iter(keyspace) {
+    for entry in db.snapshot().iter(keyspace) {
         let (key, value) = entry.into_inner()?;
         scanned += 1;
         let (job_id, stored) =
@@ -180,8 +180,8 @@ pub(super) enum Checkpoint {
 
 /// The checkpoint shape of every RO-Crate job, read from the records after their rewrite.
 pub(super) fn checkpoint_kinds(
-    db: &OptimisticTxDatabase,
-    records: &OptimisticTxKeyspace,
+    db: &Database,
+    records: &Keyspace,
     rewrites: &[(Vec<u8>, Vec<u8>)],
     name: &str,
 ) -> Result<BTreeMap<Vec<u8>, Checkpoint>, ExplorerError> {
@@ -190,7 +190,7 @@ pub(super) fn checkpoint_kinds(
         .map(|(key, value)| (key.as_slice(), value.as_slice()))
         .collect();
     let mut kinds = BTreeMap::new();
-    for entry in db.read_tx().iter(records) {
+    for entry in db.snapshot().iter(records) {
         let (key, stored) = entry.into_inner()?;
         let value = rewrites.get(key.as_ref()).copied().unwrap_or(&stored);
         let record =
@@ -208,8 +208,8 @@ pub(super) fn checkpoint_kinds(
 /// Export checkpoints gained leading repository fields and import checkpoints trailing
 /// ones. Their types are private, so the defaults are spliced in and checked by decoding.
 pub(super) fn checkpoint_rows(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     kinds: &BTreeMap<Vec<u8>, Checkpoint>,
     name: &str,
 ) -> Result<Rewrites, ExplorerError> {
@@ -229,7 +229,7 @@ pub(super) fn checkpoint_rows(
         .map_err(|error| ExplorerError::Decode(error.to_string()))?;
     let mut scanned = 0;
     let mut rows = Vec::new();
-    for entry in db.read_tx().iter(keyspace) {
+    for entry in db.snapshot().iter(keyspace) {
         let (key, value) = entry.into_inner()?;
         let Some(kind) = kinds.get(key.as_ref()) else {
             continue;

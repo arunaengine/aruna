@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use aruna_core::keyspaces::FAMILY_PRUNE_KEYSPACE;
 use aruna_core::structs::execution::job::family::{JobFamilyId, SubmissionId};
 use aruna_core::structs::execution::job::record_keys::{prune_rows, prune_slot_key};
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, KeyspaceOptions, Readable};
 
 use crate::explorer::ExplorerError;
 
@@ -21,15 +21,15 @@ const BATCH_FAMILIES: usize = 256;
 /// fresh record would be. Runs after the main commit, so a removed family gets no row; answers how
 /// many families it scheduled. Reads keys only; a family's keys are adjacent in each keyspace.
 pub(super) fn missing_index(
-    db: &OptimisticTxDatabase,
-    families: [&OptimisticTxKeyspace; 3],
+    db: &Database,
+    families: [&Keyspace; 3],
     now_ms: u64,
 ) -> Result<usize, ExplorerError> {
-    let index = db.keyspace(FAMILY_PRUNE_KEYSPACE, KeyspaceCreateOptions::default)?;
+    let index = db.keyspace(FAMILY_PRUNE_KEYSPACE, KeyspaceOptions::default())?;
     let (mut batch, mut scheduled) = (BTreeSet::new(), 0);
     for keyspace in families {
         let mut last = None;
-        for entry in db.read_tx().iter(keyspace) {
+        for entry in db.snapshot().iter(keyspace) {
             let key = entry.key()?;
             let Some(Ok(family)) = key.get(..FAMILY_BYTES).map(<[u8; FAMILY_BYTES]>::try_from)
             else {
@@ -49,12 +49,12 @@ pub(super) fn missing_index(
 /// Writes the index rows of each family in `batch` that has none yet, in one transaction, so a
 /// family another batch or keyspace already scheduled is skipped.
 fn schedule(
-    db: &OptimisticTxDatabase,
-    index: &OptimisticTxKeyspace,
+    db: &Database,
+    index: &Keyspace,
     batch: BTreeSet<[u8; FAMILY_BYTES]>,
     now_ms: u64,
 ) -> Result<usize, ExplorerError> {
-    let mut txn = db.write_tx()?;
+    let mut txn = db.transaction()?;
     let mut scheduled = 0;
     for bytes in batch {
         let family = family_of(bytes);
@@ -69,9 +69,7 @@ fn schedule(
     if scheduled == 0 {
         return Ok(0);
     }
-    txn.commit()?.map_err(|_| {
-        ExplorerError::Decode("the prune index backfill conflicted with a running node".into())
-    })?;
+    txn.commit()?;
     Ok(scheduled)
 }
 

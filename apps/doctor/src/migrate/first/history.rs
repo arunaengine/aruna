@@ -9,8 +9,9 @@ use aruna_core::reducer::paths::{config_node_path, node_history_path};
 use aruna_core::reducer::{AdminAttributeVersion, AdminDocumentState, decode_reducer_state};
 use aruna_core::storage_entries::reducer_state_key;
 use aruna_core::structs::identity::realm::RealmNodeKind;
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, Readable};
 use serde::Serialize;
+use std::collections::btree_map::Entry;
 
 /// Realm config states carry this key byte; other reducer states are not read.
 const CONFIG_STATE: u8 = b'c';
@@ -18,13 +19,10 @@ const CONFIG_STATE: u8 = b'c';
 /// The realm config reducer states that hold nodes without a history entry, each with the
 /// entries their add events would have written. A state another node already backfilled, or a
 /// rerun, rewrites nothing.
-pub(super) fn legacy_states(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
-) -> Result<Rewrites, ExplorerError> {
+pub(super) fn legacy_states(db: &Database, keyspace: &Keyspace) -> Result<Rewrites, ExplorerError> {
     let mut scanned = 0;
     let mut rows = Vec::new();
-    for entry in db.read_tx().prefix(keyspace, [CONFIG_STATE]) {
+    for entry in db.snapshot().prefix(keyspace, [CONFIG_STATE]) {
         let (key, value) = entry.into_inner()?;
         let Ok(mut state) = decode_reducer_state(&value) else {
             continue;
@@ -67,10 +65,9 @@ fn keep_history(state: &mut AdminDocumentState) -> usize {
             let Ok(value) = serde_json::to_string(&NodeAdd::Added { dot }) else {
                 continue;
             };
-            let value = Some(value);
-            if !state.user_subject_ids.contains_key(&path) {
-                let version = AdminAttributeVersion { value, dot };
-                state.user_subject_ids.insert(path, version);
+            if let Entry::Vacant(entry) = state.user_subject_ids.entry(path) {
+                let value = Some(value);
+                entry.insert(AdminAttributeVersion { value, dot });
                 written += 1;
             }
         }
@@ -87,6 +84,7 @@ enum NodeAdd {
 #[cfg(test)]
 mod tests {
     use super::super::migrate_output;
+    use crate::tests::fixtures::open_database;
     use aruna_core::admin_documents::{AdminDocumentOperation, AdminDocumentTarget};
     use aruna_core::keyspaces::DOCUMENT_STATE_KEYSPACE;
     use aruna_core::reducer::paths::NODE_HISTORY_PREFIX;
@@ -95,7 +93,7 @@ mod tests {
     use aruna_core::structs::identity::auth::Actor;
     use aruna_core::structs::identity::realm::{RealmId, RealmNodeKind};
     use aruna_core::user::id::UserId;
-    use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, Readable};
+    use commonstorage::{KeyspaceOptions, Readable};
     use ulid::Ulid;
 
     // A realm config state from before the node history: the migration adds the entries the
@@ -124,13 +122,13 @@ mod tests {
             .retain(|path, _| !path.starts_with(NODE_HISTORY_PREFIX));
         let key = reducer_state_key(&state.target);
         {
-            let db = OptimisticTxDatabase::builder(dir.path()).open().unwrap();
+            let db = open_database(dir.path());
             let rows = db
-                .keyspace(DOCUMENT_STATE_KEYSPACE, KeyspaceCreateOptions::default)
+                .keyspace(DOCUMENT_STATE_KEYSPACE, KeyspaceOptions::default())
                 .unwrap();
-            let mut txn = db.write_tx().unwrap();
+            let mut txn = db.transaction().unwrap();
             txn.insert(rows, key.to_vec(), postcard::to_allocvec(&state).unwrap());
-            txn.commit().unwrap().unwrap();
+            txn.commit().unwrap();
         }
         let database = dir.path().to_str().unwrap();
         let output = migrate_output(database).unwrap();
@@ -143,11 +141,11 @@ mod tests {
         );
         let again = migrate_output(database).unwrap();
         assert_eq!(again.node_histories_rewritten, 0);
-        let db = OptimisticTxDatabase::builder(dir.path()).open().unwrap();
+        let db = open_database(dir.path());
         let rows = db
-            .keyspace(DOCUMENT_STATE_KEYSPACE, KeyspaceCreateOptions::default)
+            .keyspace(DOCUMENT_STATE_KEYSPACE, KeyspaceOptions::default())
             .unwrap();
-        let stored = db.read_tx().get(&rows, key.as_ref()).unwrap().unwrap();
+        let stored = db.snapshot().get(&rows, key.as_ref()).unwrap().unwrap();
         let stored = decode_reducer_state(&stored).unwrap();
         assert_eq!(stored, kept, "the entries match what the add event wrote");
         assert_eq!(stored.node_intervals().len(), 1);

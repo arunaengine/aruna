@@ -16,7 +16,7 @@ use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::blob::{BucketIdentity, BucketInfo};
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, Readable};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::SystemTime;
@@ -57,8 +57,8 @@ impl From<LegacyStaging> for StagingJobSpec {
 
 /// Local bucket identities by name, reading `rewrites` over the stored rows.
 pub(super) fn identities(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     rewrites: &[(Vec<u8>, Vec<u8>)],
     name: &str,
 ) -> Result<BTreeMap<String, BucketIdentity>, ExplorerError> {
@@ -67,7 +67,7 @@ pub(super) fn identities(
         .map(|(key, value)| (key.as_slice(), value.as_slice()))
         .collect();
     let mut identities = BTreeMap::new();
-    for entry in db.read_tx().iter(keyspace) {
+    for entry in db.snapshot().iter(keyspace) {
         let (key, stored) = entry.into_inner()?;
         let value = rewrites.get(key.as_ref()).copied().unwrap_or(&stored);
         let bucket =
@@ -165,14 +165,14 @@ fn is_lane_bound(key: &[u8]) -> bool {
 }
 
 pub(super) fn checkpoint_rows(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     name: &str,
 ) -> Result<Checkpoints, ExplorerError> {
     let mut rows = Vec::new();
     let mut restarted = Vec::new();
     let mut scanned = 0;
-    for entry in db.read_tx().iter(keyspace) {
+    for entry in db.snapshot().iter(keyspace) {
         let (key, value) = entry.into_inner()?;
         scanned += 1;
         if is_lane_bound(&key) {

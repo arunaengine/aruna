@@ -5,6 +5,7 @@
 use super::super::migrate_output;
 use super::super::tests::{read, write};
 use super::*;
+use crate::tests::fixtures::open_database;
 use aruna_core::keyspaces::{
     BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE, COPY_WAIT_KEYSPACE,
     IRI_INDEX_KEYSPACE, PLAINTEXT_COPY_KEYSPACE, REFRESH_JOB_KEYSPACE, REPLICATION_JOB_KEYSPACE,
@@ -24,6 +25,7 @@ use aruna_core::structs::storage::format::{EncodingClass, StoredFormat};
 use aruna_core::structs::storage::replication_queue::ReplicationMode;
 use aruna_core::structs::storage::replication_queue::{ReplicateScopeInput, ReplicateScopeTarget};
 use aruna_core::user::id::UserId;
+use commonstorage::KeyspaceOptions;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::time::SystemTime;
@@ -476,9 +478,9 @@ fn batches_blob_heads() {
     );
     let deleted = HashSet::from([VersionKey::new("b", "k3", v3).to_bytes().unwrap()]);
 
-    let db = OptimisticTxDatabase::builder(&path).open().unwrap();
+    let db = open_database(&path);
     let heads = db
-        .keyspace(BLOB_HEAD_KEYSPACE, fjall::KeyspaceCreateOptions::default)
+        .keyspace(BLOB_HEAD_KEYSPACE, KeyspaceOptions::default())
         .unwrap();
 
     assert_eq!(blob_head_batches(&db, &heads, &deleted, 2).unwrap(), 4);

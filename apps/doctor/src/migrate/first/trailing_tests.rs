@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::super::migrate_output;
+use super::super::old_types::WorkflowRunRecord;
 use super::super::tests::{node_state, read, write};
 use super::*;
+use crate::tests::fixtures::open_database;
 use aruna_core::document::{
     DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentOutboxRecord,
     DocumentSyncRevision, DocumentTarget,
@@ -28,7 +30,7 @@ use aruna_core::task::{PersistedTaskTimer, TaskKey};
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
 use aruna_storage::task_timers::NO_ADMISSION;
-use fjall::KeyspaceCreateOptions;
+use commonstorage::KeyspaceOptions;
 use serde::Deserialize;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -310,12 +312,10 @@ fn mirror_gains_rollback() {
     assert_eq!(stored[[6; 16].as_slice()], current);
 }
 
-fn audit_rows(path: &Path) -> (OptimisticTxDatabase, OptimisticTxKeyspace) {
-    let db = OptimisticTxDatabase::builder(path)
-        .open()
-        .expect("database opens");
+fn audit_rows(path: &Path) -> (Database, Keyspace) {
+    let db = open_database(path);
     let keyspace = db
-        .keyspace(ADMIN_AUDIT_KEYSPACE, KeyspaceCreateOptions::default)
+        .keyspace(ADMIN_AUDIT_KEYSPACE, KeyspaceOptions::default())
         .expect("keyspace opens");
     (db, keyspace)
 }
@@ -822,9 +822,7 @@ fn upgrades_feature_records() {
     use aruna_core::structs::execution::workflow::{
         StoredWorkflowLanguage, WorkflowRecord, WorkflowVisibility, workflow_key,
     };
-    use aruna_core::structs::execution::workflow_run::{
-        CacheScope, RunState, WorkflowRunRecord, run_key,
-    };
+    use aruna_core::structs::execution::workflow_run::{CacheScope, RunState, run_key};
     use aruna_core::structs::storage::backend_import::{WriteIntent, intent_key};
     use aruna_core::structs::storage::blob::BackendRef;
 
@@ -992,8 +990,10 @@ fn upgrades_feature_records() {
     let wf: WorkflowRecord =
         postcard::from_bytes(&read(&path, WORKFLOW_KEYSPACE)[wf_k.as_ref()]).unwrap();
     assert_eq!(wf.automation_id, None);
-    let run =
-        WorkflowRunRecord::from_bytes(&read(&path, WORKFLOW_RUN_KEYSPACE)[run_k.as_ref()]).unwrap();
+    let run = postcard::from_bytes::<WorkflowRunRecord>(
+        &read(&path, WORKFLOW_RUN_KEYSPACE)[run_k.as_ref()],
+    )
+    .unwrap();
     assert!(run.secrets.is_empty() && run.limits.is_none() && run.applet.is_none());
     let applets = read(&path, APPLETS_KEYSPACE);
     let applet: Applet = postcard::from_bytes(&applets[applet_k.as_ref()]).unwrap();
@@ -1075,7 +1075,7 @@ fn grants_gain_session() {
         ExecutionSpec, InputMode, InputSelection, InputSource,
     };
     use aruna_core::structs::execution::workflow_run::{
-        CacheScope, PrecapturedInput, RunState, WorkflowRunRecord, run_key,
+        CacheScope, PrecapturedInput, RunState, run_key,
     };
     use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, encode_layout};
 
@@ -1120,7 +1120,7 @@ fn grants_gain_session() {
     };
     // The ten later fields, each empty, complete the current record.
     let fields = [postcard::to_allocvec(&run_old).unwrap(), vec![0; 10]].concat();
-    let mut run = WorkflowRunRecord::from_bytes(&fields).unwrap();
+    let mut run = postcard::from_bytes::<WorkflowRunRecord>(&fields).unwrap();
     let source = InputSource::S3 {
         bucket: "data".into(),
         key: "reads.fq".into(),
@@ -1181,7 +1181,7 @@ fn grants_gain_session() {
     };
     let run_k = run_key(run_id);
     let task_k = task_key(Ulid::from_parts(40, 1), Ulid::from_parts(41, 1));
-    let current_run = run.to_bytes().unwrap();
+    let current_run = postcard::to_allocvec(&run).unwrap();
     // Layout 1 stored no run session, the run's last field.
     let old_run = strip(&current_run[..current_run.len() - 1], &grant, 1);
     let current_task = postcard::to_allocvec(&task).unwrap();
@@ -1220,7 +1220,7 @@ fn grants_gain_session() {
     );
     let runs = read(&path, WORKFLOW_RUN_KEYSPACE);
     assert_eq!(runs[run_k.as_ref()], current_run);
-    let migrated = WorkflowRunRecord::from_bytes(&runs[run_k.as_ref()]).unwrap();
+    let migrated = postcard::from_bytes::<WorkflowRunRecord>(&runs[run_k.as_ref()]).unwrap();
     let granted = migrated.captured_remote[0].captured.grant.as_ref().unwrap();
     assert_eq!(
         (migrated.session, granted.grant.session.clone()),

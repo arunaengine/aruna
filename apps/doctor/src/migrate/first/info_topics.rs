@@ -11,7 +11,7 @@ use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
 use aruna_core::structs::identity::node_state::PersistedNodeState;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::sync_quarantine::{QUARANTINE_USAGE_KEY, SyncQuarantineUsage};
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, KeyspaceOptions, Readable};
 use irokle::TopicId;
 
 /// Rows of the node database to delete, and the topics to purge after they are gone. Empty when
@@ -27,10 +27,10 @@ pub(super) struct InfoCleanup {
 
 /// The node database keyspaces the cleanup reads and writes.
 pub(super) struct InfoRows<'a> {
-    pub(super) applied: &'a OptimisticTxKeyspace,
-    pub(super) quarantine: &'a OptimisticTxKeyspace,
-    pub(super) usage: &'a OptimisticTxKeyspace,
-    pub(super) outbox: &'a OptimisticTxKeyspace,
+    pub(super) applied: &'a Keyspace,
+    pub(super) quarantine: &'a Keyspace,
+    pub(super) usage: &'a Keyspace,
+    pub(super) outbox: &'a Keyspace,
 }
 
 /// The current `/node-info` topic, which has the id of the first one, and `/node-info-v2`.
@@ -54,20 +54,20 @@ pub(super) fn cursor_key(topic_id: &TopicId) -> Vec<u8> {
 }
 
 /// The realm of the node, or `None` before it joined one.
-pub(super) fn node_realm(db: &OptimisticTxDatabase) -> Result<Option<RealmId>, ExplorerError> {
+pub(super) fn node_realm(db: &Database) -> Result<Option<RealmId>, ExplorerError> {
     Ok(persisted_node_state(db)?.map(|state| state.realm_id))
 }
 
 /// The node's stored identity, or `None` before it has one.
 pub(super) fn persisted_node_state(
-    db: &OptimisticTxDatabase,
+    db: &Database,
 ) -> Result<Option<PersistedNodeState>, ExplorerError> {
     // Opening a missing keyspace would create it.
-    if !db.keyspace_exists(NODE_STATE_KEYSPACE) {
+    if !db.keyspace_exists(NODE_STATE_KEYSPACE)? {
         return Ok(None);
     }
-    let states = db.keyspace(NODE_STATE_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let Some(state) = db.read_tx().get(&states, NODE_STATE_KEY)? else {
+    let states = db.keyspace(NODE_STATE_KEYSPACE, KeyspaceOptions::default())?;
+    let Some(state) = db.snapshot().get(&states, NODE_STATE_KEY)? else {
         return Ok(None);
     };
     postcard::from_bytes::<PersistedNodeState>(&state)
@@ -76,7 +76,7 @@ pub(super) fn persisted_node_state(
 }
 
 pub(super) fn info_cleanup(
-    db: &OptimisticTxDatabase,
+    db: &Database,
     holds_topic: impl Fn(&TopicId) -> Result<bool, ExplorerError>,
     rows: InfoRows<'_>,
 ) -> Result<InfoCleanup, ExplorerError> {
@@ -94,12 +94,12 @@ pub(super) fn info_cleanup(
 
 /// Collects the cursor, quarantine and `queued` outbox rows of `topics` in the node database.
 pub(super) fn topic_rows(
-    db: &OptimisticTxDatabase,
+    db: &Database,
     topics: &[TopicId],
     rows: InfoRows<'_>,
     queued: impl Fn(&DocumentOutboxRecord) -> bool,
 ) -> Result<InfoCleanup, ExplorerError> {
-    let read = db.read_tx();
+    let read = db.snapshot();
     let mut cleanup = InfoCleanup {
         topics: topics.to_vec(),
         ..InfoCleanup::default()

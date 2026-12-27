@@ -18,6 +18,7 @@ use aruna_core::structs::identity::realm::RealmId;
 use super::super::migrate_output;
 use super::super::tests::{read, write};
 use super::*;
+use crate::tests::fixtures::open_database;
 
 /// A claim row of family `seed`, which alpha.159 stored without index rows.
 fn claim(seed: u8) -> (JobFamilyId, Vec<u8>, Vec<u8>) {
@@ -80,18 +81,16 @@ fn schedules_unindexed_families() {
 #[test]
 fn schedules_in_batches() {
     let temp = tempfile::tempdir().unwrap();
-    let db = OptimisticTxDatabase::builder(temp.path().join("db"))
-        .open()
-        .unwrap();
+    let db = open_database(temp.path().join("db"));
     let names = [
         FAMILY_RECORD_KEYSPACE,
         FAMILY_PENDING_KEYSPACE,
         FAMILY_CONFLICT_KEYSPACE,
     ];
     let [records, pending, conflicts] =
-        names.map(|name| db.keyspace(name, KeyspaceCreateOptions::default).unwrap());
+        names.map(|name| db.keyspace(name, KeyspaceOptions::default()).unwrap());
     let families = BATCH_FAMILIES + 1;
-    let mut txn = db.write_tx().unwrap();
+    let mut txn = db.transaction().unwrap();
     for seed in 0..families as u16 {
         let mut key = [0u8; FAMILY_BYTES + 1];
         key[..2].copy_from_slice(&seed.to_be_bytes());
@@ -100,14 +99,14 @@ fn schedules_in_batches() {
         txn.insert(records.clone(), key.to_vec(), Vec::new());
         txn.insert(pending.clone(), key.to_vec(), Vec::new());
     }
-    txn.commit().unwrap().unwrap();
+    txn.commit().unwrap();
     let spaces = [&records, &pending, &conflicts];
 
     assert_eq!(missing_index(&db, spaces, 5).unwrap(), families);
 
     let index = db
-        .keyspace(FAMILY_PRUNE_KEYSPACE, KeyspaceCreateOptions::default)
+        .keyspace(FAMILY_PRUNE_KEYSPACE, KeyspaceOptions::default())
         .unwrap();
-    assert_eq!(db.read_tx().iter(&index).count(), 2 * families);
+    assert_eq!(db.snapshot().iter(&index).count(), 2 * families);
     assert_eq!(missing_index(&db, spaces, 5).unwrap(), 0);
 }

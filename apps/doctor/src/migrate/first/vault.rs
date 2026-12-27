@@ -11,7 +11,7 @@ use aruna_core::node::vault::{NodeVaultKey, VaultEntry, VaultPurpose};
 use aruna_core::structs::execution::source_connector::SourceConnectorSecret;
 use aruna_core::structs::storage::group_backend::GroupStorageSecret;
 use aruna_storage::storage::sealing::row_aad;
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, Readable};
 use ulid::Ulid;
 
 pub(super) const BACKEND_SECRET_KEYSPACE: &str = "group_storage_backend_secret";
@@ -31,8 +31,8 @@ pub(super) struct Moves {
 
 /// Rows that open neither way are added to `skipped` and left where they are.
 pub(super) fn vault_rows(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     (name, purpose): (&str, VaultPurpose),
     keys: Option<&(CredentialEncryptionKey, NodeVaultKey)>,
     skipped: &mut Vec<String>,
@@ -48,7 +48,7 @@ pub(super) fn vault_rows(
         rows: Vec::new(),
         removed: Vec::new(),
     };
-    for entry in db.read_tx().iter(keyspace) {
+    for entry in db.snapshot().iter(keyspace) {
         let (key, value) = entry.into_inner()?;
         moves.scanned += 1;
         let Some((secret_key, vault_key)) = keys else {

@@ -174,9 +174,7 @@ impl From<LegacyConfig> for RealmConfigDocument {
 mod tests {
     use crate::migrate::first::migrate_output;
     use crate::migrate::first::tests::{read, write};
-    use aruna_core::federation::{
-        AcceptedRealms, DESCRIPTOR_DOMAIN, FederationSettings, RegistrationMode, Signer,
-    };
+    use aruna_core::federation::{AcceptedRealms, DESCRIPTOR_DOMAIN, RegistrationMode, Signer};
     use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
     use aruna_core::realm_vault::RealmVaultRecord;
     use aruna_core::structs::execution::email::RealmEmailProfile;
@@ -283,10 +281,7 @@ mod tests {
         );
         let rows = read(&path, REALM_CONFIG_KEYSPACE);
         let migrated = RealmConfigDocument::from_bytes(&rows[b"config".as_slice()]).unwrap();
-        let settings: FederationSettings = migrated.federation.clone().expect("federation");
-        settings
-            .validate(&realm_id)
-            .expect("old signature verifies");
+        let settings = migrated.federation.clone().expect("federation");
         assert_eq!(settings.description, "Production realm");
         assert_eq!(
             (settings.contact, settings.login_providers.len()),

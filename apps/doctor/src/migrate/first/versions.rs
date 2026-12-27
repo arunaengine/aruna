@@ -16,7 +16,7 @@ use aruna_core::structs::storage::format::EncodingClass;
 use aruna_core::user::id::UserId;
 use aruna_ops_data::connectors::repository::connector_reference_write;
 use aruna_ops_data::connectors::root_record::{compact_version, root_write};
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, Readable};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::SystemTime;
@@ -164,13 +164,13 @@ pub(super) struct CompactVersions {
 /// Stored versions rewritten into the current shape, an external source binding compact, with
 /// the root records the compact bindings name, by digest, and deleted version keys.
 pub(super) fn compact_rows(
-    db: &OptimisticTxDatabase,
-    versions: &OptimisticTxKeyspace,
+    db: &Database,
+    versions: &Keyspace,
     name: &str,
 ) -> Result<CompactVersions, ExplorerError> {
     let (mut scanned, mut rows, mut roots, mut deleted) =
         (0, Vec::new(), BTreeMap::new(), HashSet::new());
-    for entry in db.read_tx().iter(versions) {
+    for entry in db.snapshot().iter(versions) {
         let (key, value) = entry.into_inner()?;
         scanned += 1;
         let failed = |error: &dyn std::fmt::Display| decode_error(name, &key, error);
@@ -211,12 +211,12 @@ pub(super) fn broken_version(value: &[u8]) -> Result<Option<Vec<u8>>, postcard::
 /// Connector reference rows missing for reference versions in `rewrites`. Rows already in the
 /// current shape were written with their index row; older ones may predate the index.
 pub(super) fn reference_rows(
-    db: &OptimisticTxDatabase,
+    db: &Database,
     rewrites: &[(Vec<u8>, Vec<u8>)],
-    index: &OptimisticTxKeyspace,
+    index: &Keyspace,
     name: &str,
 ) -> Result<Rewrites, ExplorerError> {
-    let read = db.read_tx();
+    let read = db.snapshot();
     let mut rows = Vec::new();
     for (key, value) in rewrites {
         let version =

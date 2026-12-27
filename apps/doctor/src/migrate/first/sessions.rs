@@ -4,7 +4,7 @@
 
 use crate::explorer::ExplorerError;
 use aruna_core::structs::identity::s3_session::S3Session;
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, Readable};
 use std::collections::BTreeSet;
 
 /// Rows to remove or rewrite so that only readable sessions and their index entries remain.
@@ -17,12 +17,12 @@ pub(super) struct SessionCleanup {
 }
 
 pub(super) fn stale_sessions(
-    db: &OptimisticTxDatabase,
-    sessions: &OptimisticTxKeyspace,
-    expiries: &OptimisticTxKeyspace,
-    owners: &OptimisticTxKeyspace,
+    db: &Database,
+    sessions: &Keyspace,
+    expiries: &Keyspace,
+    owners: &Keyspace,
 ) -> Result<SessionCleanup, ExplorerError> {
-    let read = db.read_tx();
+    let read = db.snapshot();
     let mut cleanup = SessionCleanup {
         scanned: 0,
         sessions: Vec::new(),

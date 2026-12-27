@@ -10,7 +10,7 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::structs::storage::blob::VersionKey;
 use aruna_core::structs::storage::multipart::MultipartObjectKey;
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, KeyspaceOptions, Readable};
 
 use super::decode_error;
 use crate::explorer::ExplorerError;
@@ -20,19 +20,19 @@ const OWNER_BATCH: usize = 4096;
 
 /// Runs every part of the layout 3 upgrade; a database already at layout 3 is left as it is.
 /// Answers the multipart owner rows written and the summaries no version names.
-pub(super) fn upgrade(db: &OptimisticTxDatabase) -> Result<(usize, usize), ExplorerError> {
+pub(super) fn upgrade(db: &Database) -> Result<(usize, usize), ExplorerError> {
     // Linked files gain their proof at their first read, so the proof keyspace starts empty.
-    db.keyspace(FILE_PROOF_KEYSPACE, KeyspaceCreateOptions::default)?;
+    db.keyspace(FILE_PROOF_KEYSPACE, KeyspaceOptions::default())?;
     multipart_owners(db)
 }
 
 /// Writes an owner row for each version that names a stored multipart summary. The writes are
 /// blind, so a second run writes the same rows again; a summary no version names stays.
-fn multipart_owners(db: &OptimisticTxDatabase) -> Result<(usize, usize), ExplorerError> {
-    let metadata = db.keyspace(OBJECT_METADATA_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let versions = db.keyspace(BLOB_VERSIONS_KEYSPACE, KeyspaceCreateOptions::default)?;
+fn multipart_owners(db: &Database) -> Result<(usize, usize), ExplorerError> {
+    let metadata = db.keyspace(OBJECT_METADATA_KEYSPACE, KeyspaceOptions::default())?;
+    let versions = db.keyspace(BLOB_VERSIONS_KEYSPACE, KeyspaceOptions::default())?;
     let mut summaries = BTreeSet::new();
-    for entry in db.read_tx().iter(&metadata) {
+    for entry in db.snapshot().iter(&metadata) {
         let key = entry.key()?;
         match MultipartObjectKey::from_bytes(&key) {
             Ok(MultipartObjectKey::Summary { version_id }) => {
@@ -48,7 +48,7 @@ fn multipart_owners(db: &OptimisticTxDatabase) -> Result<(usize, usize), Explore
         return Ok((0, 0));
     }
     let (mut owned, mut batch, mut written) = (BTreeSet::new(), Vec::new(), 0);
-    for entry in db.read_tx().iter(&versions) {
+    for entry in db.snapshot().iter(&versions) {
         let key = entry.key()?;
         let unreadable = |error: ConversionError| decode_error(BLOB_VERSIONS_KEYSPACE, &key, error);
         let version = VersionKey::from_bytes(&key).map_err(unreadable)?;
@@ -68,21 +68,19 @@ fn multipart_owners(db: &OptimisticTxDatabase) -> Result<(usize, usize), Explore
 
 /// Commits one batch of owner rows, whose values are empty.
 fn write_owners(
-    db: &OptimisticTxDatabase,
-    metadata: &OptimisticTxKeyspace,
+    db: &Database,
+    metadata: &Keyspace,
     keys: Vec<Vec<u8>>,
 ) -> Result<usize, ExplorerError> {
     if keys.is_empty() {
         return Ok(0);
     }
     let count = keys.len();
-    let mut txn = db.write_tx()?;
+    let mut txn = db.transaction()?;
     for key in keys {
         txn.insert(metadata.clone(), key, Vec::<u8>::new());
     }
-    txn.commit()?.map_err(|_| {
-        ExplorerError::Decode("migration conflicted with a running node".to_string())
-    })?;
+    txn.commit()?;
     Ok(count)
 }
 

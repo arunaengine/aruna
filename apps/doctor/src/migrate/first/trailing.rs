@@ -11,7 +11,7 @@ use aruna_core::keyspaces::{
     MIRROR_REPAIR_KEYSPACE, PLUGIN_WORK_KEYSPACE, SYNC_OUTBOX_KEYSPACE, TASK_TIMER_KEYSPACE,
     WORKFLOW_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
 };
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, Readable};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::ops::Bound;
@@ -88,8 +88,8 @@ pub(super) struct Counts {
 /// Rows of `T` in an older layout gain the missing fields; current rows stay as they are. Rows
 /// that match no layout are added to `unknown` and left unchanged.
 pub(super) fn missing_fields<T: Serialize + DeserializeOwned>(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     shapes: Shapes,
     unknown: &mut Vec<String>,
 ) -> Result<Counts, ExplorerError> {
@@ -98,8 +98,8 @@ pub(super) fn missing_fields<T: Serialize + DeserializeOwned>(
 
 /// Like [`missing_fields`], restricted to keys starting with `prefix`.
 pub(super) fn missing_fields_prefix<T: Serialize + DeserializeOwned>(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     shapes: Shapes,
     prefix: &[u8],
     unknown: &mut Vec<String>,
@@ -108,8 +108,8 @@ pub(super) fn missing_fields_prefix<T: Serialize + DeserializeOwned>(
 }
 
 fn batched_prefix<T: Serialize + DeserializeOwned>(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     shapes: Shapes,
     prefix: Option<&[u8]>,
     size: usize,
@@ -135,8 +135,8 @@ fn batched_prefix<T: Serialize + DeserializeOwned>(
 
 /// Rewrites up to `size` rows after `after`, restricted to `prefix` when present, in one commit.
 fn next_batch_prefix<T: Serialize + DeserializeOwned>(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     (name, layouts): Shapes,
     prefix: Option<&[u8]>,
     (after, size): (Option<Vec<u8>>, usize),
@@ -153,7 +153,7 @@ fn next_batch_prefix<T: Serialize + DeserializeOwned>(
     let mut last = None;
     let mut exhausted = false;
     for entry in db
-        .read_tx()
+        .snapshot()
         .range(keyspace, (start, Bound::Unbounded))
         .take(size)
     {
@@ -177,13 +177,11 @@ fn next_batch_prefix<T: Serialize + DeserializeOwned>(
     counts.scanned += read;
     counts.rewritten += rows.len();
     if !rows.is_empty() {
-        let mut txn = db.write_tx()?;
+        let mut txn = db.transaction()?;
         for (key, value) in rows {
             txn.insert(keyspace.clone(), key, value);
         }
-        txn.commit()?.map_err(|_| {
-            ExplorerError::Decode("migration conflicted with a running node".to_string())
-        })?;
+        txn.commit()?;
     }
     Ok(last.filter(|_| !exhausted && read == size))
 }
@@ -208,8 +206,8 @@ fn classify<T: DeserializeOwned>(value: &[u8], layouts: &[Layout]) -> Row<T> {
 
 #[cfg(test)]
 fn batched<T: Serialize + DeserializeOwned>(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     shapes: Shapes,
     size: usize,
     unknown: &mut Vec<String>,
@@ -221,8 +219,8 @@ fn batched<T: Serialize + DeserializeOwned>(
 /// while more rows may follow.
 #[cfg(test)]
 fn next_batch<T: Serialize + DeserializeOwned>(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     shapes: Shapes,
     batch: (Option<Vec<u8>>, usize),
     counts: &mut Counts,

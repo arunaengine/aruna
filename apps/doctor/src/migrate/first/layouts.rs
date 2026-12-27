@@ -20,15 +20,14 @@ use aruna_core::structs::storage::replication_queue::{ReferenceAdvance, SyncOrig
 use aruna_core::structs::storage::usage::{
     NodeUsageSnapshot, USAGE_GLOBAL_PREFIX, USAGE_GROUP_PREFIX, USAGE_PROGRESS_KEY, UsageCounters,
 };
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, Readable};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
 use ulid::Ulid;
 
 /// Rows to write or keys to delete in one keyspace.
-pub(super) type KeyspaceRows<'k, R = (Vec<u8>, Vec<u8>)> =
-    (&'k OptimisticTxKeyspace, &'static str, Vec<R>);
+pub(super) type KeyspaceRows<'k, R = (Vec<u8>, Vec<u8>)> = (&'k Keyspace, &'static str, Vec<R>);
 
 /// Policy records and heads before `life_id` (alpha.209) and before the original epoch (alpha.159).
 pub(super) const HEAD_LAYOUTS: [Layout; 2] = [
@@ -50,8 +49,8 @@ const HEAD_BATCH_ROWS: usize = 4096;
 
 /// Rows of `T` in `layout`, which is its only older shape, with their keyspace.
 pub(super) fn padded<'k, T>(
-    db: &OptimisticTxDatabase,
-    keyspace: &'k OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &'k Keyspace,
     name: &'static str,
     layout: Layout,
 ) -> Result<KeyspaceRows<'k>, ExplorerError>
@@ -63,8 +62,8 @@ where
 
 /// Rows of `T` matching any layout in `layouts`, newest first, re-encoded in the current shape.
 pub(super) fn padded_any<'k, T>(
-    db: &OptimisticTxDatabase,
-    keyspace: &'k OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &'k Keyspace,
     name: &'static str,
     layouts: &[Layout],
 ) -> Result<KeyspaceRows<'k>, ExplorerError>
@@ -91,16 +90,16 @@ where
 /// setting `life_id` to `None` when the target version is deleted and `Some(version_id)`
 /// otherwise.
 pub(super) fn blob_heads(
-    db: &OptimisticTxDatabase,
-    head_rows: &OptimisticTxKeyspace,
+    db: &Database,
+    head_rows: &Keyspace,
     deleted_versions: &HashSet<Vec<u8>>,
 ) -> Result<usize, ExplorerError> {
     blob_head_batches(db, head_rows, deleted_versions, HEAD_BATCH_ROWS)
 }
 
 fn blob_head_batches(
-    db: &OptimisticTxDatabase,
-    head_rows: &OptimisticTxKeyspace,
+    db: &Database,
+    head_rows: &Keyspace,
     deleted_versions: &HashSet<Vec<u8>>,
     batch_size: usize,
 ) -> Result<usize, ExplorerError> {
@@ -112,7 +111,7 @@ fn blob_head_batches(
         let mut read = 0;
         let mut last = None;
         for entry in db
-            .read_tx()
+            .snapshot()
             .range(head_rows, (start, Bound::Unbounded))
             .take(batch_size)
         {
@@ -153,14 +152,12 @@ fn blob_head_batches(
             rows.push((key.to_vec(), bytes));
         }
         if !rows.is_empty() {
-            let mut txn = db.write_tx()?;
+            let mut txn = db.transaction()?;
             rewritten += rows.len();
             for (key, value) in rows {
                 txn.insert(head_rows.clone(), key, value);
             }
-            txn.commit()?.map_err(|_| {
-                ExplorerError::Decode("migration conflicted with a running node".to_string())
-            })?;
+            txn.commit()?;
         }
         if read < batch_size {
             return Ok(rewritten);
@@ -227,8 +224,8 @@ fn stored_job(value: &[u8]) -> postcard::Result<StoredJob> {
 /// Replication jobs stored before the job id, each with a fresh one, in one pass: an alpha.200
 /// row keeps its key, a row from before the member target moves to the key its record now has.
 pub(super) fn replication_jobs(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     name: &str,
 ) -> Result<(Moves, Renamed), ExplorerError> {
     let mut moves = Moves {
@@ -237,7 +234,7 @@ pub(super) fn replication_jobs(
         removed: Vec::new(),
     };
     let mut renamed = Renamed::new();
-    for entry in db.read_tx().iter(keyspace) {
+    for entry in db.snapshot().iter(keyspace) {
         let (key, value) = entry.into_inner()?;
         moves.scanned += 1;
         if BlobJobRecord::from_bytes(&value).is_ok() {
@@ -261,8 +258,8 @@ pub(super) fn replication_jobs(
 /// Rows under `prefix` that end in a moved job key after `head` bytes, moved with the job so a
 /// key wake or a plaintext consent check still finds it.
 pub(super) fn job_rows(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     (prefix, head): (&[u8], usize),
     renamed: &Renamed,
 ) -> Result<Moves, ExplorerError> {
@@ -271,7 +268,7 @@ pub(super) fn job_rows(
         rows: Vec::new(),
         removed: Vec::new(),
     };
-    for entry in db.read_tx().prefix(keyspace, prefix) {
+    for entry in db.snapshot().prefix(keyspace, prefix) {
         let (key, value) = entry.into_inner()?;
         moves.scanned += 1;
         let Some((start, job)) = key.split_at_checked(head) else {
@@ -288,13 +285,10 @@ pub(super) fn job_rows(
 
 /// Uncertain writes of a blob from before owners named whether the copy is announced in the
 /// DHT. Every copy was announced then, so the owner gains `true` as its last value.
-pub(super) fn cleanup_rows(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
-) -> Result<Rewrites, ExplorerError> {
+pub(super) fn cleanup_rows(db: &Database, keyspace: &Keyspace) -> Result<Rewrites, ExplorerError> {
     let mut rows = Vec::new();
     let mut scanned = 0;
-    for entry in db.read_tx().iter(keyspace) {
+    for entry in db.snapshot().iter(keyspace) {
         let (key, value) = entry.into_inner()?;
         scanned += 1;
         if BlobCleanupWork::from_bytes(&value).is_ok() {
@@ -314,11 +308,11 @@ pub(super) fn cleanup_rows(
 /// Reference refresh jobs keyed by their refresh time; the queue now keeps one per version
 /// behind a due index, so these are never read again.
 pub(super) fn old_refreshes(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
 ) -> Result<Vec<Vec<u8>>, ExplorerError> {
     let mut keys = Vec::new();
-    for entry in db.read_tx().prefix(keyspace, OLD_REFRESH) {
+    for entry in db.snapshot().prefix(keyspace, OLD_REFRESH) {
         keys.push(entry.into_inner()?.0.to_vec());
     }
     Ok(keys)
@@ -326,10 +320,10 @@ pub(super) fn old_refreshes(
 
 /// The saved position of a cut-off usage rebuild; migrated rows lack the kept values it resumes from.
 pub(super) fn rebuild_progress(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
 ) -> Result<Vec<Vec<u8>>, ExplorerError> {
-    let saved = db.read_tx().get(keyspace, USAGE_PROGRESS_KEY)?;
+    let saved = db.snapshot().get(keyspace, USAGE_PROGRESS_KEY)?;
     Ok(saved
         .map(|_| USAGE_PROGRESS_KEY.to_vec())
         .into_iter()
@@ -339,14 +333,14 @@ pub(super) fn rebuild_progress(
 /// Usage snapshots from before the replica share and its record numbers, their last values,
 /// which they gain as zero and empty; a peer's own publish replaces them.
 pub(super) fn snapshot_rows<'k>(
-    db: &OptimisticTxDatabase,
-    keyspace: &'k OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &'k Keyspace,
 ) -> Result<KeyspaceRows<'k>, ExplorerError> {
     let share = postcard::to_allocvec(&(UsageCounters::default(), BTreeMap::<Ulid, u64>::new()))
         .map_err(|error| decode_error(NODE_STATS_KEYSPACE, &[], error))?;
     let mut rows = Vec::new();
     for prefix in [USAGE_GLOBAL_PREFIX, USAGE_GROUP_PREFIX] {
-        for entry in db.read_tx().prefix(keyspace, prefix) {
+        for entry in db.snapshot().prefix(keyspace, prefix) {
             let (key, value) = entry.into_inner()?;
             if NodeUsageSnapshot::from_bytes(&value).is_ok() {
                 continue;
@@ -363,11 +357,11 @@ pub(super) fn snapshot_rows<'k>(
 
 /// IRI index rows in the old key layout; the index rebuild at startup writes them anew.
 pub(super) fn old_iri_rows(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
 ) -> Result<Vec<Vec<u8>>, ExplorerError> {
     let mut keys = Vec::new();
-    for entry in db.read_tx().iter(keyspace) {
+    for entry in db.snapshot().iter(keyspace) {
         let key = entry.into_inner()?.0;
         if key.len() == OLD_IRI_KEY {
             keys.push(key.to_vec());

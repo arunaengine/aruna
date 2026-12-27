@@ -30,7 +30,7 @@ use aruna_core::structs::placement::policy::{PlacementPolicyRef, PlacementSubjec
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::node_info::{AdvertisementEpoch, NodeUrls, NodeUtilization};
 use aruna_ops_work::jobs::lifecycle::witness::arm::WitnessExplain;
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, Readable};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -287,12 +287,12 @@ fn old_node_info(value: &[u8]) -> bool {
 
 /// Keys of the rows `old` finds stored as alpha.206 stored them.
 pub(super) fn old_rows(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     old: fn(&[u8]) -> bool,
 ) -> Result<Vec<Vec<u8>>, ExplorerError> {
     let mut keys = Vec::new();
-    for entry in db.read_tx().iter(keyspace) {
+    for entry in db.snapshot().iter(keyspace) {
         let (key, value) = entry.into_inner()?;
         if old(&value) {
             keys.push(key.to_vec());
@@ -309,11 +309,11 @@ pub(super) fn old_explain(value: &[u8]) -> bool {
 /// Queued node info publishes that carry an alpha.206 document. An unreadable entry is left to
 /// the other outbox steps, which refuse it.
 pub(super) fn old_outbox(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
 ) -> Result<Vec<Vec<u8>>, ExplorerError> {
     let mut keys = Vec::new();
-    for entry in db.read_tx().iter(keyspace) {
+    for entry in db.snapshot().iter(keyspace) {
         let (key, value) = entry.into_inner()?;
         let Ok(record) = outbox_record(&value) else {
             continue;

@@ -6,7 +6,7 @@
 use super::session_refs::{self, Layout};
 use super::{Rewrites, decode_error};
 use crate::explorer::ExplorerError;
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, Readable};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -16,13 +16,13 @@ const EVENT: Layout = &[("SourceEvent", 8)];
 /// The rows of `keyspace` whose key starts with one of `prefixes`, or every row when there are
 /// none, that hold an event without its actor, in the current shape of `T`.
 pub(super) fn event_rows<T: Serialize + DeserializeOwned>(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     (name, prefixes): (&str, &[u8]),
 ) -> Result<Rewrites, ExplorerError> {
     let mut scanned = 0;
     let mut rows = Vec::new();
-    for entry in db.read_tx().iter(keyspace) {
+    for entry in db.snapshot().iter(keyspace) {
         let (key, value) = entry.into_inner()?;
         let kind = key.first().copied();
         if !prefixes.is_empty() && !kind.is_some_and(|kind| prefixes.contains(&kind)) {

@@ -8,7 +8,7 @@ use super::session_refs::{self, Layout};
 use super::{Rewrites, decode_error, row_note};
 use crate::explorer::ExplorerError;
 use aruna_core::admin_documents::AdminDocumentOperation;
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, Readable};
 
 /// Node removals before the publisher cutoffs, stored with the node id only.
 const REMOVAL: Layout = &[("node_id,cutoffs", 1)];
@@ -23,13 +23,13 @@ pub(super) fn outbox_record(value: &[u8]) -> postcard::Result<DocumentOutboxReco
 /// Queued node removals this node originated, in the current shape. The node signs them when
 /// it publishes, so empty cutoffs are right: no set had a publisher before.
 pub(super) fn removal_rows(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     name: &str,
 ) -> Result<Rewrites, ExplorerError> {
     let mut scanned = 0;
     let mut rows = Vec::new();
-    for entry in db.read_tx().iter(keyspace) {
+    for entry in db.snapshot().iter(keyspace) {
         let (key, value) = entry.into_inner()?;
         scanned += 1;
         if session_refs::decode::<DocumentOutboxRecord>(&value, &[]).is_ok() {

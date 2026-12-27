@@ -13,7 +13,7 @@ use aruna_core::structs::execution::job::pages::{InputPage, PageManifest, encode
 use aruna_core::structs::execution::job::record_keys::submission_prefix;
 use aruna_ops_work::jobs::records::pages::page_key;
 use aruna_ops_work::jobs::records::prune::pages::{Chain, PageOwners};
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, KeyspaceOptions, Readable};
 
 use super::families::exact;
 use super::{compute, decode_error, row_note, session_refs};
@@ -22,8 +22,8 @@ use crate::explorer::ExplorerError;
 /// Keys of the input pages that only the records in `removed` name, among the chains every
 /// family of their submissions names. `rewrites` are the upgraded records of families that stay.
 pub(super) fn owned_pages(
-    db: &OptimisticTxDatabase,
-    records: &OptimisticTxKeyspace,
+    db: &Database,
+    records: &Keyspace,
     removed: &BTreeSet<Vec<u8>>,
     rewrites: &[(Vec<u8>, Vec<u8>)],
 ) -> Result<Vec<Vec<u8>>, ExplorerError> {
@@ -35,8 +35,8 @@ pub(super) fn owned_pages(
         .iter()
         .filter_map(|key| key.get(..32)?.try_into().ok())
         .collect();
-    let pages = db.keyspace(INPUT_PAGE_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let read = db.read_tx();
+    let pages = db.keyspace(INPUT_PAGE_KEYSPACE, KeyspaceOptions::default())?;
+    let read = db.snapshot();
     let mut keys = Vec::new();
     for submission in submissions.into_iter().map(SubmissionId) {
         let mut owners = PageOwners::default();
@@ -73,13 +73,13 @@ pub(super) fn owned_pages(
 /// as the pages an ingress keeps for a holder. Their grants predate the session, and their
 /// families go at this upgrade on the nodes that hold them. A page of no known shape is noted.
 pub(super) fn stale_pages(
-    db: &OptimisticTxDatabase,
+    db: &Database,
     removed: Option<&BTreeSet<Vec<u8>>>,
     unknown: &mut Vec<String>,
 ) -> Result<Vec<Vec<u8>>, ExplorerError> {
-    let pages = db.keyspace(INPUT_PAGE_KEYSPACE, KeyspaceCreateOptions::default)?;
+    let pages = db.keyspace(INPUT_PAGE_KEYSPACE, KeyspaceOptions::default())?;
     let mut stale = Vec::new();
-    for entry in db.read_tx().iter(&pages) {
+    for entry in db.snapshot().iter(&pages) {
         let (key, value) = entry.into_inner()?;
         if removed.is_some_and(|keys| keys.contains(key.as_ref())) {
             continue;

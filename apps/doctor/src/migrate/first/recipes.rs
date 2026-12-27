@@ -7,7 +7,7 @@ use aruna_core::install_work::{
     FinalState, SendBoundary, Summary, TaskRow, WORK_ROW, WorkKind, WorkRow, WorkState, task_key,
 };
 use aruna_core::keyspaces::PLUGIN_WORK_KEYSPACE;
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, Readable};
 use ulid::Ulid;
 
 use super::{Rewrites, row_note, session_refs, trailing};
@@ -21,8 +21,8 @@ const SESSION_LAYOUT: u32 = 2;
 /// unknown at `now_ms` with the report their task row keeps. A run from layout 2 on settles none,
 /// settled rows and other work stay as they are, and a row that does not read in full is noted.
 pub(super) fn outstanding_tasks(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     layout_before: Option<u32>,
     now_ms: u64,
     unknown: &mut Vec<String>,
@@ -34,7 +34,7 @@ pub(super) fn outstanding_tasks(
     if layout_before.is_some_and(|layout| layout >= SESSION_LAYOUT) {
         return Ok(settled);
     }
-    let read = db.read_tx();
+    let read = db.snapshot();
     for entry in read.prefix(keyspace, [WORK_ROW]) {
         let (key, value) = entry.into_inner()?;
         settled.scanned += 1;

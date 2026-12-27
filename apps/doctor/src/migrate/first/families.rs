@@ -34,7 +34,7 @@ use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_core::user::id::UserId;
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, KeyspaceOptions, Readable};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,7 +114,7 @@ pub(super) struct Removal {
 
 /// The spec and launch rows of family keyspace `name`; every current row adds its evidence.
 pub(super) fn scan<T: Held>(
-    db: &OptimisticTxDatabase,
+    db: &Database,
     name: &str,
     evidence: &mut Evidence,
 ) -> Result<Vec<Candidate>, ExplorerError> {
@@ -122,7 +122,7 @@ pub(super) fn scan<T: Held>(
     let Some(keyspace) = existing(db, name)? else {
         return Ok(candidates);
     };
-    for entry in db.read_tx().iter(&keyspace) {
+    for entry in db.snapshot().iter(&keyspace) {
         let (key, value) = entry.into_inner()?;
         let current = exact::<T>(&value).map(|held| held.envelope().clone());
         if let Some(envelope) = &current {
@@ -191,7 +191,7 @@ impl Removal {
     /// family's jobs and executions; records must go first, so aliases find their tombstone.
     pub(super) fn family_rows(
         &mut self,
-        db: &OptimisticTxDatabase,
+        db: &Database,
         name: &str,
         offset: usize,
     ) -> Result<(), ExplorerError> {
@@ -201,7 +201,7 @@ impl Removal {
         let Some(keyspace) = existing(db, name)? else {
             return Ok(());
         };
-        for entry in db.read_tx().iter(&keyspace) {
+        for entry in db.snapshot().iter(&keyspace) {
             let (key, value) = entry.into_inner()?;
             let family = key.get(offset..offset + 64);
             let family = family.and_then(|bytes| <[u8; 64]>::try_from(bytes).ok());
@@ -229,8 +229,8 @@ impl Removal {
     /// them. Run crate status rows stay with their documents. `rewrites` are the upgraded rows.
     pub(super) fn job_rows(
         &mut self,
-        db: &OptimisticTxDatabase,
-        keyspace: &OptimisticTxKeyspace,
+        db: &Database,
+        keyspace: &Keyspace,
         rewrites: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<(), ExplorerError> {
         // An alpha.206 job record is always among the rewrites.
@@ -243,7 +243,7 @@ impl Removal {
             .collect();
         let cleanups: BTreeSet<JobId> = self.jobs.iter().map(|job| cleanup_job_id(*job)).collect();
         let mut records = Vec::new();
-        for entry in db.read_tx().iter(keyspace) {
+        for entry in db.snapshot().iter(keyspace) {
             let (key, stored) = entry.into_inner()?;
             let value = rewrites.get(key.as_ref()).copied().unwrap_or(&stored);
             let record = JobRecord::from_bytes(value)
@@ -273,9 +273,9 @@ impl Removal {
                 }
             }
             self.add_dedup(db, &record)?;
-            let entries = db.keyspace(JOB_ENTRY_KEYSPACE, KeyspaceCreateOptions::default)?;
+            let entries = db.keyspace(JOB_ENTRY_KEYSPACE, KeyspaceOptions::default())?;
             for entry in db
-                .read_tx()
+                .snapshot()
                 .prefix(&entries, job_entry_prefix(record.job_id))
             {
                 self.add(JOB_ENTRY_KEYSPACE, &entry.into_inner()?.0);
@@ -290,8 +290,8 @@ impl Removal {
     /// Rows of a family keyspace in an older shape, except the ones this removal deletes.
     pub(super) fn rewrites<Current, Legacy>(
         &self,
-        db: &OptimisticTxDatabase,
-        keyspace: &OptimisticTxKeyspace,
+        db: &Database,
+        keyspace: &Keyspace,
         name: &str,
     ) -> Result<Rewrites, ExplorerError>
     where
@@ -301,7 +301,7 @@ impl Removal {
         let removed = self.rows.get(name);
         let mut scanned = 0;
         let mut rows = Vec::new();
-        for entry in db.read_tx().iter(keyspace) {
+        for entry in db.snapshot().iter(keyspace) {
             let (key, value) = entry.into_inner()?;
             scanned += 1;
             if removed.is_some_and(|keys| keys.contains(key.as_ref())) {
@@ -351,14 +351,9 @@ impl Removal {
     }
 
     /// Adds `key` when `name` stores it, so the counts name only real rows.
-    fn add_stored(
-        &mut self,
-        db: &OptimisticTxDatabase,
-        name: &str,
-        key: &[u8],
-    ) -> Result<(), ExplorerError> {
-        let keyspace = db.keyspace(name, KeyspaceCreateOptions::default)?;
-        if db.read_tx().get(&keyspace, key)?.is_some() {
+    fn add_stored(&mut self, db: &Database, name: &str, key: &[u8]) -> Result<(), ExplorerError> {
+        let keyspace = db.keyspace(name, KeyspaceOptions::default())?;
+        if db.snapshot().get(&keyspace, key)?.is_some() {
             self.add(name, key);
         }
         Ok(())
@@ -366,17 +361,13 @@ impl Removal {
 
     /// Adds the dedup row of `record` while it still names that job. A finished job gave it up
     /// already, an unfinished cleanup or run crate job still holds it.
-    fn add_dedup(
-        &mut self,
-        db: &OptimisticTxDatabase,
-        record: &JobRecord,
-    ) -> Result<(), ExplorerError> {
+    fn add_dedup(&mut self, db: &Database, record: &JobRecord) -> Result<(), ExplorerError> {
         let Some(dedup_key) = &record.dedup_key else {
             return Ok(());
         };
         let key = dedup_index_key(record.created_by, dedup_key);
-        let keyspace = db.keyspace(DEDUP_INDEX_KEYSPACE, KeyspaceCreateOptions::default)?;
-        let Some(value) = db.read_tx().get(&keyspace, key.as_ref())? else {
+        let keyspace = db.keyspace(DEDUP_INDEX_KEYSPACE, KeyspaceOptions::default())?;
+        let Some(value) = db.snapshot().get(&keyspace, key.as_ref())? else {
             return Ok(());
         };
         if parse_dedup_value(&value).is_ok_and(|(job_id, _)| job_id == record.job_id) {
@@ -453,9 +444,9 @@ fn known<T: Held>(value: &[u8]) -> bool {
 }
 
 /// Whether a run crate status names a crate document that was or may have been written.
-fn written_crate(db: &OptimisticTxDatabase, key: &[u8]) -> Result<bool, ExplorerError> {
-    let keyspace = db.keyspace(RUN_CRATE_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let Some(value) = db.read_tx().get(&keyspace, key)? else {
+fn written_crate(db: &Database, key: &[u8]) -> Result<bool, ExplorerError> {
+    let keyspace = db.keyspace(RUN_CRATE_KEYSPACE, KeyspaceOptions::default())?;
+    let Some(value) = db.snapshot().get(&keyspace, key)? else {
         return Ok(false);
     };
     Ok(matches!(

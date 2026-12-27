@@ -68,7 +68,7 @@ use aruna_core::structs::sync_quarantine::QUARANTINE_USAGE_KEY;
 use aruna_core::task::PersistedTaskTimer;
 use aruna_ops_work::plugins::decide::WaitingRow;
 use aruna_storage::storage::sealing::{SEALED_KEYSPACES, row_aad};
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use commonstorage::{Database, Keyspace, KeyspaceOptions, OpenOptions, Readable};
 use irokle::TopicId;
 use layouts::{CONNECTOR, HEAD_LAYOUTS, OBLIGATION, padded, padded_any};
 use old_types::{DocumentOutboxRecord, LegacyMapping, NodeInfoDocument, WorkflowRunRecord};
@@ -312,9 +312,10 @@ pub(super) fn run_steps(
     holds_topic: impl Fn(&TopicId) -> Result<bool, ExplorerError>,
     abandon: bool,
 ) -> Result<MigrateOutput, ExplorerError> {
-    let db = OptimisticTxDatabase::builder(folder)
-        .cache_size(aruna_core::persistence::CACHE_BYTES)
-        .open()?;
+    let db = Database::open_existing(
+        folder,
+        OpenOptions::new().cache_bytes(aruna_core::persistence::CACHE_BYTES),
+    )?;
     let layout_before = node_layout::stored_layout(&db)?;
     // Old families are read before any write, so an unreadable one stops the run unchanged.
     let mut evidence = families::Evidence::default();
@@ -352,74 +353,68 @@ pub(super) fn run_steps(
     if !abandon && !abandoned_attempts.is_empty() {
         return Err(attempts::refusal(&abandoned_attempts));
     }
-    let record_rows = db.keyspace(FAMILY_RECORD_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let pending_rows = db.keyspace(FAMILY_PENDING_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let conflict_rows = db.keyspace(FAMILY_CONFLICT_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let cache_rows = db.keyspace(FAMILY_PROJECTION_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let config_rows = db.keyspace(REALM_CONFIG_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let mapping_rows = db.keyspace(ID_MAPPING_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let outbox_rows = db.keyspace(SYNC_OUTBOX_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let journal_rows = db.keyspace(EVENT_JOURNAL_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let forward_rows = db.keyspace(PLUGIN_OUTBOX_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let waiting_rows = db.keyspace(PLUGIN_WAITING_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let run_rows = db.keyspace(PLUGIN_RUNS_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let index_rows = db.keyspace(SECONDARY_ID_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let job_rows = db.keyspace(JOB_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let git_rows = db.keyspace(GIT_RECORD_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let state_rows = db.keyspace(JOB_STATE_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let session_rows = db.keyspace(S3_SESSION_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let expiry_rows = db.keyspace(SESSION_EXPIRY_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let owner_rows = db.keyspace(SESSION_OWNER_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let upload_rows = db.keyspace(UPLOAD_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let part_rows = db.keyspace(UPLOAD_PART_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let cleanup_rows = db.keyspace(BLOB_CLEANUP_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let head_rows = db.keyspace(BLOB_HEAD_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let version_rows = db.keyspace(BLOB_VERSIONS_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let bucket_rows = db.keyspace(S3_BUCKET_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let applied_rows = db.keyspace(APPLIED_OPS_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let quarantine_rows = db.keyspace(SYNC_QUARANTINE_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let usage_rows = db.keyspace(QUARANTINE_USAGE_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let login_rows = db.keyspace(USER_SESSION_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let dedup_rows = db.keyspace(DEDUP_INDEX_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let mutation_rows = db.keyspace(POLICY_MUTATION_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let intent_rows = db.keyspace(BULK_INTENT_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let node_rows = db.keyspace(NODE_INFO_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let explain_rows = db.keyspace(PLAN_EXPLAIN_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let launch_rows = db.keyspace(LAUNCH_RECORD_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let reservation_rows = db.keyspace(JOB_RESERVATION_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let connector_rows = db.keyspace(SOURCE_INDEX_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let obligation_rows = db.keyspace(
-        REPLICATION_OBLIGATION_KEYSPACE,
-        KeyspaceCreateOptions::default,
-    )?;
-    let broken_rows = db.keyspace(BROKEN_VERSION_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let replication_rows = db.keyspace(REPLICATION_JOB_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let refresh_rows = db.keyspace(REFRESH_JOB_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let wait_rows = db.keyspace(COPY_WAIT_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let consent_rows = db.keyspace(PLAINTEXT_COPY_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let iri_rows = db.keyspace(IRI_INDEX_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let stats_rows = db.keyspace(USAGE_STATS_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let staging_rows = db.keyspace(STAGING_STATE_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let object_rows = db.keyspace(LOCAL_OBJECTS, KeyspaceCreateOptions::default)?;
-    let reference_rows =
-        db.keyspace(CONNECTOR_REFERENCE_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let root_rows = db.keyspace(ROOT_RECORD_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let snapshot_rows = db.keyspace(NODE_STATS_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let audit_rows = db.keyspace(trailing::AUDIT.0, KeyspaceCreateOptions::default)?;
-    let harvest_rows = db.keyspace(trailing::HARVEST.0, KeyspaceCreateOptions::default)?;
-    let mirror_rows = db.keyspace(trailing::MIRROR.0, KeyspaceCreateOptions::default)?;
-    let timer_rows = db.keyspace(trailing::TIMERS.0, KeyspaceCreateOptions::default)?;
-    let workflow_task_rows =
-        db.keyspace(trailing::WORKFLOW_TASKS.0, KeyspaceCreateOptions::default)?;
-    let workflow_rows = db.keyspace(trailing::WORKFLOWS.0, KeyspaceCreateOptions::default)?;
-    let workflow_run_rows =
-        db.keyspace(trailing::WORKFLOW_RUNS.0, KeyspaceCreateOptions::default)?;
-    let applet_rows = db.keyspace(trailing::APPLETS.0, KeyspaceCreateOptions::default)?;
-    let import_intent_rows =
-        db.keyspace(trailing::IMPORT_INTENTS.0, KeyspaceCreateOptions::default)?;
-    let work_rows = db.keyspace(trailing::TASKS.0, KeyspaceCreateOptions::default)?;
-    let onboarding_rows = db.keyspace(ONBOARDING_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let document_rows = db.keyspace(DOCUMENT_STATE_KEYSPACE, KeyspaceCreateOptions::default)?;
+    let record_rows = db.keyspace(FAMILY_RECORD_KEYSPACE, KeyspaceOptions::default())?;
+    let pending_rows = db.keyspace(FAMILY_PENDING_KEYSPACE, KeyspaceOptions::default())?;
+    let conflict_rows = db.keyspace(FAMILY_CONFLICT_KEYSPACE, KeyspaceOptions::default())?;
+    let cache_rows = db.keyspace(FAMILY_PROJECTION_KEYSPACE, KeyspaceOptions::default())?;
+    let config_rows = db.keyspace(REALM_CONFIG_KEYSPACE, KeyspaceOptions::default())?;
+    let mapping_rows = db.keyspace(ID_MAPPING_KEYSPACE, KeyspaceOptions::default())?;
+    let outbox_rows = db.keyspace(SYNC_OUTBOX_KEYSPACE, KeyspaceOptions::default())?;
+    let journal_rows = db.keyspace(EVENT_JOURNAL_KEYSPACE, KeyspaceOptions::default())?;
+    let forward_rows = db.keyspace(PLUGIN_OUTBOX_KEYSPACE, KeyspaceOptions::default())?;
+    let waiting_rows = db.keyspace(PLUGIN_WAITING_KEYSPACE, KeyspaceOptions::default())?;
+    let run_rows = db.keyspace(PLUGIN_RUNS_KEYSPACE, KeyspaceOptions::default())?;
+    let index_rows = db.keyspace(SECONDARY_ID_KEYSPACE, KeyspaceOptions::default())?;
+    let job_rows = db.keyspace(JOB_KEYSPACE, KeyspaceOptions::default())?;
+    let git_rows = db.keyspace(GIT_RECORD_KEYSPACE, KeyspaceOptions::default())?;
+    let state_rows = db.keyspace(JOB_STATE_KEYSPACE, KeyspaceOptions::default())?;
+    let session_rows = db.keyspace(S3_SESSION_KEYSPACE, KeyspaceOptions::default())?;
+    let expiry_rows = db.keyspace(SESSION_EXPIRY_KEYSPACE, KeyspaceOptions::default())?;
+    let owner_rows = db.keyspace(SESSION_OWNER_KEYSPACE, KeyspaceOptions::default())?;
+    let upload_rows = db.keyspace(UPLOAD_KEYSPACE, KeyspaceOptions::default())?;
+    let part_rows = db.keyspace(UPLOAD_PART_KEYSPACE, KeyspaceOptions::default())?;
+    let cleanup_rows = db.keyspace(BLOB_CLEANUP_KEYSPACE, KeyspaceOptions::default())?;
+    let head_rows = db.keyspace(BLOB_HEAD_KEYSPACE, KeyspaceOptions::default())?;
+    let version_rows = db.keyspace(BLOB_VERSIONS_KEYSPACE, KeyspaceOptions::default())?;
+    let bucket_rows = db.keyspace(S3_BUCKET_KEYSPACE, KeyspaceOptions::default())?;
+    let applied_rows = db.keyspace(APPLIED_OPS_KEYSPACE, KeyspaceOptions::default())?;
+    let quarantine_rows = db.keyspace(SYNC_QUARANTINE_KEYSPACE, KeyspaceOptions::default())?;
+    let usage_rows = db.keyspace(QUARANTINE_USAGE_KEYSPACE, KeyspaceOptions::default())?;
+    let login_rows = db.keyspace(USER_SESSION_KEYSPACE, KeyspaceOptions::default())?;
+    let dedup_rows = db.keyspace(DEDUP_INDEX_KEYSPACE, KeyspaceOptions::default())?;
+    let mutation_rows = db.keyspace(POLICY_MUTATION_KEYSPACE, KeyspaceOptions::default())?;
+    let intent_rows = db.keyspace(BULK_INTENT_KEYSPACE, KeyspaceOptions::default())?;
+    let node_rows = db.keyspace(NODE_INFO_KEYSPACE, KeyspaceOptions::default())?;
+    let explain_rows = db.keyspace(PLAN_EXPLAIN_KEYSPACE, KeyspaceOptions::default())?;
+    let launch_rows = db.keyspace(LAUNCH_RECORD_KEYSPACE, KeyspaceOptions::default())?;
+    let reservation_rows = db.keyspace(JOB_RESERVATION_KEYSPACE, KeyspaceOptions::default())?;
+    let connector_rows = db.keyspace(SOURCE_INDEX_KEYSPACE, KeyspaceOptions::default())?;
+    let obligation_rows =
+        db.keyspace(REPLICATION_OBLIGATION_KEYSPACE, KeyspaceOptions::default())?;
+    let broken_rows = db.keyspace(BROKEN_VERSION_KEYSPACE, KeyspaceOptions::default())?;
+    let replication_rows = db.keyspace(REPLICATION_JOB_KEYSPACE, KeyspaceOptions::default())?;
+    let refresh_rows = db.keyspace(REFRESH_JOB_KEYSPACE, KeyspaceOptions::default())?;
+    let wait_rows = db.keyspace(COPY_WAIT_KEYSPACE, KeyspaceOptions::default())?;
+    let consent_rows = db.keyspace(PLAINTEXT_COPY_KEYSPACE, KeyspaceOptions::default())?;
+    let iri_rows = db.keyspace(IRI_INDEX_KEYSPACE, KeyspaceOptions::default())?;
+    let stats_rows = db.keyspace(USAGE_STATS_KEYSPACE, KeyspaceOptions::default())?;
+    let staging_rows = db.keyspace(STAGING_STATE_KEYSPACE, KeyspaceOptions::default())?;
+    let object_rows = db.keyspace(LOCAL_OBJECTS, KeyspaceOptions::default())?;
+    let reference_rows = db.keyspace(CONNECTOR_REFERENCE_KEYSPACE, KeyspaceOptions::default())?;
+    let root_rows = db.keyspace(ROOT_RECORD_KEYSPACE, KeyspaceOptions::default())?;
+    let snapshot_rows = db.keyspace(NODE_STATS_KEYSPACE, KeyspaceOptions::default())?;
+    let audit_rows = db.keyspace(trailing::AUDIT.0, KeyspaceOptions::default())?;
+    let harvest_rows = db.keyspace(trailing::HARVEST.0, KeyspaceOptions::default())?;
+    let mirror_rows = db.keyspace(trailing::MIRROR.0, KeyspaceOptions::default())?;
+    let timer_rows = db.keyspace(trailing::TIMERS.0, KeyspaceOptions::default())?;
+    let workflow_task_rows = db.keyspace(trailing::WORKFLOW_TASKS.0, KeyspaceOptions::default())?;
+    let workflow_rows = db.keyspace(trailing::WORKFLOWS.0, KeyspaceOptions::default())?;
+    let workflow_run_rows = db.keyspace(trailing::WORKFLOW_RUNS.0, KeyspaceOptions::default())?;
+    let applet_rows = db.keyspace(trailing::APPLETS.0, KeyspaceOptions::default())?;
+    let import_intent_rows = db.keyspace(trailing::IMPORT_INTENTS.0, KeyspaceOptions::default())?;
+    let work_rows = db.keyspace(trailing::TASKS.0, KeyspaceOptions::default())?;
+    let onboarding_rows = db.keyspace(ONBOARDING_KEYSPACE, KeyspaceOptions::default())?;
+    let document_rows = db.keyspace(DOCUMENT_STATE_KEYSPACE, KeyspaceOptions::default())?;
 
     // Queued publishes gain their incarnation first, so every outbox step below reads them.
     let mut unknown_rows = Vec::new();
@@ -677,14 +672,14 @@ pub(super) fn run_steps(
     let mut secrets = Vec::new();
     let mut secrets_skipped = Vec::new();
     for name in SEALED_KEYSPACES {
-        let rows = db.keyspace(name, KeyspaceCreateOptions::default)?;
+        let rows = db.keyspace(name, KeyspaceOptions::default())?;
         let sealed = seal_rows(&db, &rows, name, secret_key, &mut secrets_skipped)?;
         secrets.push((rows, sealed));
     }
-    let vault_rows = db.keyspace(NODE_VAULT_KEYSPACE, KeyspaceCreateOptions::default)?;
+    let vault_rows = db.keyspace(NODE_VAULT_KEYSPACE, KeyspaceOptions::default())?;
     let mut moves = Vec::new();
     for moved in vault::MOVED_KEYSPACES {
-        let rows = db.keyspace(moved.0, KeyspaceCreateOptions::default)?;
+        let rows = db.keyspace(moved.0, KeyspaceOptions::default())?;
         let found = vault::vault_rows(&db, &rows, moved, keys.as_ref(), &mut secrets_skipped)?;
         moves.push((rows, found));
     }
@@ -693,7 +688,7 @@ pub(super) fn run_steps(
     let tasks =
         recipes::outstanding_tasks(&db, &work_rows, layout_before, now_ms, &mut unknown_rows)?;
 
-    let mut txn = db.write_tx()?;
+    let mut txn = db.transaction()?;
     for (keyspace, rows) in [
         (&record_rows, &records.rows),
         (&pending_rows, &pending.rows),
@@ -775,18 +770,16 @@ pub(super) fn run_steps(
         txn.insert(usage_rows.clone(), QUARANTINE_USAGE_KEY, usage.clone());
     }
     for (name, keys) in &removal.rows {
-        let keyspace = db.keyspace(name, KeyspaceCreateOptions::default)?;
+        let keyspace = db.keyspace(name, KeyspaceOptions::default())?;
         for key in keys {
             txn.remove(keyspace.clone(), key.clone());
         }
     }
     for (name, key, value) in tombstones.iter().flatten() {
-        let keyspace = db.keyspace(name, KeyspaceCreateOptions::default)?;
+        let keyspace = db.keyspace(name, KeyspaceOptions::default())?;
         txn.insert(keyspace, key.to_vec(), value.to_vec());
     }
-    txn.commit()?.map_err(|_| {
-        ExplorerError::Decode("migration conflicted with a running node".to_string())
-    })?;
+    txn.commit()?;
     let families_scheduled =
         prune_index::missing_index(&db, [&record_rows, &pending_rows, &conflict_rows], now_ms)?;
     let blob_heads = layouts::blob_heads(&db, &head_rows, &deleted_versions)?;
@@ -971,20 +964,17 @@ pub(super) fn run_steps(
 }
 
 /// The keyspace `name` when the database holds it, looked up without creating a missing one.
-fn existing(
-    db: &OptimisticTxDatabase,
-    name: &str,
-) -> Result<Option<OptimisticTxKeyspace>, ExplorerError> {
-    if !db.keyspace_exists(name) {
+fn existing(db: &Database, name: &str) -> Result<Option<Keyspace>, ExplorerError> {
+    if !db.keyspace_exists(name)? {
         return Ok(None);
     }
-    Ok(Some(db.keyspace(name, KeyspaceCreateOptions::default)?))
+    Ok(Some(db.keyspace(name, KeyspaceOptions::default())?))
 }
 
 /// Node info documents in their older padded shape. An alpha.206 document is deleted instead.
 fn node_documents<'k>(
-    db: &OptimisticTxDatabase,
-    keyspace: &'k OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &'k Keyspace,
 ) -> Result<layouts::KeyspaceRows<'k>, ExplorerError> {
     let rows = rewrite_rows(db, keyspace, NODE_INFO_KEYSPACE, |value| {
         if compute::old_document(value)
@@ -1005,11 +995,9 @@ fn node_documents<'k>(
 }
 
 /// The node state, with the realm and the secret the node derives its sealing keys from.
-pub(crate) fn node_state(
-    db: &OptimisticTxDatabase,
-) -> Result<Option<PersistedNodeState>, ExplorerError> {
-    let rows = db.keyspace(NODE_STATE_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let Some(value) = db.read_tx().get(&rows, NODE_STATE_KEY)? else {
+pub(crate) fn node_state(db: &Database) -> Result<Option<PersistedNodeState>, ExplorerError> {
+    let rows = db.keyspace(NODE_STATE_KEYSPACE, KeyspaceOptions::default())?;
+    let Some(value) = db.snapshot().get(&rows, NODE_STATE_KEY)? else {
         return Ok(None);
     };
     let state = postcard::from_bytes::<PersistedNodeState>(&value)
@@ -1020,8 +1008,8 @@ pub(crate) fn node_state(
 /// Seals plain secret rows; rows that already open with the node key stay unchanged.
 /// Rows that are neither are added to `skipped` and left as they are.
 fn seal_rows(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     name: &str,
     secret_key: Option<&CredentialEncryptionKey>,
     skipped: &mut Vec<String>,
@@ -1032,7 +1020,7 @@ fn seal_rows(
     };
     let mut scanned = 0;
     let mut rows = Vec::new();
-    for entry in db.read_tx().iter(keyspace) {
+    for entry in db.snapshot().iter(keyspace) {
         let (key, value) = entry.into_inner()?;
         scanned += 1;
         let Some(secret_key) = secret_key else {
@@ -1061,8 +1049,8 @@ struct Rewrites {
 }
 
 fn rewrites<Current, Legacy>(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     name: &str,
 ) -> Result<Rewrites, ExplorerError>
 where
@@ -1074,14 +1062,14 @@ where
 
 /// Rows of one keyspace that `rewrite` re-encodes; a row it cannot read stops the migration.
 fn rewrite_rows(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
+    db: &Database,
+    keyspace: &Keyspace,
     name: &str,
     rewrite: impl Fn(&[u8]) -> Result<Option<Vec<u8>>, postcard::Error>,
 ) -> Result<Rewrites, ExplorerError> {
     let mut scanned = 0;
     let mut rows = Vec::new();
-    for entry in db.read_tx().iter(keyspace) {
+    for entry in db.snapshot().iter(keyspace) {
         let (key, value) = entry.into_inner()?;
         scanned += 1;
         match rewrite(value.as_ref()) {
@@ -1096,13 +1084,10 @@ fn rewrite_rows(
 /// Realm configs gained the catch-up wait, idle timeout, federation, portal features, replica
 /// quota, email, vault, secrets, plugins, installs and feature policy, in that order. Postcard
 /// is positional, so appending the defaults an older row lacks re-encodes it.
-fn realm_configs(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
-) -> Result<Rewrites, ExplorerError> {
+fn realm_configs(db: &Database, keyspace: &Keyspace) -> Result<Rewrites, ExplorerError> {
     let mut scanned = 0;
     let mut rows = Vec::new();
-    for entry in db.read_tx().iter(keyspace) {
+    for entry in db.snapshot().iter(keyspace) {
         let (key, value) = entry.into_inner()?;
         scanned += 1;
         if RealmConfigDocument::from_bytes(&value).is_ok() {
@@ -1181,12 +1166,9 @@ fn realm_config_suffix(value: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-fn keys(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
-) -> Result<Vec<Vec<u8>>, ExplorerError> {
+fn keys(db: &Database, keyspace: &Keyspace) -> Result<Vec<Vec<u8>>, ExplorerError> {
     let mut keys = Vec::new();
-    for entry in db.read_tx().iter(keyspace) {
+    for entry in db.snapshot().iter(keyspace) {
         keys.push(entry.into_inner()?.0.to_vec());
     }
     Ok(keys)
@@ -1394,6 +1376,7 @@ mod tests {
         LegacyConflict, LegacyEnvelope, LegacyFamilyRecord, LegacyPending, LegacyResult,
         LegacyUpdate, migrate_output,
     };
+    use crate::tests::fixtures::open_database;
     use aruna_core::keyspaces::{CONNECTOR_SECRET_KEYSPACE, NODE_VAULT_KEYSPACE};
     use aruna_core::keyspaces::{
         FAMILY_CONFLICT_KEYSPACE, FAMILY_PENDING_KEYSPACE, FAMILY_PROJECTION_KEYSPACE,
@@ -1410,7 +1393,7 @@ mod tests {
     use aruna_core::structs::identity::features::{Feature, FeatureMode};
     use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
     use aruna_core::structs::placement::compute_config::{CATCH_UP_MS, IDLE_AFTER_MS};
-    use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, Readable};
+    use commonstorage::{KeyspaceOptions, Readable};
     use std::collections::BTreeMap;
     use std::path::Path;
     use tempfile::tempdir;
@@ -1458,15 +1441,13 @@ mod tests {
     }
 
     pub(super) fn write(path: &Path, keyspace: &str, entries: Vec<(&[u8], Vec<u8>)>) {
-        let db = OptimisticTxDatabase::builder(path).open().unwrap();
-        let keyspace = db
-            .keyspace(keyspace, KeyspaceCreateOptions::default)
-            .unwrap();
-        let mut txn = db.write_tx().unwrap();
+        let db = open_database(path);
+        let keyspace = db.keyspace(keyspace, KeyspaceOptions::default()).unwrap();
+        let mut txn = db.transaction().unwrap();
         for (key, value) in entries {
             txn.insert(keyspace.clone(), key, value);
         }
-        txn.commit().unwrap().unwrap();
+        txn.commit().unwrap();
     }
 
     /// `bytes` with every copy of `current` cut by its last `removed` bytes: a nested value in
@@ -1483,11 +1464,9 @@ mod tests {
     }
 
     pub(super) fn read(path: &Path, keyspace: &str) -> BTreeMap<Vec<u8>, Vec<u8>> {
-        let db = OptimisticTxDatabase::builder(path).open().unwrap();
-        let keyspace = db
-            .keyspace(keyspace, KeyspaceCreateOptions::default)
-            .unwrap();
-        db.read_tx()
+        let db = open_database(path);
+        let keyspace = db.keyspace(keyspace, KeyspaceOptions::default()).unwrap();
+        db.snapshot()
             .iter(&keyspace)
             .map(|entry| {
                 let (key, value) = entry.into_inner().unwrap();
