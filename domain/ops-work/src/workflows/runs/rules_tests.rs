@@ -5,12 +5,12 @@
 
 use aruna_core::keyspaces::{
     BLOB_VERSIONS_KEYSPACE, JOB_KEYSPACE, NODE_SUBJECT_KEYSPACE, POLICY_CACHE_KEYSPACE,
-    RUN_EVENT_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
+    RUN_EVENT_KEYSPACE, S3_BUCKET_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
 };
 use aruna_core::structs::execution::workflow_run::{RunState, WorkflowRunRecord, run_key};
 use aruna_core::structs::placement::node_subject::{NODE_SUBJECT_KEY, NodeSubjectRecord};
 use aruna_core::structs::placement::policy::{PlacementPolicyRef, VerifiedPolicy};
-use aruna_core::structs::storage::blob::{BlobVersion, VersionKey};
+use aruna_core::structs::storage::blob::{BlobVersion, BucketInfo, VersionKey};
 use aruna_core::structs::storage::link::LinkTarget;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_core::structs::storage::routing::NodeRouting;
@@ -125,6 +125,33 @@ async fn refuses_contradicting_start() {
 
     let run = start(&runs, json!({"message": "Hola", "one": first})).await;
     assert_eq!(run.unwrap().storage_rules, vec![near.policy_ref()]);
+}
+
+// A run starts with the rules of its output bucket, which all its files get. Else a later step
+// would look for saved results under other rules than the ones it saves them with.
+#[tokio::test]
+async fn starts_with_bucket() {
+    let runs = runs().await;
+    let (near, bucket) = (residency(41, HERE), residency(45, HERE));
+    govern(&runs, HERE, &[near.clone(), bucket.clone()]).await;
+    let context = &runs.fixture.context;
+    let row = read_value(
+        &context.storage_handle,
+        S3_BUCKET_KEYSPACE,
+        b"results".to_vec(),
+    )
+    .await;
+    let mut info = BucketInfo::from_bytes(&row.unwrap()).unwrap();
+    info.placement_policies = vec![bucket.policy_ref()];
+    let row = info.to_bytes().unwrap();
+    write(context, S3_BUCKET_KEYSPACE, b"results".to_vec(), row).await;
+
+    let run = start(&runs, json!({"message": "Hola"})).await.unwrap();
+    assert_eq!(run.storage_rules, vec![bucket.policy_ref()]);
+    let file = ruled(&runs, 1, &[near.policy_ref()]).await;
+    let run = start(&runs, json!({"message": "Hola", "file": file})).await;
+    let both = vec![near.policy_ref(), bucket.policy_ref()];
+    assert_eq!(run.unwrap().storage_rules, both);
 }
 
 // Any number of files may share a rule, while a ninth different rule is refused as such.

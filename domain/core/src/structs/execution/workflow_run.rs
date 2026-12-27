@@ -103,8 +103,8 @@ pub struct WorkflowRunRecord {
     /// writes and submits its tasks with it, as its creator did at the start.
     #[serde(default)]
     pub session: Option<SessionRef>,
-    /// The storage rules of every file the run has read, which only grow; each file the run
-    /// writes takes them over.
+    /// The storage rules of the output bucket and of every file the run has read, which only grow;
+    /// each file the run writes takes them over.
     #[serde(default)]
     pub storage_rules: Vec<PlacementPolicyRef>,
 }
