@@ -1518,7 +1518,7 @@ fn keep_parts(task: &mut RunTaskOperation, mut turn: TaskNext) -> TaskNext {
 
 // Only a run that reads the parts of other nodes asks who coordinates the inputs of its tasks.
 #[test]
-fn left_out_asks_none() {
+fn left_out_refused() {
     use super::super::tests::runs_left_out;
 
     let run = sample_run();
