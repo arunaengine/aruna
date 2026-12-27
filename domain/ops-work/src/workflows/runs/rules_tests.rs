@@ -3,10 +3,13 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::time::SystemTime;
+
 use aruna_core::keyspaces::{
     BLOB_VERSIONS_KEYSPACE, JOB_KEYSPACE, NODE_SUBJECT_KEYSPACE, POLICY_CACHE_KEYSPACE,
     RUN_EVENT_KEYSPACE, S3_BUCKET_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
 };
+use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::execution::workflow_run::{RunState, WorkflowRunRecord, run_key};
 use aruna_core::structs::placement::node_subject::{NODE_SUBJECT_KEY, NodeSubjectRecord};
 use aruna_core::structs::placement::policy::{PlacementPolicyRef, VerifiedPolicy};
@@ -58,21 +61,28 @@ pub(in super::super) async fn govern(runs: &Runs, location: &str, policies: &[Ve
 async fn ruled(runs: &Runs, seed: u8, rules: &[PlacementPolicyRef]) -> String {
     let (key, version) = (format!("in/{seed}.txt"), Ulid::from_bytes([seed; 16]));
     seed_object(runs, "results", &key, version).await;
-    let row = VersionKey::new("results", &key, version)
-        .to_bytes()
-        .unwrap();
-    let context = &runs.fixture.context;
-    let stored = read_value(&context.storage_handle, BLOB_VERSIONS_KEYSPACE, row.clone()).await;
-    let mut file = BlobVersion::from_bytes(&stored.unwrap()).unwrap();
-    file.placement_policies = rules.to_vec();
-    write(
-        context,
-        BLOB_VERSIONS_KEYSPACE,
-        row,
-        file.to_bytes().unwrap(),
-    )
-    .await;
+    set_rules(runs, &VersionKey::new("results", &key, version), rules).await;
     address_of("results", &key, Some(version))
+}
+
+/// Gives a stored version its rules.
+async fn set_rules(runs: &Runs, file: &VersionKey, rules: &[PlacementPolicyRef]) {
+    let (context, row) = (&runs.fixture.context, file.to_bytes().unwrap());
+    let stored = read_value(&context.storage_handle, BLOB_VERSIONS_KEYSPACE, row.clone()).await;
+    let mut version = BlobVersion::from_bytes(&stored.unwrap()).unwrap();
+    version.placement_policies = rules.to_vec();
+    let version = version.to_bytes().unwrap();
+    write(context, BLOB_VERSIONS_KEYSPACE, row, version).await;
+}
+
+/// Gives the output bucket a rule.
+async fn rule_bucket(runs: &Runs, policy: &VerifiedPolicy) {
+    let (context, row) = (&runs.fixture.context, b"results".to_vec());
+    let stored = read_value(&context.storage_handle, S3_BUCKET_KEYSPACE, row.clone()).await;
+    let mut bucket = BucketInfo::from_bytes(&stored.unwrap()).unwrap();
+    bucket.placement_policies = vec![policy.policy_ref()];
+    let bucket = bucket.to_bytes().unwrap();
+    write(context, S3_BUCKET_KEYSPACE, row, bucket).await;
 }
 
 async fn start(runs: &Runs, values: Value) -> Result<WorkflowRunRecord, CatalogError> {
@@ -128,30 +138,36 @@ async fn refuses_contradicting_start() {
 }
 
 // A run starts with the rules of its output bucket, which all its files get. Else a later step
-// would look for saved results under other rules than the ones it saves them with.
+// would look for saved results under other rules than the ones it saves them with. A bucket whose
+// rule leaves this node out refuses the start too.
 #[tokio::test]
 async fn starts_with_bucket() {
     let runs = runs().await;
     let (near, bucket) = (residency(41, HERE), residency(45, HERE));
-    govern(&runs, HERE, &[near.clone(), bucket.clone()]).await;
-    let context = &runs.fixture.context;
-    let row = read_value(
-        &context.storage_handle,
-        S3_BUCKET_KEYSPACE,
-        b"results".to_vec(),
-    )
-    .await;
-    let mut info = BucketInfo::from_bytes(&row.unwrap()).unwrap();
-    info.placement_policies = vec![bucket.policy_ref()];
-    let row = info.to_bytes().unwrap();
-    write(context, S3_BUCKET_KEYSPACE, b"results".to_vec(), row).await;
-
+    let (far, unknown) = (residency(42, ELSEWHERE), residency(46, HERE));
+    govern(&runs, HERE, &[near.clone(), bucket.clone(), far.clone()]).await;
+    let file = ruled(&runs, 1, &[near.policy_ref()]).await;
+    rule_bucket(&runs, &bucket).await;
     let run = start(&runs, json!({"message": "Hola"})).await.unwrap();
     assert_eq!(run.storage_rules, vec![bucket.policy_ref()]);
-    let file = ruled(&runs, 1, &[near.policy_ref()]).await;
     let run = start(&runs, json!({"message": "Hola", "file": file})).await;
     let both = vec![near.policy_ref(), bucket.policy_ref()];
     assert_eq!(run.unwrap().storage_rules, both);
+
+    rule_bucket(&runs, &far).await;
+    let reason = refused(start(&runs, json!({"message": "Hola"})).await);
+    assert!(reason.contains("the output bucket results"), "{reason}");
+
+    // Callers pass this reason on to visitors of an applet, so it names no bucket, file or rule.
+    rule_bucket(&runs, &unknown).await;
+    let Err(CatalogError::Unavailable(reason)) = start(&runs, json!({"message": "Hola"})).await
+    else {
+        panic!("a rule that cannot be loaded is a passing fault");
+    };
+    let rule = unknown.policy_ref().policy_id.to_string();
+    for hidden in ["results", &rule] {
+        assert!(!reason.contains(hidden), "{hidden} is in: {reason}");
+    }
 }
 
 // Any number of files may share a rule, while a ninth different rule is refused as such.
@@ -180,12 +196,14 @@ async fn joins_shared_rules() {
 }
 
 // Only what the run really gets counts: neither an address that a pin replaced nor the target of
-// a link that the caller may not read. A readable target counts under the name of its link.
+// a link that the caller may not read. A link counts with its own rules, and a readable target
+// under the name of its link.
 #[tokio::test]
 async fn ignores_unread_files() {
     let runs = runs().await;
     let (far, hidden) = (residency(42, ELSEWHERE), residency(44, ELSEWHERE));
-    govern(&runs, HERE, &[far.clone(), hidden.clone()]).await;
+    let near = residency(41, HERE);
+    govern(&runs, HERE, &[far.clone(), hidden.clone(), near.clone()]).await;
     let strict = ruled(&runs, 1, &[far.policy_ref()]).await;
     ruled(&runs, 2, &[]).await;
     let pin = json!({
@@ -214,17 +232,7 @@ async fn ignores_unread_files() {
     };
     let secret = VersionKey::new("secret", "plan.txt", Ulid::from_bytes([5; 16]));
     seed_object(&runs, "secret", "plan.txt", secret.version_id).await;
-    let row = secret.to_bytes().unwrap();
-    let stored = read_value(&context.storage_handle, BLOB_VERSIONS_KEYSPACE, row.clone()).await;
-    let mut file = BlobVersion::from_bytes(&stored.unwrap()).unwrap();
-    file.placement_policies = vec![hidden.policy_ref()];
-    write(
-        context,
-        BLOB_VERSIONS_KEYSPACE,
-        row,
-        file.to_bytes().unwrap(),
-    )
-    .await;
+    set_rules(&runs, &secret, &[hidden.policy_ref()]).await;
 
     let closed = Ulid::from_bytes([6; 16]);
     let target = link("secret", "plan.txt", 5, runs.fixture.group_b);
@@ -232,6 +240,26 @@ async fn ignores_unread_files() {
     let closed = address_of("results", "closed.txt", Some(closed));
     let run = start(&runs, json!({"message": "Hola", "file": closed})).await;
     assert_eq!(run.unwrap().storage_rules, Vec::new());
+
+    let own = VersionKey::new("results", "own.txt", Ulid::from_bytes([8; 16]));
+    let target = link("results", "in/2.txt", 2, runs.fixture.group_a);
+    let metadata = SourceMetadata {
+        content_length: 4,
+        content_type: None,
+        etag: None,
+        last_modified: None,
+        source_version: None,
+        digests: Default::default(),
+    };
+    let (alice, epoch) = (runs.fixture.alice.user_id, SystemTime::UNIX_EPOCH);
+    let version = BlobVersion::reference(target.unwrap(), metadata, epoch, alice, epoch);
+    seed_version(&runs, ("results", "own.txt", own.version_id), None).await;
+    let (row, version) = (own.to_bytes().unwrap(), version.to_bytes().unwrap());
+    write(context, BLOB_VERSIONS_KEYSPACE, row, version).await;
+    set_rules(&runs, &own, &[near.policy_ref()]).await;
+    let own = address_of("results", "own.txt", Some(own.version_id));
+    let run = start(&runs, json!({"message": "Hola", "file": own})).await;
+    assert_eq!(run.unwrap().storage_rules, vec![near.policy_ref()]);
 
     let open = Ulid::from_bytes([7; 16]);
     let target = link("results", "in/1.txt", 1, runs.fixture.group_a);

@@ -52,7 +52,7 @@ use serde_json::Value;
 use ulid::Ulid;
 
 use super::data::{ObjectAccessOperation, address_on};
-use super::rules::{StartRulesOperation, bucket_name, join_rules, rules_answer};
+use super::rules::{StartRulesOperation, bucket_name, rules_answer};
 use super::run::merge_run_inputs;
 use super::{RunChange, change_call, changed, events};
 use crate::jobs::lifecycle::remote_inputs::{RemoteInputsOperation, ResolveCaller};
@@ -494,7 +494,7 @@ impl Operation for StartRunOperation {
                 protected,
                 local_only,
             } => {
-                self.storage_rules = join_rules(&rules_answer(result)?, &self.output_rules)?;
+                self.storage_rules = rules_answer(result)?;
                 self.record(*view, protected, local_only)
             }
             AdmitStep::Record => {
@@ -1297,7 +1297,6 @@ impl StartRunOperation {
         let check =
             StartRulesOperation::new(&self.auth, self.node, output, carriers).with_files(files);
         if check.is_empty() {
-            self.storage_rules = self.output_rules.clone();
             return self.record(view, protected, local_only);
         }
         self.step = AdmitStep::Rules {
