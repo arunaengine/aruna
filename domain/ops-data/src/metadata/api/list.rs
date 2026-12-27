@@ -88,7 +88,16 @@ impl Operation for ListVisibleOperation {
             ListStage::Pages => {
                 let (parts, stats) =
                     result.child::<FanoutParts<DocumentNodePage>, MetadataApiError>()??;
-                self.complete &= stats.nodes_failed == 0 && !stats.discovery_failed;
+                let failed = stats.nodes_failed > 0 || stats.discovery_failed;
+                self.complete &= !failed;
+                // Without any answer, a page without a next place would read as the end of the list.
+                if failed && parts.is_empty() {
+                    if self.selected.is_empty() {
+                        return Err(MetadataApiError::ServiceUnavailable);
+                    }
+                    self.next = self.after;
+                    return self.summaries();
+                }
                 let parts = parts.into_iter().map(|(node, page)| (Some(node), page));
                 self.merged(parts.collect())
             }
@@ -620,6 +629,28 @@ mod call_tests {
         let page = listed(list.next(parts(vec![node_page(&[1, 2], false)], failed)));
         assert_eq!((times(&page), page.complete), (vec![1, 2], false));
         assert_eq!(page.total_estimate, Some(2));
+    }
+
+    // A client stops at a page without a next place, so one that nobody answered must not look so.
+    #[test]
+    fn unanswered_page_continues() {
+        let failed = || MetadataFanoutStats {
+            nodes_failed: 2,
+            ..MetadataFanoutStats::default()
+        };
+        let mut list = distributed(request(None));
+        let refused = list.next(parts(Vec::new(), failed()));
+        assert!(matches!(refused, Err(MetadataApiError::ServiceUnavailable)));
+
+        let mut list = distributed(request(None));
+        let first = list.next(parts(vec![node_page(&[1, 2], true)], Default::default()));
+        assert!(matches!(first, Ok(Next::Call(_))));
+        let page = listed(list.next(parts(Vec::new(), failed())));
+        assert_eq!((times(&page), page.complete), (vec![1, 2], false));
+        assert_eq!(
+            page.next,
+            page.documents.last().map(|last| position_of(&last.record))
+        );
     }
 
     #[test]
