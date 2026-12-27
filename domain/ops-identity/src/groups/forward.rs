@@ -323,6 +323,11 @@ impl Operation for ApplyGroupOperation {
                             reason: format!("owned group limit reached ({limit})"),
                         }
                     }
+                    Err(CreateGroupError::ForeignOwner) => {
+                        MetadataTransportMessage::ForwardedWriteDenied {
+                            error: WriteAuthError::Forbidden,
+                        }
+                    }
                     Err(
                         CreateGroupError::StorageError(StorageError::TransactionConflict)
                         | CreateGroupError::PlacementFenced,

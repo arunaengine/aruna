@@ -66,6 +66,15 @@ fn retries_commit_conflict() {
     assert_eq!(write.transaction(), TransactionMode::Write);
 }
 
+// Other nodes would refuse the group, and it could not be deleted.
+#[test]
+fn foreign_owner_refused() {
+    let mut foreign = actor(RealmId([3; 32]), 1, 2);
+    foreign.user_id = UserId::local(foreign.user_id.user_ulid, RealmId([4; 32]));
+    let mut create = CreateGroupOperation::new(config(foreign));
+    assert_eq!(create.first().err(), Some(CreateGroupError::ForeignOwner));
+}
+
 /// A realm whose buckets are activated at generation one, so a create
 /// resolves a generation and takes the group bucket's fence.
 fn activated_config(actor: &Actor) -> aruna_core::structs::identity::realm::RealmConfigDocument {
