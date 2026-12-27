@@ -102,8 +102,9 @@ impl InstallGraphOperation {
         // An older public record does not open the newer text that is kept here, unless the record
         // of that text was public too.
         record.public &= !ahead || replica.record.as_ref().is_some_and(|held| held.public);
-        // The next save names the change that is shown, so an older one does not take its place.
+        // The next save names the change that is shown, so the id stays where the text stays.
         if let Some(held) = &replica.record
+            && ahead
             && held.last_event_id > record.last_event_id
         {
             record.last_event_id = held.last_event_id;
@@ -362,8 +363,8 @@ mod tests {
         assert!(public_after(&held, 1));
     }
 
-    // A holder that lags behind does not bring back its older change id, one with a newer change
-    // gives its own, also beside an edit of this device.
+    // A holder that lags behind does not bring back its older change id. The id comes with the text
+    // of a holder, also an older one, and with a newer change beside an edit of this device.
     #[test]
     fn newer_change_kept() {
         let mut held = replica();
@@ -372,7 +373,7 @@ mod tests {
         newer.updated_at_ms = 3;
         held.record = Some(Box::new(newer));
         held.local_clock.advance(ActorId::from_bytes([1u8; 32]), 2);
-        for (counter, given, shown) in [(1, 5, (6, 3)), (2, 7, (7, 2)), (1, 7, (7, 2))] {
+        for (counter, given, shown) in [(1, 5, (6, 3)), (2, 5, (5, 2)), (1, 7, (7, 2))] {
             let mut incoming = graph(counter);
             incoming.record.last_event_id = ulid::Ulid::from_bytes([given; 16]);
             let mut install = InstallGraphOperation::new(held.clone(), graph(1), 9);
