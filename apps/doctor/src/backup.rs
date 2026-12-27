@@ -593,6 +593,8 @@ mod tests {
         // The same time stays when an operator undrains the node, which deletes the mark.
         let key = std::str::from_utf8(super::RESTORE_TIME_KEY).unwrap();
         assert_eq!(read_value(&main, space, key), mark);
+        let key = std::str::from_utf8(super::START_HOLD_KEY).unwrap();
+        assert_eq!(read_value(&main, space, key), mark, "the start is held");
         assert_eq!(read_value(&main, SYNC_ROWS, "key").unwrap(), b"sync");
         assert!(!target.join("document-sync").exists() && !target.join("craqle/store").exists());
         let graphs = open_graphs(&main, &target.join("craqle"));

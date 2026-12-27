@@ -46,3 +46,40 @@ pub fn set_next_start(folder: &Path, next: NextStart) -> Result<(), CliError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::fixtures::open_database;
+    use aruna_core::keyspaces::SHARD_VERIFICATION_KEYSPACE;
+    use commonstorage::Readable;
+
+    // A folder that came back by hand is prepared like a restored one, and opening it takes only
+    // the hold away.
+    #[test]
+    fn waits_or_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("node");
+        let (space, key) = hold_row();
+        let read = |space: &str, key: &[u8]| {
+            let main = open_database(&folder);
+            let rows = main.keyspace(space, KeyspaceOptions::default()).unwrap();
+            let row = main.snapshot().get(&rows, key).unwrap();
+            row.map(|row| row.to_vec())
+        };
+        let main = open_database(&folder);
+        let compared = main.keyspace(SHARD_VERIFICATION_KEYSPACE, KeyspaceOptions::default());
+        compared.unwrap().insert("shard", "compared").unwrap();
+        drop(main);
+        assert_eq!(read(space, &key), None);
+
+        set_next_start(&folder, NextStart::Wait).unwrap();
+        assert!(read(space, &key).is_some());
+        assert_eq!(read(SHARD_VERIFICATION_KEYSPACE, b"shard"), None);
+        let (_, restored) = aruna_core::node::state::restored_row();
+        set_next_start(&folder, NextStart::Open).unwrap();
+        assert_eq!(read(space, &key), None);
+        assert!(read(space, &restored).is_some(), "compute stays fenced");
+        assert!(set_next_start(&dir.path().join("none"), NextStart::Open).is_err());
+    }
+}
