@@ -314,7 +314,9 @@ fn report_row(entry_key: &str) -> ImportReportRow {
 
 #[test]
 fn decodes_session_report() {
-    use aruna_core::structs::execution::job::input::{SessionReportDetail, SessionReportRow};
+    use aruna_core::structs::execution::job::input::{
+        SessionReportDetail, SessionReportRow, UNKNOWN_VERSION,
+    };
     let row = SessionReportRow {
         entry_key: "input/0000".to_string(),
         detail: SessionReportDetail::Input {
@@ -336,6 +338,15 @@ fn decodes_session_report() {
     );
     assert_eq!(decoded["detail"]["Input"]["version_id"], "source-version");
     assert!(decode_report_row(JobKind::Execution, b"other", &bytes).is_err());
+    // A copy whose record could not be read names no size and no version.
+    let mut unread = row;
+    if let SessionReportDetail::Input { version_id, .. } = &mut unread.detail {
+        *version_id = UNKNOWN_VERSION.to_string();
+    }
+    let bytes = postcard::to_allocvec(&unread).unwrap();
+    let decoded = decode_report_row(JobKind::Execution, b"input/0000", &bytes).unwrap();
+    let message = "data/input.txt (the result of its copy could not be read)";
+    assert_eq!(decoded["message"], message);
 }
 
 #[test]

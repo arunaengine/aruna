@@ -16,7 +16,7 @@ use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::{
-    ExecutionSpec, SessionReportDetail, SessionReportRow,
+    ExecutionSpec, SessionReportDetail, SessionReportRow, UNKNOWN_VERSION,
 };
 use aruna_core::structs::execution::job::local::{JobError, JobRecord, JobResultPayload};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
@@ -183,8 +183,6 @@ enum ReportStep {
 
 /// How often the report asks for the record of a queued copy when its read fails.
 const COPY_READS: usize = 3;
-/// What the report names as the version of a copy whose record could not be read.
-const UNKNOWN_VERSION: &str = "unknown";
 
 /// Lists what the session brought into its workspace bucket and why it stopped. Cell traffic is
 /// never recorded: the family log is capped per family. A write that fails ends the report.

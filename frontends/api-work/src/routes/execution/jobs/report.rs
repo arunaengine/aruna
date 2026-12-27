@@ -255,7 +255,7 @@ pub(super) fn decode_report_row(
         }
         JobKind::Execution => {
             use aruna_core::structs::execution::job::input::{
-                SessionReportDetail, SessionReportRow,
+                SessionReportDetail, SessionReportRow, UNKNOWN_VERSION,
             };
 
             let row: SessionReportRow = postcard::from_bytes(value)
@@ -268,6 +268,14 @@ pub(super) fn decode_report_row(
                 ));
             }
             let (code, message) = match &row.detail {
+                SessionReportDetail::Input {
+                    dest_key,
+                    version_id,
+                    ..
+                } if version_id == UNKNOWN_VERSION => (
+                    "input",
+                    format!("{dest_key} (the result of its copy could not be read)"),
+                ),
                 SessionReportDetail::Input {
                     dest_key,
                     bytes,
