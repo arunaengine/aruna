@@ -24,6 +24,8 @@ use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::blob::{
     BackendLocation, BucketInfo, bucket_permission_path, object_permission_path,
 };
+use aruna_core::structs::storage::distribution::DistributionBinding;
+use aruna_core::structs::storage::distribution::hint::mint_version;
 use aruna_core::structs::storage::link::LinkTarget;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
 use aruna_core::structs::storage::origin::VersionOrigin;
@@ -1634,7 +1636,9 @@ impl WriteObjectOperation {
                 (stream, Some(length))
             }
         };
-        let version = self.ids.mint(self.now_ms);
+        // A version in a distributed bucket carries the mark of its set.
+        let hint = info.distribution.as_ref().map(DistributionBinding::hint);
+        let version = mint_version(self.ids.mint(self.now_ms), hint);
         let mut put = PutObjectOperation::new(PutObjectConfig {
             user_id: self.run.created_by,
             group_id: info.group_id,

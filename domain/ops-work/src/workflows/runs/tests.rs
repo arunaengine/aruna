@@ -3649,33 +3649,30 @@ async fn keeps_published_file() {
 }
 
 // A member of a distributed bucket may hold an old version, so the write decides there, not a look
-// at the copy at hand.
+// at the copy at hand, and it reaches the question which member holds the key.
 #[tokio::test]
 async fn distributed_delivery_writes() {
     use super::data::{WriteBody, WriteObjectOperation};
+    use aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
     use aruna_core::structs::storage::blob::BucketInfo;
     use aruna_core::structs::storage::distribution::{DistributionBinding, DistributionRevision};
+    use aruna_runner::testing::read_value;
 
     let runs = runs().await;
     let run = runs.started().await;
-    for distributed in [true, false] {
-        let binding = DistributionBinding {
-            set_id: Ulid::from_parts(3, 3),
-            member_id: Ulid::from_parts(4, 4),
-            incarnation: 1,
-            revision: DistributionRevision::default(),
-        };
-        let bucket = BucketInfo {
-            group_id: run.group_id,
-            created_at: std::time::UNIX_EPOCH,
-            created_by: run.created_by,
-            cors_configuration: None,
-            storage_routing: Vec::new(),
-            placement_policies: Vec::new(),
-            placement_policy_generation: 0,
-            compression: Default::default(),
-            distribution: distributed.then_some(binding),
-        };
+    let binding = DistributionBinding {
+        set_id: Ulid::from_parts(3, 3),
+        member_id: Ulid::from_parts(4, 4),
+        incarnation: 1,
+        revision: DistributionRevision::default(),
+    };
+    let root = tempfile::tempdir().unwrap();
+    let context = &aruna_runner::testing::with_blob(&runs.fixture.context, root.path()).await;
+    let (space, name) = (S3_BUCKET_KEYSPACE, b"results".to_vec());
+    let row = read_value(&context.storage_handle, space, name.clone()).await;
+    let mut bucket = BucketInfo::from_bytes(&row.unwrap()).unwrap();
+    for distribution in [None, Some(binding)] {
+        bucket.distribution = distribution;
         let mut write = WriteObjectOperation::new(
             (run.clone(), runs.fixture.node),
             NodeRouting::default(),
@@ -3684,10 +3681,21 @@ async fn distributed_delivery_writes() {
         )
         .create_only(true);
         write.first().unwrap();
-        let answer = ChildOutcome::new(Ok::<_, CatalogError>(bucket));
+        let answer = ChildOutcome::new(Ok::<_, CatalogError>(bucket.clone()));
         write.next(IoResult::Child(answer)).unwrap();
-        assert_eq!(write.looks_first(), !distributed);
+        assert_eq!(write.looks_first(), bucket.distribution.is_none());
     }
+
+    // The version of the write carries the mark of the set, so only the holder of the key is asked.
+    write(context, space, name, bucket.to_bytes().unwrap()).await;
+    let request = HostRpcRequest::DeliverOutput {
+        source_ref: String::new(),
+        target_path: "made/".into(),
+        create_only: false,
+    };
+    let call = AnswerCallOperation::new(run.clone(), runs.call_node(), 1, request);
+    let answer = format!("{:?}", drive(call, context).await);
+    assert!(answer.contains("has not reached this node yet"), "{answer}");
 }
 
 // Delivering an empty output directory persists a folder marker visible to stat and list.
