@@ -4272,3 +4272,186 @@ async fn refuses_view_requests() {
         assert_eq!(*error.code(), S3ErrorCode::NotImplemented);
     }
 }
+
+// Conditional and ranged reads of an input view recheck source rights before answering 304,
+// 416 or NoSuchVersion.
+#[tokio::test]
+async fn view_checks_rights() {
+    use super::view::InputView;
+    use aruna_core::keyspaces::JOB_KEYSPACE;
+    use aruna_core::structs::execution::job::identity::JobId;
+    use aruna_core::structs::execution::job::input::{
+        CapturedInput, ExecutionSpec, InputContent, InputMode, InputSelection, InputSource,
+        JobPayload,
+    };
+    use aruna_core::structs::execution::job::local::{JobRecord, job_record_key};
+    use aruna_core::structs::placement::record::FIRST_GRANTABLE_HANDLE;
+    use aruna_core::structured_id::{BucketId, PlacementHandle};
+    use s3s::dto::{ETagCondition, Range};
+
+    fn request<T>(input: T, access: &UserAccess, job_id: JobId) -> S3Request<T> {
+        let mut extensions = Extensions::new();
+        extensions.insert(access.clone());
+        extensions.insert(InputView { job_id });
+        S3Request {
+            input,
+            method: Method::GET,
+            uri: Uri::from_static("/"),
+            headers: HeaderMap::new(),
+            extensions,
+            credentials: None,
+            region: None,
+            service: None,
+            trailing_headers: None,
+        }
+    }
+
+    let (_storage_dir, service, access, group_id) = subpath_node().await;
+    let handle = PlacementHandle::new(FIRST_GRANTABLE_HANDLE).unwrap();
+    let job_id = JobId::from_parts(1, handle, BucketId::new(0).unwrap(), 1).unwrap();
+    let version_id = Ulid::generate();
+    let input = InputSelection {
+        source: InputSource::S3 {
+            bucket: "study".to_string(),
+            key: "imaging/scan-a".to_string(),
+            version_id: None,
+        },
+        source_node_id: Some(service.node_id),
+        dest_key: "scan".to_string(),
+        mode: InputMode::Mount,
+        container_path: Some("/scan".to_string()),
+        name: None,
+        description: None,
+    };
+    let captured = CapturedInput {
+        destination_key: "scan".to_string(),
+        source_node_id: service.node_id,
+        version_id,
+        content: InputContent::Blake3([1; 32]),
+        bytes: 10,
+        policies: Vec::new(),
+        source_group_id: group_id,
+        public: false,
+        link: None,
+        source_pin: None,
+        database: None,
+        releases: Vec::new(),
+        releases_complete: false,
+        grant: None,
+        served_by: None,
+    };
+    let spec = ExecutionSpec {
+        group_id,
+        name: None,
+        description: None,
+        tags: Default::default(),
+        image: "alpine".to_string(),
+        entrypoint: None,
+        command: Vec::new(),
+        workdir: None,
+        env: Default::default(),
+        resources: Default::default(),
+        executor_constraint: None,
+        backend: None,
+        inputs: vec![input],
+        file_outputs: Vec::new(),
+        workspace_outputs: Vec::new(),
+        output_prefixes: Vec::new(),
+        collision_policy: Default::default(),
+        target_node_id: None,
+        table_job: None,
+    };
+    let mut record = JobRecord::new(
+        job_id,
+        JobPayload::Execution(spec),
+        access.user_identity,
+        service.node_id,
+        1,
+        1,
+        None,
+    );
+    record.captured_inputs = vec![captured];
+    write_storage_value(
+        &service.state.storage_handle,
+        JOB_KEYSPACE,
+        job_record_key(job_id).as_ref().to_vec(),
+        record.to_bytes().unwrap(),
+    )
+    .await;
+
+    let etag = Some(ETagCondition::ETag(ETag::Strong(version_id.to_string())));
+    let head = || {
+        request(
+            HeadObjectInput {
+                key: "scan".to_string(),
+                if_none_match: etag.clone(),
+                ..Default::default()
+            },
+            &access,
+            job_id,
+        )
+    };
+    let get = || {
+        request(
+            GetObjectInput {
+                key: "scan".to_string(),
+                if_none_match: etag.clone(),
+                ..Default::default()
+            },
+            &access,
+            job_id,
+        )
+    };
+    let ranged = || {
+        request(
+            GetObjectInput {
+                key: "scan".to_string(),
+                range: Some(Range::Int {
+                    first: 20,
+                    last: None,
+                }),
+                ..Default::default()
+            },
+            &access,
+            job_id,
+        )
+    };
+    let wrong = || {
+        request(
+            HeadObjectInput {
+                key: "scan".to_string(),
+                version_id: Some(Ulid::generate().to_string()),
+                ..Default::default()
+            },
+            &access,
+            job_id,
+        )
+    };
+
+    assert_eq!(
+        *service.head_object(head()).await.unwrap_err().code(),
+        S3ErrorCode::NotModified
+    );
+    assert_eq!(
+        *service.get_object(get()).await.unwrap_err().code(),
+        S3ErrorCode::NotModified
+    );
+    assert_eq!(
+        *service.get_object(ranged()).await.unwrap_err().code(),
+        S3ErrorCode::InvalidRange
+    );
+    assert_eq!(
+        *service.head_object(wrong()).await.unwrap_err().code(),
+        S3ErrorCode::NoSuchVersion
+    );
+
+    write_realm_deny(&service, &access).await;
+    for error in [
+        service.head_object(head()).await.unwrap_err(),
+        service.get_object(get()).await.unwrap_err(),
+        service.get_object(ranged()).await.unwrap_err(),
+        service.head_object(wrong()).await.unwrap_err(),
+    ] {
+        assert_eq!(*error.code(), S3ErrorCode::AccessDenied);
+    }
+}
