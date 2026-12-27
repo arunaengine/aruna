@@ -90,20 +90,25 @@ pub async fn meet_realm(
             _ = stop.cancelled() => return Ok(()),
             tried = try_meeting(driver_ctx, &own, &without, capabilities, &mut undecided) => tried,
         };
-        let (line, is_fault) = match tried {
+        // The network words the same silence in different ways, which is no news.
+        let (line, news, is_fault) = match tried {
             Ok(Meeting::Decided(decision, is_late)) => break (decision, is_late),
-            Ok(Meeting::Waits(missing)) => (missing_line(&missing), false),
-            Err(error) => (error.to_string(), true),
+            Ok(Meeting::Waits(missing)) => {
+                let named = missing.iter().map(|one| (one.node_id, one.is_silent));
+                let news = format!("{:?}", named.collect::<Vec<_>>());
+                (missing_line(&missing), news, false)
+            }
+            Err(error) => (error.to_string(), error.to_string(), true),
         };
         readiness.set_waiting(waits(&line));
         let is_known = (told.as_ref())
-            .is_some_and(|(known, at)| *known == line && at.elapsed() < REPEAT_AFTER);
+            .is_some_and(|(known, at)| *known == news && at.elapsed() < REPEAT_AFTER);
         if !is_known {
             match is_fault {
                 true => error!(reason = %line, "The migrated realm cannot decide"),
                 false => warn!(missing = %line, "This migrated node waits for its realm"),
             }
-            told = Some((line, Instant::now()));
+            told = Some((news, Instant::now()));
         }
         tokio::select! {
             _ = stop.cancelled() => return Ok(()),
