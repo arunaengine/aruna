@@ -69,6 +69,16 @@ fn empty_folders_default() {
     assert_eq!(settings.metadata_storage_path, "/tmp/aruna-settings/craqle");
     assert_eq!(settings.spool_path, root.join("spool"));
     assert_eq!(settings.blob_root, "/tmp/aruna-settings/blobstore");
+    let earlier = [
+        ("DATABASE_DIR", ""),
+        ("STORAGE_PATH", "/old"),
+        ("BLOB_ROOT", "/files"),
+    ];
+    let settings = parse(&earlier).unwrap();
+    assert_eq!(
+        (&*settings.storage_path, &*settings.blob_root),
+        ("/old", "/files")
+    );
     let error = parse(&[("DATABASE_DIR", "")]).unwrap_err();
     assert_eq!(invalid_key(error), "DATABASE_DIR");
 }
