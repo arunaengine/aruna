@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, VecDeque};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::git::{
     GitChange, GitCheckpoint, GitEffect, GitEvent, GitPack, GitRecord, GitSnapshot, GitStatus,
-    LinkedObject, RefUpdate, STATUS, StoredObject, ZERO_OID,
+    LinkedObject, MAX_PACK_BYTES, RefUpdate, STATUS, StoredObject, ZERO_OID,
 };
 use aruna_core::git_state::Projection;
 use aruna_core::keyspaces::{COMMIT_MESSAGE_KEYSPACE, EVENT_LOG_KEYSPACE};
@@ -165,10 +165,7 @@ impl Operation for GenerateOperation {
             }
             GenerateStep::Generate => match git_event(result)? {
                 GitEvent::Generated { aruna, main } => self.generated(aruna, main),
-                GitEvent::GenerateFailed(error) => {
-                    let commit = self.refs.get("refs/heads/aruna").cloned();
-                    self.store_status(commit, Some(error))
-                }
+                GitEvent::GenerateFailed(error) => self.failed(error),
                 _ => Err(GitError::Unavailable),
             },
             GenerateStep::Pack => {
@@ -178,7 +175,14 @@ impl Operation for GenerateOperation {
                 self.publish(Some(pack))
             }
             GenerateStep::Publish => {
-                result.child::<GitRecord, GitError>()??;
+                match result.child::<GitRecord, GitError>()? {
+                    // The same graph gives the same record, so no retry could store it.
+                    Err(GitError::Invalid) => {
+                        return self
+                            .failed("the snapshot record is invalid or too large".to_string());
+                    }
+                    published => published?,
+                };
                 match self.marked.take() {
                     Some(pack) => {
                         self.step = GenerateStep::Mark;
@@ -222,6 +226,12 @@ impl GenerateOperation {
         Ok(Next::Call(IoCall::child(find)))
     }
 
+    /// Keeps why this graph gets no snapshot, so later graphs of the document do not wait for it.
+    fn failed(&mut self, error: String) -> GenerateTurn {
+        let commit = self.refs.get("refs/heads/aruna").cloned();
+        self.store_status(commit, Some(error))
+    }
+
     fn store_status(&mut self, commit: Option<String>, error: Option<String>) -> GenerateTurn {
         let status = GitStatus {
             event_id: self.event_id,
@@ -241,7 +251,13 @@ impl GenerateOperation {
     }
 
     fn publish(&mut self, pack: Option<Bytes>) -> GenerateTurn {
-        let described = pack.as_ref().map(objects::describe_pack).transpose()?;
+        let described = match pack.as_ref().map(objects::describe_pack).transpose() {
+            Err(GitError::Refused(_)) => {
+                let limit = MAX_PACK_BYTES >> 20;
+                return self.failed(format!("the snapshot exceeds {limit} MiB"));
+            }
+            described => described?,
+        };
         let refs = &self.refs;
         let update = |name: &str, new: String| RefUpdate {
             name: name.into(),

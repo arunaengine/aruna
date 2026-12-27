@@ -43,6 +43,21 @@ fn generated_bucket_passes() {
     assert_eq!(check.first(), Ok(Next::Done(())));
 }
 
+// A group default leaves room for the dataset id; a dataset's own choice gets none appended.
+#[test]
+fn default_leaves_room() {
+    let group = dataset().group_id;
+    let bucket = default_bucket(group);
+    let check = |length: usize, kind| {
+        let location = DatasetLocation::new(&bucket, &"a".repeat(length)).unwrap();
+        CheckLocationOperation::new(None, &auth(), group, &location, kind).first()
+    };
+    let refused = check(486, CheckKind::Default);
+    assert!(matches!(refused, Err(GitError::Refused(_))));
+    assert_eq!(check(485, CheckKind::Default), Ok(Next::Done(())));
+    assert_eq!(check(486, CheckKind::Chosen), Ok(Next::Done(())));
+}
+
 // A missing bucket stays not found for a dataset and is named for a group default.
 #[test]
 fn missing_bucket_differs() {

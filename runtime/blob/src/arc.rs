@@ -308,6 +308,20 @@ pub async fn merge(
     for path in fields.take_while(|path| !path.is_empty()) {
         conflicts.insert(String::from_utf8(path.to_vec()).map_err(std::io::Error::other)?);
     }
+    let base = crate::repo::merge_base(directory, target, source).await;
+    if let Some(base) = &base {
+        // Git joins edits of distant lines, but only a user can say whether they fit together.
+        let mut both: Option<std::collections::BTreeSet<String>> = None;
+        for (from, to) in [(base.as_str(), target), (base, source), (target, source)] {
+            let changes = crate::repo::diff(directory, Some(from), to).await?;
+            let paths = changes.into_iter().map(|change| change.path);
+            both = Some(match both {
+                Some(both) => paths.filter(|path| both.contains(path)).collect(),
+                None => paths.filter(|path| !metadata(path)).collect(),
+            });
+        }
+        conflicts.extend(both.into_iter().flatten());
+    }
     let (resolvable, other): (Vec<String>, Vec<String>) =
         conflicts.into_iter().partition(|path| metadata(path));
     if !other.is_empty() {
@@ -322,10 +336,7 @@ pub async fn merge(
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok()),
         };
-        let (Some(base), Some(graph)) = (
-            crate::repo::merge_base(directory, target, source).await,
-            graph,
-        ) else {
+        let (Some(base), Some(graph)) = (base, graph) else {
             return Ok(MergeOutcome::Conflicts(resolvable));
         };
         let merged = match merge_metadata(directory, (Some(&base), source), &graph, None).await? {

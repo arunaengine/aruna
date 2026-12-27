@@ -6,7 +6,8 @@
 use crate::git::command;
 use aruna_core::extra_roots::ExtraRoots;
 use aruna_core::git::{LfsObject, PushRequest, RefUpdate, ZERO_OID, encode_push, refs_clash};
-use aruna_core::repo_layout::Layout;
+use aruna_core::repo_layout::{Layout, name_planned};
+use aruna_core::structs::storage::dataset_location::DatasetLocation;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
@@ -181,8 +182,8 @@ pub async fn validate(roots: &ExtraRoots) -> std::io::Result<()> {
     objects.sort_by(|left, right| left.oid.cmp(&right.oid));
     objects.dedup();
     for chunk in objects.chunks(100) {
-        let body = serde_json::to_vec(&json!({"operation": "upload", "objects": chunk}))
-            .map_err(std::io::Error::other)?;
+        let body = json!({"operation": "upload", "recorded": true, "objects": chunk});
+        let body = serde_json::to_vec(&body).map_err(std::io::Error::other)?;
         let bytes = crate::git::lfs_exchange(&url, &token, body, roots).await?;
         let response: Value = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
         let returned = response["objects"].as_array().ok_or_else(invalid)?;
@@ -202,10 +203,17 @@ pub async fn validate(roots: &ExtraRoots) -> std::io::Result<()> {
     unlocked(&url, &paths, &token, roots).await?;
     // The node applies pushed metadata after it recorded the push; checking here keeps a
     // push whose metadata cannot merge from being accepted at all.
-    if let Some((old, new)) = main {
-        mergeable(directory, &old, &new, &token, roots).await?;
-    }
-    publish(directory, updates, objects, paths, &token, roots).await
+    let graph = match main {
+        Some((old, new)) => mergeable(directory, &old, &new, &token, roots).await?,
+        None => None,
+    };
+    let request = PushRequest {
+        refs: updates,
+        lfs: objects.into_iter().map(|object| object.oid).collect(),
+        paths,
+        graph,
+    };
+    publish(directory, request, &token, roots).await
 }
 
 /// Refuses every update Git would refuse after this hook, before anything is published: an
@@ -341,14 +349,12 @@ async fn changed(directory: &Path, updates: &[RefUpdate]) -> std::io::Result<Vec
 /// moves the refs only after this succeeds; a refusal, such as a lock, rejects the push.
 async fn publish(
     directory: &Path,
-    updates: Vec<RefUpdate>,
-    objects: Vec<LfsObject>,
-    paths: Vec<String>,
+    request: PushRequest,
     token: &str,
     roots: &ExtraRoots,
 ) -> std::io::Result<()> {
     let url = std::env::var("ARUNA_GIT_METADATA_URL").map_err(|_| invalid())?;
-    let include: Vec<String> = updates
+    let include: Vec<String> = (request.refs)
         .iter()
         .filter(|update| update.new != ZERO_OID)
         .map(|update| update.new.clone())
@@ -358,11 +364,6 @@ async fn publish(
     } else {
         let existing: Vec<String> = crate::repo::refs(directory).await?.into_values().collect();
         crate::repo::pack(directory, &include, &existing).await?
-    };
-    let request = PushRequest {
-        refs: updates,
-        lfs: objects.into_iter().map(|object| object.oid).collect(),
-        paths,
     };
     let body = encode_push(&request, &pack).ok_or_else(invalid)?;
     crate::git::metadata_request(
@@ -376,14 +377,15 @@ async fn publish(
 }
 
 /// Checks that the metadata edits on main, ISA and `aruna-metadata.json` for an ARC or
-/// `ro-crate-metadata.json` for a plain RO-Crate, merge into the document.
+/// `ro-crate-metadata.json` for a plain RO-Crate, merge into the document, and answers the
+/// document they make when they change it.
 async fn mergeable(
     directory: &Path,
     old: &str,
     new: &str,
     token: &str,
     roots: &ExtraRoots,
-) -> std::io::Result<()> {
+) -> std::io::Result<Option<String>> {
     let url = std::env::var("ARUNA_GIT_METADATA_URL").map_err(|_| invalid())?;
     let fetch = async |path: &str| -> std::io::Result<Value> {
         let bytes =
@@ -397,8 +399,21 @@ async fn mergeable(
     };
     let old = (!old.bytes().all(|byte| byte == b'0')).then_some(old);
     let graph = serde_json::to_string(&current)?;
-    match crate::arc::merge_metadata(directory, (old, new), &graph, None).await? {
-        Ok(_) => Ok(()),
-        Err(error) => Err(std::io::Error::other(error)),
+    let location: DatasetLocation = serde_json::from_value(fetch("/storage-location").await?)?;
+    let merged = crate::arc::merge_metadata(directory, (old, new), &graph, Some(&location)).await?;
+    let Some(merged) = merged.map_err(std::io::Error::other)? else {
+        return Ok(None);
+    };
+    if crate::rocrate::layout(directory, new).await? != Layout::RoCrate {
+        return Ok(Some(merged));
     }
+    // The node stores and names the files only after the push, so it judges their planned names.
+    let paths = async |from| -> std::io::Result<BTreeSet<String>> {
+        let changes = crate::repo::diff(directory, from, new).await?;
+        Ok(changes.into_iter().map(|change| change.path).collect())
+    };
+    let (files, changed) = (paths(None).await?, paths(old).await?);
+    let mut value = serde_json::from_str(&merged)?;
+    name_planned(&mut value, (&files, &changed), &location);
+    Ok(Some(value.to_string()))
 }
