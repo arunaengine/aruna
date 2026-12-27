@@ -1929,6 +1929,34 @@ async fn attributes_ask_target() {
     assert_eq!(*error.code(), S3ErrorCode::AccessDenied);
 }
 
+// While a member catches up, only a named version is sure to be the right one.
+#[test]
+fn behind_member_refuses() {
+    use super::forward::refuse_behind;
+    let user =
+        aruna_core::user::id::UserId::nil(aruna_core::structs::identity::realm::RealmId([1; 32]));
+    let mut info = test_bucket_info(Ulid::from_bytes([2; 16]), user);
+    assert!(
+        refuse_behind(true, false, Some(&info)).is_ok(),
+        "a plain bucket"
+    );
+    info.distribution = Some(
+        aruna_core::structs::storage::distribution::DistributionBinding {
+            set_id: Ulid::from_bytes([3; 16]),
+            member_id: Ulid::from_bytes([4; 16]),
+            incarnation: 0,
+            revision: Default::default(),
+        },
+    );
+    let refused = refuse_behind(true, false, Some(&info)).unwrap_err();
+    assert_eq!(
+        refused.status_code(),
+        Some(http::StatusCode::SERVICE_UNAVAILABLE)
+    );
+    assert!(refuse_behind(true, true, Some(&info)).is_ok());
+    assert!(refuse_behind(false, false, Some(&info)).is_ok());
+}
+
 #[tokio::test]
 async fn link_copy_asks() {
     // A copied link answers the ETag it records, which names the version of its target.

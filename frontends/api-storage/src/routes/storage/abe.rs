@@ -78,6 +78,7 @@ pub async fn envelope(
     let relayed = RestRead {
         info: &info,
         key: &query.key,
+        version: Some(version),
         headers: &headers,
         path: &path,
         bearer: bearer.as_ref(),

@@ -139,6 +139,7 @@ pub async fn get_object_placement(
     let read = RestRead {
         info: &info,
         key: &query.key,
+        version: None,
         headers: &headers,
         path: &path,
         bearer: bearer.as_ref(),

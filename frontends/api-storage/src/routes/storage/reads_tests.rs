@@ -14,6 +14,13 @@ use crate::routes::storage::blobs::{BlobLocationsQuery, blob_locations};
 use crate::tests::distributed::{
     BUCKET, MockPeer, Node, PEER, distribute, mock_peer, node_id, node_state, publish_api,
 };
+use aruna_core::effects::StorageEffect;
+use aruna_core::keyspaces::BLOB_VERSIONS_KEYSPACE;
+use aruna_core::structs::execution::source_connector::SourceConnectorKind;
+use aruna_core::structs::execution::staging::{
+    PortableSourceDescriptor, StagingStrategy, VersionSourceBinding,
+};
+use aruna_core::structs::storage::blob::{BlobVersion, VersionKey};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -42,6 +49,24 @@ fn bearer() -> Extension<Option<ValidatedBearer>> {
 
 fn asked(peer: &MockPeer) -> Vec<String> {
     peer.paths.lock().unwrap().clone()
+}
+
+/// The answer of the content route to a read of the first two bytes.
+async fn content(node: &Node, query: &str) -> (StatusCode, axum::body::Bytes) {
+    let (router, _) = crate::routes::storage::abe::router().split_for_parts();
+    let router = router
+        .with_state(node.state.clone())
+        .layer(Extension(Some(node.owner.clone())))
+        .layer(bearer())
+        .layer(Extension(ObjectKey(Ok(None))));
+    let request = axum::http::Request::get(format!("/data/blobs/content?{query}"))
+        .header(header::RANGE, "bytes=0-1")
+        .body(Body::empty())
+        .unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX);
+    (status, body.await.unwrap())
 }
 
 #[tokio::test]
@@ -114,22 +139,9 @@ async fn reads_ask_holder() {
     .unwrap();
     assert_eq!(view.version_id, VERSION);
     // The content stream comes back unchanged.
-    let (router, _) = crate::routes::storage::abe::router().split_for_parts();
-    let router = router
-        .with_state(node.state.clone())
-        .layer(Extension(Some(node.owner.clone())))
-        .layer(bearer())
-        .layer(Extension(ObjectKey(Ok(None))));
     let query = format!("bucket={BUCKET}&key={PEER_KEY}&version_id={VERSION}");
-    let request = axum::http::Request::get(format!("/data/blobs/content?{query}"))
-        .header(header::RANGE, "bytes=0-1")
-        .body(Body::empty())
-        .unwrap();
-    let response = router.oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
+    let (status, body) = content(&node, &query).await;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(body, answer.to_string().as_bytes());
     assert_eq!(
         asked(&peer),
@@ -180,4 +192,55 @@ async fn local_miss_relays() {
     .unwrap();
     assert_eq!(view.version_id, VERSION);
     assert_eq!(asked(&peer).len(), 2);
+}
+
+// A member that has the record of a version and not its bytes asks the range's coordinator.
+#[tokio::test]
+async fn held_bytes_relay() {
+    let node = node_state().await;
+    let snapshot = crate::tests::distributed::replicate(&node.state, node.group_id, BUCKET).await;
+    let peer = mock_peer(StatusCode::OK, "bytes of the peer").await;
+    publish_api(&node.state, node_id(PEER), &peer.url).await;
+    let set_id = snapshot.set_id().to_string();
+    let source = VersionSourceBinding {
+        strategy: StagingStrategy::Reference,
+        descriptor: PortableSourceDescriptor {
+            kind: SourceConnectorKind::ArunaNative,
+            public_config: [("set_id".to_string(), set_id)].into(),
+            source_path: format!("{BUCKET}/apple"),
+            version_selector: None,
+            capabilities: Vec::new(),
+            origin_node_id: None,
+            namespace: None,
+            root: None,
+        },
+        connector_id: None,
+        mirrors: Vec::new(),
+    };
+    let observed = aruna_test_harness::staging::sized_source(4, None);
+    let at = std::time::SystemTime::UNIX_EPOCH;
+    let version = BlobVersion::reference(source, observed, at, node.owner.user_id, at)
+        .with_identity(Some([3; 32]));
+    let key = VersionKey::new(BUCKET, "apple", VERSION.parse().unwrap());
+    let write = StorageEffect::BatchWrite {
+        writes: vec![(
+            BLOB_VERSIONS_KEYSPACE,
+            key.to_bytes().unwrap().into(),
+            version.to_bytes().unwrap().into(),
+        )],
+        txn_id: None,
+    };
+    let storage = &node.state.get_ctx().storage_handle;
+    storage.send_storage_effect(write).await;
+
+    let query = format!("bucket={BUCKET}&key=apple&version_id={VERSION}");
+    let (status, body) = content(&node, &query).await;
+    assert_eq!(
+        (status, &body[..]),
+        (StatusCode::OK, &b"bytes of the peer"[..])
+    );
+    assert_eq!(
+        asked(&peer),
+        [format!("/api/v1/data/blobs/content?{query}")]
+    );
 }

@@ -168,7 +168,9 @@ impl PermissionRules {
         (self.read_patterns()).all(|patterns| {
             (patterns.iter()).any(|(pattern, held)| !denied(held) && may_reach(pattern, path))
                 && !(patterns.iter()).any(|(pattern, held)| {
-                    denied(held) && covers_below(&[(*pattern, &Permission::READ)], path)
+                    denied(held)
+                        && may_reach(pattern, path)
+                        && covers_below(&[(*pattern, &Permission::READ)], path)
                 })
         })
     }
