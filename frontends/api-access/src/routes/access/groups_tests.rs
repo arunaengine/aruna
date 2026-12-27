@@ -798,6 +798,7 @@ async fn realm_admin_statistics() {
     let admin = UserId::local(Ulid::generate(), realm_id);
     let outsider = UserId::local(Ulid::generate(), realm_id);
     let group_id = seed_group(&state, owner).await;
+    store_user(&state, owner, "Owner").await;
     let mut realm_doc =
         aruna_core::structs::identity::realm::RealmAuthorizationDocument::default_realm_doc(
             realm_id,
@@ -889,6 +890,7 @@ async fn statistics_count_people() {
     let owner = UserId::local(Ulid::generate(), realm_id);
     let account = UserId::local(Ulid::generate(), realm_id);
     let group_id = seed_group(&state, owner).await;
+    store_user(&state, owner, "Owner").await;
     let actor = Actor {
         node_id: state.get_node_id(),
         user_id: owner,
@@ -929,6 +931,56 @@ async fn statistics_count_people() {
     .await
     .unwrap();
     assert_eq!((stats.members, stats.admins), (1, 1));
+}
+
+#[tokio::test]
+async fn unresolved_account_uncounted() {
+    // A local account without a user document yet never counts as a person or admin,
+    // while a foreign-realm member without a local document still counts.
+    use crate::routes::access::group_stats::get_group_statistics;
+
+    let (state, _tempdir) = setup_state().await;
+    let realm_id = state.get_realm_id();
+    let owner = UserId::local(Ulid::generate(), realm_id);
+    let pending = UserId::local(Ulid::generate(), realm_id);
+    let foreign = UserId::new(Ulid::generate(), RealmId::from_bytes([8u8; 32]));
+    let group_id = seed_group(&state, owner).await;
+    store_user(&state, owner, "Owner").await;
+    let actor = Actor {
+        node_id: state.get_node_id(),
+        user_id: owner,
+        realm_id,
+    };
+    let mut auth_doc = GroupAuthorizationDocument::default_group_doc(owner, realm_id, group_id);
+    let role = Role {
+        role_id: pending.user_ulid,
+        name: "pending bot".to_string(),
+        permissions: HashMap::from([(format!("/{realm_id}/g/{group_id}/**"), Permission::WRITE)]),
+        assigned_users: HashSet::from([pending]),
+    };
+    auth_doc.roles.insert(role.role_id, role);
+    let viewer = auth_doc
+        .roles
+        .values_mut()
+        .find(|role| role.name == "viewer")
+        .unwrap();
+    viewer.assigned_users.insert(foreign);
+    store_bytes(
+        &state,
+        AUTH_KEYSPACE,
+        group_id.to_bytes().to_vec(),
+        auth_doc.to_bytes(&actor).unwrap(),
+    )
+    .await;
+
+    let (_, Json(stats)) = get_group_statistics(
+        State(state.clone()),
+        UnrestrictedAuth(member_auth(owner)),
+        Path(group_id.to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!((stats.members, stats.admins), (2, 1));
 }
 
 #[tokio::test]
