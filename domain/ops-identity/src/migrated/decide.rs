@@ -330,7 +330,6 @@ impl Decision {
             .iter_mut()
             .find(|state| whole_config(state).is_some());
         if let Some(state) = left.filter(|_| !gone.is_empty()) {
-            state.drop_holders(gone);
             for node_id in gone {
                 let op = AdminDocumentOperation::ConfigNodeRemoved {
                     node_id: *node_id,
@@ -338,7 +337,8 @@ impl Decision {
                 };
                 let actor = decider_actor(decider, config.realm_id);
                 let removed = state.apply_operation(&actor, op, new_event());
-                removed.map_err(|error| refused(error.to_string()))?;
+                let removed = removed.map_err(|error| refused(error.to_string()))?;
+                state.drop_holders(gone, removed.dot());
             }
         }
         let mut changes = config.placement_transitions.iter();

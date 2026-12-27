@@ -184,8 +184,8 @@ fn holders_limit_checked(
 }
 
 /// Read fan-out for a bucket: activated holders first, then every holder a
-/// transition still names and the realm still has, rank-ordered and deduped. The record's
-/// lifetime is the catch-up window, so no clock is read; writes union nothing.
+/// transition still names, rank-ordered and deduped. The record's lifetime is
+/// the catch-up window, so no clock is read; writes union nothing.
 pub fn read_holder_sets(
     config: &RealmConfigDocument,
     placement: &PlacementRef,
@@ -199,7 +199,7 @@ pub fn read_holder_sets(
             continue;
         };
         for node_id in bucket.target_holders.iter().chain(&bucket.old_holders) {
-            if !holders.contains(node_id) && is_server(config, *node_id) {
+            if !holders.contains(node_id) {
                 holders.push(*node_id);
             }
         }
@@ -432,8 +432,6 @@ pub fn bucket_membership(
                     if !bucket.target_holders.contains(node_id)
                         && (now_ms < retained_until
                             || !transition.drain_reported(bucket.bucket, *node_id))
-                        // One that left the realm never reports.
-                        && is_server(config, *node_id)
                     {
                         push_unique(&mut members, *node_id);
                         push_unique(&mut publishers, *node_id);
@@ -450,12 +448,6 @@ pub fn bucket_membership(
         receivers,
         publishers,
     }
-}
-
-fn is_server(config: &RealmConfigDocument, node_id: NodeId) -> bool {
-    let node_id = node_id.to_string();
-    let mut nodes = config.nodes.iter();
-    nodes.any(|node| node.node_id == node_id && node.kind.is_sync_eligible())
 }
 
 fn push_unique(nodes: &mut Vec<NodeId>, node_id: NodeId) {
@@ -505,10 +497,7 @@ pub fn drain_pending(config: &RealmConfigDocument, now_ms: u64) -> bool {
                 && transition
                     .departing_holders(completion.bucket)
                     .into_iter()
-                    .any(|holder| {
-                        !transition.drain_reported(completion.bucket, holder)
-                            && is_server(config, holder)
-                    })
+                    .any(|holder| !transition.drain_reported(completion.bucket, holder))
         })
     })
 }
@@ -528,7 +517,6 @@ pub fn retained_departing_holder(
                 .departing_holders(placement.shard)
                 .contains(&node_id)
             && !transition.drain_reported(placement.shard, node_id)
-            && is_server(config, node_id)
     })
 }
 

@@ -309,7 +309,6 @@ fn membership_fixture() -> (RealmConfigDocument, Ulid) {
     // buckets 8 and 9 incomplete with a limit-one window.
     let (mut config, placement) = config_and_placement();
     config.snapshot_candidate_map();
-    config.ensure_node(node(9), RealmNodeKind::Server);
     let strategy_id = placement.strategy_id;
     let bucket = |bucket: u32, old: Vec<NodeId>, target: Vec<NodeId>| {
         crate::structs::placement::transition::BucketPlan {
@@ -491,9 +490,6 @@ fn repeated_turnover_bounded() {
         shard_overrides: Vec::new(),
     };
     config.candidate_maps = vec![map(1, [9, 10]), map(2, [12, 13]), map(3, [14, 15])];
-    for seed in [9, 10, 12, 13, 14, 15] {
-        config.ensure_node(node(seed), RealmNodeKind::Server);
-    }
     config.placement_activations = vec![PlacementActivation {
         strategy_id,
         shard: 7,
@@ -830,9 +826,6 @@ fn read_union_spans() {
     assert_eq!(read_holder_sets(&config, &placement), Ok(activated.clone()));
 
     let targets: Vec<NodeId> = (5..=6u8).map(node).collect();
-    for target in &targets {
-        config.ensure_node(*target, RealmNodeKind::Server);
-    }
     config.placement_transitions.push(
         crate::structs::placement::transition::PlacementTransition::new(
             crate::structs::placement::transition::TransitionPlan {
@@ -1248,30 +1241,13 @@ fn late_holder_unowed() {
     // A former holder stays a member until it reports drained, but past its grace no write waits
     // for it. One that holds the bucket again is owed every write.
     use crate::structs::placement::transition::TRANSITION_GRACE_MS;
-    let (mut config, placement) = cut_over(&[9], &[3]);
-    config.ensure_node(node(9), RealmNodeKind::Server);
-    config.placement_overrides = vec![PlacementOverride {
-        subject: shard_subject_bytes(&placement),
-        pinned: Vec::new(),
-        excluded: vec![node(9)],
-        strategy_id: None,
-    }];
+    let (config, placement) = cut_over(&[9], &[3]);
     let graced = bucket_membership(&config, &placement, 9);
     assert!(graced.receivers.contains(&node(9)));
     let late = bucket_membership(&config, &placement, 9 + TRANSITION_GRACE_MS);
     assert!(late.members.contains(&node(9)) && late.publishers.contains(&node(9)));
     assert!(!late.receivers.contains(&node(9)));
     assert_eq!(late.receivers, resolve_shard_holders(&config, &placement));
-    assert!(read_holder_sets(&config, &placement).is_ok_and(|asked| asked.contains(&node(9))));
-    // One that left the realm never reports, so nobody waits for it or asks it.
-    config
-        .nodes
-        .retain(|one| one.node_id != node(9).to_string());
-    let left = bucket_membership(&config, &placement, 9);
-    assert!(!left.members.contains(&node(9)) && !left.publishers.contains(&node(9)));
-    assert!(!retained_departing_holder(&config, &placement, node(9)));
-    assert!(!drain_pending(&config, u64::MAX));
-    assert!(read_holder_sets(&config, &placement).is_ok_and(|asked| !asked.contains(&node(9))));
 
     let (returned, placement) = cut_over(&[1], &[3]);
     let late = bucket_membership(&returned, &placement, 9 + TRANSITION_GRACE_MS);

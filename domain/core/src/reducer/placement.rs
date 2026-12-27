@@ -7,7 +7,7 @@ use super::paths::{
     normalized_strategy_binding, parse_config_node, placement_binding_value,
 };
 use super::{AdminAttributeVersion, AdminDocumentState};
-use crate::admin_documents::{AdminDocumentEvent, AdminDocumentTarget};
+use crate::admin_documents::{AdminDocumentDot, AdminDocumentEvent, AdminDocumentTarget};
 use crate::id::NodeId;
 use crate::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use crate::structs::placement::record::{
@@ -610,14 +610,28 @@ impl AdminDocumentState {
     }
 
     /// Takes the `gone` nodes out of every map of holders, so that the nodes next in rank hold their
-    /// shards. A map never changes otherwise, so this is only for a realm that leaves its earlier
-    /// events behind.
-    pub fn drop_holders(&mut self, gone: &BTreeSet<NodeId>) {
+    /// shards, and reports them drained where they had left a shard, as the change `dot`. Only for a
+    /// realm that begins all histories anew, since nothing of these nodes is under way there.
+    pub fn drop_holders(&mut self, gone: &BTreeSet<NodeId>, dot: AdminDocumentDot) {
         for (path, version) in &mut self.user_subject_ids {
             let map = version.value.as_deref().and_then(decode_candidate_map);
             if let Some(mut map) = map.filter(|_| candidate_map_epoch(path).is_some()) {
                 map.nodes.retain(|node| !gone.contains(&node.node_id));
                 version.value = Some(candidate_map_value(&map));
+            }
+        }
+        for transition in self.materialized_transitions() {
+            for bucket in transition.plan.bucket_list() {
+                let left = transition.departing_holders(bucket).into_iter();
+                for holder in left.filter(|holder| gone.contains(holder)) {
+                    let id = &transition.plan.transition_id;
+                    let report = AdminAttributeVersion {
+                        value: Some(true.to_string()),
+                        dot,
+                    };
+                    let path = transition_drain_path(id, bucket, &holder);
+                    self.user_subject_ids.entry(path).or_insert(report);
+                }
             }
         }
     }
