@@ -102,3 +102,13 @@ fn posting_names_document() {
     assert_eq!(posting_document(&key), Some(id(6)));
     assert!(document_key(id(6), &key).starts_with(&id(6).to_bytes()));
 }
+
+#[test]
+fn decodes_arn_prefix() {
+    let encoded = format!("arn:aruna:{}:{}:s3/lab/my%20folder/", realm(), node());
+    let plain = format!("arn:aruna:{}:{}:s3/lab/my folder/", realm(), node());
+    let from_encoded = DataLink::parse(&encoded).unwrap();
+    let from_plain = DataLink::parse(&plain).unwrap();
+    assert_eq!(from_encoded, from_plain);
+    assert_eq!(from_encoded.scope().unwrap().1, "my folder/");
+}

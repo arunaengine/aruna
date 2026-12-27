@@ -5,6 +5,7 @@
 
 // Prefix links keep their prefix symbolic, so a bucket link never expands per file.
 
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
@@ -139,7 +140,10 @@ impl DataLink {
             }
             ArunaArnType::S3 => {
                 let bucket = arn.bucket()?.to_string();
-                let prefix = arn.key_prefix().unwrap_or_default().to_string();
+                let raw = arn.key_prefix().unwrap_or_default();
+                let prefix = percent_decode_str(raw)
+                    .decode_utf8()
+                    .map_or_else(|_| raw.to_string(), std::borrow::Cow::into_owned);
                 (bucket.len() <= MAX_BUCKET_BYTES && prefix.len() <= MAX_PREFIX_BYTES).then_some(
                     Self::NodePrefix {
                         realm_id: arn.realm_id,
