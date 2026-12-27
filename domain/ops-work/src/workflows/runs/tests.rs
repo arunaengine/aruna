@@ -3339,6 +3339,47 @@ async fn rejects_oversized_dir() {
     assert_eq!(exact.record.directory_pins.len(), 3);
 }
 
+// A folder above a captured one is listed as it is, and an address with nothing below it is no folder.
+#[tokio::test]
+async fn lists_parent_folders() {
+    use super::data::{DataCall, ReadDataOperation};
+    let runs = runs().await;
+    seed_object(&runs, "results", "reads/a.txt", Ulid::from_bytes([74; 16])).await;
+    seed_object(
+        &runs,
+        "results",
+        "reads/b/c.txt",
+        Ulid::from_bytes([75; 16]),
+    )
+    .await;
+    let read = async |values: Value, call: DataCall| {
+        let started = runs
+            .start(&runs.fixture.alice, runs.request(None, values))
+            .await;
+        let record = started.unwrap().record;
+        let read = ReadDataOperation::new(record, runs.fixture.node, call);
+        drive(read, &runs.fixture.context).await.unwrap()
+    };
+    let list = || DataCall::List {
+        address: "s3://results/reads/".into(),
+    };
+    for name in ["*.txt", "?.txt", "b"] {
+        let value = json!({ "reads": format!("s3://results/reads/{name}") });
+        let HostRpcResult::StorageList { mut entries } = read(value, list()).await else {
+            panic!("no listing for {name}");
+        };
+        entries.sort_by(|one, other| one.name.cmp(&other.name));
+        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["a.txt", "b"], "{name}");
+    }
+    let missing = "s3://results/raeds";
+    let call = DataCall::Stat {
+        address: missing.into(),
+    };
+    let stat = read(json!({ "reads": missing }), call).await;
+    assert_eq!(stat, HostRpcResult::StorageStat { entry: None });
+}
+
 // Same-node resume retains local directory pins, serves captured membership on list, and pins
 // child reads to the original versions even after objects are overwritten or added.
 #[tokio::test]

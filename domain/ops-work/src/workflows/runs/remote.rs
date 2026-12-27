@@ -720,7 +720,8 @@ pub(super) fn is_link_alias(pin: &Target, resolved: &Target, local: NodeId) -> b
         || resolved.version != pin.version
 }
 
-/// Whether `(holder, bucket, key)` lies under an admitted directory root or has captured pins.
+/// Whether `(holder, bucket, key)` is an admitted directory or lies in one. A folder above an
+/// admitted directory is read as it is, since only a part of it was captured.
 pub(super) fn has_captured_dir(
     run: &WorkflowRunRecord,
     local: NodeId,
@@ -732,18 +733,10 @@ pub(super) fn has_captured_dir(
         true => key.to_owned(),
         false => format!("{key}/"),
     };
-    let under_root = run.directory_roots.iter().any(|root| {
+    run.directory_roots.iter().any(|root| {
         root.source_node_id.unwrap_or(local) == holder
             && root.bucket == bucket
-            && (root.prefix == prefix || root.prefix.starts_with(&prefix))
-    });
-    if under_root {
-        return true;
-    }
-    run.directory_pins.iter().any(|pin| {
-        pin.source_node_id.unwrap_or(local) == holder
-            && pin.bucket == bucket
-            && pin.key.strip_prefix(&prefix).is_some_and(|r| !r.is_empty())
+            && prefix.starts_with(&root.prefix)
     })
 }
 
