@@ -317,6 +317,8 @@ impl<T: Row> Operation for PrefixRowsOperation<T> {
         for (key, row) in rows {
             match decode(&row) {
                 Ok(value) => self.rows.push((key.to_vec(), value)),
+                // The rows of one document build on each other, so none may be missing.
+                Err(error) if !self.prefix.is_empty() => return Err(error),
                 Err(_) => {
                     warn!(
                         space = self.space,
@@ -483,18 +485,23 @@ mod tests {
         assert_eq!(answer, Ok(Next::Done(vec![(vec![1, 2], 5)])));
     }
 
-    // One damaged row on a prefix scan is skipped while healthy rows still come back.
+    // A scan of all documents skips a damaged row; that of one document fails, as later rows
+    // build on it.
     #[test]
     fn prefixed_skips_damaged() {
-        let mut rows = prefixed::<String>("space", vec![1]);
-        rows.first().unwrap();
-        let good = postcard::to_allocvec("ok").unwrap().into();
-        let bad = Value::from(vec![0xff]);
-        let page = vec![(Key::from(vec![1, 1]), bad), (Key::from(vec![1, 2]), good)];
-        let answer = rows.next(IoResult::Page {
-            rows: page,
-            next: None,
-        });
-        assert_eq!(answer, Ok(Next::Done(vec![(vec![1, 2], "ok".to_string())])));
+        let scanned = |prefix| {
+            let mut rows = prefixed::<String>("space", prefix);
+            rows.first().unwrap();
+            let good = postcard::to_allocvec("ok").unwrap().into();
+            let bad = Value::from(vec![0xff]);
+            let page = vec![(Key::from(vec![1, 1]), bad), (Key::from(vec![1, 2]), good)];
+            rows.next(IoResult::Page {
+                rows: page,
+                next: None,
+            })
+        };
+        let healthy = vec![(vec![1, 2], "ok".to_string())];
+        assert_eq!(scanned(Vec::new()), Ok(Next::Done(healthy)));
+        assert!(scanned(vec![1]).is_err());
     }
 }
