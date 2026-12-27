@@ -27,7 +27,6 @@ use aruna_core::structs::execution::job::local::{JobRecord, job_record_key};
 use aruna_core::structs::execution::workflow_run::{
     PrecapturedInput, head_key, run_key, waiting_key,
 };
-use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
 use aruna_core::structs::identity::realm::TokenRevocation;
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
@@ -676,39 +675,58 @@ fn checked(folder: &OldFolder) -> String {
     String::from_utf8(result).unwrap()
 }
 
-/// The first program deletes rows and changes the folder in place, so all of it has to be told
-/// before. A run or job that nobody can read stops the report.
+/// The first steps delete jobs, so what gets lost with them is read before. A run that nobody can
+/// read stops the report.
 #[test]
 fn check_tells_beforehand() {
     let folder = OldFolder::new(named_kind(), 1);
     mark_later(&folder);
     let job = first_job(&folder);
-    let main = open_database(&folder.from);
-    let layout = main.keyspace(names::NODE_STATE_KEYSPACE, Default::default());
-    layout.unwrap().remove(LAYOUT_ROW).unwrap();
     let head = (RealmId([3; 32]), 0_u32, SubmissionId([4; 32]), job.job_id);
-    let head = postcard::to_allocvec(&head).unwrap();
-    insert(&main, names::FAMILY_RECORD_KEYSPACE, &[4; 64], &head);
-    let store = |main: &Database, node_id| {
+    let mut old = open_later(&folder);
+    assert!(
+        tell_first(&old)
+            .unwrap()
+            .iter()
+            .all(|told| told.what != OLD_JOBS)
+    );
+    drop(old);
+    insert(
+        &open_database(&folder.from),
+        names::FAMILY_RECORD_KEYSPACE,
+        &[4; 64],
+        &postcard::to_allocvec(&head).unwrap(),
+    );
+    old = open_later(&folder);
+    let told = tell_first(&old).unwrap();
+    let mut jobs = told.iter().filter(|told| told.what == OLD_JOBS);
+    assert_eq!(jobs.next().unwrap().id, job.job_id.to_string());
+    old.told_first = Some(told);
+    let value = postcard::to_allocvec(&head).unwrap();
+    let again = tell_row(&old, names::FAMILY_RECORD_KEYSPACE, &[4; 64], &value);
+    assert!(again.unwrap().is_empty(), "nothing is told twice");
+    drop(old);
+
+    let folder = OldFolder::new(named_kind(), 1);
+    mark_later(&folder);
+    let store = |node_id| {
         let run = workflow_run(node_id, RunState::Running);
         let mut row = run.to_bytes().unwrap();
-        row.truncate(row.len() - 2);
+        // The old form lacks the last field.
+        row.pop();
+        let key = run.run_id.to_bytes();
         insert(
-            main,
+            &open_database(&folder.from),
             names::WORKFLOW_RUN_KEYSPACE,
-            &run.run_id.to_bytes(),
+            &key,
             &row,
         );
     };
-    store(&main, node(8));
-    drop(main);
-    let found = checked(&folder);
-    assert!(found.contains(OLD_JOBS) && !found.contains(OPEN_RUNS));
-
+    store(node(8));
+    assert!(!checked(&folder).contains(OPEN_RUNS));
     let own = folder.open().node;
-    store(&open_database(&folder.from), own);
+    store(own);
     assert!(checked(&folder).contains(OPEN_RUNS));
-
     insert(
         &open_database(&folder.from),
         names::WORKFLOW_RUN_KEYSPACE,

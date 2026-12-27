@@ -358,9 +358,11 @@ fn new_holder_learns() {
         let request = MigrateRequest {
             from: folder.from.clone(),
             to: Some(folder.to.clone()),
+            database: named_kind(),
             craqle_path: None,
             sync_path: None,
             open_shards: Some(path.clone()),
+            abandon_attempts: false,
             dry_run: false,
         };
         let output = migrate(&request, |_| Ok(u64::MAX)).unwrap();

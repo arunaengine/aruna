@@ -77,9 +77,11 @@ impl OldFolder {
         let request = MigrateRequest {
             from: self.from.clone(),
             to: (!dry_run).then(|| self.to.clone()),
+            database: DatabaseKind::detect(&self.from).unwrap().unwrap(),
             craqle_path: None,
             sync_path: None,
             open_shards,
+            abandon_attempts: false,
             dry_run,
         };
         migrate(&request, |_| Ok(u64::MAX))
@@ -359,15 +361,6 @@ fn refuses_other_forms() {
     let old = OldFolder::new(named_kind(), 1);
     let refusal = || old.run(true).unwrap_err().to_string();
     let main = || open_database(&old.from);
-    for layout in [1, 2] {
-        insert(
-            &main(),
-            NODE_STATE_KEYSPACE,
-            LAYOUT_ROW,
-            &encode_layout(layout),
-        );
-        assert!(refusal().contains("a7e94a903a"), "{}", refusal());
-    }
     insert(&main(), NODE_STATE_KEYSPACE, LAYOUT_ROW, &encode_layout(4));
     assert!(refusal().contains("newer"), "{}", refusal());
     insert(&main(), NODE_STATE_KEYSPACE, LAYOUT_ROW, &encode_layout(3));
@@ -382,9 +375,11 @@ fn refuses_foreign_shards() {
     let request = MigrateRequest {
         from: old.from.clone(),
         to: None,
+        database: named_kind(),
         craqle_path: None,
         sync_path: None,
         open_shards: Some(path.clone()),
+        abandon_attempts: false,
         dry_run: true,
     };
     let state = node_state(&open_database(&old.from)).unwrap().unwrap();
@@ -421,9 +416,11 @@ fn needs_free_space() {
     let request = MigrateRequest {
         from: old.from.clone(),
         to: Some(old.to.clone()),
+        database: named_kind(),
         craqle_path: None,
         sync_path: None,
         open_shards: None,
+        abandon_attempts: false,
         dry_run: false,
     };
     let refused = migrate(&request, |_| Ok(100)).unwrap_err().to_string();

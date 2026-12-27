@@ -87,7 +87,10 @@ pub(crate) fn stopped_node(root: &Path) -> BundleSources {
 pub(crate) fn leftovers(dir: &Path) -> bool {
     std::fs::read_dir(dir).unwrap().any(|entry| {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-        name.starts_with(".restore-") || name.ends_with(".partial")
+        let is_folder = [".restore-", ".migrate-"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
+        is_folder || name.ends_with(".partial")
     })
 }
 

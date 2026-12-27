@@ -68,9 +68,11 @@ fn run(
     let request = MigrateRequest {
         from: folder.from.clone(),
         to: (!dry_run).then(|| folder.to.clone()),
+        database: named_kind(),
         craqle_path: None,
         sync_path: None,
         open_shards: folder.compared(),
+        abandon_attempts: false,
         dry_run,
     };
     migrate_from(&request, named, |_| Ok(u64::MAX))

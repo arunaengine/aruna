@@ -157,9 +157,11 @@ impl Checked {
         let request = MigrateRequest {
             from: self.old.from.clone(),
             to: Some(to.clone()),
+            database: named_kind(),
             craqle_path: None,
             sync_path: None,
             open_shards: open_shards.or_else(|| self.old.compared()),
+            abandon_attempts: false,
             dry_run: false,
         };
         let output = migrate(&request, |_| Ok(u64::MAX)).unwrap();
@@ -1356,7 +1358,7 @@ fn names_open_changes() {
 
 #[test]
 fn reads_untouched_nodes() {
-    let nodes = [1, 2, 3].map(|number| Checked::new(named_kind(), number));
+    let nodes = [1, 2, 3].map(|number| Checked::new(DatabaseKind::Fjall, number));
     let check = |kind: &str| {
         let names = ["one", "two", "three"];
         std::array::from_fn::<_, 3, _>(|at| {
@@ -1378,9 +1380,31 @@ fn reads_untouched_nodes() {
     assert!(of_kind(&found.differences, "group ").len() == 10);
     let expected = Comparison::read(&prepared).unwrap().differences;
     assert_eq!(found.differences, expected);
-    let mixed = [prepared[0].clone(), untouched[1].clone()];
-    let error = Comparison::read(&mixed).err().unwrap().to_string();
-    assert!(error.contains("the first step"), "{error}");
+}
+
+/// The first steps run on a copy, so an untouched node becomes the same as a prepared one, and its
+/// own folder keeps the old form.
+#[test]
+fn prepares_untouched_nodes() {
+    for number in [1, 2, 3] {
+        let made = |is_untouched: bool| {
+            let node = Checked::new(DatabaseKind::Fjall, number);
+            let shards = node.old.compared();
+            if is_untouched {
+                node.untouch();
+            }
+            let before = node_rows(&node.old.from);
+            let mut rows = node.migrated(shards);
+            assert_eq!(node_rows(&node.old.from), before, "node {number}");
+            // Each announcement has a new number.
+            rows.retain(|(space, _), _| {
+                ![names::SYNC_OUTBOX_KEYSPACE, names::OUTBOX_INDEX_KEYSPACE]
+                    .contains(&space.as_str())
+            });
+            rows
+        };
+        assert_eq!(made(true), made(false), "node {number}");
+    }
 }
 
 #[test]
@@ -1390,22 +1414,6 @@ fn names_older_rows() {
     node.shorten();
     let error = Check::read(node.request(&node.old.from)).err().unwrap();
     assert!(error.to_string().contains("unknown form"), "{error}");
-
-    let node = Checked::new(named_kind(), 1);
-    node.untouch();
-    let main = open_database(&node.old.from);
-    drop(main.keyspace("former", KeyspaceOptions::default()).unwrap());
-    insert(&main, names::USER_KEYSPACE, b"odd", b"");
-    // The first step still brings the facts of a node to the form that this command reads.
-    insert(&main, names::NODE_INFO_KEYSPACE, &[1; 32], b"older");
-    drop(main);
-    let mut found = Check::read(node.request(&node.old.from))
-        .unwrap()
-        .findings();
-    found.retain(|found| found.what == OTHER_ROWS);
-    let places: Vec<_> = found.iter().map(|found| found.at.as_str()).collect();
-    assert_eq!(places, ["former", names::USER_KEYSPACE]);
-    assert!(found.iter().all(|found| found.weight == Weight::Unchecked));
 }
 
 #[test]
