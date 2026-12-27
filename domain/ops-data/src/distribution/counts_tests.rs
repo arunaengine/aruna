@@ -23,6 +23,17 @@ fn counts_sets_once() {
     assert_eq!(SetCounts::of([&failed]).members, 1);
 }
 
+// A member whose node never answered made no bucket, and a leaving one keeps its bucket as an
+// ordinary one: the total of three such node buckets holds three distinct ones.
+#[test]
+fn absent_member_uncounted() {
+    let (mut snapshot, _) = record(true);
+    for state in [MemberState::Created, MemberState::Leaving] {
+        snapshot.config.members[1].state = state;
+        assert_eq!(SetCounts::of([&snapshot]).distinct(3), Some(3));
+    }
+}
+
 #[test]
 fn deleting_set_unknown() {
     // A committed deletion: its members purge at their own pace, so no total is passed off as
