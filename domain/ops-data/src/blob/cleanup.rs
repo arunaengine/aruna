@@ -16,7 +16,9 @@ use aruna_core::keyspaces::{
     UPLOAD_PART_KEYSPACE, UPLOAD_RECEIPT_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::{PrefixPages, SettleRowsOperation, SettledRow, outside_call, read_row};
+use aruna_core::rows::{
+    PrefixPages, SettleRowsOperation, SettledRow, decoded, outside_call, read_row,
+};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::execution::job::local::{JobRecord, decode_job_record, job_record_key};
@@ -25,6 +27,7 @@ use aruna_core::structs::storage::blob::{
     ArchiveKey, BackendLocation, BackendRef, BlobCleanupWork, BlobLocationKey, CopyOwner,
     WriteOwner,
 };
+use aruna_core::structs::storage::group_backend::GroupStorage;
 use aruna_core::structs::storage::multipart::{
     COMPLETION_DEADLINE_MS, MultipartPart, MultipartPartKey, MultipartUpload,
     MultipartUploadStatus, receipt_expiry_parts,
@@ -35,7 +38,9 @@ use ulid::Ulid;
 
 use crate::blob::migration::drain::SettleMoveOperation;
 use crate::blob::migration::shared::MigrationError;
-use crate::blob::release::{DropClaimsOperation, ReleaseFile, ReleaseRenamedOperation};
+use crate::blob::release::{
+    DropClaimsOperation, LeaveFileOperation, ReleaseFile, ReleaseRenamedOperation,
+};
 use crate::blob::trail::{DropTrailOperation, TrailError};
 use crate::s3::multipart::abort::{AbortUploadError, AbortUploadInput, AbortUploadOperation};
 use aruna_core::structs::storage::routing::NodeRouting;
@@ -109,7 +114,9 @@ enum DrainStep {
     Cursor,
     Page,
     Backend(SettledRow, Box<BlobCleanupWork>),
-    Work(SettledRow),
+    Work(SettledRow, bool),
+    /// The end of a release whose file stays at the provider.
+    Left(SettledRow),
     Deleted,
     Stored,
 }
@@ -144,17 +151,41 @@ impl Operation for ProcessCleanupOperation {
             DrainStep::Backend(row, work) => {
                 // Only a record that is provably absent counts as removed; an unreadable one
                 // leaves the row queued.
-                if result.child::<bool, IoError>()?.unwrap_or(false) {
+                let record = result.child::<Option<GroupStorage>, IoError>()?;
+                if record == Ok(None) {
                     if let Some(backend) = work_backend(&work) {
                         error!(backend = %backend, "Dropping blob cleanup for a removed backend");
                     }
                     self.row_dropped(row);
                     return self.next_row();
                 }
-                self.run_work(row, *work)
+                let path = work
+                    .location()
+                    .map_or("", |location| &location.backend_path);
+                let record = record.ok().flatten();
+                let deletes = record.map_or(Some(false), |record| record.may_delete(path));
+                let release = LeaveFileOperation::new(&work);
+                let waits = release.is_some() && deletes == Some(false);
+                match release.filter(|_| deletes.is_none()) {
+                    // Another connection has the place, so the file stays at the provider.
+                    Some(leave) => self.call(DrainStep::Left(row), IoCall::child(leave)),
+                    None => self.run_work(row, *work, waits),
+                }
             }
-            DrainStep::Work(row) => {
+            DrainStep::Left(row) => {
+                match result.child::<bool, MigrationError>()? {
+                    Ok(true) => self.row_dropped(row),
+                    Ok(false) => self.worked(row, RowOutcome::Kept),
+                    Err(error) => {
+                        warn!(%error, "The release of a file that stays failed");
+                        self.worked(row, RowOutcome::Failed);
+                    }
+                }
+                self.next_row()
+            }
+            DrainStep::Work(row, waits) => {
                 let outcome = match result.child::<RowOutcome, MigrationError>()? {
+                    Ok(RowOutcome::Failed) if waits => RowOutcome::Kept,
                     Ok(outcome) => outcome,
                     Err(error) => {
                         warn!(%error, "A blob cleanup row failed");
@@ -236,14 +267,17 @@ impl ProcessCleanupOperation {
                 let step = DrainStep::Backend(row, Box::new(work));
                 return self.call(step, IoCall::child(check));
             }
-            return self.run_work(row, work);
+            return self.run_work(row, work, false);
         }
         self.page_done()
     }
 
-    fn run_work(&mut self, row: SettledRow, work: BlobCleanupWork) -> DrainTurn {
-        let run = CleanupWorkOperation::new(work, self.node.clone());
-        self.call(DrainStep::Work(row), IoCall::child(run))
+    /// A release that `waits` for other servers runs as on a node that cannot delete files.
+    fn run_work(&mut self, row: SettledRow, work: BlobCleanupWork, waits: bool) -> DrainTurn {
+        let mut node = self.node.clone();
+        node.has_blob &= !waits;
+        let run = CleanupWorkOperation::new(work, node);
+        self.call(DrainStep::Work(row, waits), IoCall::child(run))
     }
 
     fn worked(&mut self, row: SettledRow, outcome: RowOutcome) {
@@ -447,16 +481,16 @@ struct RemovedBackendOperation {
 }
 
 impl Operation for RemovedBackendOperation {
-    type Output = bool;
+    type Output = Option<GroupStorage>;
     type Error = IoError;
 
-    fn first(&mut self) -> Result<Next<bool>, IoError> {
+    fn first(&mut self) -> Result<Next<Self::Output>, IoError> {
         let read = read_row(STORAGE_BACKEND_KEYSPACE, backend_key(self.backend_id));
         Ok(Next::Call(read))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
-        Ok(Next::Done(result.value()?.is_none()))
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, IoError> {
+        Ok(Next::Done(decoded(result)?))
     }
 }
 

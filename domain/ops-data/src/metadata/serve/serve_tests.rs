@@ -16,6 +16,7 @@ use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::structs::placement::record::{METADATA_HANDLE, PlacementRef};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use aruna_core::structs::storage::place::PlaceFound;
 use aruna_core::structured_id::{BucketId, MetaResourceId, PlacementHandle, StructuredId};
 use aruna_ops_identity::document_repository::GetConfigError;
 
@@ -1191,4 +1192,20 @@ async fn left_entry_withheld() {
         }
     }
     assert_eq!(counts, [1, 0, 1, 0, 1, 0], "its own shard and another one");
+}
+
+#[test]
+fn asked_places_answered() {
+    let ask = || MetadataTransportMessage::AskPlaces {
+        asks: Vec::new(),
+        servers: Default::default(),
+    };
+    let mut serve = ServeRequestOperation::new(node(2), local(), ask());
+    assert!(runs_child(serve.first()));
+    let result = Ok(vec![PlaceFound::Free]);
+    let answer = MetadataTransportMessage::PlacesAnswered { result };
+    let answered = serve.next(child(Ok::<_, IoError>(answer.clone())));
+    assert_eq!(reply(answered), answer);
+    let mut serve = ServeRequestOperation::new(node(2), no_realm(), ask());
+    assert!(serve.first().is_err());
 }

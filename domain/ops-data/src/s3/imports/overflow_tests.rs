@@ -5,9 +5,9 @@
 use super::*;
 use crate::s3::imports::ListImportsOperation;
 use aruna_core::calls::ChildOutcome;
-use aruna_core::effects::{Effect, StorageEffect};
+use aruna_core::effects::{Effect, NetEffect, StorageEffect};
 use aruna_core::errors::BlobError;
-use aruna_core::events::Event;
+use aruna_core::events::{Event, NetEvent};
 use aruna_core::id_mint::run_entropy;
 use aruna_core::operation::{SubOperation, boxed_suboperation};
 use aruna_core::structs::storage::backend_import::{DEFAULT_PATTERN, object_key};
@@ -124,6 +124,8 @@ impl World {
                     Effect::Blob(effect) => Event::blob(self.answer(*effect).await),
                     Effect::SubOperation(child) => self.finish(child).await,
                     Effect::Delay(_) => Event::Delayed,
+                    // Without a realm no other server is asked.
+                    Effect::Net(NetEffect::LocalNode) => Event::Net(NetEvent::LocalNode(None)),
                     Effect::Task(TaskEffect::ShortenTimer { key, after }) => {
                         assert_eq!(key, TaskKey::RunBackendImports);
                         self.woken = Some(after);

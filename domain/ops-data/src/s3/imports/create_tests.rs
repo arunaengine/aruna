@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use aruna_core::calls::{ChildOutcome, IoError};
 use aruna_core::effects::StorageEffect;
 use aruna_core::errors::BlobError;
 use aruna_core::events::StorageEvent;
@@ -109,6 +110,10 @@ fn on_split(input: CreateImportInput, record: &GroupStorage) -> (Stepper, Effect
     match effects.as_slice() {
         [Effect::Storage(StorageEffect::Iter { .. })] => {
             let effects = scan_page(&mut operation, &[]);
+            // Its connection is asked about in a child, which finds it free here.
+            assert!(matches!(effects.as_slice(), [Effect::SubOperation(_)]));
+            let free = ChildOutcome::new(Ok::<_, IoError>(false));
+            let effects = operation.step(Event::Child(free));
             (operation, effects)
         }
         _ => (operation, effects),

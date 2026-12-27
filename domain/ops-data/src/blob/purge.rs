@@ -15,6 +15,7 @@ use aruna_core::errors::ConversionError;
 use aruna_core::keyspaces::{
     BACKEND_VERSION_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE,
     BLOB_VERSIONS_KEYSPACE, IMPORTED_OBJECT_KEYSPACE, PATHS_INDEX_KEYSPACE,
+    STORAGE_BACKEND_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::read_row;
@@ -25,10 +26,12 @@ use aruna_core::structs::storage::blob::{
     BackendLocation, BackendRef, BlobCleanupWork, BlobLocationKey, BlobVersion, HashIndex,
     VersionKey,
 };
+use aruna_core::structs::storage::group_backend::GroupStorage;
 use aruna_core::structs::storage::listing::{ListVersionsItem, ListVersionsResult};
 use aruna_core::structs::storage::routing::{NodeRouting, RoutingSnapshot};
 use aruna_core::structs::storage::storage_purge::StoragePurgeScope;
 use aruna_core::types::{GroupId, Key, Value};
+use aruna_ops_identity::groups::backends::backend_key;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::string::FromUtf8Error;
 use thiserror::Error;
@@ -331,6 +334,10 @@ impl StorageFilesOperation {
             let row = object_key(rule.import_id, &file.location.backend_path);
             reads.push((IMPORTED_OBJECT_KEYSPACE, row));
         }
+        // A preview also tells whether the storage deletes files for good yet.
+        if let (Some(_), BackendRef::Group(id)) = (&self.pins, &file.location.backend) {
+            reads.push((STORAGE_BACKEND_KEYSPACE, backend_key(*id)));
+        }
         self.call(FilesStep::FileRows, IoCall::Read(reads))
     }
 
@@ -349,11 +356,14 @@ impl StorageFilesOperation {
         let version = version.map(|value| String::from_utf8(value.to_vec()));
         let version = version.transpose()?;
         let mut owners = Vec::new();
-        for (import_id, row) in import_ids.into_iter().zip(values) {
+        for (import_id, row) in import_ids.into_iter().zip(values.by_ref()) {
             if let Some(row) = row.as_deref().map(ImportedObject::from_bytes).transpose()? {
                 owners.push((import_id, row));
             }
         }
+        let storage = values.next().flatten();
+        let storage = storage.map(|value| GroupStorage::from_bytes(&value));
+        let storage = storage.transpose()?;
         let file = self.files.get_mut(self.at).ok_or(IoError::Conflict)?;
         // "null" names whatever the path holds later, never the file's bytes.
         file.version = version.filter(|version| version != "null");
@@ -378,6 +388,14 @@ impl StorageFilesOperation {
         }
         if owners.len() > usize::from(own.is_some()) {
             file.kept = Some("another link records the file".to_string());
+            return self.next_file();
+        }
+        let path = file.location.backend_path.as_str();
+        let waits = storage.filter(|storage| storage.may_delete(path) != Some(true));
+        // The reader may not know the other buckets of the storage, which its notice names.
+        if waits.is_some_and(|storage| storage.place_notice().is_some()) {
+            let reason = "its storage deletes no files for good at the provider yet";
+            file.kept = Some(reason.to_string());
             return self.next_file();
         }
         let wanted = file.location.location_key()?;

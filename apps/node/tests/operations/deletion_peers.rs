@@ -1,4 +1,4 @@
-//! Exercises the deletion decision over authenticated peer streams.
+//! Exercises group deletions and the places of storages over authenticated peer streams.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -9,9 +9,16 @@ use aruna_core::keyspaces::{GROUP_DELETE_KEYSPACE, GROUP_KEYSPACE};
 use aruna_core::structs::identity::group_delete::{
     GroupDeletePhase, GroupDeleteRecord, GroupDeletionError,
 };
+use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage};
+use aruna_core::structs::storage::place::PlaceState;
+use aruna_ops_identity::groups::backends::place::AskPlacesOperation;
+use aruna_ops_identity::groups::backends::query::GetBackendOperation;
+use aruna_ops_identity::groups::backends::record_writes;
 use aruna_p2p::NetHandle;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 
+use aruna_runner::driver::drive;
+use aruna_runner::testing::write_entries;
 use ulid::Ulid;
 
 use aruna::inbound::initialize_incoming_fixture;
@@ -95,6 +102,57 @@ async fn peers_delete_together() {
         let record = GroupDeleteRecord::from_bytes(&value).unwrap();
         assert_eq!(record.phase, GroupDeletePhase::Deleted);
         assert!(record.event.is_some());
+    }
+    assert!(first_handler.stop(Duration::from_secs(60)).await);
+    assert!(second_handler.stop(Duration::from_secs(60)).await);
+    first_net.shutdown().await;
+    second_net.shutdown().await;
+}
+
+// Both servers hold the same folder without knowing of each other. Once they reach each other, the
+// younger storage is switched off, and neither deletes there while both are connected.
+#[tokio::test]
+async fn places_settle_once() {
+    let mut first = Fixture::new(&[1, 2]).await;
+    let mut second = Fixture::new(&[1, 2]).await;
+    let first_net = connect_fixture(&mut first, 1).await;
+    let second_net = connect_fixture(&mut second, 2).await;
+    first_net.add_peer_addr(second_net.endpoint_addr()).await;
+    second_net.add_peer_addr(first_net.endpoint_addr()).await;
+    let first_context = Arc::new(first.context);
+    let second_context = Arc::new(second.context);
+    let first_handler = initialize_incoming_fixture(first_context.clone()).unwrap();
+    let second_handler = initialize_incoming_fixture(second_context.clone()).unwrap();
+    let mut storages = Vec::new();
+    for (id, context) in [(1, &first_context), (2, &second_context)] {
+        let mut record = GroupStorage {
+            backend_id: Ulid::from_parts(1, id),
+            group_id: Ulid::from_parts(2, id),
+            name: "lab".to_string(),
+            kind: GroupBackendKind::S3,
+            public_config: [("bucket".to_string(), "lab".to_string())].into(),
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+            updated_at: std::time::SystemTime::UNIX_EPOCH,
+            created_by: Default::default(),
+            disabled: false,
+            cleanup: Default::default(),
+        };
+        record.set_place("", &PlaceState::default());
+        write_entries(&context.storage_handle, record_writes(&record).unwrap()).await;
+        storages.push(record.backend_id);
+    }
+    for context in [&second_context, &first_context, &second_context] {
+        let asked = drive(AskPlacesOperation::new(None), context).await;
+        assert_eq!(asked, Ok(false));
+    }
+    for (context, id, stays) in [
+        (&first_context, storages[0], true),
+        (&second_context, storages[1], false),
+    ] {
+        let record = drive(GetBackendOperation::new(id), context).await;
+        let record = record.unwrap().unwrap();
+        assert_eq!(record.disabled, !stays);
+        assert_eq!(record.may_delete("a.csv"), None);
     }
     assert!(first_handler.stop(Duration::from_secs(60)).await);
     assert!(second_handler.stop(Duration::from_secs(60)).await);

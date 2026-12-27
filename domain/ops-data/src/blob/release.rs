@@ -20,8 +20,8 @@ use aruna_core::structs::storage::backend_import::{
     BackendImport, ImportedObject, claim_key, names_version, object_key, version_key,
 };
 use aruna_core::structs::storage::blob::{
-    ArchiveKey, BackendLocation, BackendRef, BlobLocationKey, BlobVersion, HashIndex,
-    ResolvedBackend, VersionKey,
+    ArchiveKey, BackendLocation, BackendRef, BlobCleanupWork, BlobLocationKey, BlobVersion,
+    HashIndex, ResolvedBackend, VersionKey,
 };
 use aruna_core::structs::storage::cleanup::ReclaimCandidateKey;
 use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage};
@@ -67,9 +67,7 @@ pub struct ReleaseFile {
 
 impl ReleaseFile {
     fn claim(&self) -> Result<Claim, MigrationError> {
-        let key = claim_key(&self.location, &self.version)?;
-        let index = [&self.import_id.to_bytes()[..], &key[..]].concat().into();
-        Ok(Claim { key, index })
+        Claim::new(&self.location, self.import_id, &self.version)
     }
 
     fn row_key(&self) -> Key {
@@ -132,6 +130,18 @@ pub struct ReleaseRenamedOperation {
 struct Claim {
     key: Key,
     index: Key,
+}
+
+impl Claim {
+    fn new(
+        location: &BackendLocation,
+        import_id: Ulid,
+        version: &str,
+    ) -> Result<Self, MigrationError> {
+        let key = claim_key(location, version)?;
+        let index = [&import_id.to_bytes()[..], &key[..]].concat().into();
+        Ok(Self { key, index })
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -258,6 +268,69 @@ impl ReleaseRenamedOperation {
                 Ok(Next::Call(held_claim(&claim, value, Some(PENDING))))
             }
         }
+    }
+}
+
+/// Ends the release of a file that stays at the provider and frees a claim whose delete was never
+/// sent. After a delete that was sent the release has to wait, `false`, until it may finish it.
+#[derive(Debug, PartialEq)]
+pub struct LeaveFileOperation {
+    claim: Claim,
+    freeing: bool,
+}
+
+impl Operation for LeaveFileOperation {
+    type Output = bool;
+    type Error = MigrationError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Turn<bool> {
+        let read = read_row(DELETE_CLAIM_KEYSPACE, self.claim.key.clone());
+        Ok(Next::Call(read))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<bool> {
+        if self.freeing {
+            result.done()?;
+            return Ok(Next::Done(true));
+        }
+        match result.value()?.as_deref() {
+            Some(value) if value == DELETING => Ok(Next::Done(false)),
+            Some(value) if value == PENDING => {
+                self.freeing = true;
+                Ok(Next::Call(claim_call(&self.claim, None)))
+            }
+            _ => Ok(Next::Done(true)),
+        }
+    }
+}
+
+impl LeaveFileOperation {
+    /// The end of the release `work`; `None` for other work or a file that no claim can name.
+    pub fn new(work: &BlobCleanupWork) -> Option<Self> {
+        let (location, import_id, version) = match work {
+            BlobCleanupWork::ReleaseRenamed {
+                location,
+                import_id,
+                version,
+                ..
+            }
+            | BlobCleanupWork::ReleasePlanned {
+                location,
+                import_id,
+                version,
+                ..
+            } => (location, import_id, version),
+            _ => return None,
+        };
+        let claim = Claim::new(location, *import_id, version).ok()?;
+        Some(Self {
+            claim,
+            freeing: false,
+        })
     }
 }
 

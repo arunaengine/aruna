@@ -36,6 +36,7 @@ use aruna_core::structs::storage::usage::UsageDelta;
 use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::{Key, Value};
 use aruna_ops_identity::groups::backends::backend_key;
+use aruna_ops_identity::groups::backends::place::connect_bucket;
 use aruna_ops_identity::groups::fence::group_fence_key;
 use aruna_ops_identity::groups::storage_routing::routing_key;
 use thiserror::Error;
@@ -241,7 +242,7 @@ impl CreateBucketOperation {
             return self.restart();
         };
         self.state = CreateBucketState::Ensure;
-        Ok(Next::Call(IoCall::blob(BlobEffect::EnsureBucket {
+        Ok(Next::Call(connect_bucket(BlobEffect::EnsureBucket {
             backend: BackendRef::Group(backend_id),
             bucket,
             unused: false,

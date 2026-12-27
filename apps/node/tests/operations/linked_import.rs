@@ -43,6 +43,7 @@ use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::group_backend::{
     GroupBackendKind, GroupStorage, GroupStorageSecret,
 };
+use aruna_core::structs::storage::place::PlaceState;
 use aruna_core::structs::storage::storage_purge::{StoragePurgeScope, StoragePurgeSpec};
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
@@ -61,6 +62,7 @@ use aruna_ops_data::transfer::discovery::{
     AuthorizedPreviewOperation, FileOutcome, SetDiscoveryOperation,
 };
 use aruna_ops_identity::auth::request_authorization::BucketAccessOperation;
+use aruna_ops_identity::groups::backends::query::GetBackendOperation;
 use aruna_ops_identity::groups::backends::record_writes;
 use aruna_ops_identity::groups::fence::GroupWriteOperation;
 use aruna_ops_identity::groups::routing::{BucketRules, SnapshotOperation};
@@ -68,6 +70,7 @@ use aruna_ops_work::jobs::store::job_calls::ClaimOutcome;
 use aruna_p2p::NetHandle;
 use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aruna_runner::jobs::context::JobContext;
+use aruna_runner::testing::write_entries;
 use aruna_storage::scan::iter_prefix_page;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -279,6 +282,15 @@ pub(super) async fn setup_link(inside: &str, pattern: &str) -> TestContext {
         import_roots: Default::default(),
     });
     let rule = drive(rule, &driver).await.unwrap();
+    // Files are deleted for good only once every server confirmed the provider bucket.
+    let backend = drive(GetBackendOperation::new(backend.backend_id), &driver).await;
+    let mut backend = backend.unwrap().unwrap();
+    let confirmed = PlaceState {
+        waiting: Some(Default::default()),
+        ..PlaceState::default()
+    };
+    backend.set_place(&folder, &confirmed);
+    write_entries(&driver.storage_handle, record_writes(&backend).unwrap()).await;
     let auth = AuthContext {
         user_id,
         realm_id,

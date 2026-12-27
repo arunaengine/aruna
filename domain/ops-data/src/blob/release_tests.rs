@@ -846,6 +846,38 @@ async fn finishes_sent_deletes() {
 }
 
 #[tokio::test]
+async fn left_file_freed() {
+    // A file that stays gives its unsent claim free, so its version can be read and linked again.
+    // After a delete that was sent the release waits.
+    let work = BlobCleanupWork::ReleaseRenamed {
+        location: old(),
+        import_id: IMPORT,
+        version_id: file().version_id,
+        version: "v1".to_string(),
+    };
+    let claim = claim_key(&old(), "v1").unwrap();
+    let index: Key = [&IMPORT.to_bytes()[..], &claim[..]].concat().into();
+    for (held, ends) in [
+        (None, true),
+        (Some(PENDING), true),
+        (Some(DELETING), false),
+        (Some(TOMBSTONE), true),
+    ] {
+        let (_dir, context) = setup();
+        if held.is_some() {
+            assert!(claimed(&context, (&claim, &index), held).await);
+        }
+        let leave = LeaveFileOperation::new(&work).unwrap();
+        assert_eq!(drive(leave, &context).await.unwrap(), ends, "{held:?}");
+        let stored = read_value(&context, DELETE_CLAIM_KEYSPACE, claim.clone()).await;
+        let expected = held.filter(|held| *held != PENDING);
+        assert_eq!(stored.unwrap().as_deref(), expected);
+    }
+    let other = BlobCleanupWork::DeleteBlob { location: old() };
+    assert_eq!(LeaveFileOperation::new(&other), None);
+}
+
+#[tokio::test]
 async fn drops_rule_claims() {
     // A removed rule's claims and tombstones go page by page, and only that rule's.
     let (_dir, context) = setup();

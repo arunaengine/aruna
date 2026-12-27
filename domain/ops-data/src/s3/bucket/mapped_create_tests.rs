@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use aruna_core::effects::BlobEffect;
+use aruna_core::calls::ChildOutcome;
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::errors::BlobError;
 use aruna_core::events::{BlobEvent, Event, StorageEvent};
@@ -151,6 +151,10 @@ fn until_ensure_on(storage: Value) -> (Stepper, Effects) {
         effects = operation.step(event);
         assert_outside(&effects);
     }
+    // The connection is asked about in a child, which finds the provider bucket free here.
+    assert!(matches!(effects.as_slice(), [Effect::SubOperation(_)]));
+    let free = ChildOutcome::new(Ok::<_, IoError>(false));
+    let effects = operation.step(Event::Child(free));
     (operation, effects)
 }
 

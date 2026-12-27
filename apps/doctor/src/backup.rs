@@ -14,14 +14,15 @@ use crate::storage::{STAGING_PREFIX, ensure_target_path, path_taken};
 use aruna_core::document::{DocumentOutboxRecord, DocumentTarget};
 use aruna_core::keyspaces::COMPUTE_DEPARTURE_KEYSPACE;
 use aruna_core::keyspaces::{
-    CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, METADATA_ACTOR_KEYSPACE, NFS_STATE_KEYSPACE,
-    NODE_INFO_KEYSPACE, S3_BUCKET_KEYSPACE, SHARD_VERIFICATION_KEYSPACE, STORAGE_CHECK_KEYSPACE,
-    SYNC_OUTBOX_KEYSPACE, SYNC_SPACE_PREFIX,
+    BACKEND_INDEX_KEYSPACE, CHECK_QUEUE_KEYSPACE, GRAPH_SPACE_PREFIX, METADATA_ACTOR_KEYSPACE,
+    NFS_STATE_KEYSPACE, NODE_INFO_KEYSPACE, S3_BUCKET_KEYSPACE, SHARD_VERIFICATION_KEYSPACE,
+    STORAGE_BACKEND_KEYSPACE, STORAGE_CHECK_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_SPACE_PREFIX,
 };
 use aruna_core::metadata::MetadataActor;
 use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, decode_floor, encode_floor, restored_row};
 use aruna_core::node::state::{RESTORE_TIME_KEY, author_series_row};
 use aruna_core::structs::storage::broken::StorageCheck;
+use aruna_core::structs::storage::group_backend::{GroupStorage, PLACE_STATE};
 use aruna_core::structs::storage::node_info::{NodeInfoDocument, node_info_key};
 use aruna_core::structs::storage::vfs::{CLOSE_TAG, PendingCloseRecord, STAGE_TAG, VfsRecord};
 use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, METADATA_PREFIX, SYNC_PREFIX};
@@ -250,6 +251,7 @@ fn restore_into(
     raise_floor(&main)?;
     raise_announcement(&main)?;
     forget_comparisons(&main)?;
+    forget_places(&main)?;
     main.sync(Durability::SyncAll)?;
     Ok(bundle)
 }
@@ -370,6 +372,22 @@ fn raise_announcement(main: &Database) -> Result<(), BackupError> {
     Ok(())
 }
 
+/// Forgets which places at a provider were confirmed: since the backup another server may have
+/// connected one of them. The node then asks all servers again before it deletes for good there.
+fn forget_places(main: &Database) -> Result<(), BackupError> {
+    for name in [STORAGE_BACKEND_KEYSPACE, BACKEND_INDEX_KEYSPACE] {
+        let rows = main.keyspace(name, KeyspaceOptions::default())?;
+        for entry in main.snapshot().iter(&rows) {
+            let (key, value) = entry.into_inner()?;
+            let mut record = GroupStorage::from_bytes(&value).map_err(std::io::Error::other)?;
+            let settings = &mut record.public_config;
+            settings.retain(|key, _| !key.starts_with(PLACE_STATE));
+            rows.insert(key, record.to_bytes().map_err(std::io::Error::other)?)?;
+        }
+    }
+    Ok(())
+}
+
 enum Section {
     Store(RowWriter),
     /// Files below the root: Git repositories or local blobs.
@@ -456,16 +474,16 @@ mod tests {
         COMPUTE_DEPARTURE_KEYSPACE, HEARTBEAT_FLOOR_KEY, clock_floor, decode_floor, encode_floor,
     };
     use super::{DatabaseKind, restore_backup};
-    use crate::bundle::tests::identity;
+    use crate::bundle::tests::{identity, insert};
     use crate::tests::fixtures::{built_kinds, named_kind};
     use crate::tests::fixtures::{open_database, open_graphs};
     use aruna::backup::{BackupSources, write_backup};
     use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
     use aruna_core::id::NodeId;
     use aruna_core::keyspaces::{
-        CHECK_QUEUE_KEYSPACE, METADATA_ACTOR_KEYSPACE, NODE_STATE_KEY, NODE_STATE_KEYSPACE,
-        S3_BUCKET_KEYSPACE, SHARD_VERIFICATION_KEYSPACE, STORAGE_CHECK_KEYSPACE,
-        SYNC_OUTBOX_KEYSPACE,
+        BACKEND_INDEX_KEYSPACE, CHECK_QUEUE_KEYSPACE, METADATA_ACTOR_KEYSPACE, NODE_STATE_KEY,
+        NODE_STATE_KEYSPACE, S3_BUCKET_KEYSPACE, SHARD_VERIFICATION_KEYSPACE,
+        STORAGE_BACKEND_KEYSPACE, STORAGE_CHECK_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
     };
     use aruna_core::metadata::MetadataActor;
     use aruna_core::node::state::{SetDrainOperation, author_series_row, decode_series};
@@ -585,6 +603,49 @@ mod tests {
         );
         assert!(repo.join("objects").is_dir());
         assert!(!repo.join("index.lock").exists());
+    }
+
+    // Another server may have connected a place since the backup, so all servers are asked again,
+    // and a storage of before the backup is never switched off for it.
+    #[test]
+    fn restore_asks_again() {
+        use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage};
+        use aruna_core::structs::storage::place::PlaceState;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("source");
+        let source = open_source(&root);
+        let mut record = GroupStorage {
+            backend_id: ulid::Ulid::from_parts(1, 1),
+            group_id: ulid::Ulid::from_parts(2, 2),
+            name: "lab".to_string(),
+            kind: GroupBackendKind::S3,
+            public_config: [("bucket".to_string(), "lab".to_string())].into(),
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+            updated_at: std::time::SystemTime::UNIX_EPOCH,
+            created_by: Default::default(),
+            disabled: false,
+            cleanup: Default::default(),
+        };
+        let confirmed = PlaceState {
+            waiting: Some(Default::default()),
+            ..PlaceState::default()
+        };
+        record.set_place("", &confirmed);
+        for space in [STORAGE_BACKEND_KEYSPACE, BACKEND_INDEX_KEYSPACE] {
+            insert(&source.main, space, b"lab", &record.to_bytes().unwrap());
+        }
+        let file = dir.path().join("node.backup");
+        std::fs::write(&file, backup_bytes(&root, &source)).unwrap();
+        let target = dir.path().join("restored");
+        restore_backup(&file, &target, named_kind()).unwrap();
+        let main = open_database(&target);
+        for space in [STORAGE_BACKEND_KEYSPACE, BACKEND_INDEX_KEYSPACE] {
+            let row = read_value(&main, space, "lab").unwrap();
+            let restored = GroupStorage::from_bytes(&row).unwrap();
+            let (_, state) = restored.places().remove("").unwrap();
+            assert!(state.kept && !state.confirmed());
+            assert_eq!(restored.container(), Some("lab"));
+        }
     }
 
     // A restore creates the chosen database, whichever wrote the backup.

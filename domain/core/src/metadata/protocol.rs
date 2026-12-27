@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime};
 
 use crate::admin_documents::{AdminDocumentClock, AdminDocumentEvent};
@@ -33,6 +34,7 @@ use crate::structs::storage::distribution::source_root::HandedImport;
 use crate::structs::storage::distribution::statement::SignedStatement;
 use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
 use crate::structs::storage::node_info::NodeInfoDocument;
+use crate::structs::storage::place::{PlaceAsk, PlaceFound};
 use crate::structs::sync_relationship::SyncRelationship;
 use crate::structs::synced_folder::{
     SyncListCursor, SyncPageLimit, SyncPull, SyncPullStatus, SyncRefusal, SyncVersionPage,
@@ -878,6 +880,16 @@ pub enum MetadataTransportMessage {
     },
     /// The holder cannot keep up with new documents and stored nothing of the forwarded create.
     ForwardedCreateBusy,
+    /// A server asks whether this one holds a connection to the same places at a provider.
+    AskPlaces {
+        asks: Vec<PlaceAsk>,
+        /// All servers the asking one knows.
+        servers: BTreeSet<NodeId>,
+    },
+    /// One answer per asked place, in the same order.
+    PlacesAnswered {
+        result: Result<Vec<PlaceFound>, MetadataReadError>,
+    },
 }
 
 /// PKCS8 PEM of the realm signing key; Debug never prints it.
@@ -1350,6 +1362,8 @@ pub fn transport_message_kind(message: &MetadataTransportMessage) -> &'static st
         }
         MetadataTransportMessage::ForwardedValidation { .. } => "forwarded_validation",
         MetadataTransportMessage::ForwardedCreateBusy => "forwarded_create_busy",
+        MetadataTransportMessage::AskPlaces { .. } => "ask_places",
+        MetadataTransportMessage::PlacesAnswered { .. } => "places_answered",
         MetadataTransportMessage::ForwardValidationStatus { .. } => {
             "forward_profile_validation_status"
         }
