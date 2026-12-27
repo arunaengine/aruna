@@ -942,7 +942,7 @@ pub enum CatchUpEvent {
     Partial,
     /// The management node did not answer, or the round failed.
     Failed(String),
-    /// Whether the applied cursor covers every round target.
+    /// Whether the applied cursor covers every round target, or all that is stored.
     Applied { covered: bool },
 }
 

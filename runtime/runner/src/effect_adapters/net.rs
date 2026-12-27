@@ -375,6 +375,10 @@ async fn catch_up(step: CatchUpEffect, context: &DriverContext) -> CatchUpEvent 
                 Err(error) => CatchUpEvent::Failed(error.to_string()),
             }
         }
+        CatchUpEffect::Stored { topics } => match net.applied_stored(&topics).await {
+            Ok(covered) => CatchUpEvent::Applied { covered },
+            Err(error) => CatchUpEvent::Failed(error.to_string()),
+        },
     }
 }
 

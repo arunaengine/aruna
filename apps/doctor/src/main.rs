@@ -202,7 +202,8 @@ async fn run_command() -> Result<(), CliError> {
             backup_path,
             target_path,
             database,
-        } => restore(backup_path, target_path, database).await?,
+            no_wait,
+        } => restore(backup_path, target_path, database, no_wait).await?,
         Commands::CopyDatabase {
             from,
             to,

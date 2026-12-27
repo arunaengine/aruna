@@ -791,7 +791,7 @@ The bundle covers one node at one instant. It does not cover:
 - TLS certificates and keys, `PORTAL_LEGAL` files, `SPOOL_PATH`, `ARUNA_VFS_STAGE_DIR`, and
   `ARUNA_COMPUTE_STATE_ROOT`.
 - Changes the rest of the realm made after the bundle was written. The restored node catches up
-  through document sync once it runs again. [Keep users away](#restoring-from-backup) until then.
+  through document sync before it serves again.
 
 Stored blob locations name the blob folder they were written to. Restore the blobs to the same
 `CONTENT_DIR` path the node used before, and keep that path in the restored `.env`. The full text
@@ -877,14 +877,18 @@ the file. Add `--database sqlite` for a node with `ARUNA_DATABASE=sqlite`.
    be brought here with `aruna-doctor migrate`.
 
 3. Move `/srv/aruna/data-restored` into `/srv/aruna/data` (keeping the old directory aside until
-   verified). Keep users away from the node, for example with a closed firewall for its public
-   ports, and start it with `docker compose up -d`. It must reach the other nodes. Until it has
-   caught up with them it answers with the rights, accounts, tokens, and datasets of the backup, so
-   what was closed or revoked since then can be read again. `/readyz` does not wait for this. Check
-   that the latest changes of the other nodes show here.
-4. Repeat what only this node knew, then let users in again. Files that were deleted and S3 keys
-   that were revoked on this node after the backup are back, so delete and revoke them again. New
-   files, and all changes that had not reached another node, are lost.
+   verified) and start the node with `docker compose up -d`. Its public ports stay closed until it
+   has caught up with the other nodes, so that nobody reads what was closed or revoked after the
+   backup. Meanwhile `/readyz` fails with the reason, and the log names what is missing. The only
+   node of a realm opens at once, and so does one whose backup is older than the first other node.
+
+   If the other nodes are gone for good, stop the node, run
+   `aruna-doctor restore --no-wait <DATABASE_DIR>`, and start it again. A folder that came back in
+   another way, such as a copy or a snapshot of the machine, does not wait: before its first start,
+   write a bundle of it with `aruna-doctor bundle` and restore that.
+4. Repeat what only this node knew. Files that were deleted, and S3 keys and share links that were
+   revoked on this node after the backup are back, so delete and revoke them again. New files, and
+   all changes that had not reached another node, are lost.
 5. On boot, Aruna runs a backing-file check across every bucket. Call
    `GET /api/v1/data/buckets/{bucket}/storage/check` once it has finished. Page by page (`next`, then
    `after`), it lists the current versions that you may read and whose object is missing. It does not

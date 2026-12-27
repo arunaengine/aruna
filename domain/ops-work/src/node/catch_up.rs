@@ -367,7 +367,7 @@ pub fn catch_up_timer() -> Effect {
 }
 
 /// The catch-up step answer an effect result carries.
-fn catch_up_answer(result: IoResult) -> Result<CatchUpEvent, IoError> {
+pub(crate) fn catch_up_answer(result: IoResult) -> Result<CatchUpEvent, IoError> {
     match result.event()? {
         Event::Net(NetEvent::ConfigCatchUp(answer)) => Ok(answer),
         _ => Err(unexpected("a realm config catch-up answer")),
