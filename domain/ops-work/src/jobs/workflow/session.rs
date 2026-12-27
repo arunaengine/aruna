@@ -181,6 +181,11 @@ enum ReportStep {
     Write,
 }
 
+/// How often the report asks for the record of a queued copy when its read fails.
+const COPY_READS: usize = 3;
+/// What the report names as the version of a copy whose record could not be read.
+const UNKNOWN_VERSION: &str = "unknown";
+
 /// Lists what the session brought into its workspace bucket and why it stopped. Cell traffic is
 /// never recorded: the family log is capped per family. A write that fails ends the report.
 #[derive(Debug, PartialEq)]
@@ -192,6 +197,8 @@ pub struct SessionReportOperation {
     touched: Vec<TouchedObject>,
     reason: EndReason,
     next_input: usize,
+    /// Failed reads of the queued copy in work.
+    failed_reads: usize,
     rows: VecDeque<SessionReportRow>,
     step: ReportStep,
 }
@@ -208,6 +215,7 @@ impl SessionReportOperation {
             touched: Vec::new(),
             reason,
             next_input: 0,
+            failed_reads: 0,
             rows: VecDeque::new(),
             step: ReportStep::Ledger,
         }
@@ -270,12 +278,12 @@ impl SessionReportOperation {
 
     /// A queued copy that finished counts like an inline one. One still running never reached
     /// the kernel, so it is left out.
-    fn add_copy(&mut self, pending: PendingInput, record: Option<JobRecord>) {
+    fn add_copy(&mut self, pending: PendingInput, result: Option<JobResultPayload>) {
         let Some(JobResultPayload::CopyObject {
             version_id,
             bytes,
             blake3,
-        }) = record.and_then(|record| record.result)
+        }) = result
         else {
             return;
         };
@@ -316,8 +324,13 @@ impl Operation for SessionReportOperation {
                 self.advance()
             }
             ReportStep::Pending(pending) => {
-                let record = result.child::<Option<JobRecord>, JobMutationError>()?;
-                self.add_copy(pending, record.ok().flatten());
+                match result.child::<Option<JobRecord>, JobMutationError>()? {
+                    Ok(record) => {
+                        self.failed_reads = 0;
+                        self.add_copy(pending, record.and_then(|record| record.result));
+                    }
+                    Err(error) => self.copy_unread(pending, error),
+                }
                 self.advance()
             }
             ReportStep::Write => match result.child::<(), JobMutationError>()? {
@@ -329,6 +342,25 @@ impl Operation for SessionReportOperation {
                 }
             },
         }
+    }
+}
+
+impl SessionReportOperation {
+    /// Asks again for a copy whose record could not be read; one that stays unread is still named.
+    fn copy_unread(&mut self, pending: PendingInput, error: JobMutationError) {
+        self.failed_reads += 1;
+        if self.failed_reads < COPY_READS {
+            self.pending.push_front(pending);
+            return;
+        }
+        self.failed_reads = 0;
+        warn!(job_id = %self.job_id, copy = %pending.job_id, %error, "Session copy record unread");
+        let unknown = JobResultPayload::CopyObject {
+            version_id: UNKNOWN_VERSION.to_string(),
+            bytes: 0,
+            blake3: String::new(),
+        };
+        self.add_copy(pending, Some(unknown));
     }
 }
 
