@@ -593,6 +593,69 @@ fn answers_on_stream() {
     assert!(operation.abort().is_empty());
 }
 
+// Only the member that coordinates a name tells a peer its current version, and a deleted file has
+// none. Another member could take an older version for the current one.
+#[test]
+fn coordinator_tells_current() {
+    use crate::distribution::guard::GuardError;
+    use crate::distribution::test_record::{binding, record};
+
+    let (snapshot, _) = record(true);
+    let mut bucket = bucket_info();
+    bucket.distribution = Some(binding(&snapshot, 1, 5));
+    let stream_id = Ulid::from_bytes([5u8; 16]);
+    let asking = |version_id| {
+        let (peer, local) = (node_id(4), node_id(5));
+        let asked = request(version_id);
+        let mut operation =
+            LocationSummaryOperation::new_incoming(peer, local, stream_id, asked).with_policy(true);
+        operation.first().unwrap();
+        operation.next(read_result(Some(peer_realm(peer)))).unwrap();
+        operation
+            .next(read_result(Some(bucket.to_bytes().unwrap())))
+            .unwrap();
+        operation
+    };
+    let answer = |route: Result<Option<(Ulid, aruna_core::id::NodeId)>, GuardError>| {
+        let mut operation = asking(None);
+        assert_eq!(operation.state, SummaryState::ReadCoordinator);
+        let turn = operation.next(IoResult::Child(ChildOutcome::new(route)));
+        (operation, turn)
+    };
+    for refused in [
+        Ok(Some((Ulid::nil(), node_id(6)))),
+        Err(GuardError::RecordMissing(snapshot.set_id())),
+    ] {
+        let (_, turn) = answer(refused);
+        let Some(BlobEffect::SendMessage { payload, .. }) = asked(&turn).as_blob() else {
+            panic!("expected a denial, got {turn:?}")
+        };
+        let denial = VersionReplicationMessage::from_bytes(payload).unwrap();
+        assert_eq!(denial, VersionReplicationMessage::LocationSummaryDenied);
+    }
+    // An exact version is the same on every member.
+    let exact = asking(Some(Ulid::from_bytes([3u8; 16])));
+    assert_eq!(exact.state, SummaryState::Snapshot);
+
+    for deleted in [false, true] {
+        let (mut operation, _) = answer(Ok(None));
+        assert_eq!(operation.state, SummaryState::Snapshot);
+        let mut local = done(authorized(None).next(read_result(None)));
+        local.summary.version_id = Some(Ulid::from_bytes([3u8; 16]));
+        local.delete_marker = deleted;
+        let outcome = ChildOutcome::new(Ok::<_, LocationSummaryError>(local));
+        let turn = operation.next(IoResult::Child(outcome));
+        let Some(BlobEffect::SendMessage { payload, .. }) = asked(&turn).as_blob() else {
+            panic!("expected the summary, got {turn:?}")
+        };
+        let told = VersionReplicationMessage::from_bytes(payload).unwrap();
+        let VersionReplicationMessage::LocationSummaryResponse(told) = told else {
+            panic!("expected the summary, got {told:?}")
+        };
+        assert_eq!(told.version_id.is_none(), deleted);
+    }
+}
+
 fn peer_realm(peer: aruna_core::id::NodeId) -> Vec<u8> {
     let mut realm = RealmConfigDocument::default_for_realm(realm_id(), Vec::new());
     realm.ensure_node(peer, RealmNodeKind::Server);

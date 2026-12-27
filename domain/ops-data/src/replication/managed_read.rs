@@ -338,6 +338,7 @@ mod tests {
             blake3: [1; 32],
             etag: None,
             hashes: HashMap::new(),
+            policies: Vec::new(),
         }
     }
 

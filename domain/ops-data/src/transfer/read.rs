@@ -1751,6 +1751,7 @@ mod tests {
             blake3: [7u8; 32],
             etag: None,
             hashes: HashMap::new(),
+            policies: Vec::new(),
         });
         let ranged = op.next(IoResult::Child(ChildOutcome::new(meta)));
         request.metadata_only = false;

@@ -213,6 +213,7 @@ impl OpenCandidateOperation {
                         blake3,
                         etag: None,
                         hashes,
+                        policies: Vec::new(),
                     }
                 } else {
                     let encrypted = held.is_some();
