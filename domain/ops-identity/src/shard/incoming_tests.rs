@@ -103,11 +103,24 @@ fn servers_get_pages() {
     };
     assert!(rejected(serve(node(3)).1).contains("not a sync-eligible"));
     let (mut served, turn) = serve(node(2));
-    let row = Key::from(&MigratedValue::Part.row(3)[..]);
-    let read = IoCall::Read(vec![(NODE_STATE_KEYSPACE, row)]);
-    assert_eq!(turn, Ok(Next::Call(read)));
-    let turn = served.next(IoResult::Values(vec![None]));
-    assert_eq!(turn, Ok(Next::Done(ManifestAnswer::MigratedPage(None))));
+    let rows = [&MigratedValue::Part.row(3)[..], DECIDED_ROW];
+    let rows = rows.map(|row| (NODE_STATE_KEYSPACE, Key::from(row)));
+    assert_eq!(turn, Ok(Next::Call(IoCall::Read(rows.to_vec()))));
+    served.stamp(9_000);
+    let mut answered = |rows: [Option<&[u8]>; 2]| {
+        let rows = rows.map(|row| row.map(Value::from));
+        served.next(IoResult::Values(rows.to_vec()))
+    };
+    let page = |age_ms| {
+        let bytes = vec![1, 7];
+        let page = Some(ValuePage { bytes, age_ms });
+        Ok(Next::Done(ManifestAnswer::MigratedPage(page)))
+    };
+    assert_eq!(answered([Some(&[1, 7]), None]), page(0));
+    let since = 2_000_u64.to_be_bytes();
+    assert_eq!(answered([Some(&[1, 7]), Some(&since)]), page(7_000));
+    let none = Ok(Next::Done(ManifestAnswer::MigratedPage(None)));
+    assert_eq!(answered([None, None]), none);
 }
 
 fn holder_config() -> RealmConfigDocument {

@@ -8,6 +8,7 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::placement::{bucket_membership, resolve_shard_holders};
+use aruna_core::structs::identity::node_layout::{DECIDED_ROW, ValuePage};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::types::Key;
@@ -21,7 +22,7 @@ pub enum ManifestAnswer {
     Reject(String),
     Manifest(Box<ManifestHeader>),
     /// A page of this migrated node, or nothing if it does not have the value yet.
-    MigratedPage(Option<Vec<u8>>),
+    MigratedPage(Option<ValuePage>),
 }
 
 fn reject(reason: String) -> Result<Next<ManifestAnswer>, IoError> {
@@ -94,8 +95,9 @@ impl ServeManifestOperation {
             Asked::Manifest(placement) => *placement,
             Asked::Page(row) => {
                 self.step = ServeStep::Page;
-                let row = (NODE_STATE_KEYSPACE, Key::from(&row[..]));
-                return Ok(Next::Call(IoCall::Read(vec![row])));
+                let rows = [&row[..], DECIDED_ROW];
+                let rows = rows.map(|row| (NODE_STATE_KEYSPACE, Key::from(row)));
+                return Ok(Next::Call(IoCall::Read(rows.to_vec())));
             }
         };
         // Only a current holder can answer authoritatively for a shard.
@@ -152,7 +154,14 @@ impl Operation for ServeManifestOperation {
                 ));
             }
             ServeStep::Page => {
-                let page = result.value()?.map(|page| page.to_vec());
+                let mut rows = result.values()?.into_iter();
+                let (page, since) = (rows.next().flatten(), rows.next().flatten());
+                let since = since.and_then(|since| <[u8; 8]>::try_from(&since[..]).ok());
+                let since = since.map_or(self.now_ms, u64::from_be_bytes);
+                let page = page.map(|page| ValuePage {
+                    bytes: page.to_vec(),
+                    age_ms: self.now_ms.saturating_sub(since),
+                });
                 return Ok(Next::Done(ManifestAnswer::MigratedPage(page)));
             }
         }

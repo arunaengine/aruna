@@ -44,7 +44,7 @@ impl MigratedValue {
         [self.name(), &index.to_be_bytes()].concat()
     }
 
-    /// Whether the row `key` holds a page of any value.
+    /// Whether the row `key` holds a page of any value or says how old it is.
     pub fn is_page(key: &[u8]) -> bool {
         let values = [Self::Part, Self::Decision];
         values.iter().any(|value| key.starts_with(value.name()))
@@ -63,6 +63,17 @@ impl MigratedValue {
         };
         pages.into_iter().enumerate().map(page).collect()
     }
+}
+
+/// The row that says since when, in milliseconds by its own clock, a node knows that its realm went on
+/// with the decision. It lies beside the pages of the decision.
+pub const DECIDED_ROW: &[u8] = b"realm_decision/since";
+
+/// A page of a [`MigratedValue`] with the time in milliseconds for which its realm went on with it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ValuePage {
+    pub bytes: Vec<u8>,
+    pub age_ms: u64,
 }
 
 /// Why a page of another migrated node did not arrive.

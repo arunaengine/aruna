@@ -104,6 +104,18 @@ pub fn next_step(
     }
 }
 
+/// The other nodes of the realm by these `parts` that are not `gone`.
+pub fn remaining_nodes(
+    parts: &[NodePart],
+    gone: &BTreeSet<NodeId>,
+    local: NodeId,
+) -> Result<Vec<NodeId>, DecisionError> {
+    let members = joined_config(parts)?.sync_eligible_nodes();
+    let members = members.map_err(|error| refused(error.to_string()))?;
+    let remains = |node: &NodeId| *node != local && !gone.contains(node);
+    Ok(members.into_iter().filter(remains).collect())
+}
+
 /// The settings that the nodes of `parts` hold together.
 pub fn joined_config(parts: &[NodePart]) -> Result<RealmConfigDocument, DecisionError> {
     let is_config = |state: &&AdminDocumentState| {

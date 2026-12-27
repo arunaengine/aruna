@@ -16,10 +16,12 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
 use aruna_core::row_plan::PlanOperation;
 use aruna_core::structs::identity::auth::NodeCapabilities;
-use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, MigratedValue, PageError};
+use aruna_core::structs::identity::node_layout::{
+    MIGRATION_ROW, MigratedValue, PageError, ValuePage,
+};
 use aruna_core::types::Key;
 use aruna_ops_identity::migrated::DecisionError;
-use aruna_ops_identity::migrated::decide::{NextStep, RealmDecision, next_step};
+use aruna_ops_identity::migrated::decide::{NextStep, RealmDecision, next_step, remaining_nodes};
 use aruna_ops_identity::migrated::meet::{
     DroppedRowsOperation, ReadValueOperation, gone_nodes, take_plan,
 };
@@ -34,15 +36,13 @@ use ulid::Ulid;
 
 /// The wait between two tries to meet.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
-/// How long after the word that nothing is decided yet a decision counts as new.
-const NEW_WITHIN: Duration = Duration::from_secs(30);
 /// How often the log repeats what is still missing.
 const REPEAT_AFTER: Duration = Duration::from_secs(60);
 
 /// What one try to meet came to.
 enum Meeting {
-    /// The decision, and whether others may have gone on with it some time ago.
-    Decided(Box<Signed<RealmDecision>>, bool),
+    /// The decision, and for how many milliseconds the realm has gone on with it.
+    Decided(Box<Signed<RealmDecision>>, u64),
     Waits(Vec<Missing>),
 }
 
@@ -66,7 +66,7 @@ pub async fn meet_realm(
         return Ok(());
     };
     let own = match read_value(driver_ctx, None, MigratedValue::Part).await {
-        Ok(Some(bytes)) => NodePart::from_bytes(&bytes)?,
+        Ok(Some(part)) => NodePart::from_bytes(&part.bytes)?,
         Ok(None) => {
             return Err(DecisionError(
                 "this node was migrated by another version of `aruna-doctor`. Migrate the old folder \
@@ -84,15 +84,14 @@ pub async fn meet_realm(
     }
     info!("This migrated node serves nobody until all nodes of its realm have met");
     let mut told: Option<(String, Instant)> = None;
-    let mut undecided = None;
-    let (decision, is_late) = loop {
+    let (decision, age_ms) = loop {
         let tried = tokio::select! {
             _ = stop.cancelled() => return Ok(()),
-            tried = try_meeting(driver_ctx, &own, &without, capabilities, &mut undecided) => tried,
+            tried = try_meeting(driver_ctx, &own, &without, capabilities) => tried,
         };
         // The network words the same silence in different ways, which is no news.
         let (line, news, is_fault) = match tried {
-            Ok(Meeting::Decided(decision, is_late)) => break (decision, is_late),
+            Ok(Meeting::Decided(decision, age_ms)) => break (decision, age_ms),
             Ok(Meeting::Waits(missing)) => {
                 let named = missing.iter().map(|one| (one.node_id, one.is_silent));
                 let news = format!("{:?}", named.collect::<Vec<_>>());
@@ -115,7 +114,7 @@ pub async fn meet_realm(
             _ = tokio::time::sleep(RETRY_AFTER) => {}
         }
     };
-    take_decision(driver_ctx, &decision, &own, is_late).await?;
+    take_decision(driver_ctx, &decision, &own, age_ms).await?;
     for line in &decision.payload.report {
         info!(line, "Decided for the migrated realm");
     }
@@ -149,14 +148,12 @@ fn missing_line(missing: &[Missing]) -> String {
 }
 
 /// Asks the other nodes for what is missing, and decides if that is up to this node. It goes on
-/// without a node of `without` that does not answer. `undecided` is the last time at which the node
-/// that decides had not done so.
+/// without a node of `without` that does not answer.
 async fn try_meeting(
     driver_ctx: &Arc<DriverContext>,
     own: &NodePart,
     without: &BTreeSet<NodeId>,
     capabilities: &NodeCapabilities,
-    undecided: &mut Option<Instant>,
 ) -> Result<Meeting, DecisionError> {
     let mut parts = vec![own.clone()];
     let mut gone = BTreeSet::new();
@@ -174,16 +171,21 @@ async fn try_meeting(
         PageError::Refused(reason) => answers(node_id, &format!("is there, but: {reason}")),
     };
     loop {
+        if !gone.is_empty() {
+            // The one that is gone may have decided, and another one took it.
+            for peer in remaining_nodes(&parts, &gone, own.node_id)? {
+                let kept = read_value(driver_ctx, Some(peer), MigratedValue::Decision).await;
+                if let Ok(Some(kept)) = kept {
+                    return decided(&kept);
+                }
+            }
+        }
         let missing = match next_step(&parts, &gone, own.node_id)? {
             NextStep::Ask(first) => {
                 let answer = read_value(driver_ctx, Some(first), MigratedValue::Decision).await;
                 return Ok(match answer {
-                    Ok(Some(bytes)) => {
-                        let is_new = undecided.is_some_and(|at| at.elapsed() < NEW_WITHIN);
-                        decided(&bytes, !is_new)?
-                    }
+                    Ok(Some(made)) => decided(&made)?,
                     Ok(None) => {
-                        *undecided = Some(Instant::now());
                         let reason = "has not decided for the realm yet, see its log";
                         Meeting::Waits(vec![answers(first, reason)])
                     }
@@ -199,7 +201,7 @@ async fn try_meeting(
                 // It takes a while in a large realm, but this node does nothing else yet.
                 let decided =
                     RealmDecision::of(parts, &gone, (own.node_id, capabilities), Ulid::generate)?;
-                return Ok(Meeting::Decided(Box::new(decided), false));
+                return Ok(Meeting::Decided(Box::new(decided), 0));
             }
         };
         let asked = missing.into_iter().map(|peer| async move {
@@ -209,8 +211,8 @@ async fn try_meeting(
         let mut waits = Vec::new();
         for (peer, answer) in join_all(asked).await {
             match answer {
-                Ok(Some(bytes)) => {
-                    let part = NodePart::from_bytes(&bytes)?;
+                Ok(Some(part)) => {
+                    let part = NodePart::from_bytes(&part.bytes)?;
                     if part.node_id != peer {
                         return Err(DecisionError(format!(
                             "node {peer} sent the part of another"
@@ -219,10 +221,10 @@ async fn try_meeting(
                     parts.push(part);
                 }
                 Ok(None) => {
-                    // It may hold a decision whose author is gone.
+                    // It may hold the decision of an earlier migration of this node.
                     let kept = read_value(driver_ctx, Some(peer), MigratedValue::Decision).await;
-                    if let Ok(Some(bytes)) = kept {
-                        return decided(&bytes, true);
+                    if let Ok(Some(kept)) = kept {
+                        return decided(&kept);
                     }
                     waits.push(answers(peer, "is not migrated yet"));
                 }
@@ -238,9 +240,10 @@ async fn try_meeting(
     }
 }
 
-fn decided(bytes: &[u8], is_late: bool) -> Result<Meeting, DecisionError> {
-    let decision = postcard::from_bytes(bytes).map_err(|error| DecisionError(error.to_string()))?;
-    Ok(Meeting::Decided(Box::new(decision), is_late))
+fn decided(made: &ValuePage) -> Result<Meeting, DecisionError> {
+    let decision = postcard::from_bytes(&made.bytes);
+    let decision = decision.map_err(|error| DecisionError(error.to_string()))?;
+    Ok(Meeting::Decided(Box::new(decision), made.age_ms))
 }
 
 /// Writes the decision into this node in one transaction, which also ends the meeting for it.
@@ -248,13 +251,14 @@ async fn take_decision(
     driver_ctx: &DriverContext,
     decision: &Signed<RealmDecision>,
     own: &NodePart,
-    is_late: bool,
+    age_ms: u64,
 ) -> Result<(), DecisionError> {
     let failed = |error: &dyn std::fmt::Display| DecisionError(error.to_string());
     let dropped = DroppedRowsOperation::new(&decision.payload.dropped);
     let found = drive(dropped, driver_ctx).await;
     let found = found.map_err(|error| failed(&error))?;
-    let plan = take_plan(decision, own, found, is_late, Ulid::generate)?;
+    let times = (aruna_clock::unix_timestamp_millis(), age_ms);
+    let plan = take_plan(decision, own, found, times, Ulid::generate)?;
     let taken = drive(PlanOperation::new(plan), driver_ctx).await;
     taken.map_err(|error| failed(&error))
 }
@@ -282,7 +286,7 @@ async fn read_value(
     driver_ctx: &DriverContext,
     peer: Option<NodeId>,
     value: MigratedValue,
-) -> Result<Option<Vec<u8>>, PageError> {
+) -> Result<Option<ValuePage>, PageError> {
     let read = drive(ReadValueOperation::new(peer, value), driver_ctx).await;
     read.map_err(|error| PageError::Refused(error.to_string()))?
 }

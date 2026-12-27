@@ -147,7 +147,9 @@ async fn migrated_pages_arrive() {
     };
     let frame = encode_frame(&asked, MAX_REQUEST_SIZE).expect("the request fits");
     let pages = MigratedValue::Part.pages(&vec![5; 300 * 1024]);
-    let pages = pages.into_iter().map(|(_, page)| Some(page));
+    let age_ms = 7;
+    let pages = pages.into_iter();
+    let pages = pages.map(|(_, bytes)| Some(ValuePage { bytes, age_ms }));
     for page in pages.chain([None]) {
         let (mut asker, mut holder) = stream_pair();
         let serve = async {

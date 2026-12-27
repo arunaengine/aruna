@@ -8,7 +8,7 @@ use std::time::Duration;
 use aruna_core::alpn::Alpn;
 use aruna_core::document::{ManifestHeader, ShardTransportMessage};
 use aruna_core::id::NodeId;
-use aruna_core::structs::identity::node_layout::{MigratedValue, PageError};
+use aruna_core::structs::identity::node_layout::{MigratedValue, PageError, ValuePage};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::placement::transition::DrainLimit;
@@ -48,7 +48,7 @@ pub enum ShardTransportResponse {
     Reject(String),
     Manifest(Box<ManifestHeader>),
     /// A page of a migrated node, or nothing if it does not have the value yet.
-    MigratedPage(Option<Vec<u8>>),
+    MigratedPage(Option<ValuePage>),
 }
 
 impl NetHandle {
@@ -58,7 +58,7 @@ impl NetHandle {
         node_id: NodeId,
         value: MigratedValue,
         index: u32,
-    ) -> Result<Option<Vec<u8>>, PageError> {
+    ) -> Result<Option<ValuePage>, PageError> {
         let request = ShardTransportMessage::MigratedPage {
             realm_id: *self.realm_id(),
             value,
@@ -175,7 +175,7 @@ pub async fn write_manifest(stream: &mut BiStream, header: &ManifestHeader) -> R
 /// Answers a request with a page of this migrated node.
 pub async fn write_migrated_page(
     stream: &mut BiStream,
-    page: Option<Vec<u8>>,
+    page: Option<ValuePage>,
 ) -> Result<(), String> {
     let frame = encode_frame(
         &ShardTransportResponse::MigratedPage(page),

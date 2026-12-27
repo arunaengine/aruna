@@ -23,7 +23,9 @@ use aruna_core::keyspaces::{
 use aruna_core::node::state::hold_row;
 use aruna_core::operation::Operation;
 use aruna_core::storage_entries::{sync_revision_entry, sync_revision_key};
-use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, MigratedValue, PageError};
+use aruna_core::structs::identity::node_layout::{
+    DECIDED_ROW, MIGRATION_ROW, MigratedValue, PageError, ValuePage,
+};
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::types::{Key, KeySpace, Value};
 use std::collections::{BTreeSet, HashSet};
@@ -31,6 +33,8 @@ use ulid::Ulid;
 
 /// Rows of the outbox and of the shard manifest read at once.
 const PAGE_ROWS: usize = 1_024;
+/// After this time the realm has gone on, so a node that takes the decision only now lacks changes.
+const LATE_AFTER_MS: u64 = 30_000;
 /// The bytes of a node id in [`MIGRATION_ROW`].
 const ID_BYTES: usize = 32;
 
@@ -46,14 +50,14 @@ pub fn gone_row(gone: &BTreeSet<NodeId>) -> Vec<u8> {
     gone.iter().flat_map(|node| *node.as_bytes()).collect()
 }
 
-/// Reads a [`MigratedValue`] of this node, or of `peer`, page by page. Answers nothing if the node
-/// does not have it yet, or why a page did not arrive.
+/// Reads a [`MigratedValue`] of this node, or of `peer`, page by page, with its age. Answers nothing
+/// if the node does not have it yet, or why a page did not arrive.
 #[derive(Debug, PartialEq)]
 pub struct ReadValueOperation {
     peer: Option<NodeId>,
     value: MigratedValue,
     index: u32,
-    bytes: Vec<u8>,
+    read: ValuePage,
 }
 
 impl ReadValueOperation {
@@ -62,13 +66,13 @@ impl ReadValueOperation {
             peer,
             value,
             index: 0,
-            bytes: Vec::new(),
+            read: ValuePage::default(),
         }
     }
 }
 
 impl Operation for ReadValueOperation {
-    type Output = Result<Option<Vec<u8>>, PageError>;
+    type Output = Result<Option<ValuePage>, PageError>;
     type Error = IoError;
 
     fn first(&mut self) -> Result<Next<Self::Output>, IoError> {
@@ -85,7 +89,10 @@ impl Operation for ReadValueOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, IoError> {
         let page = match self.peer {
-            None => result.value()?.map(|page| page.to_vec()),
+            None => result.value()?.map(|page| ValuePage {
+                bytes: page.to_vec(),
+                age_ms: 0,
+            }),
             Some(_) => match result.event()? {
                 Event::Net(NetEvent::MigratedPage(Ok(page))) => page,
                 Event::Net(NetEvent::MigratedPage(Err(error))) => {
@@ -99,7 +106,8 @@ impl Operation for ReadValueOperation {
                 _ => return Err(IoError::Unfinished),
             },
         };
-        let Some((mark, bytes)) = page.as_deref().and_then(<[u8]>::split_first) else {
+        let first = page.as_ref().and_then(|page| page.bytes.split_first());
+        let Some((mark, bytes)) = first else {
             // Without its first page the value is not there yet.
             return match self.index {
                 0 => Ok(Next::Done(Ok(None))),
@@ -109,11 +117,12 @@ impl Operation for ReadValueOperation {
                 }
             };
         };
-        self.bytes.extend_from_slice(bytes);
+        self.read.bytes.extend_from_slice(bytes);
+        self.read.age_ms = page.as_ref().map_or(0, |page| page.age_ms);
         self.index += 1;
         match mark {
             0 => self.first(),
-            _ => Ok(Next::Done(Ok(Some(std::mem::take(&mut self.bytes))))),
+            _ => Ok(Next::Done(Ok(Some(std::mem::take(&mut self.read))))),
         }
     }
 }
@@ -195,13 +204,14 @@ impl Operation for DroppedRowsOperation {
 }
 
 /// All that the node of `own` writes and deletes to take the `signed` decision, in one transaction.
-/// `found` are the rows of [`DroppedRowsOperation`], and `new_id` makes the ids of announcements. A
-/// node that comes too late to go on with the others catches up first, like a restored one.
+/// `found` are the rows of [`DroppedRowsOperation`], and `new_id` makes the ids of announcements. The
+/// realm went on `age_ms` before `now_ms`. If that is some time ago, this node catches up before it
+/// serves, like a restored one.
 pub fn take_plan(
     signed: &Signed<RealmDecision>,
     own: &NodePart,
     found: Vec<(KeySpace, Key)>,
-    is_late: bool,
+    (now_ms, age_ms): (u64, u64),
     mut new_id: impl FnMut() -> Ulid,
 ) -> Result<DecidedPlan, DecisionError> {
     let failed = |error: &dyn std::fmt::Display| refused(error.to_string());
@@ -236,7 +246,13 @@ pub fn take_plan(
         writes.push((NODE_STATE_KEYSPACE, Key::from(key), Value::from(page)));
     }
 
-    if is_late {
+    let since = now_ms.saturating_sub(age_ms).to_be_bytes();
+    writes.push((
+        NODE_STATE_KEYSPACE,
+        Key::from(DECIDED_ROW),
+        Value::from(&since[..]),
+    ));
+    if age_ms > LATE_AFTER_MS {
         let (space, key) = hold_row();
         writes.push((space, key, Value::from(&[1][..])));
     }
