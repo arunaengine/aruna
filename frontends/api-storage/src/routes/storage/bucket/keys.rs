@@ -44,6 +44,7 @@ use axum::http::StatusCode;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 use ulid::Ulid;
@@ -575,7 +576,9 @@ pub async fn remove_holder(
         .into_iter()
         .chain(snapshot.admins.iter().copied())
         .chain(snapshot.grants.iter().map(|grant| grant.user_id))
-        .collect::<Vec<_>>();
+        // An account whose own grant is gone can still have copies that go with the last one.
+        .chain(snapshot.copies.iter().map(|copy| copy.user_id))
+        .collect::<BTreeSet<_>>();
     // A failed lookup counts as unavailable, as a missing answer does.
     let lookups = drive(
         LookupKeysOperation::new(state.get_realm_id(), state.get_node_id(), users),

@@ -209,6 +209,10 @@ impl TaskQueues {
         if stopped() {
             return;
         }
+        // Notices left on a former holder move once this sweep runs, then hourly.
+        handler
+            .reschedule_timer(TaskKey::MoveInboxes, Duration::ZERO)
+            .await;
         drive(RestoreDrainOperation::default(), &context).await.ok();
         if stopped() {
             return;
@@ -479,7 +483,7 @@ async fn restore_notification_outbox(
     }
 }
 
-/// The watch interest table of the stored digests; empty when they cannot be read.
+/// The watch interest table of the stored digests; unknown when they cannot be read.
 async fn interest_table(
     context: &DriverContext,
 ) -> aruna_core::structs::execution::notification_watch::WatchInterestTable {
@@ -487,7 +491,7 @@ async fn interest_table(
         .await
         .unwrap_or_else(|error| {
             warn!(%error, "Failed to scan watch interest digests");
-            Default::default()
+            aruna_core::structs::execution::notification_watch::WatchInterestTable::unknown()
         })
 }
 

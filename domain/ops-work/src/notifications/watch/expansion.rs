@@ -3,12 +3,12 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, NetEffect, StorageEffect};
 use aruna_core::errors::StorageError;
-use aruna_core::events::{Event, StorageEvent};
+use aruna_core::events::{Event, NetEvent, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{AUTH_KEYSPACE, WATCH_INTEREST_KEYSPACE, WATCH_SUBSCRIPTIONS_KEYSPACE};
@@ -21,6 +21,7 @@ use aruna_core::structs::execution::notification_watch::{
 };
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::types::{Key, KeySpace, Value};
+use aruna_core::user::id::UserId;
 use thiserror::Error;
 use tracing::warn;
 
@@ -30,6 +31,7 @@ use crate::notifications::protocol::{
     EVENT_BATCH_SIZE, EXPANSION_CANDIDATE_CAP, EXPANSION_RECORD_CAP, RETRY_BATCH_CAP,
     RETRY_BYTES_CAP, add_limit, expansion_budget, page_limit, valid_retry,
 };
+use crate::notifications::unexpected_event;
 use crate::notifications::watch::check::{WatchCheckError, WatchCheckOperation};
 use crate::notifications::watch::digest::{InterestError, InterestOperation};
 use crate::notifications::watch::listing::{ListWatchesOperation, WatchPage, WatchScope};
@@ -607,6 +609,7 @@ pub struct RetryDrainOperation {
     local: NodeId,
     state: DrainState,
     rows: VecDeque<(Vec<u8>, WatchEventRetry)>,
+    recipients: BTreeSet<UserId>,
     failed: bool,
     error: Option<String>,
 }
@@ -616,6 +619,7 @@ enum DrainState {
     #[default]
     Scan,
     Expand,
+    Wake,
     Mark,
 }
 
@@ -646,13 +650,20 @@ impl Operation for RetryDrainOperation {
                 }
             },
             DrainState::Expand => {
-                if let Err(error) = result.child::<ExpandOutcome, ExpandError>()? {
-                    let realm_id = self.realm_id;
-                    warn!(%realm_id, %error, "Watch retry row deferred");
-                    self.failed = true;
+                match result.child::<ExpandOutcome, ExpandError>()? {
+                    Ok(outcome) => self.recipients.extend(outcome.inbox.recipients),
+                    Err(error) => {
+                        let realm_id = self.realm_id;
+                        warn!(%realm_id, %error, "Watch retry row deferred");
+                        self.failed = true;
+                    }
                 }
                 self.next_row()
             }
+            DrainState::Wake => match result.event()? {
+                Event::Net(NetEvent::InboxWoken) => self.finish(),
+                other => Err(unexpected_event("NetEvent::InboxWoken", &other).into()),
+            },
             DrainState::Mark => {
                 let error = self.error.take().unwrap_or_default();
                 match result.child::<bool, InterestError>()? {
@@ -678,6 +689,7 @@ impl RetryDrainOperation {
             local,
             state: DrainState::Scan,
             rows: VecDeque::new(),
+            recipients: BTreeSet::new(),
             failed: false,
             error: None,
         }
@@ -711,10 +723,13 @@ impl RetryDrainOperation {
 
     fn next_row(&mut self) -> DrainTurn {
         let Some((key, retry)) = self.rows.pop_front() else {
-            if self.failed {
-                return self.defer("watch retry drain deferred work".to_string());
+            if !self.recipients.is_empty() {
+                let recipients = std::mem::take(&mut self.recipients).into_iter().collect();
+                self.state = DrainState::Wake;
+                let wake = Effect::Net(NetEffect::WakeInbox(recipients));
+                return Ok(Next::Call(IoCall::from(wake)));
             }
-            return Ok(Next::Done(()));
+            return self.finish();
         };
         let (realm_id, config, local) = (self.realm_id, self.realm_config.clone(), self.local);
         let seed = key.clone();
@@ -726,6 +741,13 @@ impl RetryDrainOperation {
         let expand = IoCall::retry_with(build, &seed);
         self.state = DrainState::Expand;
         Ok(Next::Call(expand))
+    }
+
+    fn finish(&mut self) -> DrainTurn {
+        if self.failed {
+            return self.defer("watch retry drain deferred work".to_string());
+        }
+        Ok(Next::Done(()))
     }
 
     /// Keeps the realm's interest marker, so the queued work runs again, and fails with `error`.

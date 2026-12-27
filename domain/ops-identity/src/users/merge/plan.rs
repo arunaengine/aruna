@@ -32,7 +32,8 @@ pub(super) fn check_accounts(survivor: &User, merged: &User) -> Result<bool, Mer
     Ok(false)
 }
 
-/// Per document: the roles handed to the survivor, then all roles `merged` holds there.
+/// Per document: the roles handed to the survivor, then the roles `merged` loses there. It keeps a
+/// deny that limits neither account yet, as the grant for it may still arrive.
 type Handover = (Vec<RoleId>, Vec<RoleId>);
 
 /// The roles of `merged` per document and those handed to `survivor`, realm first: grants above
@@ -83,6 +84,10 @@ pub(super) fn hand_over(
         .flat_map(|(roles, (handed, _))| handed.iter().map(|role_id| &roles[role_id]))
         .flat_map(|role| grant_paths(role))
         .collect();
+    let own_grants = held_grants(documents, others, survivor);
+    let limits_own = |role: &Role| {
+        (deny_paths(role).iter()).any(|deny| own_grants.iter().any(|grant| overlaps(deny, grant)))
+    };
     for (roles, (handed, held)) in documents.iter().zip(plans.iter_mut()) {
         for role_id in held.iter() {
             let denies = deny_paths(&roles[role_id]);
@@ -95,25 +100,52 @@ pub(super) fn hand_over(
             }
         }
         handed.sort();
+        held.retain(|role_id| {
+            let role = &roles[role_id];
+            handed.contains(role_id) || !grant_paths(role).is_empty() || limits_own(role)
+        });
     }
-    let own_grants: Vec<&str> = documents
-        .iter()
-        .chain(others)
-        .flat_map(|roles| roles.values())
-        .filter(|role| role.assigned_users.contains(&survivor))
-        .flat_map(grant_paths)
-        .collect();
     for (roles, (handed, _)) in documents.iter().zip(&plans) {
         for role in handed.iter().map(|role_id| &roles[role_id]) {
-            if deny_paths(role)
-                .iter()
-                .any(|deny| own_grants.iter().any(|grant| overlaps(deny, grant)))
-            {
+            if limits_own(role) {
                 return Err(MergeError::RoleConflict(role.name.clone()));
             }
         }
     }
     Ok(plans)
+}
+
+/// Refuses a repeat while a deny of `merged` that arrived late overlaps a grant of `survivor`: the
+/// first merge may have handed over just that grant.
+pub(super) fn refuse_late(
+    documents: &[&HashMap<RoleId, Role>],
+    others: &[&HashMap<RoleId, Role>],
+    survivor: UserId,
+    merged: UserId,
+) -> Result<(), MergeError> {
+    let grants = held_grants(documents, others, survivor);
+    let limits = |role: &&Role| {
+        (deny_paths(role).iter()).any(|deny| grants.iter().any(|grant| overlaps(deny, grant)))
+    };
+    let mut roles = documents.iter().flat_map(|roles| roles.values());
+    match roles.find(|role| role.assigned_users.contains(&merged) && limits(role)) {
+        Some(role) => Err(MergeError::RoleConflict(role.name.clone())),
+        None => Ok(()),
+    }
+}
+
+fn held_grants<'a>(
+    documents: &[&'a HashMap<RoleId, Role>],
+    others: &[&'a HashMap<RoleId, Role>],
+    user: UserId,
+) -> Vec<&'a str> {
+    documents
+        .iter()
+        .chain(others)
+        .flat_map(|roles| roles.values())
+        .filter(|role| role.assigned_users.contains(&user))
+        .flat_map(grant_paths)
+        .collect()
 }
 
 fn grant_paths(role: &Role) -> Vec<&str> {

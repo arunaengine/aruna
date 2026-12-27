@@ -9,11 +9,12 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::keyspaces::{
     BUCKET_AUDIT_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, BUCKET_HOLDER_KEYSPACE, BUCKET_KEY_KEYSPACE,
-    KEY_COPY_KEYSPACE, S3_BUCKET_KEYSPACE,
+    KEY_COPY_KEYSPACE, S3_BUCKET_KEYSPACE, USER_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::rows::read_row;
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::encryption::{
     BucketEncryption, BucketHolder, BucketKeyRecord, KeyState, SealedCopy,
@@ -86,6 +87,7 @@ enum ScanStep {
     ReadAuthority,
     ScanGrants,
     ScanCopies,
+    ReadUsers,
 }
 
 impl Operation for RestartScanOperation {
@@ -110,6 +112,7 @@ impl Operation for RestartScanOperation {
             ScanStep::ReadBucket => self.bucket_read(result.value()?),
             ScanStep::ReadAuthority => self.authority_scanned(keyless(result.values()?)),
             ScanStep::ScanGrants | ScanStep::ScanCopies => self.rows_scanned(result.page()?.0),
+            ScanStep::ReadUsers => self.users_read(result.values()?),
         }
     }
 }
@@ -291,15 +294,42 @@ impl RestartScanOperation {
         };
         let lookups = BTreeMap::new();
         let report = resolve_holders(creator, &self.admins, &self.grants, &lookups, &self.copies);
-        let mut bucket = self.current.take();
-        if let Some(bucket) = bucket.as_mut() {
-            // Only local holders have an inbox to tell.
-            let holders = report.holders.iter().map(|holder| holder.user_id);
-            bucket.holders = holders
-                .filter(|user| user.realm_id == self.realm_id)
-                .collect();
+        let Some(bucket) = self.current.as_mut() else {
+            return Err(RestartScanError::NotFinished);
+        };
+        // Only local holders have an inbox to tell.
+        let holders = report.holders.iter().map(|h| h.user_id);
+        bucket.holders = holders.filter(|u| u.realm_id == self.realm_id).collect();
+        if bucket.holders.is_empty() {
+            self.found.extend(self.current.take());
+            return self.next_bucket();
         }
-        self.found.extend(bucket);
+        let reads = bucket
+            .holders
+            .iter()
+            .map(|u| (USER_KEYSPACE, u.to_bytes().into()))
+            .collect();
+        self.step = ScanStep::ReadUsers;
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    /// Redirects merged holders to their primary account, once per account.
+    fn users_read(&mut self, values: Vec<Option<Value>>) -> Step {
+        if let Some(mut bucket) = self.current.take() {
+            let primary = |(u, v): (UserId, Option<Value>)| {
+                v.and_then(|b| User::from_bytes(&b).ok()?.merged_into())
+                    .filter(|p| p.realm_id == self.realm_id)
+                    .unwrap_or(u)
+            };
+            let set: BTreeSet<_> = bucket
+                .holders
+                .into_iter()
+                .zip(values)
+                .map(primary)
+                .collect();
+            bucket.holders = set.into_iter().collect();
+            self.found.push(bucket);
+        }
         self.next_bucket()
     }
 }

@@ -8,6 +8,7 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::jobs::JobEffect;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::input::ReasonCode;
+use aruna_core::structs::execution::job::key_wait::KeyWait;
 
 use super::open::OpenCandidateOperation;
 use super::resolve::ExportCandidate;
@@ -73,21 +74,28 @@ impl Operation for ProbeSourcesOperation {
                 self.step = ProbeStep::Open;
                 Ok(Next::Call(IoCall::child(open)))
             }
-            ProbeStep::Open => match result.child::<CandidateOpen, ExportFailure>()?? {
-                CandidateOpen::Opened(BaoReadOutput::Metadata { size, blake3, .. }) => {
+            ProbeStep::Open => match result.child::<CandidateOpen, ExportFailure>()? {
+                Ok(CandidateOpen::Opened(BaoReadOutput::Metadata { size, blake3, .. })) => {
                     self.opened(size, blake3)
                 }
-                CandidateOpen::Opened(BaoReadOutput::Stream { .. } | BaoReadOutput::Authorized) => {
-                    Err(ExportFailure::Retryable(
-                        "source probe unexpectedly returned no metadata".to_string(),
-                    ))
-                }
-                CandidateOpen::Status(status) => {
+                Ok(CandidateOpen::Opened(
+                    BaoReadOutput::Stream { .. } | BaoReadOutput::Authorized,
+                )) => Err(ExportFailure::Retryable(
+                    "source probe unexpectedly returned no metadata".to_string(),
+                )),
+                Ok(CandidateOpen::Status(status)) => {
                     let candidate = self.candidates.get(self.position);
                     self.findings.note(status, candidate);
                     self.position += 1;
                     self.next_candidate()
                 }
+                // Another copy may be readable without this key.
+                Err(ExportFailure::KeyLocked(wait)) => {
+                    self.findings.locked.get_or_insert(wait);
+                    self.position += 1;
+                    self.next_candidate()
+                }
+                Err(failure) => Err(failure),
             },
             ProbeStep::Extend(entry) => {
                 let found = result.child::<HashFound, ExportFailure>()??;
@@ -157,6 +165,9 @@ impl ProbeSourcesOperation {
     /// No candidate opened: the entity is left out with the strongest reason found.
     fn conclude(&mut self) -> ProbeTurn {
         let findings = std::mem::take(&mut self.findings);
+        if let Some(wait) = findings.locked {
+            return Err(ExportFailure::KeyLocked(wait));
+        }
         if findings.corrupt {
             return Err(ExportFailure::Retryable(
                 "payload integrity check failed".to_string(),
@@ -225,6 +236,7 @@ struct Findings {
     offline: bool,
     corrupt: bool,
     unheld: Option<String>,
+    locked: Option<KeyWait>,
 }
 
 impl Findings {

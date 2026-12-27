@@ -1,5 +1,5 @@
 //! Cancels plugin task families: from the receiver through the holders in order, and by a
-//! holder for the unfinished families of removed installs.
+//! holder for the unfinished families of removed installs and of switched-off accounts.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -16,8 +16,8 @@ use aruna_core::placement::resolve_shard_holders;
 use aruna_core::plugin_installs::InstallState;
 use aruna_core::reducer::targets::InstallEntry;
 use aruna_core::structs::execution::job::family::{
-    CancelAuthority, JobFamilyId, JobFamilyRecord, JobRecordEnvelope, JobRecordKind,
-    LogicalJobSpec, LogicalJobState, SubmissionId,
+    CLOCK_MARGIN_MS, CancelAuthority, JobFamilyId, JobFamilyRecord, JobRecordEnvelope,
+    JobRecordKind, LogicalJobSpec, LogicalJobState, SubmissionId,
 };
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::tagged;
@@ -27,6 +27,7 @@ use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::types::{Key, Value};
 use aruna_core::user::id::UserId;
+use aruna_ops_identity::users::install_account::{read_user_call, read_user_result};
 use tracing::warn;
 
 use super::super::records::{ReadEntry, RecordError};
@@ -215,10 +216,13 @@ enum OrphanPhase {
     Spec,
     Entry(Box<LogicalJobSpec>),
     Publish,
+    Account(Box<LogicalJobSpec>),
+    Cancel,
 }
 
-/// Cancels the unfinished task families this node holds whose install was removed, so a
-/// queued orphan no longer counts against the group quota. Answers how many it cancelled.
+/// Cancels the unfinished families this node holds whose install was removed or whose creator's
+/// account was switched off, so a queued orphan no longer counts against the group quota.
+/// Answers how many it cancelled.
 #[derive(Debug, PartialEq)]
 pub struct CancelOrphans {
     config: Arc<RealmConfigDocument>,
@@ -336,8 +340,14 @@ impl Operation for CancelOrphans {
                 let Some(spec) = spec else {
                     return self.next_family();
                 };
-                let Some(Ok(task)) = tagged(&spec.payload) else {
-                    return self.next_family();
+                let task = match tagged(&spec.payload) {
+                    Some(Ok(task)) => task,
+                    Some(Err(_)) => return self.next_family(),
+                    None => {
+                        let read = read_user_call(spec.created_by);
+                        self.phase = OrphanPhase::Account(spec);
+                        return Ok(Next::Call(read));
+                    }
                 };
                 let read = ReadEntry::new(self.config.realm_id, task.install_id);
                 self.phase = OrphanPhase::Entry(spec);
@@ -361,6 +371,32 @@ impl Operation for CancelOrphans {
                 match result.child::<(), JobRouteError>()? {
                     Ok(()) => self.cancelled += 1,
                     Err(error) => warn!(%error, "A removed install's task family kept running"),
+                }
+                self.next_family()
+            }
+            OrphanPhase::Account(spec) => {
+                // A row that does not decode proves nothing; the next pass reads it again.
+                let user = match read_user_result(result) {
+                    Err(IoError::Codec(_)) => None,
+                    user => user?,
+                };
+                // A person who is active again may have started it before this node heard of that.
+                let settled = spec.created_at_ms.saturating_add(CLOCK_MARGIN_MS) <= self.now_ms;
+                if !(settled && user.is_some_and(|user| user.stops_work())) {
+                    return self.next_family();
+                }
+                let auth = account_auth(spec.created_by);
+                let token = Some(AuthToken::internal(auth.clone()));
+                let serving = Some((self.local, self.config.realm_id));
+                let cancel =
+                    CancelFamilyOperation::new(&auth, spec.job_id, token, serving, self.now_ms);
+                self.phase = OrphanPhase::Cancel;
+                Ok(Next::Call(IoCall::child(cancel)))
+            }
+            OrphanPhase::Cancel => {
+                match result.child::<Option<()>, JobRouteError>()? {
+                    Ok(cancelled) => self.cancelled += usize::from(cancelled.is_some()),
+                    Err(error) => warn!(%error, "A switched-off account's job kept running"),
                 }
                 self.next_family()
             }

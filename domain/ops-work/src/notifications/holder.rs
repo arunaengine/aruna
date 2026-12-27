@@ -61,6 +61,21 @@ pub enum HolderRead {
     },
 }
 
+impl HolderRead {
+    /// Whether `record` can affect the outcome of this read and needs a visibility check.
+    fn wants(&self, record: &NotificationRecord) -> bool {
+        match self {
+            Self::List { .. } => true,
+            Self::Unread => record.read_at_ms.is_none(),
+            Self::Mark { ids, up_to_ms, .. } => {
+                record.read_at_ms.is_none()
+                    && (ids.binary_search(&record.notification_id).is_ok()
+                        || up_to_ms.is_some_and(|limit| record.created_at_ms <= limit))
+            }
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum HolderAnswer {
     Listed {
@@ -173,7 +188,8 @@ impl HolderReadOperation {
     fn page(&mut self) -> Turn {
         let limit = match self.read {
             HolderRead::Unread => UNREAD_COUNT_CAP.min(SCAN_MAX_ROWS - self.examined),
-            _ => self.batch_limit() - self.visible.len(),
+            HolderRead::List { .. } => self.batch_limit() - self.visible.len(),
+            HolderRead::Mark { .. } => LIST_MAX_LIMIT,
         };
         self.state = HolderState::Page;
         let list = ListNotificationsOperation::new(ListNotificationsInput {
@@ -194,7 +210,7 @@ impl HolderReadOperation {
     /// Checks the next record of the page, or ends the page once none is left.
     fn check_next(&mut self) -> Turn {
         while let Some(record) = self.pending.pop_front() {
-            if matches!(self.read, HolderRead::Unread) && record.read_at_ms.is_some() {
+            if !self.read.wants(&record) {
                 continue;
             }
             match visibility(self.recipient, &record) {
@@ -282,16 +298,8 @@ impl HolderReadOperation {
 
     /// Marks the visible unread records of a full batch the request names, in chunks.
     fn plan_marks(&mut self) -> Turn {
-        let HolderRead::Mark { ids, up_to_ms, .. } = &self.read else {
-            return Err(IoError::Unfinished.into());
-        };
         let named: Vec<Ulid> = std::mem::take(&mut self.visible)
             .into_iter()
-            .filter(|record| {
-                record.read_at_ms.is_none()
-                    && (ids.binary_search(&record.notification_id).is_ok()
-                        || up_to_ms.is_some_and(|limit| record.created_at_ms <= limit))
-            })
             .map(|record| record.notification_id)
             .collect();
         self.marks = named.chunks(MARK_MAX_IDS).map(<[Ulid]>::to_vec).collect();
@@ -310,7 +318,10 @@ impl HolderReadOperation {
                 up_to_ms: None,
                 now_ms,
             });
-            return Ok(Next::Call(IoCall::child(mark)));
+            return Ok(Next::Call(IoCall::retry(
+                mark,
+                &self.recipient.to_storage_key(),
+            )));
         }
         match self.next_cursor.take() {
             Some(next) => {

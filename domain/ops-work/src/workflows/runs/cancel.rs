@@ -97,11 +97,27 @@ impl CancelRunOperation {
         Some(Self::resume(run_id, record.job_id, serving))
     }
 
+    /// Cancels the run of the job `record` for its creator, whose account was switched off. No
+    /// right is checked: the creator may have lost those in the run's group as well.
+    pub fn switched_off(record: &JobRecord) -> Option<Self> {
+        let mut cancel = Self::for_job(record)?;
+        cancel.step = CancelStep::Cancelling;
+        Some(cancel)
+    }
+
     /// Finishes the cancel of a run that a stop left `cancelling` with its job `job_id`.
     pub fn resume(run_id: Ulid, job_id: JobId, serving: (NodeId, RealmId)) -> Self {
         let mut cancel = Self::new(&AuthContext::anonymous(serving.1), run_id, serving);
         cancel.job = Some(job_id);
         cancel
+    }
+
+    fn mark_cancelling(&self) -> CancelNext {
+        let change = RunChange::State {
+            state: RunState::Cancelling,
+            error: None,
+        };
+        Ok(Next::Call(change_call(self.run_id, vec![change])))
     }
 
     fn children(&mut self, record: Box<WorkflowRunRecord>) -> CancelNext {
@@ -168,6 +184,9 @@ impl Operation for CancelRunOperation {
     }
 
     fn first(&mut self) -> CancelNext {
+        if self.step == CancelStep::Cancelling {
+            return self.mark_cancelling();
+        }
         if self.job.is_some() {
             self.step = CancelStep::Reread;
             return Ok(Next::Call(super::read_run(self.run_id)));
@@ -192,11 +211,7 @@ impl Operation for CancelRunOperation {
                         record.state.as_str()
                     )));
                 }
-                let change = RunChange::State {
-                    state: RunState::Cancelling,
-                    error: None,
-                };
-                Ok(Next::Call(change_call(self.run_id, vec![change])))
+                self.mark_cancelling()
             }
             // A run interrupted before its job was attached finds that job by its key first, or
             // ends cancelled when it never had one.

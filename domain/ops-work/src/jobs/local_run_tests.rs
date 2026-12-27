@@ -448,6 +448,70 @@ fn counts_local_runs() {
     assert_eq!(runs.next(drain(true)), Ok(Next::Done(expected)));
 }
 
+// A running job older than a full page of waiting ones is still counted; finished ones are not.
+#[tokio::test]
+async fn counts_behind_queue() {
+    use aruna_core::structs::execution::job::identity::JobId;
+    use aruna_core::structs::execution::job::rows::job_insert_entries;
+
+    let ctx = test_ctx();
+    let (local, caller) = (node(1), owner(2));
+    let seed_job = |index: u16, created_at_ms: u64, state: JobState| {
+        let mut bytes = [1u8; 16];
+        bytes[14..16].copy_from_slice(&index.to_be_bytes());
+        let mut record = JobRecord::new(
+            JobId::from_bytes(bytes),
+            JobPayload::Execution(payload()),
+            caller,
+            local,
+            created_at_ms,
+            created_at_ms,
+            None,
+        );
+        record.state = state;
+        record
+    };
+    let mut jobs = vec![
+        seed_job(1, 1, JobState::Running),
+        seed_job(2, 2, JobState::Succeeded),
+    ];
+    let queued = MAX_RUN_SCAN + 2;
+    for offset in 0..queued {
+        jobs.push(seed_job(
+            (offset + 3) as u16,
+            (offset + 10) as u64,
+            JobState::Queued,
+        ));
+    }
+    for record in &jobs {
+        for (key_space, key, value) in job_insert_entries(record).unwrap() {
+            let event = ctx
+                .storage_handle
+                .send_storage_effect(StorageEffect::Write {
+                    key_space,
+                    key,
+                    value,
+                    txn_id: None,
+                })
+                .await;
+            assert!(matches!(
+                event,
+                Event::Storage(StorageEvent::WriteResult { .. })
+            ));
+        }
+    }
+
+    let runs = drive(LocalRunsOperation::new(caller), &ctx).await.unwrap();
+    assert_eq!(
+        runs,
+        LocalRuns {
+            running: 1,
+            queued: queued as u32,
+            paused: false,
+        }
+    );
+}
+
 #[test]
 fn pause_explains_status() {
     let runs = |paused| LocalRuns {

@@ -277,6 +277,65 @@ fn drain_defers_failures() {
     assert_eq!(empty.next(none), Ok(Next::Done(())));
 }
 
+/// Drained retry rows wake every recipient whose inbox received records, even if a later row
+/// failed and deferred.
+#[test]
+fn drain_wakes_recipients() {
+    let config = RealmConfigDocument::new(REALM, Vec::new(), 3);
+    let alice = user(4, 2);
+    let bob = user(4, 3);
+    let cursor = watch_subscription_key(alice, Ulid::nil()).to_vec();
+    let rows = vec![retry_row(1, &cursor), retry_row(2, &cursor)];
+    let scanned = || {
+        IoResult::Event(Box::new(Event::Storage(StorageEvent::IterResult {
+            values: rows.clone(),
+            next_start_after: None,
+        })))
+    };
+    let expanded = |recipients| {
+        IoResult::Child(ChildOutcome::new(Ok::<_, ExpandError>(ExpandOutcome {
+            inbox: InboxWriteOutcome {
+                written: 1,
+                recipients,
+                ..Default::default()
+            },
+            dropped: false,
+        })))
+    };
+
+    let mut drain = RetryDrainOperation::new(REALM, config.clone(), node());
+    drain.first().unwrap();
+    assert!(matches!(
+        drain.next(scanned()),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert!(matches!(
+        drain.next(expanded(vec![alice])),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let wake = Effect::Net(NetEffect::WakeInbox(vec![alice, bob]));
+    assert_eq!(
+        drain.next(expanded(vec![bob, alice])),
+        Ok(Next::Call(IoCall::from(wake)))
+    );
+    let woken = || IoResult::Event(Box::new(Event::Net(NetEvent::InboxWoken)));
+    assert_eq!(drain.next(woken()), Ok(Next::Done(())));
+
+    let mut partial = RetryDrainOperation::new(REALM, config, node());
+    partial.first().unwrap();
+    partial.next(scanned()).unwrap();
+    partial.next(expanded(vec![alice])).unwrap();
+    let failed = IoResult::Child(ChildOutcome::new(Err::<ExpandOutcome, _>(
+        ExpandError::Unavailable("down".to_string()),
+    )));
+    let wake = Effect::Net(NetEffect::WakeInbox(vec![alice]));
+    assert_eq!(partial.next(failed), Ok(Next::Call(IoCall::from(wake))));
+    assert!(matches!(
+        partial.next(woken()),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+}
+
 // A full storage queue or a timeout passes later, so the delivery is retried; a lasting fault
 // such as a missing key is fatal.
 #[test]

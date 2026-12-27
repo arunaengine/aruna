@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::errors::BlobError;
 use aruna_core::id::NodeId;
 use aruna_core::injection::{OutgoingRequest, expose_response};
 use aruna_core::operation::Operation;
@@ -29,6 +30,8 @@ use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
 use aruna_ops_data::s3::object::put::PutObjectError;
+use aruna_ops_data::s3::purge_fence::PurgeFenceError;
+use aruna_ops_data::s3::usage::{QuotaGateError, UsageUpdateError};
 
 /// How a transfer attempt ends.
 #[derive(Debug, PartialEq)]
@@ -372,7 +375,35 @@ pub fn write_failure(
         return TransferEnd::Permanent(too_large(bound.unwrap_or_default()));
     }
     match (broken, error) {
-        (true, _) | (_, PutObjectError::StorageError(_)) => TransferEnd::Retry(error.to_string()),
+        (_, PutObjectError::BlobWriteFailed(BlobError::WriteCleanup { location, .. }))
+            if location.is_external() =>
+        {
+            TransferEnd::Permanent(error.to_string())
+        }
+        (true, _)
+        | (
+            _,
+            PutObjectError::StorageError(_)
+            | PutObjectError::WriteFailed(_)
+            | PutObjectError::UsageRebuilding
+            | PutObjectError::HeadChanged
+            | PutObjectError::UsageUpdateError(UsageUpdateError::Io(_))
+            | PutObjectError::QuotaGateError(QuotaGateError::Io(_))
+            | PutObjectError::PurgeFence(
+                PurgeFenceError::Storage(_) | PurgeFenceError::Suspended | PurgeFenceError::Busy,
+            )
+            | PutObjectError::BlobWriteFailed(
+                BlobError::WriteError(_)
+                | BlobError::WriteCleanup { .. }
+                | BlobError::ConnectionFailed(_)
+                | BlobError::OperatorCreationFailed(_)
+                | BlobError::ReadError(_)
+                | BlobError::ChannelClosed
+                | BlobError::SendError
+                | BlobError::Closed
+                | BlobError::SpoolBudgetExhausted { .. },
+            ),
+        ) => TransferEnd::Retry(error.to_string()),
         _ => TransferEnd::Permanent(error.to_string()),
     }
 }

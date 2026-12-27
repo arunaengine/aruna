@@ -582,3 +582,32 @@ fn local_registration_retracts() {
     );
     assert!(table.is_empty());
 }
+
+#[test]
+fn unknown_table_clears() {
+    let realm_a = RealmId([1u8; 32]);
+    let realm_b = RealmId([2u8; 32]);
+    let holder = node(10);
+    let entry = WatchInterestEntry {
+        path_prefix: "bucket/".to_string(),
+        event_mask: WatchEventMask::from_kinds([WatchEventKind::DataUploaded]),
+    };
+
+    let mut table = WatchInterestTable::unknown();
+    assert!(table.is_unknown(realm_a));
+    assert!(table.is_unknown(realm_b));
+    table.set_realm(realm_a, HashMap::from([(holder, vec![entry.clone()])]));
+    assert!(!table.is_unknown(realm_a));
+    assert!(table.is_unknown(realm_b));
+
+    table.clear_realm(realm_a);
+    assert!(table.is_unknown(realm_a));
+    assert!(table.nodes(realm_a).is_none());
+
+    let mut known = WatchInterestTable::default();
+    assert!(!known.is_unknown(realm_a));
+    known.set_realm(realm_a, HashMap::from([(holder, vec![entry])]));
+    known.clear_realm(realm_a);
+    assert!(known.is_unknown(realm_a));
+    assert!(!known.is_unknown(realm_b));
+}

@@ -25,11 +25,10 @@ use aruna_ops_work::plugins::host::steps::{
     AdmitCall, ChangeInput, ChangeMutation, ChangePlan, Checked, ConnectionAsk, ListDatasets,
     PrepareChange, PrepareCreate, ReadDataset, ReadFiles, ReadPlace,
 };
-use aruna_ops_work::plugins::intents::unknown_row;
+use aruna_ops_work::plugins::intents::begin;
 use aruna_ops_work::plugins::job_work::ReadJob;
 use aruna_ops_work::plugins::objects::ReadObject;
 use aruna_ops_work::plugins::outgoing::declared_method;
-use aruna_ops_work::plugins::rows::write_rows;
 use aruna_ops_work::plugins::send_calls::{SendCall, Transfer, TransferCall};
 use aruna_ops_work::plugins::state::MAX_STATE_KEY;
 use aruna_ops_work::plugins::submit::{CopyRequest, WorkRequest};
@@ -575,13 +574,11 @@ impl Broker for RunBroker {
         }
     }
 
-    /// Marks a call whose effect may have happened without a recorded reply; a failure leaves the
-    /// intent pending, which a later attempt reads as unknown as well.
+    /// Marks a call whose effect may have happened without a recorded reply; a reply that is
+    /// stored already stays. A failure leaves the intent pending, which a later attempt reads as
+    /// unknown as well.
     async fn abandoned(&self, _cx: &CallContext, intent: &Intent) {
-        let reason = "the call did not finish in time";
-        if let Ok(row) = unknown_row(self.scope.run.run_id, &call_intent(intent), reason) {
-            let _ = drive(write_rows(vec![row]), &self.ctx).await;
-        }
+        let _ = drive(begin(self.scope.run.run_id, call_intent(intent)), &self.ctx).await;
     }
 }
 

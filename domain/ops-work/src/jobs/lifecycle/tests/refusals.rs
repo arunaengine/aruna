@@ -143,7 +143,16 @@ fn reserved_run(cancels: Vec<(Key, Value)>) -> JobRecord {
 fn cancelled_task_flagged() {
     // A launch whose checks passed before the cancel was pulled reads it in its transaction, so its
     // run starts flagged and is never claimed. Without a cancel the run starts as usual.
-    let cancel = (Key::from(vec![1u8]), Value::from(vec![1u8]));
+    use aruna_core::structs::execution::job::record_rows::to_bytes;
+    let family = Family::new([33u8; 32]);
+    let cancel = family.sign(
+        &family.holder,
+        JobFamilyRecord::Cancel(family.cancel(&family.spec())),
+    );
+    let cancel = (
+        Key::from(vec![1u8]),
+        Value::from(to_bytes(&cancel).expect("the cancel encodes").as_slice()),
+    );
     assert!(reserved_run(vec![cancel]).cancel_requested);
     assert!(!reserved_run(Vec::new()).cancel_requested);
 }

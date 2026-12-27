@@ -36,7 +36,11 @@ impl MergeUsersOperation {
         &mut self,
         values: Vec<Option<Value>>,
     ) -> Result<Next<MergeOutcome>, MergeError> {
-        let secondary_ids = self.secondary_ids();
+        let secondary_ids = if self.repeated {
+            Vec::new()
+        } else {
+            self.secondary_ids()
+        };
         let mut documents = self.documents.take().ok_or(MergeError::NotFinished)?;
         let (group_states, rest) = values.split_at(self.groups.len().min(values.len()));
         let (secondaries, claims) = rest.split_at((secondary_ids.len() * 3).min(rest.len()));
@@ -54,7 +58,7 @@ impl MergeUsersOperation {
                 revision: revision.clone(),
             });
         }
-        let mut outcome = self.empty_outcome(false);
+        let mut outcome = self.empty_outcome(self.repeated);
         // Realm and group roles are decided together, since a realm deny also limits group paths.
         let none = HashMap::new();
         let realm_roles = documents
@@ -65,16 +69,28 @@ impl MergeUsersOperation {
             .chain(self.groups.iter().map(|group| &group.roles))
             .collect();
         let others: Vec<_> = self.survivor_groups.iter().collect();
-        let mut plans = plan::hand_over(&all_roles, &others, self.survivor_id(), self.merged_id())?;
+        let (survivor, merged) = (self.survivor_id(), self.merged_id());
+        if self.repeated {
+            plan::refuse_late(&all_roles, &others, survivor, merged)?;
+        }
+        let mut plans = plan::hand_over(&all_roles, &others, survivor, merged)?;
         let realm_plan = plans.remove(0);
-        let subjects = documents.merged.subject_ids.clone();
-        let (claims, linked) = claims.split_at((subjects.len() * 2).min(claims.len()));
-        self.stage_users(&mut documents, &mut outcome, linked)?;
-        self.stage_claims(&subjects, claims)?;
+        if !self.repeated {
+            let subjects = documents.merged.subject_ids.clone();
+            let (claims, linked) = claims.split_at((subjects.len() * 2).min(claims.len()));
+            self.stage_users(&mut documents, &mut outcome, linked)?;
+            self.stage_claims(&subjects, claims)?;
+        }
         self.stage_realm(&mut documents, &mut outcome, realm_plan)?;
         self.stage_groups(group_states, &documents.config, &mut outcome, &plans)?;
-        self.stage_devices(&mut documents, &mut outcome)?;
+        if !self.repeated {
+            self.stage_devices(&mut documents, &mut outcome)?;
+        }
+        self.roles_changed = !self.batch.writes.is_empty();
         self.outcome = Some(outcome);
+        if self.batch.writes.is_empty() {
+            return self.after_write();
+        }
         self.state = MergeState::Write;
         Ok(Next::Call(IoCall::Write(std::mem::take(
             &mut self.batch.writes,
@@ -365,8 +381,11 @@ impl MergeUsersOperation {
         let (survivor, merged) = (self.survivor_id(), self.merged_id());
         let actor = self.acting(merged);
         let mut groups = std::mem::take(&mut self.groups);
-        outcome.groups = groups.len();
         for ((group, state), (handed, held)) in groups.iter_mut().zip(states).zip(plans) {
+            if held.is_empty() {
+                continue;
+            }
+            outcome.groups += 1;
             let group_id: GroupId = group.group_id;
             let mut change = Change::new(state.as_ref(), AdminDocumentTarget::Group { group_id })?;
             let mint = (&mut self.ids, self.now_ms);
@@ -443,11 +462,12 @@ impl MergeUsersOperation {
     }
 }
 
-/// Marks `user` merged into `primary`; a newly merged account is also deactivated.
+/// Marks `user` merged into `primary`; a newly merged account is also deactivated. The merge comes
+/// first: a node that heard only of the deactivation would stop the work of the person.
 fn point_at(user: &mut User, primary: UserId, deactivate: bool) -> Vec<AdminDocumentOperation> {
     let mut pairs = vec![(MERGED_INTO_ATTRIBUTE, primary.to_string())];
     if deactivate {
-        pairs.insert(0, (DEACTIVATED_ATTRIBUTE, "true".to_string()));
+        pairs.push((DEACTIVATED_ATTRIBUTE, "true".to_string()));
     }
     pairs
         .into_iter()
@@ -459,4 +479,29 @@ fn point_at(user: &mut User, primary: UserId, deactivate: bool) -> Vec<AdminDocu
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aruna_core::structs::identity::realm::RealmId;
+
+    #[test]
+    fn merge_marked_first() {
+        let id = |seed| UserId::local(ulid::Ulid::from_bytes([seed; 16]), RealmId([1; 32]));
+        let mut user = User {
+            user_id: id(1),
+            name: "Ada".to_string(),
+            subject_ids: Vec::new(),
+            alias_user_ids: Default::default(),
+            attributes: Default::default(),
+        };
+        let keys: Vec<_> = (point_at(&mut user, id(2), true).into_iter())
+            .map(|operation| match operation {
+                AdminDocumentOperation::UserAttributeSet { key, .. } => key,
+                other => panic!("unexpected operation {other:?}"),
+            })
+            .collect();
+        assert_eq!(keys, [MERGED_INTO_ATTRIBUTE, DEACTIVATED_ATTRIBUTE]);
+    }
 }

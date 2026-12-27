@@ -3,6 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::time::Duration;
+
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::DocumentTarget;
 use aruna_core::effects::VaultQuery;
@@ -13,13 +15,13 @@ use aruna_core::operation::Operation;
 use aruna_core::placement::{holds_placement, target_placement_ref};
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
-use aruna_core::structs::identity::user::vault::VaultRecords;
+use aruna_core::structs::identity::user::vault::{VaultRecords, VaultRevision};
 use aruna_core::user::id::UserId;
 use thiserror::Error;
 use tracing::warn;
 use ulid::Ulid;
 
-use super::read::LocalRecordsOperation;
+use super::read::{AllHeadsOperation, LocalRecordsOperation, ReadVaultConfig, ReadVaultError};
 use super::write::{AppendVaultConfig, AppendVaultError, AppendVaultOperation};
 use crate::document_repository::{GetConfigError, GetConfigOperation};
 use crate::forward::routing::{ForwardHoldersOperation, HolderWriteError};
@@ -46,12 +48,11 @@ impl From<IoError> for VaultRouteError {
     }
 }
 
-/// One append on this node; a save that lost its transaction to a concurrent one runs again.
-fn append_call(config: &AppendVaultConfig) -> IoCall {
-    let seed = config.record_id.to_bytes();
-    let config = config.clone();
-    let build = move || AppendVaultOperation::new(config.clone());
-    IoCall::retry_with(build, &seed)
+const PEER_HEADS_DEADLINE: Duration = Duration::from_secs(10);
+
+/// One append on this node, resolving empty local deletes against peer holders.
+fn append_call(config: &AppendVaultConfig, auth_token: Option<AuthToken>) -> IoCall {
+    IoCall::child(CheckedAppendOperation::new(config.clone(), auth_token))
 }
 
 /// Appends on this node when it holds the user's vault, otherwise on one of the
@@ -91,13 +92,20 @@ impl Operation for AppendRoutedOperation {
     type Error = VaultRouteError;
 
     fn first(&mut self) -> Result<Next<VaultAppended>, VaultRouteError> {
-        Ok(Next::Call(append_call(&self.config)))
+        Ok(Next::Call(append_call(
+            &self.config,
+            self.auth_token.clone(),
+        )))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<VaultAppended>, VaultRouteError> {
         if !self.forwarded {
             return match result.child::<VaultAppended, AppendVaultError>()? {
                 Err(AppendVaultError::NotHolder { holders }) => Ok(self.forward(&holders)),
+                Err(AppendVaultError::PeerDenied) => Err(HolderWriteError::Forbidden.into()),
+                Err(AppendVaultError::PeerUnavailable(reason)) => {
+                    Err(HolderWriteError::Undeliverable(reason).into())
+                }
                 appended => Ok(Next::Done(appended?)),
             };
         }
@@ -200,10 +208,10 @@ impl ApplyVaultOperation {
         let (
             Some((node_id, realm_id)),
             MetadataTransportMessage::ForwardVaultChange {
+                auth_token,
                 record_id,
                 change,
                 created_at_ms,
-                ..
             },
         ) = (self.local, &self.message)
         else {
@@ -220,7 +228,7 @@ impl ApplyVaultOperation {
             now_ms: *created_at_ms,
         };
         self.appending = true;
-        Ok(Next::Call(append_call(&config)))
+        Ok(Next::Call(append_call(&config, auth_token.clone())))
     }
 }
 
@@ -263,6 +271,11 @@ impl Operation for ApplyVaultOperation {
             Ok(appended) => Ok(appended),
             Err(AppendVaultError::Record(_)) => Err(VaultRefusal::Invalid),
             Err(AppendVaultError::TooManyKeys) => Err(VaultRefusal::TooManyKeys),
+            Err(AppendVaultError::PeerDenied) => {
+                return Ok(Next::Done(MetadataTransportMessage::ForwardedWriteDenied {
+                    error: WriteAuthError::Forbidden,
+                }));
+            }
             // Another holder may still accept it.
             Err(error) => {
                 warn!(%error, "Forwarded vault change failed");
@@ -317,7 +330,12 @@ impl ServeVaultOperation {
     }
 
     /// A node that holds no replica has nothing to say, so the requester asks the next holder.
-    fn read(&mut self, config: &RealmConfigDocument, heads: bool) -> ServeTurn {
+    fn read(
+        &mut self,
+        config: &RealmConfigDocument,
+        heads: bool,
+        after: Option<Ulid>,
+    ) -> ServeTurn {
         let (node_id, realm_id) = self.local()?;
         let (user_id, record) = (self.user_id, Ulid::nil());
         let target = match heads {
@@ -337,7 +355,10 @@ impl ServeVaultOperation {
             return Err(MetadataReadError::Unavailable);
         }
         self.stage = ServeStage::Records;
-        let read = LocalRecordsOperation::new(user_id, heads);
+        let read = match (heads, after) {
+            (true, Some(after)) => LocalRecordsOperation::heads_after(user_id, after),
+            _ => LocalRecordsOperation::new(user_id, heads),
+        };
         Ok(Next::Call(IoCall::child(read)))
     }
 }
@@ -358,7 +379,7 @@ impl Operation for ServeVaultOperation {
                     .child::<RealmConfigDocument, GetConfigError>()?
                     .map_err(|_| MetadataReadError::Unavailable)?;
                 match &self.query {
-                    VaultQuery::Heads { auth_token } => {
+                    VaultQuery::Heads { auth_token } | VaultQuery::HeadsPage { auth_token, .. } => {
                         let (_, realm_id) = self.local()?;
                         let token = auth_token.clone();
                         let caller = VaultCallerOperation::new(self.peer, realm_id, token);
@@ -366,7 +387,7 @@ impl Operation for ServeVaultOperation {
                         Ok(Next::Call(IoCall::child(caller)))
                     }
                     VaultQuery::Keys if is_sync_eligible(&config, self.peer) => {
-                        self.read(&config, false)
+                        self.read(&config, false, None)
                     }
                     VaultQuery::Keys => Err(MetadataReadError::Forbidden),
                 }
@@ -375,7 +396,11 @@ impl Operation for ServeVaultOperation {
                 if result.child::<UserId, MetadataReadError>()?? != self.user_id {
                     return Err(MetadataReadError::Forbidden);
                 }
-                self.read(&config, true)
+                let after = match self.query {
+                    VaultQuery::HeadsPage { after, .. } => Some(after),
+                    _ => None,
+                };
+                self.read(&config, true, after)
             }
             ServeStage::Records => {
                 let records = result.child::<VaultRecords, MetadataReadError>()??;
@@ -383,6 +408,107 @@ impl Operation for ServeVaultOperation {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckedStage {
+    Local,
+    Peers,
+    Retry,
+}
+
+/// Runs a local vault append; a delete looks at the peer holders first, so a returning holder
+/// also deletes saves that did not reach it yet.
+#[derive(Debug, PartialEq)]
+struct CheckedAppendOperation {
+    config: AppendVaultConfig,
+    auth_token: Option<AuthToken>,
+    stage: CheckedStage,
+    /// The heads a delete found here, and whether one of them is a save.
+    local: (Vec<Ulid>, bool),
+}
+
+impl Operation for CheckedAppendOperation {
+    type Output = VaultAppended;
+    type Error = AppendVaultError;
+
+    fn first(&mut self) -> Result<Next<VaultAppended>, AppendVaultError> {
+        Ok(Next::Call(retry_append(&self.config, None)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<VaultAppended>, AppendVaultError> {
+        match self.stage {
+            CheckedStage::Local => match result.child::<VaultAppended, AppendVaultError>()? {
+                Err(AppendVaultError::CheckPeers {
+                    holders,
+                    heads,
+                    saved,
+                }) => {
+                    self.stage = CheckedStage::Peers;
+                    self.local = (heads, saved);
+                    let read = ReadVaultConfig {
+                        node_id: self.config.node_id,
+                        realm_id: self.config.realm_id,
+                        user_id: self.config.user_id,
+                        query: VaultQuery::Heads {
+                            auth_token: self.auth_token.clone(),
+                        },
+                        deadline: PEER_HEADS_DEADLINE,
+                    };
+                    Ok(Next::Call(IoCall::child(AllHeadsOperation::from_peers(
+                        read, holders,
+                    ))))
+                }
+                outcome => Ok(Next::Done(outcome?)),
+            },
+            CheckedStage::Peers => {
+                let (mut observed, mut saved) = std::mem::take(&mut self.local);
+                match result.child::<Vec<VaultRevision>, ReadVaultError>()? {
+                    Ok(heads) => {
+                        saved |= heads.iter().any(|head| head.payload.is_some());
+                        observed.extend(heads.iter().map(|head| head.revision_id));
+                    }
+                    // What is saved here is deleted also while another holder is off.
+                    Err(_) if saved => {}
+                    Err(ReadVaultError::Denied) => return Err(AppendVaultError::PeerDenied),
+                    Err(error) => return Err(AppendVaultError::PeerUnavailable(error.to_string())),
+                }
+                if !saved {
+                    observed.clear();
+                }
+                self.stage = CheckedStage::Retry;
+                Ok(Next::Call(retry_append(&self.config, Some(observed))))
+            }
+            CheckedStage::Retry => Ok(Next::Done(
+                result.child::<VaultAppended, AppendVaultError>()??,
+            )),
+        }
+    }
+
+    fn expected_error(error: &Self::Error) -> bool {
+        AppendVaultOperation::expected_error(error)
+    }
+}
+
+impl CheckedAppendOperation {
+    fn new(config: AppendVaultConfig, auth_token: Option<AuthToken>) -> Self {
+        Self {
+            config,
+            auth_token,
+            stage: CheckedStage::Local,
+            local: (Vec::new(), false),
+        }
+    }
+}
+
+fn retry_append(config: &AppendVaultConfig, observed: Option<Vec<Ulid>>) -> IoCall {
+    let seed = config.record_id.to_bytes();
+    let config = config.clone();
+    let build = move || match &observed {
+        Some(ids) => AppendVaultOperation::with_observed(config.clone(), ids.clone()),
+        None => AppendVaultOperation::new(config.clone()),
+    };
+    IoCall::retry_with(build, &seed)
 }
 
 #[cfg(test)]

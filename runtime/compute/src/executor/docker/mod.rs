@@ -1561,7 +1561,7 @@ fn classify(err: &bollard::errors::Error) -> BackendError {
             500..=599 => BackendError::Unavailable(message.clone()),
             other => BackendError::Api(format!("status {other}: {message}")),
         },
-        Error::IOError { .. } | Error::DockerStreamError { .. } => {
+        Error::IOError { .. } | Error::DockerStreamError { .. } | Error::SocketNotFoundError(_) => {
             BackendError::Unavailable(err.to_string())
         }
         _ => BackendError::Api(err.to_string()),

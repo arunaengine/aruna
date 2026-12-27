@@ -109,7 +109,11 @@ fn counts_answering_managers() {
     let refreshed = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())));
     assert_eq!(operation.next(refreshed), Ok(Next::Call(lift)));
     let lifted = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(true)));
-    assert_eq!(operation.next(lifted), outcome(true, vec![node(3)]));
+    let stop = IoCall::child(StopWorkOperation::new(node(1), REALM));
+    assert_eq!(operation.next(lifted), Ok(Next::Call(stop)));
+    // Work that could not be stopped waits for the next pass and holds nothing up.
+    let unstopped = IoResult::Child(ChildOutcome::new(Err::<(), _>(IoError::Unfinished)));
+    assert_eq!(operation.next(unstopped), outcome(true, vec![node(3)]));
 }
 
 // Without a counted round, or with targets not applied yet, the node has not caught up.

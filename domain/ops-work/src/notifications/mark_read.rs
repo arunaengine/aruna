@@ -5,7 +5,7 @@
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::keyspaces::NOTIFICATION_INBOX_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::storage_entries::inbox_update_entry;
 use aruna_core::structs::execution::notification::{
     NotificationRecord, invert_timestamp_ms, notification_inbox_prefix, parse_inbox_key,
@@ -34,7 +34,7 @@ pub struct MarkReadOutput {
 }
 
 /// Pages a recipient's inbox and marks the unread records it names by id or up to a time.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MarkReadOperation {
     input: MarkReadInput,
     marked: usize,
@@ -59,6 +59,7 @@ pub enum MarkReadError {
 impl From<IoError> for MarkReadError {
     fn from(error: IoError) -> Self {
         match error {
+            IoError::Storage(StorageError::TransactionConflict) => Self::Io(IoError::Conflict),
             IoError::Storage(error) => Self::StorageError(error),
             error => Self::Io(error),
         }
@@ -153,6 +154,10 @@ impl Operation for MarkReadOperation {
     type Output = MarkReadOutput;
     type Error = MarkReadError;
 
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
     fn first(&mut self) -> Turn {
         if self.too_many_ids {
             return Err(MarkReadError::TooManyIds { max: MARK_MAX_IDS });
@@ -245,6 +250,27 @@ mod tests {
             .await
             .unwrap()
             .marked
+    }
+
+    /// Drives `run` through its storage calls until it sends `CommitTransaction`.
+    async fn until_commit(
+        run: &mut aruna_core::calls::CallRun<MarkReadOperation>,
+        storage: &StorageHandle,
+    ) -> StorageEffect {
+        let mut effects = run.start();
+        loop {
+            assert_eq!(effects.len(), 1);
+            match effects.pop().unwrap() {
+                aruna_core::effects::Effect::Storage(
+                    commit @ StorageEffect::CommitTransaction { .. },
+                ) => return commit,
+                aruna_core::effects::Effect::Storage(effect) => {
+                    let event = storage.send_storage_effect(effect).await;
+                    effects = run.step(event);
+                }
+                other => panic!("unexpected effect: {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -559,5 +585,58 @@ mod tests {
         );
         let after = read_prune_index(&context.storage_handle).await;
         assert_eq!(before, after);
+    }
+
+    /// Two overlapping marks race in write transactions: the second conflicts instead of
+    /// marking the same record twice, then marks only what is still unread on retry.
+    #[tokio::test]
+    async fn marks_in_txn() {
+        let (_tempdir, context) = context_with_storage();
+        let storage = &context.storage_handle;
+        let recipient = user(1, 1);
+        let records = [record(recipient, 10), record(recipient, 20)];
+        seed(storage, &records).await;
+        let (first_id, second_id) = (records[0].notification_id, records[1].notification_id);
+
+        let mut first = aruna_core::calls::CallRun::new(MarkReadOperation::new(MarkReadInput {
+            recipient,
+            ids: vec![first_id],
+            up_to_ms: None,
+            now_ms: 100,
+        }));
+        let second_input = MarkReadInput {
+            recipient,
+            ids: vec![first_id, second_id],
+            up_to_ms: None,
+            now_ms: 200,
+        };
+        let mut second =
+            aruna_core::calls::CallRun::new(MarkReadOperation::new(second_input.clone()));
+
+        let first_commit = until_commit(&mut first, storage).await;
+        let second_commit = until_commit(&mut second, storage).await;
+
+        let event = storage.send_storage_effect(first_commit).await;
+        assert!(first.step(event).is_empty());
+        assert!(first.is_complete());
+        assert_eq!(first.finalize(), Ok(MarkReadOutput { marked: 1 }));
+
+        let event = storage.send_storage_effect(second_commit).await;
+        assert!(second.step(event).is_empty());
+        assert!(second.is_complete());
+        let error = second.finalize().unwrap_err();
+        assert!(MarkReadOperation::is_conflict(&error));
+
+        assert_eq!(mark(&context, second_input).await, 1);
+        let stored = read_all(storage, recipient).await;
+        let read_of = |id| {
+            stored
+                .iter()
+                .find(|row| row.notification_id == id)
+                .unwrap()
+                .read_at_ms
+        };
+        assert_eq!(read_of(first_id), Some(100));
+        assert_eq!(read_of(second_id), Some(200));
     }
 }

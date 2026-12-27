@@ -424,6 +424,17 @@ fn apply(deleted: bool) -> ApplyRecordOperation {
     operation
 }
 
+// Two connectors with one namespace bring the same record one after the other.
+#[test]
+fn same_record_waits() {
+    let first = apply(false);
+    let mut other = apply(true);
+    other.source.source_id = Ulid::from_bytes([9; 16]);
+    other.source.connector_id = Ulid::from_bytes([8; 16]);
+    assert!(first.hold_scope().is_some());
+    assert_eq!(first.hold_scope(), other.hold_scope());
+}
+
 fn local() -> Option<NodeId> {
     Some(link().owner_node)
 }

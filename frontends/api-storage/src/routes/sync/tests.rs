@@ -449,6 +449,36 @@ async fn resume_queues_backfill() {
 }
 
 #[tokio::test]
+async fn replaced_stays_stopped() {
+    // Somebody else made the sync again while its creator had no access.
+    let (_storage_dir, state, auth, _) = test_state().await;
+    let mut old = local_relationship(state.get_node_id());
+    old.state = SyncState::Failed {
+        reason: "access_denied".to_string(),
+    };
+    store_link(&state, &old).await;
+    let mut new = old.clone();
+    new.id = Ulid::generate();
+    new.created_by = UserId::new(Ulid::generate(), auth.realm_id);
+    new.state = SyncState::Enabled;
+    store_link(&state, &new).await;
+
+    for wanted in [ApiSyncState::Enabled, ApiSyncState::Paused] {
+        let request = UpdateSyncRequest {
+            reference_handling: None,
+            state: Some(wanted),
+        };
+        let resumed = patch(&state, &auth, &old, request).await;
+        assert!(matches!(resumed, Err(ServerError::Conflict(_))));
+    }
+    let path = Path(old.id.to_string());
+    let run = run_sync(State(state.clone()), UnrestrictedAuth(auth), path).await;
+    assert!(matches!(run, Err(ServerError::Conflict(_))));
+    let kept = get_relationship(&state, old.id, SyncRelationshipDirection::Outgoing).await;
+    assert_eq!(kept.unwrap().state, old.state);
+}
+
+#[tokio::test]
 async fn refuses_paused_run() {
     // A paused relationship must be resumed first rather than queuing a job the drain retires.
     let (_storage_dir, state, auth, _) = test_state().await;

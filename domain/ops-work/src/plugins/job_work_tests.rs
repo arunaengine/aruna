@@ -118,6 +118,30 @@ async fn cancel_stops_job() {
     assert_eq!(missing.map_err(|e| e.kind), Err(ErrorKind::NotFound));
 }
 
+#[tokio::test]
+async fn refused_work_dropped() {
+    use crate::plugins::work::list_work;
+    use aruna_runner::driver::drive;
+    let fixture = Fixture::new().await;
+    let install = ready(&fixture).await;
+    let scope = scope(&fixture, &install);
+    for ordinal in 0..WORK_ACTIVE {
+        let mut copy = request(&fixture, &install, &format!("out/{ordinal}.txt"));
+        copy.ordinal = ordinal;
+        start_work(&fixture.ctx, &scope, WorkRequest::Copy(copy))
+            .await
+            .unwrap();
+    }
+    let mut extra = request(&fixture, &install, "out/over.txt");
+    extra.ordinal = WORK_ACTIVE;
+    let refused = start_work(&fixture.ctx, &scope, WorkRequest::Copy(extra)).await;
+    assert_eq!(refused.map_err(|error| error.kind), Err(ErrorKind::Limit));
+    let (works, _) = drive(list_work(install.install_id, None, 20), &fixture.ctx)
+        .await
+        .unwrap();
+    assert_eq!(works.len(), WORK_ACTIVE as usize);
+}
+
 mod operations {
     use aruna_core::install_work::{index_key, open_key, task_key};
     use aruna_core::structs::execution::job::local::JobRecord;
@@ -249,6 +273,19 @@ mod operations {
         settle.first().unwrap();
         assert!(is_child(&settle.next(scanned(&[row()]))));
         assert_eq!(settle.next(reconciled(None)), Ok(Next::Done(0)));
+        // One that no call waits for any more goes, so it does not show as queued for good.
+        let late = row().work_id.timestamp_ms() + RESERVED_LEFT_MS;
+        let mut settle = SettleWork::new(late);
+        settle.first().unwrap();
+        assert!(is_child(&settle.next(scanned(&[row()]))));
+        assert!(is_child(&settle.next(reconciled(None))));
+        let dropped = child_result(Ok::<_, StoreError>(true));
+        assert_eq!(settle.next(dropped), Ok(Next::Done(0)));
+        // A run that is at work may have taken it up again just now.
+        let mut settle = SettleWork::new(late).beside([fixtures::install().install_id]);
+        settle.first().unwrap();
+        assert!(is_child(&settle.next(scanned(&[row()]))));
+        assert_eq!(settle.next(reconciled(None)), Ok(Next::Done(0)));
     }
 
     fn deleted() -> IoResult {
@@ -371,5 +408,26 @@ mod operations {
     fn limit_refuses_start() {
         let error = submit_error(SubmitJobError::ActiveJobLimit { limit: 3 });
         assert_eq!(error.0.kind, ErrorKind::Limit);
+    }
+
+    #[test]
+    fn recovered_work_kept() {
+        let install = fixtures::install();
+        let scope = RunScope {
+            realm_id: fixtures::realm(),
+            local: node(3),
+            run: aruna_test_harness::plugins::queued(install.install_id, 1),
+        };
+        let copy = crate::plugins::submit::CopyRequest {
+            source: "/s".into(),
+            source_version: None,
+            target: "/t".into(),
+            ordinal: 0,
+        };
+        let work_id = Ulid::from_parts(7, 7);
+        let mut start = StartWork::new(&scope, WorkRequest::Copy(copy), (5, work_id), None);
+        let error = submit_error(SubmitJobError::ActiveJobLimit { limit: 3 });
+        start.phase = StartPhase::Check(install.install_id, work_id, error);
+        assert_eq!(start.next(reconciled(Some(job()))), Ok(Next::Done(work_id)));
     }
 }

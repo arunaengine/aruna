@@ -19,7 +19,8 @@ use aruna_core::structs::storage::encryption::{
     BucketEncryption, BucketHolder, BucketKeyRecord, HolderOrigin, KeyState, SealedCopy,
 };
 use aruna_core::structs::storage::holders::{
-    KeyLookup, Recovery, RecoveryState, holder_revision, resolve_holders, revision_with_facts,
+    KeyLookup, Recovery, RecoveryState, holder_revision, person_of, resolve_holders,
+    revision_with_facts,
 };
 use aruna_core::structs::storage::key_audit::{AuditAction, AuditOutcome, BucketAuditRecord};
 use aruna_core::types::{GroupId, Key, Value};
@@ -80,7 +81,7 @@ pub struct RemovalInput {
 pub struct RemovalResult {
     /// Recovery after the removal, per retained generation without a node copy.
     pub recovery: BTreeMap<u64, Recovery>,
-    /// Copies deleted with the grant; a user who stays creator or admin keeps theirs.
+    /// Copies deleted with the grant; a person who stays creator, admin or holder keeps theirs.
     pub deleted_copies: usize,
 }
 
@@ -225,17 +226,22 @@ impl RemoveHolderOperation {
             return Err(RemovalError::NoSuchGrant);
         }
         let creator = self.creator.unwrap_or_default();
-        // A user who stays creator or admin keeps the copies those roles entitle them to.
-        let implicit = creator == target || self.admins.contains(&target);
         let remaining: Vec<_> = self
             .grants
             .iter()
             .filter(|g| !is_target(g))
             .cloned()
             .collect();
+        // Whoever stays creator, admin or holder, also with another account, keeps every copy.
+        let person = |user| person_of(&self.input.lookups, user);
+        let same = |user: UserId| person(user) == person(target);
+        let explicit = |grant: &BucketHolder| grant.origin == HolderOrigin::Explicit;
+        let entitled = same(creator)
+            || self.admins.iter().any(|admin| same(*admin))
+            || (remaining.iter()).any(|grant| explicit(grant) && same(grant.user_id));
         let (removed, kept): (Vec<_>, Vec<_>) = copies
             .into_iter()
-            .partition(|copy| copy.user_id == target && !implicit);
+            .partition(|copy| same(copy.user_id) && !entitled);
         let report = |grants: &[BucketHolder], copies: Vec<SealedCopy>| {
             let (admins, lookups) = (&self.admins, &self.input.lookups);
             resolve_holders(creator, admins, grants, lookups, &copies).recovery

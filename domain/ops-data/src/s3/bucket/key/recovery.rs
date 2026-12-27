@@ -186,16 +186,19 @@ impl RecoveryNoticeOperation {
             RecoveryState::Degraded => {
                 let weakened = told.is_none_or(|told| ready.0 < told.0 || ready.1 < told.1);
                 let mut writes = vec![(BUCKET_RECOVERY_KEYSPACE, marker_key, marker(ready).into())];
-                // Users of another realm have no inbox here.
+                // Merged holders notify their primary account; other realms have no inbox here.
                 let realm_id = self.input.realm_id;
-                let told: Vec<_> = match weakened {
+                let told: BTreeSet<_> = match weakened {
                     true => report
                         .holders
                         .iter()
-                        .map(|holder| holder.user_id)
+                        .map(|holder| match lookups.get(&holder.user_id) {
+                            Some(KeyLookup::Merged(primary, _)) => *primary,
+                            _ => holder.user_id,
+                        })
                         .filter(|user| user.realm_id == realm_id)
                         .collect(),
-                    false => Vec::new(),
+                    false => BTreeSet::new(),
                 };
                 for holder in &told {
                     let kind = NotificationKind::BucketRecoveryDegraded {
@@ -210,7 +213,7 @@ impl RecoveryNoticeOperation {
                     let outbox = new_outbox_record(self.ids.mint(now_ms), record);
                     writes.push(outbox_write_entry(&outbox)?);
                 }
-                self.told = told;
+                self.told = told.into_iter().collect();
                 IoCall::Write(writes)
             }
         };

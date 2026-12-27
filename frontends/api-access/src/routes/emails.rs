@@ -188,16 +188,23 @@ pub async fn delete_email(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// User devices keep no settings; other nodes need a readable realm configuration.
+/// User devices and foreign accounts keep no settings here; other nodes need a readable realm
+/// configuration.
 pub(crate) async fn settings_node(state: &ServerState, auth: &AuthContext) -> ServerResult<()> {
+    if auth.user_id.is_nil() || auth.user_id.realm_id != state.get_realm_id() {
+        return Err(ServerError::Forbidden);
+    }
     if matches!(state.node_capabilities(), NodeCapabilities::User { .. }) {
         return Err(ServerError::Conflict(
             "user devices keep no notification settings".to_string(),
         ));
     }
-    drive(GetConfigOperation::new(auth.realm_id), &state.get_ctx())
-        .await
-        .map_err(|error| ServerError::ServiceUnavailableReason(error.to_string()))?;
+    drive(
+        GetConfigOperation::new(state.get_realm_id()),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|error| ServerError::ServiceUnavailableReason(error.to_string()))?;
     Ok(())
 }
 
