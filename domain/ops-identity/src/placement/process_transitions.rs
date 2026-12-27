@@ -85,7 +85,7 @@ enum PassStage {
     Kick,
 }
 
-/// A bucket step that needs I/O, in the order the pass runs them.
+/// A bucket step that needs I/O. The pass runs them in the order of the buckets, the drains last.
 #[derive(Debug, PartialEq)]
 enum BucketWork {
     Drain(usize, PlacementRef),
@@ -234,6 +234,8 @@ impl ProcessTransitionsOperation {
                 }
             }
         }
+        // A drain names this node's last change, so nothing slow may run between it and the report.
+        work.sort_by_key(|step| matches!(step, BucketWork::Drain(..)));
         work.reverse();
         self.work = work;
     }

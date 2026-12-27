@@ -1151,6 +1151,24 @@ fn families_checked_last() {
     }
 }
 
+#[test]
+fn drains_run_last() {
+    let mut left = departed();
+    left.plan.limits.grace_ms = 10;
+    let mut config = config(&[node(2)], RealmNodeKind::Server);
+    config.ensure_node(node(1), RealmNodeKind::Server);
+    let joined = transition(vec![node(2)], vec![node(1)]);
+    config.placement_transitions = vec![left, joined];
+    let mut operation = ProcessTransitionsOperation::new(realm(), node(1), Arc::new(config));
+    operation.stamp(1_000);
+    operation.plan_work();
+    let expected = [
+        BucketWork::Drain(0, placement()),
+        BucketWork::Completion(1, placement()),
+    ];
+    assert_eq!(operation.work, expected, "the last one runs first");
+}
+
 // The pass wakes the job outbox while this node still hands job families over, and gives the
 // drain step of such a bucket the check of its families.
 #[test]
