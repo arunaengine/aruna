@@ -12,5 +12,6 @@ pub mod query;
 pub mod realm;
 pub mod recovery;
 pub mod resources;
+pub mod restored;
 mod sweeps;
 pub mod test_hooks;

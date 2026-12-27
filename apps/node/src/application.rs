@@ -249,6 +249,10 @@ async fn run_node_owned(
         }
     };
 
+    // A restored node opens no port before it knows what the other nodes closed or revoked.
+    let ids = (resources.config.node_id, resources.config.realm_id);
+    let (driver_ctx, readiness) = (&resources.driver_ctx, &resources.readiness);
+    startup::restored::await_start(driver_ctx, ids, readiness, &stop_token).await;
     if stop_token.is_cancelled() {
         let cleanup = release_unready(signals, resources, None).await;
         return Ok(cancellation_outcome(&cleanup));

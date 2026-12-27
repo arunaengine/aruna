@@ -71,6 +71,7 @@ const READINESS_CHECKS: [&str; 3] = ["startup", "storage", "sync"];
 #[derive(Clone, Default)]
 pub struct Readiness {
     started: Arc<AtomicBool>,
+    waiting: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
 }
 
@@ -81,6 +82,11 @@ impl Readiness {
 
     pub fn set_ready(&self) {
         self.started.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the start waits for the other nodes, as after a restore.
+    pub fn set_waiting(&self, waits: bool) {
+        self.waiting.store(waits, Ordering::SeqCst);
     }
 
     pub fn is_started(&self) -> bool {
@@ -320,7 +326,9 @@ struct ReadinessReport {
 /// Runs the `/readyz` checks. The refresher samples the same checks into gauges.
 async fn check_readiness(ctx: &DriverContext, readiness: &Readiness) -> ReadinessReport {
     let draining = readiness.is_draining();
-    let startup = if !readiness.is_started() {
+    let startup = if readiness.waiting.load(Ordering::SeqCst) {
+        CheckOutcome::failed("restored node has not caught up with the other nodes")
+    } else if !readiness.is_started() {
         CheckOutcome::failed("node has not finished startup")
     } else if draining {
         CheckOutcome::failed("node is draining")
