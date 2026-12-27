@@ -135,6 +135,7 @@ impl ContainerTransport {
         );
         spec.env.insert(OFFLINE_ENV.to_string(), "true".to_string());
         spec.security = SecurityContext {
+            run_as: self.backend.run_identity(),
             network: NetworkAccess::Isolated,
             read_only_rootfs: true,
             pids_limit: Some(self.limits.pids),
@@ -281,7 +282,7 @@ pub(crate) fn crashed(message: String) -> WorkflowError {
 mod tests {
     use super::*;
     use aruna_core::compute::{
-        AttemptPhase, CancelEvidence, ExecutorKind, LogLimits, LogTails, NOBODY, ReconcileEvidence,
+        AttemptPhase, CancelEvidence, ExecutorKind, LogLimits, LogTails, ReconcileEvidence,
         TaskOutput, TombstoneEvidence, TombstoneSpec, UserSpec,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -299,7 +300,7 @@ mod tests {
             ExecutorKind::Kubernetes
         }
         fn run_identity(&self) -> UserSpec {
-            NOBODY
+            UserSpec { uid: 71, gid: 72 }
         }
         async fn health(&self) -> Result<(), BackendError> {
             Ok(())
@@ -384,6 +385,16 @@ mod tests {
             },
             closed: false,
         })
+    }
+
+    #[test]
+    fn runs_as_backend() {
+        // Apptainer switches no user and refuses a task that names another one.
+        let backend = Arc::new(Counting::default());
+        let limits = ContainerLimits::default();
+        let transport = ContainerTransport::new(backend.clone(), "image".to_string(), limits);
+        let task = transport.task(AttemptRef::new("wf-test", 1), "image".to_string());
+        assert_eq!(task.security.run_as, backend.run_identity());
     }
 
     async fn settle() {

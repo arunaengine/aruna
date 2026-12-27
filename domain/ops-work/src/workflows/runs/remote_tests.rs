@@ -398,6 +398,7 @@ fn checks_link_pin() {
         let mut cap = captured_input(&sel, target_node);
         cap.version_id = real_ver;
         let mut run = base_run();
+        run.directory_roots.push(captured_root("folder/"));
         run.directory_pins.push(DirectoryPin {
             bucket: "data".into(),
             key: "folder/alias.link".into(),
@@ -722,6 +723,7 @@ fn prefers_link_stat() {
         resolved: sel,
         captured: cap,
     });
+    run.directory_roots.push(captured_root("sample/"));
     run.directory_pins.push(DirectoryPin {
         bucket: "data".into(),
         key: "sample/index".into(),
@@ -875,11 +877,51 @@ fn prefers_link_stat() {
 }
 
 // Non-permission holder refusals fail remote directory listings instead of dropping files.
+/// A folder that node 2 holds and that was captured at the start of a run.
+fn captured_root(prefix: &str) -> aruna_core::structs::execution::workflow_run::DirectoryRoot {
+    aruna_core::structs::execution::workflow_run::DirectoryRoot {
+        bucket: "data".into(),
+        prefix: prefix.into(),
+        version_id: None,
+        source_node_id: Some(node(2)),
+    }
+}
+
+#[test]
+fn refuses_partial_folder() {
+    // Only `reads/b/` was captured, so a list of `reads/` from here would miss its other files.
+    let mut run = base_run();
+    run.directory_roots.push(captured_root("reads/b/"));
+    run.directory_pins
+        .push(aruna_core::structs::execution::workflow_run::DirectoryPin {
+            bucket: "data".into(),
+            key: "reads/b/c.txt".into(),
+            version_id: Ulid::from_parts(2, 1),
+            source_node_id: Some(node(2)),
+        });
+    let list = |key: &str| {
+        let target = Target {
+            bucket: "data".into(),
+            key: key.into(),
+            version: None,
+            owned: false,
+            node: Some(node(2)),
+        };
+        let address = format!("s3://data/{key}");
+        let mut read =
+            RemoteReadOperation::new(run.clone(), target, node(2), DataCall::List { address });
+        matches!(read.first().unwrap(), Next::Done(HostRpcResult::Failed(_)))
+    };
+    assert!(list("reads/"));
+    assert!(!list("reads/b/"));
+}
+
 #[test]
 fn propagates_backend_failure() {
     use aruna_core::structs::execution::workflow_run::DirectoryPin;
 
     let mut run = base_run();
+    run.directory_roots.push(captured_root("folder/"));
     run.directory_pins.push(DirectoryPin {
         bucket: "data".into(),
         key: "folder/a.txt".into(),

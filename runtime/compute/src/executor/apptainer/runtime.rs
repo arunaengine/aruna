@@ -4,6 +4,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -40,7 +41,8 @@ pub fn supervisor(attempt_dir: &Path) -> Result<(), BackendError> {
 
     let socket_path = attempt_dir.join("launcher.sock");
     remove_socket(&socket_path)?;
-    let listener = UnixListener::bind(&socket_path).map_err(io_error)?;
+    let (_folder, short) = short_socket(&socket_path).map_err(io_error)?;
+    let listener = UnixListener::bind(short).map_err(io_error)?;
     listener.set_nonblocking(true).map_err(io_error)?;
     let stdout = File::create(attempt_dir.join("logs/stdout")).map_err(io_error)?;
     let stderr = File::create(attempt_dir.join("logs/stderr")).map_err(io_error)?;
@@ -156,7 +158,9 @@ pub fn launcher(attempt_dir: &Path) -> Result<(), BackendError> {
         std::process::id().to_string(),
     )
     .map_err(io_error)?;
-    let mut stream = UnixStream::connect(attempt_dir.join("launcher.sock")).map_err(io_error)?;
+    let (folder, short) = short_socket(&attempt_dir.join("launcher.sock")).map_err(io_error)?;
+    let mut stream = UnixStream::connect(short).map_err(io_error)?;
+    drop(folder);
     stream.write_all(&[1]).map_err(io_error)?;
     let mut release = [0u8; 1];
     if stream.read_exact(&mut release).is_err() || release[0] != 1 {
@@ -463,6 +467,17 @@ fn punch_result(result: rustix::io::Result<()>) -> Result<bool, BackendError> {
         Err(Errno::OPNOTSUPP | Errno::NOSYS) => Ok(true),
         Err(error) => Err(io_error(error.into())),
     }
+}
+
+/// A short name of a socket, valid while the returned folder is open. The address of a socket holds
+/// 107 bytes at most, and the path of an attempt is soon longer.
+pub(super) fn short_socket(socket: &Path) -> std::io::Result<(File, PathBuf)> {
+    let (Some(folder), Some(name)) = (socket.parent(), socket.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let folder = File::open(folder)?;
+    let short = Path::new("/proc/self/fd").join(folder.as_raw_fd().to_string());
+    Ok((folder, short.join(name)))
 }
 
 fn remove_socket(path: &Path) -> Result<(), BackendError> {

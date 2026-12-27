@@ -111,11 +111,13 @@ fn spec(context: &FenceContext) -> TaskSpec {
 }
 
 #[test]
-fn offers_no_disk() {
-    // The backend refuses every task with a disk size, so its offer must not take one.
-    let limits = Fixture::new().backend.capabilities().limits;
-    assert!(limits.fits(&disk_request(0)));
-    assert!(!limits.fits(&disk_request(1)));
+fn accepts_disk_requests() {
+    // A CWL tool always asks for disk space. The task runs, and no enforced size is reported.
+    let backend = Fixture::new().backend;
+    assert!(backend.capabilities().limits.fits(&disk_request(1)));
+    let mut spec = TaskSpec::new(AttemptRef::new("job", 1), "alpine");
+    spec.resources.disk_bytes = Some(1);
+    assert_eq!(backend.granted(&spec).unwrap().disk_bytes, None);
 }
 
 #[tokio::test]
