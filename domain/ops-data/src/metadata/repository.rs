@@ -2,10 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::document::{
-    DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentOutboxRecord,
-    DocumentSyncRevision, DocumentTarget,
-};
+use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::errors::ConversionError;
 use aruna_core::events::Event;
@@ -19,9 +16,9 @@ use aruna_core::metadata::{
     MetadataMaterializationRecord,
 };
 use aruna_core::storage_entries::{
-    document_job_entry, document_lifecycle_entry, graph_lifecycle_key, lifecycle_manifest_entry,
-    lifecycle_revision_entry, materialization_job_entry, materialization_status_entry,
-    metadata_document_key, registry_write_entries, shard_manifest_entry,
+    document_job_entry, document_lifecycle_entry, graph_lifecycle_key, lifecycle_revision_entry,
+    materialization_job_entry, materialization_status_entry, metadata_document_key,
+    registry_write_entries,
 };
 use aruna_core::structs::storage::metadata_registry::{
     MetadataAuditRecord, MetadataRegistryRecord,
@@ -32,10 +29,11 @@ use byteview::ByteView;
 use std::time::Duration;
 use ulid::Ulid;
 
-use aruna_core::placement::{registry_placement, resolve_shard_holders};
+use aruna_core::placement::resolve_shard_holders;
 use aruna_core::storage_entries::lifecycle_revision_change;
 use aruna_core::storage_read::parse_storage_read;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_core::structs::persistent_id::PersistentIdMapping;
 use aruna_core::structs::placement::record::PlacementRef;
 
 use aruna_core::errors::StorageReadError;
@@ -82,21 +80,39 @@ pub fn write_document_lifecycle(
     }))
 }
 
-/// The document lifecycle row, its sync revision and, when the bucket keeps one, its shard
-/// manifest entry.
+/// The document lifecycle row and its revision in the shard manifest.
 pub fn lifecycle_revision_entries(
     record: &MetadataLifecycleRecord,
     delete_actor: NodeId,
     placement: PlacementRef,
 ) -> Result<Vec<(&'static str, Key, ByteView)>, ConversionError> {
-    let mut writes = vec![
+    Ok(vec![
         document_lifecycle_entry(record)?,
         lifecycle_revision_entry(record, delete_actor, placement)?,
-    ];
-    if let Some(manifest) = lifecycle_manifest_entry(record, delete_actor, placement)? {
-        writes.push(manifest);
+    ])
+}
+
+/// What a node audits of an event it accepted as a create or projected.
+pub fn event_audit(event: &MetadataEventRecord, message: Option<&str>) -> MetadataAuditRecord {
+    let kind = format!(
+        "kind={} holders={}",
+        event.payload.materialization_kind(),
+        event.record.holder_node_ids.len()
+    );
+    MetadataAuditRecord {
+        realm_id: event.record.realm_id,
+        group_id: event.record.group_id,
+        document_id: event.record.document_id,
+        graph_iri: event.record.graph_iri.clone(),
+        user_id: event.user_id,
+        node_id: event.node_id,
+        operation: event.payload.audit_operation(),
+        occurred_at_ms: event.occurred_at_ms,
+        details: Some(match message {
+            Some(message) => format!("{kind}; {message}"),
+            None => kind,
+        }),
     }
-    Ok(writes)
 }
 
 /// The audit row of `record` under `audit_id`.
@@ -112,7 +128,7 @@ pub fn audit_entry(
 }
 
 /// The registry row of a revision whose graph is not there yet: `record` with no more readers
-/// than `stored` has. The materialization of the revision lets in the others.
+/// than `stored` has. The commit of the graph opens it to the others.
 pub fn held_record(
     stored: Option<&MetadataRegistryRecord>,
     record: &MetadataRegistryRecord,
@@ -138,18 +154,17 @@ pub fn event_record(
     }
 }
 
+/// The rows of one projected event; `audit` is missing when its row is stored already.
 pub fn create_outbox_entries(
     record: &MetadataRegistryRecord,
-    audit: &MetadataAuditRecord,
+    audit: Option<&MetadataAuditRecord>,
     audit_id: Ulid,
     outbox: Option<&DocumentOutboxRecord>,
 ) -> Result<Vec<(&'static str, ByteView, ByteView)>, ConversionError> {
     let mut writes = registry_write_entries(record)?;
-    writes.push((
-        METADATA_AUDIT_KEYSPACE,
-        metadata_audit_key(record.group_id, record.document_id, audit_id),
-        postcard::to_allocvec(audit)?.into(),
-    ));
+    if let Some(audit) = audit {
+        writes.push(audit_entry(audit, audit_id)?);
+    }
     if let Some(outbox) = outbox {
         writes.push(aruna_ops_identity::sync::outbox::record::outbox_write_entry(outbox)?);
         if let Some((lifecycle, change)) = outbox_lifecycle_upsert(outbox)? {
@@ -158,9 +173,6 @@ pub fn create_outbox_entries(
                 outbox.node_id,
                 change.placement,
             )?);
-            if let Some(manifest) = shard_manifest_entry(&outbox.target, &change)? {
-                writes.push(manifest);
-            }
         }
     }
 
@@ -191,7 +203,7 @@ fn outbox_lifecycle_upsert(
 
 pub fn create_materialization_entries(
     record: &MetadataRegistryRecord,
-    audit: &MetadataAuditRecord,
+    audit: Option<&MetadataAuditRecord>,
     audit_id: Ulid,
     outbox: Option<&DocumentOutboxRecord>,
     materialization_status: &MaterializationStatusRecord,
@@ -217,7 +229,7 @@ pub fn event_projection_entries(
     writes.extend(aruna_core::storage_entries::checkpoint_entry(event));
     writes.extend(create_materialization_entries(
         record,
-        audit,
+        Some(audit),
         event.event_id,
         outbox,
         materialization_status,
@@ -258,63 +270,22 @@ pub fn schedule_materialization() -> Effect {
     })
 }
 
-/// The document's registry row, published on the registry class's own
-/// everywhere-bound topic rather than the replica-capped bucket topic, so every
-/// node learns the routing mapping. `None` without config or a holder; replay re-plans.
-pub fn registry_outbox_record(
-    event: &MetadataEventRecord,
-    realm_config: Option<&RealmConfigDocument>,
-    allow_genesis: bool,
-) -> Option<DocumentOutboxRecord> {
-    let record = &event.record;
-    let config = realm_config?;
-    let placement = registry_placement(config, record);
-    if placement == PlacementRef::NIL {
-        return None;
-    }
-    let target = DocumentTarget::MetadataRegistry {
-        group_id: record.group_id,
-        document_id: record.document_id,
-    };
-    let peers = resolve_shard_holders(config, &placement);
-    if peers.is_empty() {
-        return None;
-    }
-    let change = DocumentChange {
-        base: None,
-        current: DocumentSyncRevision {
-            generation: record.updated_at_ms,
-            event_id: event.event_id,
-            actor: event.node_id,
-            updated_at_ms: record.updated_at_ms,
-        },
-        kind: DocumentChangeKind::Upsert,
-        placement,
-    };
-    Some(DocumentOutboxRecord {
-        outbox_id: event.event_id,
-        node_id: event.node_id,
-        target,
-        peers,
-        event: DocumentOutboxEvent::Upsert {
-            bytes: postcard::to_allocvec(record).expect("metadata registry record serializes"),
-            change,
-        },
-        placement,
-        generation: 0,
-        updated_at: event.occurred_at_ms / 1_000,
-        allow_genesis,
-        incarnation: None,
-    })
-}
-
+/// The event that tells the holders about `event`; a create brings its active `mapping` along.
 pub fn create_outbox_record(
     event: &MetadataEventRecord,
-    message: Option<&str>,
+    (message, mapping): (Option<&str>, Option<PersistentIdMapping>),
     realm_config: Option<&RealmConfigDocument>,
     allow_genesis: bool,
 ) -> DocumentOutboxRecord {
-    let lifecycle = MetadataLifecycleRecord::for_event(event.clone(), message.map(str::to_owned));
+    let message = message.map(str::to_owned);
+    let lifecycle = match mapping.filter(|_| event.is_create()) {
+        Some(mapping) => MetadataLifecycleRecord::Create {
+            event: Box::new(event.clone()),
+            message,
+            mapping: Box::new(mapping),
+        },
+        None => MetadataLifecycleRecord::for_event(event.clone(), message),
+    };
     let target = DocumentTarget::MetadataDocumentLifecycle {
         document_id: event.record.document_id,
     };
@@ -356,15 +327,15 @@ mod pure_tests {
     use super::*;
     use aruna_core::document::{DocumentChange, DocumentChangeKind};
     use aruna_core::keyspaces::DOCUMENT_INDEX_KEYSPACE;
-    use aruna_core::keyspaces::METADATA_HOLDERS_KEYSPACE;
+    use aruna_core::keyspaces::GROUP_UPDATED_KEYSPACE;
     use aruna_core::keyspaces::METADATA_INDEX_KEYSPACE;
     use aruna_core::keyspaces::{
-        SHARD_MANIFEST_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
-        UPDATED_INDEX_KEYSPACE,
+        PATH_CLAIM_KEYSPACE, RECENT_INDEX_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+        SYNC_REVISION_KEYSPACE,
     };
     use aruna_core::metadata::MetadataEventPayload;
     use aruna_core::storage_entries::{
-        metadata_registry_key, shard_manifest_key, sync_revision_key, updated_index_key,
+        metadata_registry_key, registry_index_entries, shard_manifest_key,
     };
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::placement::record::PlacementRef;
@@ -382,7 +353,7 @@ mod pure_tests {
         outbox: Option<&DocumentOutboxRecord>,
         txn_id: Option<TxnId>,
     ) -> Result<Effect, ConversionError> {
-        let writes = create_outbox_entries(record, audit, audit_id, outbox)?;
+        let writes = create_outbox_entries(record, Some(audit), audit_id, outbox)?;
 
         Ok(Effect::Storage(StorageEffect::BatchWrite {
             writes,
@@ -450,7 +421,7 @@ mod pure_tests {
         (
             record,
             audit,
-            create_outbox_record(&create_event, None, None, false),
+            create_outbox_record(&create_event, (None, None), None, false),
         )
     }
 
@@ -460,7 +431,7 @@ mod pure_tests {
         audit_id: Ulid,
         outbox: &DocumentOutboxRecord,
     ) -> Result<Vec<(&'static str, ByteView, ByteView)>, ConversionError> {
-        create_outbox_entries(record, audit, audit_id, Some(outbox))
+        create_outbox_entries(record, Some(audit), audit_id, Some(outbox))
     }
 
     fn batch_effect(
@@ -495,19 +466,19 @@ mod pure_tests {
         let writes = batch_entries(&record, &audit, audit_id, &outbox)?;
         let registry_key = metadata_registry_key(record.group_id, record.document_id);
         let document_key = metadata_document_key(record.document_id);
-        let updated_key = updated_index_key(record.updated_at_ms, record.document_id);
+        let [(_, group_key, _), (_, recent_key, _), (_, claim_key, _)] =
+            registry_index_entries(&record);
         let audit_key = metadata_audit_key(record.group_id, record.document_id, audit_id);
         let outbox_row_key = outbox_key(&outbox);
-        let revision_key = sync_revision_key(&outbox.target);
         let manifest_key = shard_manifest_key(&outbox.placement, &outbox.target);
         let expected = vec![
-            (METADATA_INDEX_KEYSPACE, registry_key.clone()),
+            (METADATA_INDEX_KEYSPACE, registry_key),
             (DOCUMENT_INDEX_KEYSPACE, document_key),
-            (METADATA_HOLDERS_KEYSPACE, registry_key),
-            (UPDATED_INDEX_KEYSPACE, updated_key),
+            (GROUP_UPDATED_KEYSPACE, group_key),
+            (RECENT_INDEX_KEYSPACE, recent_key),
+            (PATH_CLAIM_KEYSPACE, claim_key),
             (METADATA_AUDIT_KEYSPACE, audit_key),
             (SYNC_OUTBOX_KEYSPACE, outbox_row_key),
-            (SYNC_REVISION_KEYSPACE, revision_key),
             (SHARD_MANIFEST_KEYSPACE, manifest_key),
         ];
 
@@ -544,18 +515,20 @@ mod pure_tests {
         let writes = batch_entries(&record, &audit, audit_id, &delete)?;
         let registry_key = metadata_registry_key(record.group_id, record.document_id);
         let document_key = metadata_document_key(record.document_id);
-        let updated_key = updated_index_key(record.updated_at_ms, record.document_id);
+        let [(_, group_key, _), (_, recent_key, _), (_, claim_key, _)] =
+            registry_index_entries(&record);
         let audit_key = metadata_audit_key(record.group_id, record.document_id, audit_id);
         let expected = vec![
-            (METADATA_INDEX_KEYSPACE, registry_key.clone()),
+            (METADATA_INDEX_KEYSPACE, registry_key),
             (DOCUMENT_INDEX_KEYSPACE, document_key),
-            (METADATA_HOLDERS_KEYSPACE, registry_key),
-            (UPDATED_INDEX_KEYSPACE, updated_key),
+            (GROUP_UPDATED_KEYSPACE, group_key),
+            (RECENT_INDEX_KEYSPACE, recent_key),
+            (PATH_CLAIM_KEYSPACE, claim_key),
             (METADATA_AUDIT_KEYSPACE, audit_key),
             (SYNC_OUTBOX_KEYSPACE, outbox_key(&delete)),
         ];
 
-        assert_eq!(writes.len(), 6);
+        assert_eq!(writes.len(), 7);
         assert_eq!(keys(&writes), expected);
         for (key_space, _, _) in &writes {
             assert_ne!(*key_space, SYNC_REVISION_KEYSPACE);

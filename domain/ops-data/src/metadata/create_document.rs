@@ -12,7 +12,7 @@ use aruna_core::effects::Effect;
 use aruna_core::errors::StorageError;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{CREATE_ACCEPTANCE_KEYSPACE, DOCUMENT_INDEX_KEYSPACE};
+use aruna_core::keyspaces::{DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE};
 use aruna_core::metadata::{
     MetadataCrateRequest, MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload,
     MetadataEventRecord, MetadataGraphPolicy, MetadataRequestDurability, ProfileValidationStatus,
@@ -20,8 +20,7 @@ use aruna_core::metadata::{
 };
 use aruna_core::operation::{AfterConflict, Operation, TransactionMode};
 use aruna_core::storage_entries::{
-    commit_message_entry, create_acceptance_entry, create_acceptance_key, metadata_document_key,
-    profile_validation_entry, raw_budget_entry,
+    commit_message_entry, create_event_key, metadata_document_key, profile_validation_entry,
 };
 use aruna_core::structs::execution::job::identity::RETENTION_MS;
 use aruna_core::structs::execution::job::input::JobPayload;
@@ -42,14 +41,14 @@ use ulid::Ulid;
 
 use crate::metadata::id_mapping::{mapping_revision, mapping_route_for, transition_entries};
 use crate::metadata::profile::rules::{
-    crate_is_profile, not_profiled_status, profile_path_rule, stamp_unprofiled,
-    submission_profile_tag,
+    CrateRoot, not_profiled_status, profile_path_rule, unprofiled_create,
 };
+use crate::metadata::repository::{audit_entry, event_audit};
 use aruna_core::placement::resolver::{
     PlacementResolutionContext, meta_bucket_subject, strategy_for_target,
 };
 use aruna_core::placement::{choose_origin_bucket, holds_placement, resolve_shard_holders};
-use aruna_core::plugin_runs::{SourceEvent, journal_entries};
+use aruna_core::plugin_runs::{SourceEvent, audited_entries};
 use aruna_core::storage_entries::create_projection_entries;
 use aruna_ops_identity::sync::shard_placement::sort_node_ids;
 
@@ -139,6 +138,8 @@ pub struct CreateDocumentOperation {
     conflict_recheck: bool,
     stage: CreateStage,
     pub route_profile_status: Option<ProfileValidationStatus>,
+    /// The root of the crate once it was read; none for a scaffold and an unreadable crate.
+    root: Option<CrateRoot>,
     /// The author's commit message for the ARC snapshot of this create.
     message: Option<String>,
 }
@@ -160,12 +161,9 @@ impl Operation for CreateDocumentOperation {
     type Error = CreateDocumentError;
 
     fn first(&mut self) -> CreateTurn {
-        if let CreateDocumentPayload::RoCrate { jsonld } = &self.config.payload {
-            profile_path_rule(&self.config.document_path, || crate_is_profile(jsonld))?;
-            if self.route_profile_status.is_none() && !submission_profile_tag(jsonld) {
-                self.route_profile_status = Some(not_profiled_status(self.config.document_id));
-            }
-        }
+        self.read_content();
+        let is_profile = self.root.as_ref().is_some_and(|root| root.is_profile);
+        profile_path_rule(&self.config.document_path, || is_profile)?;
         if self.conflict_recheck {
             return self.commit();
         }
@@ -204,6 +202,7 @@ impl CreateDocumentOperation {
             conflict_recheck: false,
             stage: CreateStage::Validate,
             route_profile_status,
+            root: None,
             message: None,
         }
     }
@@ -227,6 +226,25 @@ impl CreateDocumentOperation {
         &self.config
     }
 
+    /// Encodes the ids of the crate and reads its root, once. A crate that names no Profile needs no
+    /// verdict.
+    pub(super) fn read_content(&mut self) {
+        if let CreateDocumentPayload::RoCrate { jsonld } = &mut self.config.payload
+            && self.root.is_none()
+        {
+            encode_document(jsonld);
+            self.root = CrateRoot::read(jsonld).ok();
+            let untagged = self.root.as_ref().is_some_and(|root| root.tags.is_empty());
+            if untagged && self.route_profile_status.is_none() {
+                self.route_profile_status = Some(not_profiled_status(self.config.document_id));
+            }
+        }
+    }
+
+    pub(super) fn root(&self) -> Option<&CrateRoot> {
+        self.root.as_ref()
+    }
+
     /// Records `message` as the commit message of this create's ARC snapshot.
     pub fn with_message(mut self, message: Option<String>) -> Self {
         self.message = message;
@@ -247,6 +265,7 @@ impl CreateDocumentOperation {
             conflict_recheck: false,
             stage: CreateStage::Validate,
             route_profile_status: self.route_profile_status.clone(),
+            root: self.root.clone(),
             message: self.message.clone(),
         }
     }
@@ -516,8 +535,8 @@ impl CreateCommitOperation {
         };
         vec![
             (
-                CREATE_ACCEPTANCE_KEYSPACE,
-                create_acceptance_key(self.config.document_id),
+                EVENT_LOG_KEYSPACE,
+                create_event_key(self.config.document_id),
             ),
             (realm_target.storage_keyspace(), realm_target.storage_key()),
             aruna_ops_identity::groups::fence::group_fence_key(self.config.group_id),
@@ -615,19 +634,15 @@ impl CreateCommitOperation {
         if encoded_bytes > RAW_BYTES_LIMIT {
             return Err(CreateDocumentError::RawLimit);
         }
-        let Some(raw_budget) = raw_quotas(
+        let quotas = raw_quotas(
             create_event.record.document_id,
             &create_event.record.holder_node_ids,
             create_event.node_id,
             encoded_bytes,
-        )
-        .and_then(|budgets| {
-            budgets
-                .into_iter()
-                .find(|budget| budget.node_id == create_event.node_id)
-        }) else {
+        );
+        if quotas.is_none() {
             return Err(CreateDocumentError::RawLimit);
-        };
+        }
         let Some(mut status) = self.route_profile_status.clone() else {
             return Err(MetadataError::Backend(
                 "profile validation status is missing before create commit".to_string(),
@@ -636,14 +651,20 @@ impl CreateCommitOperation {
         };
         status.document_id = create_event.record.document_id;
         status.dataset_revision = create_event.event_id;
-        stamp_unprofiled(&mut status, self.now_ms);
         let mut writes = create_projection_entries(&create_event)?;
-        writes.push(raw_budget_entry(&raw_budget)?);
-        writes.push(create_acceptance_entry(&create_event)?);
-        writes.push(profile_validation_entry(&status)?);
+        // The event itself tells a create without a Profile, all but the time of its check.
+        let unprofiled = ProfileValidationStatus {
+            validated_at_ms: status.validated_at_ms,
+            ..unprofiled_create(&create_event)
+        };
+        if status != unprofiled {
+            writes.push(profile_validation_entry(&status)?);
+        }
         // The accepting node journals the creation for plugins in its commit batch.
         let created = SourceEvent::dataset_created(&create_event, self.now_ms);
-        writes.extend(journal_entries(&created)?);
+        writes.extend(audited_entries(&created)?);
+        let audit = event_audit(&create_event, self.message.as_deref());
+        writes.push(audit_entry(&audit, create_event.event_id)?);
         if let Some(message) = &self.message {
             writes.push(commit_message_entry(&create_event, message)?);
         }
@@ -656,7 +677,9 @@ impl CreateCommitOperation {
         Ok(Next::Call(IoCall::Write(writes)))
     }
 
-    /// The persistent id mint job and the requested mapping of the new document.
+    /// The persistent id mapping of the new document. The document's authority decides mints, so
+    /// a create there stores it as active and its event brings it to the other holders; elsewhere
+    /// it is requested, with the job that mints it.
     fn pid_entries(
         &mut self,
         realm_config: &RealmConfigDocument,
@@ -672,6 +695,50 @@ impl CreateCommitOperation {
                 .map_err(aruna_core::errors::ConversionError::FromStrError)?
             }
         };
+        let route = mapping_route_for(
+            realm_config,
+            create_event.record.realm_id,
+            create_event.record.document_id,
+            create_event.node_id,
+        );
+        let authority = (route.as_ref()).and_then(|route| route.peers.first().copied());
+        let (job, mut writes) = match authority == Some(create_event.node_id) {
+            true => (None, Vec::new()),
+            false => {
+                let job = self.mint_job(realm_config, create_event)?;
+                let rows = aruna_core::structs::execution::job::rows::job_insert_entries(&job)?;
+                (Some(job.job_id), rows)
+            }
+        };
+        let revision_id = self.ids.mint(self.now_ms);
+        let revision = mapping_revision(&route, revision_id, create_event.occurred_at_ms);
+        let mut mapping = PersistentIdMapping::requested(
+            create_event.record.document_id,
+            profile,
+            create_event.user_id,
+            job,
+            create_event.record.public,
+            create_event.record.permission_path.clone(),
+            revision,
+        );
+        if job.is_none() {
+            mapping.activate(create_event.user_id, revision);
+        }
+        let outbox_id = job.map(|_| self.ids.mint(self.now_ms));
+        writes.extend(
+            transition_entries(&route, &mapping, outbox_id).map_err(|error| {
+                aruna_core::errors::ConversionError::FromStrError(error.to_string())
+            })?,
+        );
+        Ok(writes)
+    }
+
+    /// The job that mints the document's persistent id on its authority.
+    fn mint_job(
+        &mut self,
+        realm_config: &RealmConfigDocument,
+        create_event: &MetadataEventRecord,
+    ) -> Result<JobRecord, aruna_core::errors::ConversionError> {
         let dedup_key = pid_dedup_key(create_event.record.document_id);
         let job_id = aruna_core::job_request::mint_configured_job(
             realm_config,
@@ -695,30 +762,7 @@ impl CreateCommitOperation {
         );
         job.workspace_mode = WorkspaceMode::None;
         job.retention_ms = RETENTION_MS;
-        let mut writes = aruna_core::structs::execution::job::rows::job_insert_entries(&job)?;
-        let route = mapping_route_for(
-            realm_config,
-            create_event.record.realm_id,
-            create_event.record.document_id,
-            create_event.node_id,
-        );
-        let revision_id = self.ids.mint(self.now_ms);
-        let mapping = PersistentIdMapping::requested(
-            create_event.record.document_id,
-            profile,
-            create_event.user_id,
-            job_id,
-            create_event.record.public,
-            create_event.record.permission_path.clone(),
-            mapping_revision(&route, revision_id, create_event.occurred_at_ms),
-        );
-        let outbox_id = self.ids.mint(self.now_ms);
-        writes.extend(
-            transition_entries(&route, &mapping, outbox_id).map_err(|error| {
-                aruna_core::errors::ConversionError::FromStrError(error.to_string())
-            })?,
-        );
-        Ok(writes)
+        Ok(job)
     }
 }
 

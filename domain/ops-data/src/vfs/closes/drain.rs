@@ -6,10 +6,11 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::NFS_STATE_KEYSPACE;
 use aruna_core::operation::Operation;
+use aruna_core::rows::{SettleRowsOperation, SettledRow};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::structs::storage::vfs::{BucketScope, CLOSE_TAG, PendingCloseRecord, VfsKey};
@@ -51,7 +52,7 @@ pub struct DrainClosesOperation {
     step: DrainClosesStep,
     after: Option<Key>,
     more_pages: bool,
-    corrupt: Vec<Key>,
+    corrupt: Vec<SettledRow>,
     due: VecDeque<PendingCloseRecord>,
     ended: bool,
     next_due_ms: Option<u64>,
@@ -184,7 +185,12 @@ impl Operation for DrainClosesOperation {
                         Ok(None) => continue,
                         Err(error) => {
                             warn!(error = %error, "Dropping corrupt pending SMB close row");
-                            self.corrupt.push(key);
+                            self.corrupt.push(SettledRow {
+                                space: NFS_STATE_KEYSPACE,
+                                key,
+                                seen: value,
+                                write: None,
+                            });
                             continue;
                         }
                     };
@@ -197,18 +203,14 @@ impl Operation for DrainClosesOperation {
                     }
                 }
                 if !self.corrupt.is_empty() {
-                    let deletes = self
-                        .corrupt
-                        .drain(..)
-                        .map(|key| (NFS_STATE_KEYSPACE, key))
-                        .collect();
+                    let settle = SettleRowsOperation::new(std::mem::take(&mut self.corrupt));
                     self.step = DrainClosesStep::DeleteCorrupt;
-                    return Ok(Next::Call(IoCall::Delete(deletes)));
+                    return Ok(Next::Call(settle.into_call()));
                 }
                 self.next_due()
             }
             DrainClosesStep::DeleteCorrupt => {
-                result.done()?;
+                result.child::<(), IoError>()??;
                 self.next_due()
             }
             DrainClosesStep::Retry => {

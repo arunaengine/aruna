@@ -1,4 +1,4 @@
-# Manifest of aruna-storage, the Fjall-backed storage crate.
+# Manifest of aruna-storage, the storage crate of the node database.
 # Copyright (c) 2026 The Aruna Contributors
 # SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -15,7 +15,7 @@ workspace = true
 
 [dependencies]
 blake3 = { workspace = true }
-fjall = { workspace = true }
+commonstorage = { workspace = true, features = ["tools"] }
 thiserror = { workspace = true }
 crossfire = { workspace = true }
 aruna-clock = { workspace = true }
@@ -37,9 +37,10 @@ rustix = { workspace = true }
 
 [features]
 # Test helpers for crates that use the storage handle: smaller key index limits and memory storage.
-test-hooks = []
+test-hooks = ["commonstorage/test-hooks"]
 
 [dev-dependencies]
 aruna-clock = { workspace = true, features = ["test-hooks"] }
+commonstorage = { workspace = true, features = ["test-hooks"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

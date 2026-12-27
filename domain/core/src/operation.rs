@@ -7,7 +7,7 @@ use std::any::Any;
 use smallvec::smallvec;
 
 use crate::backoff::conflict_backoff;
-use crate::calls::{CallRun, IoCall, IoError, IoResult, Next};
+use crate::calls::{CallRun, ChildAccess, IoCall, IoError, IoResult, Next};
 use crate::{effects::Effect, events::Event, types::Effects};
 
 /// One use case as decisions without I/O: `first` and `next` return the next call or the
@@ -127,6 +127,8 @@ pub enum HoldScope {
     PluginInstall(ulid::Ulid),
     /// This node's writes to one metadata document, so its actor's dots stay in order.
     DocumentWrite(ulid::Ulid),
+    /// The line of changes to one metadata document on this node, each served in the order it came.
+    DocumentTurn(ulid::Ulid),
     /// Drawing placement handles on this node, so two draws never overlap.
     PlacementHandles,
     /// Provisioning placement bindings on this node. A run holding it may draw a handle.
@@ -135,8 +137,8 @@ pub enum HoldScope {
     GitRepository(ulid::Ulid),
     /// Publishing local runs on this node, so a repeated request cannot mint a second crate.
     RunPublish,
-    /// Filling this node's registry cache, so two fills never read the registry at once.
-    RegistryFill,
+    /// Counting this node's registry records, so two scans never go through them at once.
+    RecordCounts,
     /// Changes to the metadata graphs of one of 32 shards, so a graph's deletion check and its
     /// change never interleave with a prune of that graph.
     GraphFence(u8),
@@ -149,17 +151,23 @@ pub enum HoldScope {
     /// The admissions and reclaims of one distributed set on this node, so a range is never
     /// purged while the member takes it back.
     DistributionSet(ulid::Ulid),
-    /// Applying the harvested records of one of 64 shards, as two connectors may bring the same
-    /// record.
+    /// Publishing this node's usage snapshots, so an older reading never replaces a newer one.
+    UsagePublish,
+    /// Applying the harvested records of one of 64 shards, so two sources of one record never
+    /// change its document at once.
     HarvestRecord(u8),
 }
 
 /// How the runner groups an operation's storage calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TransactionMode {
-    /// Each storage call runs on its own.
+    /// Each storage call runs on its own. The runner refuses a change of rows after a read, also
+    /// when a child made one of them.
     #[default]
     None,
+    /// Each storage call runs on its own although rows change after a read. Only for operations
+    /// that protect every such change in another way, which a comment at the mode names.
+    Separate,
     /// Every storage call runs in one write transaction, committed with the outcome and aborted
     /// on an error. A child operation runs outside of it, so a check in a child does not hold here.
     Write,
@@ -220,8 +228,17 @@ where
         seed: seed.to_vec(),
         now_ms: None,
         entropy: None,
+        access: ChildAccess::default(),
         map_result,
     })
+}
+
+/// The event of a child with what the child did to rows, where the event can carry that.
+fn noted(mut event: Event, access: ChildAccess) -> Event {
+    if let Event::Child(outcome) = &mut event {
+        outcome.note_access(access);
+    }
+    event
 }
 
 struct MappedSubOperation<O, F>
@@ -306,7 +323,8 @@ where
             .map_result
             .take()
             .expect("result mapper must be present in finalize");
-        map_result(operation.finalize())
+        let access = operation.access();
+        noted(map_result(operation.finalize()), access)
     }
 
     fn abort(&mut self) -> Effects {
@@ -352,6 +370,8 @@ struct RetrySubOperation<P: Operation, B, F> {
     now_ms: Option<u64>,
     /// The runner's random value; each fresh build adds its count of lost runs.
     entropy: Option<u128>,
+    /// What the last ended attempt did to rows.
+    access: ChildAccess,
     map_result: F,
 }
 
@@ -378,6 +398,7 @@ where
             return effects;
         }
         let conflicted = run.lost_conflict();
+        self.access = run.access();
         let error = match run.finalize() {
             Err(error) if conflicted || P::is_conflict(&error) => error,
             result => {
@@ -462,14 +483,17 @@ where
 
     fn finalize(self: Box<Self>) -> Event {
         let this = *self;
-        let result = match this
+        let (result, access) = match this
             .attempt
             .expect("a retry child holds an attempt between calls")
         {
-            Attempt::Running(run) | Attempt::Waiting(run) => run.finalize(),
-            Attempt::Ended(result) => result,
+            Attempt::Running(run) | Attempt::Waiting(run) => {
+                let access = run.access();
+                (run.finalize(), access)
+            }
+            Attempt::Ended(result) => (result, this.access),
         };
-        (this.map_result)(result)
+        noted((this.map_result)(result), access)
     }
 
     fn abort(&mut self) -> Effects {

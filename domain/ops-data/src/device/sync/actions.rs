@@ -10,7 +10,7 @@ use aruna_core::errors::StorageError;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::SYNC_BASE_KEYSPACE;
-use aruna_core::operation::{HoldScope, Operation};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::rows::{outside_answer, outside_call, read_row};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::synced_folder::{
@@ -130,6 +130,11 @@ type ActionTurn = Result<Next<SyncActionRecord>, ActionError>;
 impl Operation for ApplyActionOperation {
     type Output = SyncActionRecord;
     type Error = ActionError;
+
+    /// The pass scope of the folder keeps every other writer of these rows out.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
@@ -296,6 +301,11 @@ type EntryTurn = Result<Next<SyncActionRecord>, ActionError>;
 impl Operation for EntryActionOperation {
     type Output = SyncActionRecord;
     type Error = ActionError;
+
+    /// It runs under the pass scope of the folder, which keeps other writers out.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

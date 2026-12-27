@@ -8,6 +8,7 @@ use aruna_core::handle::Handle;
 use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_runner::effect_adapters::task::change_timer;
 use aruna_scheduler::InboundTaskHandler;
+use aruna_storage::storage::memory::MemoryStorage;
 use aruna_storage::storage::worker::FjallStorage;
 use aruna_storage::task_timers::{persist_task_effect, read_timer};
 use async_trait::async_trait;
@@ -552,6 +553,46 @@ async fn fired_wake_owns() {
     }
 }
 
+// Only a change with a durable row waits for the lock of its key, so the wakes at the end of each
+// create never stand in one line. The paused clock moves once everything waits, in no real time.
+#[tokio::test(start_paused = true)]
+async fn rowless_changes_pass() {
+    let (storage, task_handle) = (MemoryStorage::open(), TaskHandle::new());
+    let (drain, stored) = (TaskKey::DrainProjectionQueue, TaskKey::PublishRegistration);
+    let after = Duration::from_secs(60);
+    let reset = |key: &TaskKey| TaskEffect::ResetTimer {
+        key: key.clone(),
+        after,
+    };
+    let shorten = TaskEffect::ShortenTimer {
+        key: drain.clone(),
+        after: after / 2,
+    };
+    let cancel = TaskEffect::CancelTimer { key: drain.clone() };
+    for (key, effect, waits) in [
+        (&drain, reset(&drain), false),
+        (&drain, shorten, false),
+        (&drain, cancel, true),
+        (&stored, reset(&stored), true),
+    ] {
+        let held = hold_timer(key).await;
+        let change = change_timer(&storage, Some(&task_handle), effect.clone(), false);
+        tokio::pin!(change);
+        let early = tokio::time::timeout(Duration::from_secs(1), &mut change).await;
+        assert_eq!(early.is_err(), waits, "{effect:?}");
+        drop(held);
+        let event = match early {
+            Ok(event) => event,
+            Err(_) => change.await,
+        };
+        let failed = matches!(event, Event::Task(TaskEvent::Error { .. }));
+        assert!(!failed, "{event:?}");
+    }
+    let row = async |key| read_timer(&storage, key).await.expect("reads");
+    assert_eq!(row(&drain).await, None);
+    assert!(row(&stored).await.is_some());
+}
+
 // A caller that goes away after its row write committed still leaves one live wake, owned by
 // the row's admission.
 #[tokio::test]
@@ -863,11 +904,9 @@ async fn prune_timer_persisted() {
 }
 
 #[tokio::test]
-async fn metadata_projection_persisted() {
-    let temp_dir = tempfile::tempdir().expect("temp dir");
-    let storage =
-        FjallStorage::open(temp_dir.path().to_str().expect("utf-8 path")).expect("storage opens");
-
+async fn projection_timer_redundant() {
+    // Every create arms it, and its queue rows arm it again after a restart.
+    let storage = MemoryStorage::open();
     persist_task_effect(
         &storage,
         &TaskEffect::ResetTimer {
@@ -876,13 +915,9 @@ async fn metadata_projection_persisted() {
         },
     )
     .await
-    .expect("projection timer persists");
+    .expect("projection timer persistence is redundant");
 
-    let timer = read_timer(&storage, &TaskKey::DrainProjectionQueue)
-        .await
-        .expect("timer reads")
-        .expect("projection timer exists");
-    assert_eq!(timer.key, TaskKey::DrainProjectionQueue);
+    assert_eq!(storage.snapshot_metrics().requests_total, 0);
 }
 
 #[tokio::test]
@@ -938,11 +973,11 @@ async fn hidden_sweep_persists() {
 }
 
 #[tokio::test]
-async fn metadata_projection_handle() {
+async fn restored_timer_fires() {
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let storage =
         FjallStorage::open(temp_dir.path().to_str().expect("utf-8 path")).expect("storage opens");
-    let key = TaskKey::DrainProjectionQueue;
+    let key = TaskKey::SweepHiddenBlobs;
 
     persist_task_effect(
         &storage,

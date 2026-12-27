@@ -24,8 +24,8 @@ use ulid::Ulid;
 use crate::metadata::deletion_guard::metadata_call;
 
 /// Reads the registry row, then its graph lifecycle and materialization status in one batch,
-/// then exports the graph. A deleted graph or a graph not yet materialized for the row's last
-/// event is not found.
+/// then exports the graph and starts again when the row changed meanwhile. A deleted graph or a
+/// graph not yet materialized for the row's last event is not found.
 #[derive(Debug, PartialEq)]
 pub struct GetDocumentOperation {
     group_id: GroupId,
@@ -39,6 +39,8 @@ enum Step {
     Record,
     State,
     Export,
+    /// The row again, for this export.
+    Recheck(String),
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -63,9 +65,12 @@ impl GetDocumentOperation {
         }
     }
 
-    fn record_read(&mut self, result: IoResult) -> GetTurn {
-        let record: MetadataRegistryRecord =
-            decoded(result)?.ok_or(GetDocumentError::DocumentNotFound)?;
+    fn read_record(&self) -> GetTurn {
+        let key = metadata_registry_key(self.group_id, self.document_id);
+        Ok(Next::Call(read_row(METADATA_INDEX_KEYSPACE, key)))
+    }
+
+    fn record_read(&mut self, record: MetadataRegistryRecord) -> GetTurn {
         let reads = vec![
             (
                 GRAPH_LIFECYCLE_KEYSPACE,
@@ -109,11 +114,8 @@ impl GetDocumentOperation {
     fn exported(&mut self, result: IoResult) -> GetTurn {
         match result.event()? {
             Event::Metadata(MetadataEvent::RoCrateExportResult { jsonld, .. }) => {
-                let record = self
-                    .record
-                    .take()
-                    .ok_or(GetDocumentError::DocumentNotFound)?;
-                Ok(Next::Done(MetadataDocumentView { record, jsonld }))
+                self.step = Step::Recheck(jsonld);
+                self.read_record()
             }
             Event::Metadata(MetadataEvent::Error { error, .. }) => Err(error.into()),
             other => Err(IoError::Unexpected {
@@ -130,15 +132,24 @@ impl Operation for GetDocumentOperation {
     type Error = GetDocumentError;
 
     fn first(&mut self) -> GetTurn {
-        let key = metadata_registry_key(self.group_id, self.document_id);
-        Ok(Next::Call(read_row(METADATA_INDEX_KEYSPACE, key)))
+        self.read_record()
     }
 
     fn next(&mut self, result: IoResult) -> GetTurn {
-        match self.step {
-            Step::Record => self.record_read(result),
+        match std::mem::replace(&mut self.step, Step::Record) {
+            Step::Record => {
+                let record = decoded(result)?;
+                self.record_read(record.ok_or(GetDocumentError::DocumentNotFound)?)
+            }
             Step::State => self.state_read(result),
             Step::Export => self.exported(result),
+            Step::Recheck(jsonld) => {
+                let record = decoded(result)?.ok_or(GetDocumentError::DocumentNotFound)?;
+                match self.record.as_ref() == Some(&record) {
+                    true => Ok(Next::Done(MetadataDocumentView { record, jsonld })),
+                    false => self.record_read(record),
+                }
+            }
         }
     }
 
@@ -328,8 +339,10 @@ mod tests {
                 graph_iri: record.graph_iri.clone(),
                 jsonld: "{}".to_string(),
             };
+            let again = operation.next(exported(result));
+            assert_eq!(again, operation.read_record());
             assert_eq!(
-                operation.next(exported(result)),
+                operation.next(IoResult::Values(vec![stored(&record)])),
                 Ok(Next::Done(MetadataDocumentView {
                     record,
                     jsonld: "{}".to_string(),

@@ -11,7 +11,7 @@ use aruna_core::effects::{Effect, NetEffect, StorageEffect};
 use aruna_core::events::{Event, NetEvent, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{NOTIFICATION_OUTBOX_KEYSPACE, REALM_CONFIG_KEYSPACE};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::notification::{
     InboxWriteOutcome, NotificationClass, NotificationOutboxRecord, NotificationRecord,
     TRANSIENT_USER_CAP,
@@ -90,6 +90,11 @@ struct Page {
 impl Operation for DrainOutboxOperation {
     type Output = Option<Duration>;
     type Error = IoError;
+
+    /// A row is written once and goes only after its delivery is stored, which may repeat.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Turn {
         if self.local.is_none() {

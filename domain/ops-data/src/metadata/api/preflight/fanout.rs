@@ -22,8 +22,8 @@ use super::super::fanout_types::{
     MetadataFanoutOperation, MetadataFanoutScope, RealmNodeDiscovery, forwarded_bearer,
 };
 use super::super::node_fanout::{
-    FanoutParts, NodeCalls, NodeFanoutOperation, discovery_answer, discovery_call, peer_answer,
-    peer_request,
+    FanoutParts, NodeAsk, NodeCalls, NodeFanoutOperation, NodePart, discovery_answer,
+    discovery_call, peer_answer, peer_request,
 };
 use super::super::preflight_types::{ReferenceExecution, ReferenceRequest, preflight_fingerprint};
 use super::super::realm_search::{cursor_signers, resume_cursor};
@@ -272,7 +272,7 @@ impl ReferencesPreflightOperation {
     }
 }
 
-/// How the preflight fanout asks each node, deeper for nodes a cursor resumes.
+/// How the preflight fanout asks each node, deeper for each further page.
 #[derive(Debug, PartialEq)]
 struct PreflightCalls {
     realm_id: RealmId,
@@ -285,8 +285,8 @@ struct PreflightCalls {
 }
 
 impl PreflightCalls {
-    fn request(&self, node: NodeId) -> ReferenceNodeRequest {
-        let limit = resume_fetch_limit(&self.resume, node, self.page_size, MAX_PAGINATION_DEPTH);
+    fn request(&self) -> ReferenceNodeRequest {
+        let limit = resume_fetch_limit(&self.resume, self.page_size, MAX_PAGINATION_DEPTH);
         ReferenceNodeRequest {
             targets: self.targets.clone(),
             limit,
@@ -297,11 +297,11 @@ impl PreflightCalls {
 impl NodeCalls for PreflightCalls {
     type Part = ReferenceNodeExecution;
 
-    fn local(&self, node: NodeId) -> Effect {
+    fn local(&self, ask: &NodeAsk) -> Effect {
         let local = references_preflight_local(
-            (self.realm_id, node),
+            (self.realm_id, ask.node),
             Some(self.auth.clone()),
-            self.request(node),
+            self.request(),
             self.s3_endpoint.clone(),
         );
         Effect::SubOperation(boxed_suboperation(local, |result| {
@@ -309,12 +309,12 @@ impl NodeCalls for PreflightCalls {
         }))
     }
 
-    fn remote(&self, node: NodeId, timeout: Duration) -> Effect {
+    fn remote(&self, ask: &NodeAsk, timeout: Duration) -> Effect {
         let message = MetadataTransportMessage::ReferencePreflight {
             auth_token: self.auth_token.clone(),
-            request: Box::new(self.request(node)),
+            request: Box::new(self.request()),
         };
-        peer_request(node, &message, timeout)
+        peer_request(ask, &message, timeout)
     }
 
     fn read(
@@ -322,19 +322,20 @@ impl NodeCalls for PreflightCalls {
         node: NodeId,
         local: bool,
         event: Event,
-    ) -> Result<ReferenceNodeExecution, MetadataReadError> {
+    ) -> Result<NodePart<ReferenceNodeExecution>, MetadataReadError> {
         if local {
             let Event::Child(outcome) = event else {
                 return Err(MetadataReadError::Unavailable);
             };
             let part = outcome.take::<ReferenceNodeExecution, MetadataApiError>();
+            let part = part.ok_or(MetadataReadError::Unavailable)?;
             return part
-                .ok_or(MetadataReadError::Unavailable)?
+                .map(|part| (part, Default::default()))
                 .map_err(read_error);
         }
         match peer_answer(node, event)? {
-            MetadataTransportMessage::ReferencePreflightResults { result } => {
-                result.map(|part| *part)
+            (MetadataTransportMessage::ReferencePreflightResults { result }, refused) => {
+                Ok((*result?, refused))
             }
             _ => Err(MetadataReadError::Unavailable),
         }

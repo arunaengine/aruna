@@ -9,7 +9,7 @@ use aruna_core::onboarding::OnboardingSecretError;
 use aruna_ops_identity::auth::create_token::CreateTokenError;
 use aruna_ops_identity::node_layout::LayoutError;
 use aruna_storage::errors::StorageLibError;
-use aruna_storage::snapshot::SnapshotError;
+use commonstorage::backup::BackupError;
 use thiserror::Error;
 use tokio::task::JoinError;
 
@@ -52,13 +52,13 @@ pub enum CliError {
     #[error(transparent)]
     SetupError(#[from] Box<SetupError>),
     #[error(transparent)]
-    FjallError(#[from] fjall::Error),
+    Database(#[from] commonstorage::Error),
     #[error(transparent)]
     StorageError(#[from] StorageLibError),
     #[error(transparent)]
     IoError(#[from] std::io::Error),
     #[error(transparent)]
-    SnapshotError(#[from] SnapshotError),
+    BackupError(#[from] BackupError),
     #[error(transparent)]
     TokioJoinError(#[from] JoinError),
     #[error(transparent)]
@@ -86,6 +86,23 @@ pub enum CliError {
          an existing node"
     )]
     MissingDatabase(String),
+    #[error("the comparison is not complete")]
+    NotCompared,
+}
+
+/// Backups, bundles and copies report one error type, so a store that does not open for them
+/// keeps its reason as an I/O error kind.
+impl From<ExplorerError> for BackupError {
+    fn from(error: ExplorerError) -> Self {
+        let kind = match error {
+            ExplorerError::Io(error) => return error.into(),
+            ExplorerError::Database(error) => return error.into(),
+            ExplorerError::MissingDatabase(_) => std::io::ErrorKind::NotFound,
+            ExplorerError::InUse(_) => std::io::ErrorKind::WouldBlock,
+            _ => std::io::ErrorKind::Other,
+        };
+        std::io::Error::new(kind, error).into()
+    }
 }
 
 /// The text of a failed command: the error, then each cause on its own line. A cause whose text

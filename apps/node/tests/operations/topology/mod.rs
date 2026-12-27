@@ -8,6 +8,7 @@ use crate::convergence;
 
 use aruna_core::keys::generate_signing_key;
 use std::collections::{BTreeMap, HashSet};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,6 +31,7 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::metadata::AuthToken;
 use aruna_core::metadata::api::CreateDocumentPayload;
+use aruna_core::persistence::{CACHE_BYTES, SLOW_CALL};
 use aruna_core::placement::resolver::{
     PlacementResolutionContext, meta_bucket_subject, strategy_for_target,
 };
@@ -62,6 +64,7 @@ use aruna_ops_identity::groups::add_member::{AddUserInput, AddUserOperation};
 use aruna_ops_identity::groups::create_group::{CreateGroupConfig, CreateGroupOperation};
 use aruna_ops_identity::placement::expand_placement::ExpandPlacementOperation;
 use aruna_ops_identity::placement::mutation::PlacementMutationOperation;
+use aruna_ops_identity::placement::process_placements::ReconcilePlacementsOperation;
 use aruna_ops_identity::realm::announce_presence::{
     AnnouncePresenceConfig, AnnouncePresenceOperation,
 };
@@ -74,14 +77,17 @@ use aruna_runner::driver::{DriverContext, drive, drive_retry};
 use aruna_runner::jobs::runtime::JobsRuntime;
 use aruna_scheduler::TaskHandle;
 use aruna_scheduler::shutdown::Shutdown;
+use aruna_storage::errors::StorageLibError;
+use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::persistence::FjallPersistPolicy;
 use aruna_storage::storage::worker::FjallStorage;
 use aruna_test_harness::documents::sync_topics;
 use aruna_test_harness::projection::{project_logged_events, replay_event_log};
+use commonstorage::DatabaseKind;
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
-use futures_util::future::join_all;
+use futures_util::future::{join_all, try_join_all};
 use irokle::net::IrohRuntimeConfig;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use tempfile::TempDir;
@@ -185,18 +191,18 @@ impl Topology {
         );
         let user_id = UserId::local(Ulid::generate(), realm_id);
 
-        let mut nodes = Vec::with_capacity(management + users);
-        for index in 0..(management + users) {
-            let kind = if index < management {
-                RealmNodeKind::Management
-            } else {
-                RealmNodeKind::User { owner: user_id }
+        // The nodes do not depend on each other until they are meshed.
+        let nodes = try_join_all((0..management + users).map(|index| {
+            let kind = match index < management {
+                true => RealmNodeKind::Management,
+                false => RealmNodeKind::User { owner: user_id },
             };
-            nodes.push(spawn_sync_node(realm_id, kind, sync).await?);
-        }
+            spawn_sync_node(realm_id, kind, sync)
+        }))
+        .await?;
         mesh(nodes.iter().map(|node| &node.net)).await;
 
-        for node in &nodes {
+        try_join_all(nodes.iter().map(|node| {
             hang_cap(
                 "announce realm presence",
                 drive(
@@ -208,8 +214,8 @@ impl Topology {
                     node.context.as_ref(),
                 ),
             )
-            .await?;
-        }
+        }))
+        .await?;
         let config =
             install_realm_config(&nodes, realm_id, user_id, replication_factor, shard_count)
                 .await?;
@@ -245,6 +251,11 @@ impl Topology {
             .iter()
             .find(|node| node.node_id() == node_id)
             .expect("node id belongs to this topology")
+    }
+
+    /// Tells every node to give up early on `silent`, which the test is about to stop.
+    pub async fn limit_dials(&self, silent: NodeId) {
+        limit_dials(self.nodes.iter().map(|node| &node.net), silent).await;
     }
 
     pub fn actor(&self, node: &TestNode) -> Actor {
@@ -343,7 +354,7 @@ impl Topology {
         self.bearer_string_for(self.user_id)
     }
 
-    fn bearer_string_for(&self, user_id: UserId) -> String {
+    pub fn bearer_string_for(&self, user_id: UserId) -> String {
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         let claims = TokenClaims {
             sub: user_id.to_string(),
@@ -1132,7 +1143,6 @@ pub async fn spawn_sync_node(
             realm_id,
             discovery_method: DiscoveryMethod::None,
             relay_method: RelayMethod::None,
-            sync_storage_path: Some(temp_dir.path().join("document-sync")),
             document_sync_runtime: sync,
             ..NetConfig::default()
         },
@@ -1160,7 +1170,7 @@ pub async fn spawn_sync_node(
         temp_dir.path().join("metadata"),
         net.node_id(),
         Some(net.document_sync_node()),
-        Some(net.document_sync_database()),
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )?;
     storage.install_metadata_indexes(temp_dir.path().join("metadata"));
@@ -1415,6 +1425,7 @@ async fn seed_config_topic(
                 }],
                 peers: Vec::new(),
                 expected: Vec::new(),
+                rows: Vec::new(),
             },
         )))
         .await
@@ -1426,9 +1437,20 @@ async fn seed_config_topic(
         if node.node_id() == seeder.node_id() || !node.is_sync_eligible() {
             continue;
         }
-        sync_topics(node.context.as_ref(), vec![topic], Vec::new()).await?;
+        join_topic(node, topic).await?;
     }
     Ok(())
+}
+
+/// Pulls `topic` from the peers of `node`. The nodes exchange a new topic on their own as well,
+/// which can end one pull early, so the node asks again as it does in production.
+pub async fn join_topic(node: &TestNode, topic: irokle::TopicId) -> TestResult<()> {
+    let label = format!("node {} never got the topic {topic}", node.net.node_id());
+    wait_for_convergence(&label, || async {
+        let pulled = sync_topics(node.context.as_ref(), vec![topic], Vec::new()).await;
+        Ok(usize::from(pulled.is_err()))
+    })
+    .await
 }
 
 /// Runs one reconcile pass on every node concurrently, as the other reconcile
@@ -1496,9 +1518,17 @@ pub async fn replicate_config(nodes: &[TestNode], realm_id: RealmId) {
     // Pull from the running fixture nodes only: a stopped realm node would hold every poll
     // for the full peer sync timeout, while the reconciler under test still dials it.
     let eligible = nodes.iter().filter(|node| node.is_sync_eligible());
-    let peers: Vec<NodeId> = eligible.clone().map(TestNode::node_id).collect();
-    join_all(eligible.map(|node| sync_topics(node.context.as_ref(), vec![topic], peers.clone())))
-        .await;
+    let peers: &Vec<NodeId> = &eligible.clone().map(TestNode::node_id).collect();
+    join_all(eligible.map(|node| async move {
+        let context = node.context.as_ref();
+        let synced = sync_topics(context, vec![topic], peers.clone()).await;
+        // A node wakes its placement pass after each config it applies, and nothing else will.
+        if !synced.is_ok_and(|done| done.applied() == 0) {
+            let wake = ReconcilePlacementsOperation::new(realm_id, node.node_id(), false);
+            let _ = drive(wake, context).await;
+        }
+    }))
+    .await;
 }
 
 pub async fn write(
@@ -1671,10 +1701,8 @@ pub async fn build_realm_nodes(
     realm_id: &RealmId,
     count: usize,
 ) -> Result<Vec<TestNode>, BoxError> {
-    let mut nodes = Vec::with_capacity(count);
-    for _ in 0..count {
-        nodes.push(spawn_load_node(*realm_id, false).await?);
-    }
+    let spawned = (0..count).map(|_| spawn_load_node(*realm_id, false));
+    let nodes = try_join_all(spawned).await?;
     mesh(nodes.iter().map(|node| &node.net)).await;
     announce_nodes(&nodes, realm_id).await?;
     install_default_config(&nodes, realm_id).await?;
@@ -1696,6 +1724,33 @@ pub fn load_policy() -> FjallPersistPolicy {
     mode.parse().unwrap_or_default()
 }
 
+/// The address load nodes listen on: `ARUNA_ADDRESS` when they run on several machines, or a free
+/// port of this machine.
+fn load_address() -> SocketAddr {
+    let address = std::env::var("ARUNA_ADDRESS");
+    let address = address.as_deref().unwrap_or("127.0.0.1:0");
+    address
+        .parse()
+        .expect("ARUNA_ADDRESS is an address and a port")
+}
+
+/// The database of load nodes and of the storage and restart tests: `ARUNA_DATABASE`, or the
+/// default. A wrong name fails, so no run measures another database than the one it names.
+pub fn load_database() -> DatabaseKind {
+    std::env::var("ARUNA_DATABASE").map_or_else(
+        |_| DatabaseKind::default(),
+        |name| name.parse().expect("ARUNA_DATABASE names a database"),
+    )
+}
+
+/// Opens the store at `path` on the database of [`load_database`].
+pub fn open_store(
+    path: &str,
+    policy: FjallPersistPolicy,
+) -> Result<StorageHandle, StorageLibError> {
+    FjallStorage::open_database(load_database(), path, policy, CACHE_BYTES, SLOW_CALL)
+}
+
 /// A management node on `dir` with production storage pools, a metadata store and running
 /// task queues; a fixed `secret_key` lets a restart keep the node id. With `hold_shutdown`
 /// the node installs the production net holder under a `Shutdown` it keeps for draining.
@@ -1708,17 +1763,15 @@ pub async fn spawn_node_with(
     let fjall_dir = dir.join("fjall");
     std::fs::create_dir_all(&fjall_dir)?;
     let policy = load_policy();
-    let storage =
-        FjallStorage::open_with_policy(fjall_dir.to_str().ok_or("invalid storage path")?, policy)?;
+    let storage = open_store(fjall_dir.to_str().ok_or("invalid storage path")?, policy)?;
     let net = NetHandle::new(
         NetConfig {
-            bind_addr: "127.0.0.1:0".parse().expect("valid bind addr"),
+            bind_addr: load_address(),
             fjall_persist_policy: policy,
             secret_key,
             realm_id,
             discovery_method: DiscoveryMethod::None,
             relay_method: RelayMethod::None,
-            sync_storage_path: Some(dir.join("document-sync")),
             ..NetConfig::default()
         },
         storage.clone(),
@@ -1729,7 +1782,7 @@ pub async fn spawn_node_with(
         dir.join("metadata"),
         net.node_id(),
         Some(net.document_sync_node()),
-        Some(net.document_sync_database()),
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default()
             .with_sync_all(policy == FjallPersistPolicy::SyncAll),
     )?;
@@ -1817,29 +1870,30 @@ pub async fn install_replica_config(
         store_realm_config(&node.net, &node.context, *realm_id, &config).await?;
     }
 
+    settle_replicas(nodes, *realm_id).await;
+
+    Ok(config)
+}
+
+/// Repeats the restore and placement passes of a realm-config apply until no node asks for one
+/// more. All nodes run each pass at the same time, as the nodes of a realm do.
+pub async fn settle_replicas(nodes: &[TestNode], realm_id: RealmId) {
     for _ in 0..5 {
-        for node in nodes {
-            aruna_runner::driver::drive(
-                aruna_ops_identity::shard::restore::RestoreTopicsOperation::new(
-                    node.net.node_id(),
-                    *realm_id,
-                ),
-                &node.context,
-            )
-            .await
-            .expect("shard topics restore");
+        let restored = join_all(nodes.iter().map(|node| {
+            let restore = aruna_ops_identity::shard::restore::RestoreTopicsOperation::new(
+                node.net.node_id(),
+                realm_id,
+            );
+            drive(restore, node.context.as_ref())
+        }));
+        for restored in restored.await {
+            restored.expect("shard topics restore");
         }
-        let mut retry = false;
-        for node in nodes {
-            retry |= aruna_runner::driver::drive(aruna_ops_identity::placement::process_placements::ReconcilePlacementsOperation::new(*realm_id, node.net.node_id(), true), &node.context).await.unwrap_or_else(|_| aruna_ops_identity::placement::process_placements::PlacementReconcileOutcome::storage_failure())
-            .retry_scheduled;
-        }
-        if !retry {
+        let passes = reconcile_nodes(nodes, realm_id).await;
+        if !passes.iter().any(|pass| pass.retry_scheduled) {
             break;
         }
     }
-
-    Ok(config)
 }
 
 /// Installs the default realm config with every node as a management node in its own job
@@ -1904,6 +1958,17 @@ pub async fn stop_node(node: &TestNode) {
         let _ = task_handle.shutdown(convergence::NO_PROGRESS_TIMEOUT).await;
     }
     node.net.shutdown().await;
+}
+
+/// How long a node dials one that the test stopped. It never answers, so a short limit changes no
+/// result, whatever the speed of the machine.
+const SILENT_DIAL: Duration = Duration::from_millis(100);
+
+/// Tells every net to give up early on `silent`, which the test is about to stop.
+pub async fn limit_dials<'a>(nets: impl IntoIterator<Item = &'a NetHandle>, silent: NodeId) {
+    for net in nets {
+        net.limit_dials(silent, SILENT_DIAL).await;
+    }
 }
 
 /// Drains a held shutdown owner and the task queues first, then stops the net.
@@ -2133,7 +2198,7 @@ pub async fn spawn_replica_with(
                 temp_dir.path().join("metadata"),
                 net.node_id(),
                 Some(net.document_sync_node()),
-                Some(net.document_sync_database()),
+                storage.clone(),
                 Default::default(),
             )?)
         }
@@ -2186,10 +2251,8 @@ pub async fn spawn_replicas(
     metadata: bool,
     holder: bool,
 ) -> TestResult<Vec<TestNode>> {
-    let mut nodes = Vec::with_capacity(count);
-    for _ in 0..count {
-        nodes.push(spawn_replica(realm_id, metadata, holder).await?);
-    }
+    let spawned = (0..count).map(|_| spawn_replica(realm_id, metadata, holder));
+    let nodes = try_join_all(spawned).await?;
     mesh(nodes.iter().map(|node| &node.net)).await;
     Ok(nodes)
 }

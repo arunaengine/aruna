@@ -1,4 +1,4 @@
-//! Flushes the document sync journal, either inside the request or on a deferred thread.
+//! Flushes the graph store in the node database, inside the request or on a deferred thread.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -8,34 +8,27 @@ use std::time::Instant;
 
 use aruna_core::metadata::{MetadataEffect, MetadataError, MetadataRequestDurability};
 use aruna_core::telemetry::{record_elapsed_ms, record_error};
+use craqle::CraqleNode;
 use tracing::{debug_span, field, warn};
 
 use crate::GraphInner;
 
-pub(crate) fn flush_sync_journal(
-    inner: &GraphInner,
+/// Writes the node database, which holds the graph store, as far to disk as the store asks for.
+pub(crate) fn flush_node(
+    node: &CraqleNode,
     effect_name: &'static str,
     graph_iri: Option<&str>,
 ) -> Result<(), MetadataError> {
-    let Some(db) = &inner.document_sync_db else {
-        return Ok(());
-    };
     let span = debug_span!(
-        "metadata.backend.document_sync.flush",
+        "metadata.backend.flush",
         effect = effect_name,
         graph_iri = graph_iri.unwrap_or("<none>"),
-        mode = if inner.sync_all { "sync_all" } else { "buffer" },
+        mode = ?node.graph_store_persist_mode(),
         elapsed_ms = field::Empty,
         result = field::Empty,
     );
     let started = Instant::now();
-    let result = span.in_scope(|| {
-        db.persist(if inner.sync_all {
-            fjall::PersistMode::SyncAll
-        } else {
-            fjall::PersistMode::Buffer
-        })
-    });
+    let result = span.in_scope(|| node.persist_store().map_err(Box::new));
     record_elapsed_ms(&span, "elapsed_ms", started);
     match result {
         Ok(()) => {
@@ -45,39 +38,31 @@ pub(crate) fn flush_sync_journal(
         Err(error) => {
             record_error(&span, &error.to_string());
             Err(MetadataError::Persist(format!(
-                "failed to flush document sync journal: {error}"
+                "failed to flush the graph store: {error}"
             )))
         }
     }
 }
 
-pub(crate) fn flush_metadata_persistence(
+pub(crate) fn flush_database(
     inner: &GraphInner,
     effect_name: &'static str,
     graph_iri: Option<&str>,
 ) -> Result<(), MetadataError> {
-    inner
-        .node
-        .persist_fjall()
-        .map_err(|error| MetadataError::Persist(error.to_string()))?;
-    flush_sync_journal(inner, effect_name, graph_iri)
+    inner.with_node(|node| flush_node(node, effect_name, graph_iri))
 }
 
-pub(crate) fn effect_persists_sync(effect: &MetadataEffect) -> bool {
+/// Whether the store leaves the effect to a flush; durable crate writes and deletions flush
+/// themselves.
+pub(crate) fn effect_needs_flush(effect: &MetadataEffect) -> bool {
     match effect {
-        MetadataEffect::ValidateCreateCrate { .. } | MetadataEffect::ValidateRoCrate { .. } => {
-            false
-        }
-        MetadataEffect::CreateCrate { request } => {
-            request_persists_sync(request.durability)
-        }
-        MetadataEffect::ApplyRoCrate { request } => {
-            request_persists_sync(request.durability)
-        }
-        MetadataEffect::SetGraphPolicy { .. }
-        | MetadataEffect::AddGraphPeer { .. }
-        | MetadataEffect::DeleteGraph { .. } => true,
-        MetadataEffect::GraphTopic { .. }
+        MetadataEffect::SetGraphPolicy { .. } | MetadataEffect::AddGraphPeer { .. } => true,
+        MetadataEffect::ValidateCreateCrate { .. }
+        | MetadataEffect::ValidateRoCrate { .. }
+        | MetadataEffect::CreateCrate { .. }
+        | MetadataEffect::ApplyRoCrate { .. }
+        | MetadataEffect::DeleteGraph { .. }
+        | MetadataEffect::GraphTopic { .. }
         | MetadataEffect::BindTopic { .. }
         | MetadataEffect::MintTopic { .. }
         | MetadataEffect::AddTopicPeers { .. }
@@ -85,6 +70,7 @@ pub(crate) fn effect_persists_sync(effect: &MetadataEffect) -> bool {
         | MetadataEffect::ExportRoCrate { .. }
         | MetadataEffect::ExportRoCrateSummary { .. }
         | MetadataEffect::ExportSummaryAt { .. }
+        | MetadataEffect::KeepSummary { .. }
         | MetadataEffect::DescribeTitle { .. }
         | MetadataEffect::IriReferences { .. }
         | MetadataEffect::ExportRoCratePage { .. }
@@ -94,10 +80,11 @@ pub(crate) fn effect_persists_sync(effect: &MetadataEffect) -> bool {
         | MetadataEffect::ContainsDot { .. }
         | MetadataEffect::GraphSnapshot { .. }
         | MetadataEffect::ExportVersioned { .. }
-        // A device runs no document sync, so an installed snapshot has no
-        // journal entry to flush.
+        // Installed snapshots and merged batches flush themselves too.
         | MetadataEffect::InstallSnapshot { .. }
-        // A merged batch publishes nothing back to irokle.
+        // The run that owns staged changes commits them.
+        | MetadataEffect::StageGraphs { .. }
+        | MetadataEffect::ChangedGraphs { .. }
         | MetadataEffect::PlanBatch { .. }
         | MetadataEffect::MergeBatch { .. }
         // Checks of unsaved candidates and this node's caches change no graph.
@@ -110,7 +97,6 @@ pub(crate) fn effect_persists_sync(effect: &MetadataEffect) -> bool {
         | MetadataEffect::CacheGeneration
         | MetadataEffect::CacheRecords { .. }
         | MetadataEffect::UncacheRecord { .. }
-        | MetadataEffect::CachedGroup { .. }
         | MetadataEffect::QueryCacheGet { .. }
         | MetadataEffect::QueryCachePut { .. }
         | MetadataEffect::QueryCacheStamp
@@ -120,9 +106,8 @@ pub(crate) fn effect_persists_sync(effect: &MetadataEffect) -> bool {
         | MetadataEffect::DeletionMark { .. }
         | MetadataEffect::MarkDeletion { .. }
         | MetadataEffect::ForgetGraph { .. }
-        | MetadataEffect::RegistrySnapshot
-        | MetadataEffect::StoreRegistry { .. }
-        | MetadataEffect::RefreshLifecycle { .. }
+        | MetadataEffect::RecordCounts
+        | MetadataEffect::KeepCounts { .. }
         | MetadataEffect::QueryScope { .. }
         | MetadataEffect::SearchScope { .. }
         | MetadataEffect::DescribeHits { .. } => false,
@@ -185,7 +170,7 @@ fn run_deferred_flush(inner: &GraphInner, effect_name: &'static str, graph_iri: 
         result = field::Empty,
     );
     let started = Instant::now();
-    let result = span.in_scope(|| flush_metadata_persistence(inner, effect_name, graph_iri));
+    let result = span.in_scope(|| flush_database(inner, effect_name, graph_iri));
     record_elapsed_ms(&span, "elapsed_ms", started);
     match result {
         Ok(()) => {
@@ -202,8 +187,4 @@ fn run_deferred_flush(inner: &GraphInner, effect_name: &'static str, graph_iri: 
             );
         }
     }
-}
-
-fn request_persists_sync(durability: MetadataRequestDurability) -> bool {
-    matches!(durability, MetadataRequestDurability::Durable)
 }

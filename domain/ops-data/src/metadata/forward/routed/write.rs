@@ -24,7 +24,6 @@ use crate::metadata::delete_document::{DeleteDocumentError, DeleteDocumentOperat
 use crate::metadata::deletion_guard::metadata_call;
 use crate::metadata::forward::replay::routed_record_matches;
 use crate::metadata::forward::write::{MetadataWriteError, unexpected_response};
-use crate::metadata::persistent_id::forward::pid_authority_node;
 use aruna_core::metadata::protocol::{
     MetadataTransportMessage, encode_message, peer_call, peer_reply,
 };
@@ -56,8 +55,9 @@ enum DeleteStage {
     Forward,
 }
 
-/// Deletes one document: here when this node holds it and is the persistent id authority,
-/// otherwise at its holders. A known record pins the holders to its frozen holder set.
+/// Deletes one document: here when this node holds it, otherwise at its holders, which it asks in
+/// the order of a change. A known record pins the holders to its frozen holder set while one of
+/// them is left.
 #[derive(Debug, PartialEq)]
 pub struct RouteDeleteOperation {
     actor: Actor,
@@ -101,23 +101,13 @@ impl RouteDeleteOperation {
             ));
         }
         let current_holders = resolve_shard_holders(&config, &placement);
-        let holders = self.record.as_ref().map_or_else(
-            || current_holders.clone(),
-            |record| holder_intersection(&current_holders, &record.holder_node_ids),
-        );
-        if self.record.is_some() && holders.is_empty() {
-            return Err(undeliverable(
-                "metadata document has no active frozen holder with history capacity",
-            ));
-        }
-        let authority = pid_authority_node(&config, realm_id, document_id)
-            .ok_or_else(|| undeliverable("persistent id authority is unavailable"))?;
+        let frozen = (self.record.as_ref())
+            .map(|record| holder_intersection(&current_holders, &record.holder_node_ids));
+        let holders = (frozen.filter(|holders| !holders.is_empty())).unwrap_or(current_holders);
         let local_node_id = self.actor.node_id;
         let local_holds = holders.contains(&local_node_id);
-        if local_node_id == authority
-            && local_holds
-            && let Some(record) = self.record.as_ref()
-        {
+        // Each holder deletes itself, so the changes its callers just made there count as seen.
+        if local_holds && let Some(record) = self.record.as_ref() {
             let delete =
                 DeleteDocumentOperation::new(self.actor.clone(), record.group_id, document_id);
             let retried = IoCall::retry_with(move || delete.fresh_copy(), &document_id.to_bytes());

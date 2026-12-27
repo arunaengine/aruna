@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::admin_documents::KnownClocks;
 use aruna_core::calls::{IoCall, IoError, IoResult};
 use aruna_core::errors::StorageError;
 use aruna_core::id_mint::IdMint;
@@ -10,6 +11,7 @@ use aruna_core::rows::values;
 use aruna_core::types::{Key, KeySpace, Value};
 
 use crate::auth::epoch_due::DueMarks;
+use crate::auth::known_clocks::known_clocks;
 
 /// What the write transaction waits for.
 #[derive(Debug, PartialEq)]
@@ -35,6 +37,10 @@ pub struct WriteStage {
     deletes: Vec<(KeySpace, Key)>,
     narrowed: bool,
     marks: DueMarks,
+    /// Whether the read also holds the state of the realm config, for a change of the realm roles.
+    names_clocks: bool,
+    /// What the author of that change knows, from the same read as the document.
+    pub known_clocks: KnownClocks,
     pub ids: IdMint,
     pub now_ms: u64,
 }
@@ -46,6 +52,8 @@ impl Default for WriteStage {
             deletes: Vec::new(),
             narrowed: false,
             marks: DueMarks::new(None, 0),
+            names_clocks: false,
+            known_clocks: KnownClocks::default(),
             ids: IdMint::default(),
             now_ms: 0,
         }
@@ -53,6 +61,14 @@ impl Default for WriteStage {
 }
 
 impl WriteStage {
+    /// The stage of a change of the realm roles, whose events name what its author knows.
+    pub fn with_clocks() -> Self {
+        Self {
+            names_clocks: true,
+            ..Self::default()
+        }
+    }
+
     /// Takes the run's time for the ids and the epoch marks.
     pub fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
@@ -70,6 +86,11 @@ impl WriteStage {
     /// The step after `result`; a failed epoch mark is a storage write error.
     pub fn step(&mut self, result: IoResult) -> Result<WriteStep, IoError> {
         match self.stage {
+            Stage::Read if self.names_clocks => {
+                let [document, state, config] = values::<3>(result)?;
+                self.known_clocks = known_clocks(config, None)?;
+                Ok(WriteStep::Read([document, state]))
+            }
             Stage::Read => Ok(WriteStep::Read(values::<2>(result)?)),
             Stage::Write if !self.deletes.is_empty() => {
                 result.done()?;

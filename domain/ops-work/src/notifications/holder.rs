@@ -318,10 +318,7 @@ impl HolderReadOperation {
                 up_to_ms: None,
                 now_ms,
             });
-            return Ok(Next::Call(IoCall::retry(
-                mark,
-                &self.recipient.to_storage_key(),
-            )));
+            return Ok(Next::Call(IoCall::child(mark)));
         }
         match self.next_cursor.take() {
             Some(next) => {

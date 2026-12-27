@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use aruna_core::calls::ChildOutcome;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{
@@ -12,8 +13,12 @@ use aruna_core::keyspaces::{
 use aruna_core::plugin_runs::{SourceEvent, SourceKind};
 use aruna_core::structs::sync_relationship::{SyncMode, SyncRelationship, SyncState};
 use aruna_core::time::unix_timestamp_millis;
+use aruna_core::types::Value;
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::{RowChanges, child_changes, read_value};
+use aruna_runner::testing::{assert_serial, run_between};
 use aruna_storage::storage::handle::StorageHandle;
+use byteview::ByteView;
 
 use super::super::drain::{
     AdvanceCursorOperation, BlobDrainResult, BlobJobScan, JobRelationshipsOperation,
@@ -1053,22 +1058,19 @@ fn queue_rejects_event() {
 #[test]
 fn job_carries_consent() {
     // A granted request commits with the job, in one write.
-    let mut operation = QueueBlobOperation::new(on_demand_input(), None).with_plaintext(true);
-    let turn = operation.first();
-    assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
-    let turn = operation.next(IoResult::Values(vec![None]));
-    let Ok(Next::Call(IoCall::Write(rows))) = &turn else {
-        panic!("expected the job write, got {turn:?}")
-    };
-    let spaces: Vec<_> = rows.iter().map(|row| row.0).collect();
+    let changes = queued_changes(Some(true), false);
+    let spaces: Vec<_> = changes.writes.iter().map(|row| row.0).collect();
     assert_eq!(
         spaces,
         [
-            REPLICATION_JOB_KEYSPACE,
-            aruna_core::keyspaces::PLAINTEXT_COPY_KEYSPACE
+            aruna_core::keyspaces::PLAINTEXT_COPY_KEYSPACE,
+            REPLICATION_JOB_KEYSPACE
         ]
     );
-    assert!(is_drain(&operation.next(IoResult::Done)));
+    let mut operation = QueueBlobOperation::new(on_demand_input(), None).with_plaintext(true);
+    operation.first().unwrap();
+    let queued = IoResult::Child(ChildOutcome::new(Ok::<_, BlobQueueError>(())));
+    assert!(is_drain(&operation.next(queued)));
     assert_eq!(
         operation.next(timer_set()),
         Ok(Next::Done(QueueBlobResult {
@@ -1078,28 +1080,43 @@ fn job_carries_consent() {
     );
 }
 
+/// What queueing a copy changes while the preferred job of its key is stored or not.
+fn queued_changes(plaintext: Option<bool>, preferred: bool) -> RowChanges {
+    let kept = BlobJobRecord {
+        attempts: 3,
+        ..BlobJobRecord::new(on_demand_input(), None, u64::MAX, Ulid::from_parts(1, 1))
+    };
+    let (_, key, stored) = blob_job_entry(&kept).unwrap();
+    let operation = QueueBlobOperation::new(on_demand_input(), None);
+    let mut operation = match plaintext {
+        Some(plaintext) => operation.with_plaintext(plaintext),
+        None => operation,
+    };
+    let Ok(Next::Call(queue)) = operation.first() else {
+        panic!("expected the queue change");
+    };
+    child_changes(queue, |read| {
+        (preferred && *read == key).then(|| stored.clone())
+    })
+}
+
 #[test]
-fn withdrawn_consent_first() {
-    // A withdrawn request is deleted before the job is looked at.
-    let mut operation = QueueBlobOperation::new(on_demand_input(), None).with_plaintext(false);
-    let turn = operation.first();
-    assert!(matches!(turn, Ok(Next::Call(IoCall::Delete(_)))));
-    let turn = operation.next(IoResult::Done);
-    assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
+fn withdrawn_consent_deleted() {
+    // A withdrawn request goes with the write of the job.
+    let changes = queued_changes(Some(false), false);
+    let spaces: Vec<_> = changes.deletes.iter().map(|(space, _)| *space).collect();
+    assert_eq!(spaces, [aruna_core::keyspaces::PLAINTEXT_COPY_KEYSPACE]);
+    assert_eq!(changes.writes[0].0, REPLICATION_JOB_KEYSPACE);
 }
 
 #[test]
 fn kept_job_consents() {
     // A preferred job stays, and only the granted request is written for it.
-    let mut operation = QueueBlobOperation::new(on_demand_input(), None).with_plaintext(true);
-    let turn = operation.keep_existing();
-    let Ok(Next::Call(IoCall::Write(rows))) = &turn else {
-        panic!("expected the request write, got {turn:?}")
-    };
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, aruna_core::keyspaces::PLAINTEXT_COPY_KEYSPACE);
-    let mut plain = QueueBlobOperation::new(on_demand_input(), None);
-    assert!(is_drain(&plain.keep_existing()));
+    let changes = queued_changes(Some(true), true);
+    assert_eq!(changes.writes.len(), 1);
+    let space = aruna_core::keyspaces::PLAINTEXT_COPY_KEYSPACE;
+    assert_eq!(changes.writes[0].0, space);
+    assert_eq!(queued_changes(None, true), RowChanges::default());
 }
 
 #[test]
@@ -2724,6 +2741,54 @@ async fn repairs_duplicate_job() {
     assert_eq!(scan.jobs.len(), 1);
     assert_eq!(scan.jobs[0].1.attempts, 1);
     assert_eq!(scan.jobs[0].0, blob_job_key(&preferred).unwrap().as_ref());
+}
+
+// A job that advanced under its own key while a copy under another key is repaired stays.
+#[tokio::test]
+async fn advanced_job_stays() {
+    let job = BlobJobRecord::new(on_demand_input(), None, 5, Ulid::from_parts(1, 1));
+    let tried = |attempts| BlobJobRecord {
+        attempts,
+        ..job.clone()
+    };
+    let legacy = (
+        REPLICATION_JOB_KEYSPACE,
+        ByteView::from(b"legacy-job".to_vec()),
+        ByteView::from(tried(1).to_bytes().unwrap()),
+    );
+    let repair = async |context: DriverContext| {
+        scan_due_jobs(&context.storage_handle, 5, 2).await.unwrap();
+    };
+    let advance = async |context: DriverContext| {
+        let write = write_blob_job(&context.storage_handle, &tried(5)).await;
+        write.unwrap();
+    };
+    assert_serial(&[legacy], repair, advance).await;
+}
+
+// A copy request never replaces a job that was tried and waits, also one that appears while the
+// request is stored.
+#[tokio::test]
+async fn waiting_job_stays() {
+    for at in 0.. {
+        let storage = MemoryStorage::open();
+        let context = test_context(storage.clone());
+        let waiting = BlobJobRecord {
+            attempts: 3,
+            ..BlobJobRecord::new(on_demand_input(), None, u64::MAX, Ulid::from_parts(1, 1))
+        };
+        let queue = QueueBlobOperation::new(on_demand_input(), None).with_plaintext(true);
+        let retry = async { write_blob_job(&storage, &waiting).await.unwrap() };
+        let queued = run_between(&storage, at, drive(queue, &context), retry).await;
+        if queued.is_none() {
+            assert!(at > 0, "the request makes storage calls");
+            return;
+        }
+        let key = blob_job_key(&waiting).unwrap().to_vec();
+        let stored = read_value(&storage, REPLICATION_JOB_KEYSPACE, key).await;
+        let stored = BlobJobRecord::from_bytes(&stored.expect("a job")).unwrap();
+        assert_eq!(stored, waiting, "at call {at}");
+    }
 }
 
 #[tokio::test]

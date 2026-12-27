@@ -77,6 +77,14 @@ fn child_result<T: 'static, E: 'static>(member: GroupResult) -> Option<Result<T,
     member.child_outcome()
 }
 
+/// Whether a caller may read the public and the private documents of a group: all or none of
+/// them, or `None` when that depends on the document.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GroupAccess {
+    pub public: Option<bool>,
+    pub private: Option<bool>,
+}
+
 /// The read rules of a caller per group and the request policies per scope.
 #[derive(Debug, Default, PartialEq)]
 pub struct ReadAccess {
@@ -89,6 +97,58 @@ impl ReadAccess {
     /// The number of groups the caller's read rules cover.
     pub fn group_count(&self) -> usize {
         self.permissions.group_count()
+    }
+
+    /// What tells the records this caller may read apart from those of others, so callers with
+    /// the same rights share it.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        self.permissions.hash_into(&mut hasher);
+        let mut scopes: Vec<_> = self.evaluators.iter().collect();
+        scopes.sort_unstable_by_key(|(scope, _)| **scope);
+        let mut judged = false;
+        for ((realm_id, group_id), evaluator) in scopes {
+            hasher.update(realm_id.as_bytes());
+            hasher.update(&group_id.to_bytes());
+            for policies in evaluator.hashes() {
+                judged |= policies.is_some();
+                hasher.update(&[u8::from(policies.is_some())]);
+                hasher.update(&policies.unwrap_or_default());
+            }
+        }
+        // Policies may tell callers apart, their session included.
+        let caller = self.auth.as_ref().filter(|_| judged);
+        let user = caller.map(|auth| (auth.user_id.to_string(), auth.session.as_ref()));
+        let session = user.map(|(user, session)| {
+            let session = session.map(|session| (session.sid.clone(), session.kind.to_string()));
+            (user, session)
+        });
+        hasher.update(format!("{session:?}").as_bytes());
+        *hasher.finalize().as_bytes()
+    }
+
+    /// What the caller may read of a whole group, as far as that is the same for all its
+    /// documents.
+    pub fn group_access(&self, realm_id: RealmId, group_id: GroupId) -> GroupAccess {
+        let nothing = GroupAccess {
+            public: Some(false),
+            private: Some(false),
+        };
+        let Some(evaluator) = self.evaluators.get(&(realm_id, group_id)) else {
+            return nothing;
+        };
+        if evaluator.reads_path() {
+            return GroupAccess::default();
+        }
+        let below = format!("/{realm_id}/g/{group_id}/meta/");
+        let request = metadata_read_request(&below, self.auth.as_ref());
+        if evaluator.evaluate(&request).is_err() {
+            return nothing;
+        }
+        GroupAccess {
+            public: Some(true),
+            private: self.permissions.reads_all(group_id, &below),
+        }
     }
 
     /// Whether the caller may read `record`: RBAC or public visibility, then the metadata.read
@@ -124,6 +184,20 @@ impl ReadAccessOperation {
             .filter(|record| record.realm_id == realm_id)
             .map(|record| (record.realm_id, record.group_id))
             .collect();
+        Self::within(realm_id, auth, scopes)
+    }
+
+    /// The access to every record of `groups` in `realm_id`.
+    pub fn for_groups(realm_id: RealmId, auth: Option<AuthContext>, groups: Vec<GroupId>) -> Self {
+        let scopes = groups.into_iter().map(|group_id| (realm_id, group_id));
+        Self::within(realm_id, auth, scopes.collect())
+    }
+
+    fn within(
+        realm_id: RealmId,
+        auth: Option<AuthContext>,
+        scopes: BTreeSet<(RealmId, GroupId)>,
+    ) -> Self {
         Self {
             realm_id,
             auth,

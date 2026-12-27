@@ -74,6 +74,7 @@ fn event(snapshot: DistributionSnapshot) -> AdminDocumentEvent {
         origin_node_id: secret(1).public(),
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
+        known_clocks: None,
         actor: Actor {
             node_id: secret(1).public(),
             user_id: UserId::nil(realm()),

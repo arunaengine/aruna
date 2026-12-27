@@ -12,11 +12,12 @@ use crate::id::NodeId;
 use crate::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use crate::structs::placement::record::{
     BandPool, BindingScope, HandleRange, NodePlacementEntry, PlacementBinding, PlacementOverride,
-    PlacementStrategy, StrategyBinding,
+    PlacementRef, PlacementStrategy, StrategyBinding,
 };
 use crate::structs::placement::transition::{
-    BucketBarrier, BucketCompletion, BucketForceFinalize, CandidatePlacementMap, CompletionProof,
-    PlacementActivation, PlacementTransition, StallReport, TransitionPlan, TransitionStatus,
+    BucketBarrier, BucketCompletion, BucketForceFinalize, BucketPlan, CandidatePlacementMap,
+    CompletionProof, DrainLimit, PlacementActivation, PlacementTransition, StallReport,
+    TransitionPlan, TransitionStatus,
 };
 use crate::structured_id::PlacementHandle;
 use std::cmp::Ordering;
@@ -262,12 +263,7 @@ fn overlay_placement_transitions(
         }
     }
 
-    let mut transitions = reducer_state.materialized_transitions();
-    for path in reducer_state.conflicts.keys() {
-        if let Some((transition_id, TransitionPart::Plan)) = transition_part(path) {
-            transitions.retain(|transition| transition.plan.transition_id != transition_id);
-        }
-    }
+    let transitions = reducer_state.agreed_transitions();
     for transition in &transitions {
         config
             .placement_transitions
@@ -310,16 +306,7 @@ fn overlay_placement_transitions(
                 candidate_map_epoch: epoch,
                 transition_id: None,
             };
-            // The chain follows the epoch each plan moves the bucket from. Issuers' clocks differ,
-            // so a successor may carry the smaller id; ids only rank the rivals of one epoch.
-            let mut chain: Vec<_> = (transitions.iter())
-                .filter(|transition| transition.plan.strategy_id == strategy_id)
-                .filter_map(|transition| Some((transition.plan.bucket_plan(shard)?, transition)))
-                .collect();
-            chain.sort_by_key(|(bucket, transition)| {
-                (bucket.predecessor_epoch, transition.plan.transition_id)
-            });
-            for (bucket_plan, transition) in chain {
+            for (bucket_plan, transition) in bucket_chain(&transitions, strategy_id, shard) {
                 // Predecessor gate: a plan derived from another activation epoch never applies to this bucket, in any
                 // replay order, so concurrent same-base plans cannot chain (see BucketPlan).
                 if bucket_plan.predecessor_epoch != activation.activation_epoch {
@@ -337,6 +324,23 @@ fn overlay_placement_transitions(
         }
     }
     retain_referenced_maps(config);
+}
+
+/// The plans of a bucket by the epoch each moves it from. Issuers' clocks differ, so a successor
+/// may carry the smaller id; ids only rank the rivals of one epoch.
+fn bucket_chain(
+    transitions: &[PlacementTransition],
+    strategy_id: Ulid,
+    shard: u32,
+) -> Vec<(&BucketPlan, &PlacementTransition)> {
+    let mut chain: Vec<_> = (transitions.iter())
+        .filter(|transition| transition.plan.strategy_id == strategy_id)
+        .filter_map(|transition| Some((transition.plan.bucket_plan(shard)?, transition)))
+        .collect();
+    chain.sort_by_key(|(bucket, transition)| {
+        (bucket.predecessor_epoch, transition.plan.transition_id)
+    });
+    chain
 }
 
 /// Drops maps nothing can select from any more: no activation names them, no
@@ -761,6 +765,56 @@ impl AdminDocumentState {
         assembled
     }
 
+    /// The transitions without those whose plan has two values: nothing moves by such a plan.
+    fn agreed_transitions(&self) -> Vec<PlacementTransition> {
+        let mut transitions = self.materialized_transitions();
+        for path in self.conflicts.keys() {
+            if let Some((transition_id, TransitionPart::Plan)) = transition_part(path) {
+                transitions.retain(|transition| transition.plan.transition_id != transition_id);
+            }
+        }
+        transitions
+    }
+
+    /// Where the history of each server ends that gave a bucket away and said so, also after its
+    /// transition was released. Who is missing holds the bucket again, or never named a number.
+    pub fn drain_limits(&self) -> Vec<(PlacementRef, BTreeMap<NodeId, DrainLimit>)> {
+        let transitions = self.agreed_transitions();
+        let buckets: BTreeSet<_> = (transitions.iter())
+            .flat_map(|transition| {
+                let strategy_id = transition.plan.strategy_id;
+                (transition.plan.buckets.iter()).map(move |plan| (strategy_id, plan.bucket))
+            })
+            .collect();
+        let mut limits = Vec::new();
+        for (strategy_id, shard) in buckets {
+            let (mut epoch, mut left) = (1, BTreeMap::new());
+            for (plan, transition) in bucket_chain(&transitions, strategy_id, shard) {
+                // Only the moves that made the current holders count, as for the activation.
+                if plan.predecessor_epoch != epoch || transition.completion(shard).is_none() {
+                    continue;
+                }
+                epoch += 1;
+                for holder in plan.old_holders.iter().chain(&plan.target_holders) {
+                    left.remove(holder);
+                }
+                let departing = transition.departing_holders(shard).into_iter();
+                left.extend(departing.filter_map(|holder| {
+                    let id = &transition.plan.transition_id;
+                    let path = transition_drain_path(id, shard, &holder);
+                    let report = self.user_subject_ids.get(&path)?.value.as_deref()?;
+                    // Releases before this one stored no number, so nothing may end there.
+                    let limit = postcard::from_bytes(&hex::decode(report).ok()?).ok()?;
+                    Some((holder, limit))
+                }));
+            }
+            if !left.is_empty() {
+                limits.push((PlacementRef { strategy_id, shard }, left));
+            }
+        }
+        limits
+    }
+
     /// Completion time of a bucket: the newest carried event timestamp among
     /// its proofs. Carried data, so every replica derives the same instant
     /// without consulting a local clock.
@@ -862,8 +916,10 @@ pub fn placement_node_path(node_id: &NodeId) -> String {
     format!("realm_config.placement.nodes.{node_id}")
 }
 
+pub(super) const PLACEMENT_STRATEGY_PREFIX: &str = "realm_config.placement.strategies.";
+
 pub fn placement_strategy_path(strategy_id: &Ulid) -> String {
-    format!("realm_config.placement.strategies.{strategy_id}")
+    format!("{PLACEMENT_STRATEGY_PREFIX}{strategy_id}")
 }
 
 pub fn strategy_binding_path(scope: &BindingScope) -> String {
@@ -983,7 +1039,7 @@ pub fn parse_placement_node(path: &str) -> Option<NodeId> {
 }
 
 pub fn parse_placement_strategy(path: &str) -> Option<Ulid> {
-    let strategy_id = path.strip_prefix("realm_config.placement.strategies.")?;
+    let strategy_id = path.strip_prefix(PLACEMENT_STRATEGY_PREFIX)?;
     Ulid::from_string(strategy_id).ok()
 }
 
@@ -1033,6 +1089,16 @@ enum TransitionPart {
     Drain(u32, NodeId),
 }
 
+/// Whether `path` holds a report of one node on a transition, of which only the first one counts.
+pub(super) fn is_report(path: &str) -> bool {
+    use TransitionPart::{Barrier, Drain, Forced, Proof, Stall};
+    let part = transition_part(path).map(|(_, part)| part);
+    matches!(
+        part,
+        Some(Barrier(..) | Proof(..) | Forced(..) | Stall(..) | Drain(..))
+    )
+}
+
 fn transition_part(path: &str) -> Option<(Ulid, TransitionPart)> {
     let rest = path.strip_prefix("realm_config.placement.transitions.")?;
     let mut parts = rest.split('.');
@@ -1062,7 +1128,7 @@ fn decode_placement_entry(value: &str) -> Option<NodePlacementEntry> {
     serde_json::from_str(value).ok()
 }
 
-fn decode_placement_strategy(value: &str) -> Option<PlacementStrategy> {
+pub(super) fn decode_placement_strategy(value: &str) -> Option<PlacementStrategy> {
     serde_json::from_str(value).ok()
 }
 

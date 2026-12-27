@@ -344,6 +344,7 @@ fn iter_store(
                     None => true,
                     Some(IterStart::After(after)) => key > after,
                     Some(IterStart::At(at)) => key >= at,
+                    Some(IterStart::Before(_)) => unreachable!("no read goes backwards here"),
                 }
         })
         .take(limit + 1)
@@ -533,11 +534,11 @@ fn apply_vault(
         topic_id: topic,
         actor_id,
         realm_id: realm(),
-        node: None,
         identity: aruna_core::structs::sync_quarantine::SyncQuarantineIdentity {
             topic,
             actor: actor_id,
             actor_seq: 1,
+            position: 0,
         },
         event: aruna_core::document::DocumentEvent::Upsert {
             event_id: revision.revision_id,

@@ -23,16 +23,18 @@ use aruna_core::handle::StoragePort;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     APPLIED_OPS_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE,
-    GRAPH_LIFECYCLE_KEYSPACE, METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE,
-    QUARANTINE_USAGE_KEYSPACE, SYNC_QUARANTINE_KEYSPACE, SYNC_REVISION_KEYSPACE,
+    GRAPH_LIFECYCLE_KEYSPACE, METADATA_INDEX_KEYSPACE, QUARANTINE_USAGE_KEYSPACE,
+    SYNC_QUARANTINE_KEYSPACE,
 };
 use aruna_core::metadata::{
     GraphLifecycleRecord, MetadataDeleteRecord, MetadataEventPayload, MetadataEventRecord,
     MetadataLifecycleRecord,
 };
+use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
 use aruna_core::storage_entries::{
     document_lifecycle_entry, document_lifecycle_key, graph_lifecycle_key, metadata_document_key,
-    metadata_registry_key, registry_write_entries, sync_revision_key,
+    metadata_registry_key, registry_index_entries, registry_write_entries, shard_revision_read,
+    shard_revision_value,
 };
 use aruna_core::structs::identity::auth::{Actor, Permission, Role};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
@@ -50,7 +52,9 @@ use aruna_core::structs::sync_quarantine::{
 use aruna_core::types::Value;
 use aruna_core::user::id::UserId;
 use aruna_storage::storage::handle::StorageHandle;
+use aruna_storage::storage::worker::FjallStorage;
 use byteview::ByteView;
+use commonstorage::{DatabaseKind, KeyspaceOptions};
 use irokle::PeerId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
@@ -60,6 +64,8 @@ use tempfile::TempDir;
 use ulid::Ulid;
 
 pub(crate) const CHILD_PATH_ENV: &str = "ARUNA_NET_DOCUMENT_SYNC_RESTART_CHILD_PATH";
+/// The database the restart child writes on.
+pub(crate) const CHILD_DATABASE_ENV: &str = "ARUNA_NET_DOCUMENT_SYNC_RESTART_CHILD_DATABASE";
 pub(crate) const SYNC_CHILD_TEST: &str = "document_sync::tests::restart::buffered_publish_child";
 
 pub(crate) fn topic(seed: u8) -> ::irokle::TopicId {
@@ -84,8 +90,24 @@ pub(crate) fn test_storage() -> (TempDir, StorageHandle) {
 }
 
 pub(crate) fn storage_at(path: &Path) -> StorageHandle {
-    aruna_storage::storage::worker::FjallStorage::open(path.to_str().expect("utf-8 storage path"))
-        .expect("storage opens")
+    storage_on(DatabaseKind::default(), FjallPersistPolicy::default(), path)
+}
+
+/// Storage of a node in the folder `path` on a database of `kind`.
+pub(crate) fn storage_on(
+    kind: DatabaseKind,
+    policy: FjallPersistPolicy,
+    path: &Path,
+) -> StorageHandle {
+    let path = path.to_str().expect("utf-8 storage path");
+    FjallStorage::open_database(kind, path, policy, CACHE_BYTES, SLOW_CALL).expect("storage opens")
+}
+
+/// Stops the service and then the storage below it, so that the folder can be opened again.
+pub(crate) async fn stop_node(service: DocumentSyncService, storage: StorageHandle) {
+    service.shutdown().await;
+    drop(service);
+    storage.close().await;
 }
 
 pub(crate) fn restart_target() -> DocumentTarget {
@@ -143,23 +165,32 @@ pub(crate) async fn restart_endpoint() -> iroh::Endpoint {
 }
 
 pub(crate) async fn open_restart_service(root: &Path, storage_name: &str) -> DocumentSyncService {
+    open_restart_on(DatabaseKind::default(), root, storage_name).await
+}
+
+pub(crate) async fn open_restart_on(
+    database: DatabaseKind,
+    root: &Path,
+    storage_name: &str,
+) -> DocumentSyncService {
+    let options = sync_options();
     DocumentSyncService::open_with_policy(
         restart_endpoint().await,
-        storage_at(&root.join(storage_name)),
-        root.join("document-sync"),
+        storage_on(database, options.persist_policy, &root.join(storage_name)),
         &[],
-        sync_options(),
+        options,
         restart_realm(),
     )
     .expect("document sync service opens")
 }
 
-pub(crate) fn run_restart_child(root: &Path) {
+pub(crate) fn run_restart_child(database: DatabaseKind, root: &Path) {
     let status = Command::new(env::current_exe().expect("test binary path"))
         .arg(SYNC_CHILD_TEST)
         .arg("--exact")
         .arg("--nocapture")
         .env(CHILD_PATH_ENV, root)
+        .env(CHILD_DATABASE_ENV, database.label())
         .status()
         .expect("restart child process should run");
 
@@ -200,9 +231,15 @@ pub(crate) async fn read_storage_value(
     }
 }
 
-/// Drops a topic's applied-ops cursor so the next reconcile replays it from
-/// the start, whatever lineage the stored cursor carried.
+/// Drops a topic's applied-ops cursor and its mark of own events so the next reconcile replays it
+/// from the start, whatever lineage the stored cursor carried.
 pub(crate) async fn reset_test_cursor(service: &DocumentSyncService, topic_id: ::irokle::TopicId) {
+    let database = service.storage.database().expect("a local database");
+    let marks = database.keyspace("sync/document-sync-published", KeyspaceOptions::default());
+    let marks = marks.expect("the marks open");
+    marks
+        .remove(topic_id.as_bytes())
+        .expect("the mark is removed");
     match service
         .storage
         .send_storage_effect(StorageEffect::Delete {
@@ -287,12 +324,15 @@ pub(crate) fn test_admin_event(
     origin_seq: u64,
     op: AdminDocumentOperation,
 ) -> AdminDocumentEvent {
+    // The realm documents of these tests have no state, so there is nothing to name.
+    let known_clocks = target.names_clocks().then(Default::default);
     AdminDocumentEvent {
         event_id,
         target,
         origin_node_id: actor.node_id,
         origin_seq,
         observed: AdminDocumentClock::default(),
+        known_clocks,
         actor: actor.clone(),
         op,
     }
@@ -430,18 +470,13 @@ pub(crate) async fn assert_registry_present(
         metadata_document_key(record.document_id),
     )
     .await;
-    let holder_value = read_storage_value(
-        storage,
-        METADATA_HOLDERS_KEYSPACE,
-        metadata_registry_key(record.group_id, record.document_id),
-    )
-    .await
-    .expect("holder index exists");
-    let holders: Vec<NodeId> = postcard::from_bytes(&holder_value).expect("holders decode");
+    for (key_space, key, value) in registry_index_entries(record) {
+        let stored = read_storage_value(storage, key_space, key).await;
+        assert_eq!(stored, Some(value), "{key_space}");
+    }
 
     assert_eq!(primary, *record);
     assert_eq!(document_index, *record);
-    assert_eq!(holders, record.holder_node_ids);
 }
 
 pub(crate) async fn assert_registry_deleted(
@@ -463,15 +498,6 @@ pub(crate) async fn assert_registry_deleted(
             storage,
             DOCUMENT_INDEX_KEYSPACE,
             metadata_document_key(document_id),
-        )
-        .await
-        .is_none()
-    );
-    assert!(
-        read_storage_value(
-            storage,
-            METADATA_HOLDERS_KEYSPACE,
-            metadata_registry_key(group_id, document_id),
         )
         .await
         .is_none()
@@ -653,12 +679,14 @@ pub(crate) async fn read_document_lifecycle(
 pub(crate) async fn read_lifecycle_revision(
     storage: &StorageHandle,
     document_id: Ulid,
-) -> DocumentChange {
+    placement: &PlacementRef,
+) -> DocumentSyncRevision {
     let target = DocumentTarget::MetadataDocumentLifecycle { document_id };
-    let value = read_storage_value(storage, SYNC_REVISION_KEYSPACE, sync_revision_key(&target))
+    let (space, key) = shard_revision_read(&target, placement);
+    let value = read_storage_value(storage, space, key)
         .await
         .expect("lifecycle revision exists");
-    postcard::from_bytes(&value).expect("lifecycle revision decodes")
+    shard_revision_value(space, &value).expect("lifecycle revision decodes")
 }
 
 /// The user every policy fixture publishes under.
@@ -771,12 +799,10 @@ pub(crate) fn policy_fixture(
 pub(crate) async fn policy_service(
     realm_id: RealmId,
     storage: StorageHandle,
-    root: &Path,
 ) -> DocumentSyncService {
     DocumentSyncService::open_with_policy(
         test_endpoint(31).await,
         storage,
-        root.join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -833,12 +859,9 @@ pub(crate) async fn write_usage(storage: &StorageHandle, usage: SyncQuarantineUs
 
 pub(crate) async fn cursor_advanced(
     service: &DocumentSyncService,
-    storage: &StorageHandle,
     topic_id: ::irokle::TopicId,
 ) -> bool {
-    let Some(cursor) = read_test_cursor(storage, topic_id).await else {
-        return false;
-    };
+    let cursor = service.applied_test_clock(topic_id).await;
     let topic_clock = service
         .node()
         .storage()

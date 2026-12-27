@@ -105,7 +105,7 @@ fn group_created_name() {
         .apply(&create_group(2, 2, "Research", realm_id))
         .unwrap();
 
-    assert_eq!(state.materialized_group_name(), None);
+    assert_eq!(state.materialized_group_name().as_deref(), Some("Research"));
     assert_eq!(state.materialized_group_realm(), Some(realm_id));
     assert!(!state.conflicts.contains_key(REALM_ID_PATH));
 
@@ -167,7 +167,7 @@ fn concurrent_renames_conflict() {
     state.apply(&rename_group(2, 2, 1, "Platform")).unwrap();
     state.apply(&rename_group(3, 3, 1, "Research")).unwrap();
 
-    assert_eq!(state.materialized_group_name(), None);
+    assert_eq!(state.materialized_group_name().as_deref(), Some("Research"));
     let conflict = state
         .conflicts
         .get(DISPLAY_NAME_PATH)

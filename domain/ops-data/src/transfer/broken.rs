@@ -140,6 +140,11 @@ impl Operation for CleanBrokenOperation {
     type Output = Cleaned;
     type Error = MigrationError;
 
+    /// A broken row goes after its version was deleted; no check records a missing version.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }

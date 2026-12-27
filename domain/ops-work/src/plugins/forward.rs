@@ -26,7 +26,9 @@ use aruna_core::plugin_runs::{
     Decisions, EventBatch, ForwardRow, GapReason, GapRow, Outcome, SEND_EXPIRY_MS, SENDER_GAP,
     SourceKind, gap_key,
 };
-use aruna_core::storage_entries::{event_log_key, graph_lifecycle_key, materialization_status_key};
+use aruna_core::storage_entries::{
+    document_event_key, graph_lifecycle_key, materialization_status_key,
+};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use tracing::warn;
@@ -811,7 +813,7 @@ impl Operation for DatasetFacts {
             ),
             (
                 EVENT_LOG_KEYSPACE,
-                event_log_key(self.document, self.event_id).to_vec(),
+                document_event_key(self.document, self.event_id).to_vec(),
             ),
             (GRAPH_LIFECYCLE_KEYSPACE, graph.to_vec()),
         ])))
@@ -858,6 +860,11 @@ pub struct DropRows {
 impl Operation for DropRows {
     type Output = ();
     type Error = StoreError;
+
+    /// A page is read again until none is left, so rows written meanwhile go too.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, StoreError> {
         Ok(Next::Call(self.page()))

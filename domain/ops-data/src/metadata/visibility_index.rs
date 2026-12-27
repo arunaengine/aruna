@@ -9,7 +9,9 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, IterStart, StorageEffect};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::keyspaces::{VISIBILITY_INDEX_KEYSPACE, VISIBILITY_STATE_KEYSPACE};
+use aruna_core::metadata::api::{ListPosition, MetadataListOrder};
 use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::placement::cover::ShardSet;
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -18,8 +20,9 @@ use byteview::ByteView;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
+use crate::metadata::listing_page::{RecordPage, RecordPageOperation, RecordWalk};
+use crate::metadata::live_records::LiveRecordsError;
 use crate::metadata::record_reads::DocumentRecordOperation;
-use crate::metadata::updated_page::{UpdatedPageError, UpdatedPageOperation, UpdatedRecordsPage};
 use aruna_core::errors::StorageReadError;
 use aruna_core::request_policy::{PolicyRequestExtras, policy_request_with};
 use aruna_core::storage_read::parse_storage_scan;
@@ -34,8 +37,6 @@ const SCAN_BATCH: usize = 256;
 /// Index rows a single reader request may inspect before it must stop and hand
 /// the caller a cursor. Bounds request work independently of registry size.
 pub const CANDIDATE_BUDGET: usize = 512;
-/// Continuations `earliest_visible` may follow through denied candidates.
-const EARLIEST_PAGES: usize = 64;
 const PRUNE_BATCH: usize = 256;
 /// Registry batches one maintenance pass may walk before it yields, so shutdown
 /// is observed within a fixed amount of work.
@@ -67,13 +68,12 @@ impl From<StorageReadError> for VisibilityError {
     }
 }
 
-impl From<UpdatedPageError> for VisibilityError {
-    fn from(error: UpdatedPageError) -> Self {
-        Self::Storage(match error {
-            UpdatedPageError::Storage(error) => StorageReadError::Storage(error),
-            UpdatedPageError::Conversion(error) => StorageReadError::Conversion(error),
-            error => StorageReadError::Storage(StorageError::ReadError(error.to_string())),
-        })
+impl From<LiveRecordsError> for VisibilityError {
+    fn from(error: LiveRecordsError) -> Self {
+        Self::Storage(StorageReadError::Storage(match error {
+            LiveRecordsError::Storage(error) => error,
+            error => StorageError::ReadError(error.to_string()),
+        }))
     }
 }
 
@@ -190,6 +190,7 @@ impl EffectiveDatestampOperation {
 #[derive(Debug, PartialEq)]
 pub struct VisiblePageOperation {
     window: (u64, u64),
+    shards: Option<ShardSet>,
     after: Option<Key>,
     limit: usize,
     generation: u64,
@@ -265,8 +266,11 @@ impl Operation for VisiblePageOperation {
                     result.child::<Option<MetadataRegistryRecord>, StorageReadError>()??;
                 let (_, updated_at_ms, _) =
                     parse_index_key(key.as_ref()).map_err(StorageReadError::Conversion)?;
+                let asked = |record: &MetadataRegistryRecord| {
+                    (self.shards.as_ref()).is_none_or(|shards| shards.contains(&record.placement))
+                };
                 if let Some(mut record) =
-                    record.filter(|record| record.updated_at_ms == updated_at_ms)
+                    record.filter(|record| record.updated_at_ms == updated_at_ms && asked(record))
                 {
                     record.updated_at_ms = effective_ms;
                     self.pending.push((key, record));
@@ -293,6 +297,7 @@ impl VisiblePageOperation {
     pub fn new((from_ms, until_ms): (u64, u64), after: Option<Key>, limit: usize) -> Self {
         Self {
             window: (from_ms, until_ms),
+            shards: None,
             after,
             limit,
             generation: 0,
@@ -308,6 +313,12 @@ impl VisiblePageOperation {
             ended: false,
             stage: PageStage::State,
         }
+    }
+
+    /// Pages only the documents in `shards`, when given.
+    pub fn within(mut self, shards: Option<ShardSet>) -> Self {
+        self.shards = shards;
+        self
     }
 
     fn scan(&mut self) -> PageTurn {
@@ -421,58 +432,6 @@ impl VisiblePageOperation {
     }
 }
 
-/// The datestamp of the oldest anonymously visible record, for `earliestDatestamp`. Follows
-/// continuations past denied leading candidates. A walk whose budget is spent fails closed without
-/// a record; behind one it answers a day that is surely not too late.
-#[derive(Debug, PartialEq, Default)]
-pub struct EarliestVisibleOperation {
-    pages: usize,
-    earliest: Option<u64>,
-}
-
-impl Operation for EarliestVisibleOperation {
-    type Output = Option<u64>;
-    type Error = VisibilityError;
-
-    fn first(&mut self) -> Result<Next<Option<u64>>, VisibilityError> {
-        self.page(None)
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Option<u64>>, VisibilityError> {
-        let page = result.child::<VisiblePage, VisibilityError>()??;
-        if let Some((_, record)) = page.entries.first() {
-            // The index follows the last change. One that opened late shows its opening, which can
-            // lie behind the date of a later row, so the rows before that date are read as well.
-            self.earliest = Some(record.updated_at_ms);
-        }
-        match page.next_after.filter(|_| page.more) {
-            Some(after) => self.page(Some(after)),
-            None => Ok(Next::Done(self.earliest)),
-        }
-    }
-}
-
-impl EarliestVisibleOperation {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn page(&mut self, after: Option<Key>) -> Result<Next<Option<u64>>, VisibilityError> {
-        if self.pages == EARLIEST_PAGES {
-            let earliest = self.earliest.ok_or(VisibilityError::Unavailable)?;
-            // No row shows a date before its own place in the index.
-            let place = after.as_deref().map(parse_index_key).transpose();
-            let place = place.map_err(StorageReadError::Conversion)?;
-            let unread = place.map_or(earliest, |(_, changed_ms, _)| changed_ms);
-            return Ok(Next::Done(Some(earliest.min(unread))));
-        }
-        self.pages += 1;
-        let until = (self.earliest).map_or(u64::MAX, |earliest| earliest.saturating_sub(1));
-        let page = VisiblePageOperation::new((0, until), after, 1);
-        Ok(Next::Call(IoCall::child(page)))
-    }
-}
-
 /// One bounded step of index maintenance. A cycle writes a new generation only once the
 /// visible set differs, so a steady-state pass rewrites nothing; a persisted cursor keeps
 /// the walk bounded.
@@ -482,7 +441,7 @@ pub struct VisibilityPassOperation {
     state: VisibilityState,
     pass: Option<PassState>,
     batches: usize,
-    next_after: Option<Key>,
+    next_after: Option<Ulid>,
     now_ms: u64,
     stage: PassStage,
 }
@@ -505,6 +464,11 @@ enum PassStage {
 impl Operation for VisibilityPassOperation {
     type Output = PassOutcome;
     type Error = VisibilityError;
+
+    /// Only the visibility timer writes the index and its state; the next cycle takes in changes.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
@@ -538,8 +502,8 @@ impl Operation for VisibilityPassOperation {
                 self.page()
             }
             PassStage::Page => {
-                let page = result.child::<UpdatedRecordsPage, UpdatedPageError>()??;
-                self.next_after = page.next_after;
+                let page = result.child::<RecordPage, LiveRecordsError>()??;
+                self.next_after = page.end.map(|(_, document_id)| document_id);
                 self.stage = PassStage::Evaluators(page.records.clone());
                 Ok(Next::Call(evaluators_call(&page.records)))
             }
@@ -631,9 +595,15 @@ impl VisibilityPassOperation {
             return self.save(PassOutcome::Continue);
         }
         self.batches += 1;
-        let cursor = self.pass()?.cursor.clone().map(Key::from);
+        let cursor = self.pass()?.cursor.as_deref();
+        let walk = RecordWalk {
+            group_id: None,
+            order: MetadataListOrder::Created,
+            after: cursor.and_then(|id| Some((0, Ulid::from_bytes(id.try_into().ok()?)))),
+            pending: false,
+        };
         self.stage = PassStage::Page;
-        let page = UpdatedPageOperation::new(0, u64::MAX, cursor, self.bounds.batch);
+        let page = RecordPageOperation::new(walk, self.bounds.batch);
         Ok(Next::Call(IoCall::child(page)))
     }
 
@@ -724,7 +694,7 @@ impl VisibilityPassOperation {
     fn batched(&mut self) -> PassTurn {
         match self.next_after.take() {
             Some(next) => {
-                self.pass()?.cursor = Some(next.as_ref().to_vec());
+                self.pass()?.cursor = Some(next.to_bytes().to_vec());
                 self.page()
             }
             None => self.finish(),
@@ -864,7 +834,7 @@ struct VisibilityState {
 /// generation until a difference shows up, and only then writes a new one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct PassState {
-    /// Timestamp-index cursor to resume the walk after.
+    /// The document to resume the walk after.
     cursor: Option<Vec<u8>>,
     /// Fingerprint accumulated so far.
     digest: [u8; 32],
@@ -928,6 +898,17 @@ fn index_datestamp(value: &[u8]) -> Result<u64, ConversionError> {
         )));
     }
     Ok(u64::from_be_bytes(value.try_into()?))
+}
+
+/// The cursor of a place in the index, whatever generation a node serves.
+pub fn position_cursor((updated_at_ms, document_id): ListPosition) -> Key {
+    index_key(0, updated_at_ms, document_id)
+}
+
+/// The place a cursor names, or `None` for bytes that are no cursor.
+pub fn cursor_position(cursor: &Key) -> Option<ListPosition> {
+    let (_, updated_at_ms, document_id) = parse_index_key(cursor.as_ref()).ok()?;
+    Some((updated_at_ms, document_id))
 }
 
 fn state_key() -> Key {

@@ -85,7 +85,7 @@ async fn fixture() -> Fixture {
         metadata_dir.path(),
         node_id,
         None,
-        None,
+        storage_handle.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .unwrap();
@@ -638,6 +638,22 @@ async fn forwarded_policy_stops() {
     let id = seed_document(&fixture, "datasets/held-elsewhere").await;
     let (server, realm_id) = (&fixture.server, fixture.auth.realm_id);
     let (context, node_id) = (server.state.get_ctx(), server.state.get_node_id());
+    deny_tools(&fixture).await;
+    // The record that a holder answers with is judged like one that is found here.
+    let arguments = IdInput { id: id.to_string() };
+    let extras = super::super::tool_extras("delete_dataset", &arguments).unwrap();
+    let probed = super::forwarded_probe(server, &fixture.auth, id, extras).await;
+    let refused = error_body(probed.expect_err("the policy refuses the tool"));
+    assert_eq!(refused["code"], "Forbidden");
+    // A server does not go on without the record, since a holder may just not have it yet.
+    let absent = Ulid(id.0 ^ 1);
+    let arguments = IdInput {
+        id: absent.to_string(),
+    };
+    let extras = super::super::tool_extras("delete_dataset", &arguments).unwrap();
+    let probed = super::forwarded_probe(server, &fixture.auth, absent, extras).await;
+    let refused = error_body(probed.expect_err("a server needs the record"));
+    assert_eq!(refused["code"], "Not found");
     let config = aruna_ops_identity::document_repository::GetConfigOperation::new(realm_id);
     let mut config = drive(config, &context).await.unwrap();
     let other = iroh::SecretKey::from_bytes(&[12u8; 32]).public();
@@ -660,7 +676,7 @@ async fn forwarded_policy_stops() {
     write_doc(&context, REALM_CONFIG_KEYSPACE, key, row.into()).await;
     let holds = crate::lookup::origin_holds(&server.state, id).await;
     assert_eq!(holds, Some(false), "this node holds nothing now");
-    deny_tools(&fixture).await;
+    // Without an answer of the holder nobody knows the group, so nothing is written.
     let parts = || Extension(parts_with(Some(fixture.auth.clone())));
     let replace = ReplaceDatasetInput {
         id: id.to_string(),
@@ -668,27 +684,33 @@ async fn forwarded_policy_stops() {
         public: None,
     };
     let replaced = server.replace_dataset(parts(), Parameters(replace)).await;
-    let refused = denied_body(replaced, "the policy refuses the tool");
-    assert_eq!(refused["code"], "Forbidden");
-    // A computer knows the dataset only by its own copy.
+    let refused = denied_body(replaced, "no holder has answered");
+    assert_eq!(refused["code"], "Service unavailable");
+    let input = Parameters(IdInput { id: id.to_string() });
+    let deleted = server.delete_dataset(parts(), input).await;
+    let refused = denied_body(deleted, "no holder has answered");
+    assert_eq!(refused["code"], "Service unavailable");
+    // A device knows the dataset only by its own copy.
     use aruna_ops_data::device::{replica, replica_store::store_replica};
-    let (copied, unknown) = (Ulid(id.0 + (1 << 80)), Ulid(id.0 + (2 << 80)));
-    for (id, group_id) in [
-        (copied, fixture.group_id),
-        (unknown, Ulid::from_parts(8, 8)),
+    let owner = fixture.auth.user_id;
+    config.ensure_node(node_id, RealmNodeKind::User { owner });
+    let row = config.to_bytes(&actor).unwrap();
+    let key = (*realm_id.as_bytes()).into();
+    write_doc(&context, REALM_CONFIG_KEYSPACE, key, row.into()).await;
+    // Without the rights of its group the holder decides, which nobody answers for here.
+    let foreign = Ulid::from_parts(8, 8);
+    for (step, group_id, code) in [
+        (1, fixture.group_id, "Forbidden"),
+        (2, foreign, "Service unavailable"),
     ] {
+        let copied = Ulid(id.0 + (step << 80));
         let origin = replica::ReplicaOrigin::Realm;
         let path = "datasets/copied".to_string();
-        let copy = replica::ReplicaRecord::new(id, group_id, path, origin);
+        let copy = replica::ReplicaRecord::new(copied, group_id, path, origin);
         drive(store_replica(&copy), &context).await.unwrap();
-    }
-    // Without the rights of its group the holder decides, which nobody answers for here.
-    for (id, code) in [
-        (id, "Forbidden"),
-        (copied, "Forbidden"),
-        (unknown, "Service unavailable"),
-    ] {
-        let input = Parameters(IdInput { id: id.to_string() });
+        let input = Parameters(IdInput {
+            id: copied.to_string(),
+        });
         let deleted = server.delete_dataset(parts(), input).await;
         let refused = denied_body(deleted, "nothing is deleted here");
         assert_eq!(refused["code"], code);

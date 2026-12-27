@@ -21,7 +21,9 @@ use aruna_core::keyspaces::{
     DOCUMENT_INDEX_KEYSPACE, FAMILY_OUTBOX_KEYSPACE, NODE_STATE_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::placement::fence::{fence_read, stored_generation};
+use aruna_core::placement::fence::{
+    document_fence_read, fence_read, stored_generation, write_generation,
+};
 use aruna_core::placement::holds_placement;
 use aruna_core::placement::transition::{
     TransitionRequest, expansion_buckets, holders_in_map, plan_transition,
@@ -33,7 +35,7 @@ use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::{PlacementRef, shard_for_subject};
 use aruna_core::structs::placement::transition::{
-    PlacementTransition, ProofClaim, TransitionLimits, TransitionStatus,
+    DrainLimit, PlacementTransition, ProofClaim, TransitionLimits, TransitionStatus,
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::task::{TaskEffect, TaskKey};
@@ -48,8 +50,8 @@ use crate::realm::mutate_placement::{
     RealmPlacementMutation, is_management,
 };
 use crate::shard::pull::PullTopicsOperation;
-use crate::shard::verify::ConvergeOperation;
-use crate::shard::verify::forget_verification;
+use crate::shard::records::ShardRecordsOperation;
+use crate::shard::verify::{ConvergeOperation, forget_verification};
 use crate::shard::{AssembleManifestOperation, ManifestError, shard_answer, shard_call};
 use crate::sync::document_outbox::OutboxTimerOperation;
 use crate::sync::outbox::record::outbox_stream_prefixes;
@@ -90,7 +92,7 @@ enum PassStage {
     Kick,
 }
 
-/// A bucket step that needs I/O, in the order the pass runs them.
+/// A bucket step that needs I/O. The pass runs them in the order of the buckets, the drains last.
 #[derive(Debug, PartialEq)]
 enum BucketWork {
     Drain(usize, PlacementRef),
@@ -239,6 +241,8 @@ impl ProcessTransitionsOperation {
                 }
             }
         }
+        // A drain names this node's last change, so nothing slow may run between it and the report.
+        work.sort_by_key(|step| matches!(step, BucketWork::Drain(..)));
         work.reverse();
         self.work = work;
     }
@@ -259,6 +263,7 @@ impl ProcessTransitionsOperation {
                 let mut step = DrainStepOperation::new(realm_id, &transition, &placement, local);
                 step.families = FamilyBlockerOperation::new(&self.config, &transition, &placement);
                 step.held = holds_placement(&self.config, &placement, local);
+                step.present = write_generation(&self.config, &placement);
                 Ok(Next::Call(IoCall::child(step)))
             }
             Some(BucketWork::Barrier(index, placement)) => {
@@ -303,6 +308,8 @@ pub struct CloseFenceOperation {
     realm_id: RealmId,
     placement: PlacementRef,
     generation: u64,
+    /// Whether it is the second fence, for changes of documents alone.
+    documents: bool,
     attempts: usize,
 }
 
@@ -328,13 +335,25 @@ impl CloseFenceOperation {
             realm_id,
             placement,
             generation,
+            documents: false,
             attempts: 0,
+        }
+    }
+
+    /// Closes the bucket for changes of documents on a node that left it.
+    fn of_documents(realm_id: RealmId, placement: PlacementRef, generation: u64) -> Self {
+        Self {
+            documents: true,
+            ..Self::new(realm_id, placement, generation)
         }
     }
 
     fn attempt(&mut self) -> Next<()> {
         self.attempts += 1;
-        let (key_space, key) = fence_read(&self.realm_id, &self.placement);
+        let (key_space, key) = match self.documents {
+            true => document_fence_read(&self.realm_id, &self.placement),
+            false => fence_read(&self.realm_id, &self.placement),
+        };
         Next::Call(IoCall::child(FenceAttemptOperation {
             key_space,
             key,
@@ -345,9 +364,9 @@ impl CloseFenceOperation {
     }
 }
 
-/// Closes the bucket's write fence, then reports it drained once no journalled eviction, no
-/// closed-generation record and no job family record to hand over remains. The durable close
-/// comes first: an empty scan alone proves nothing about a pre-cutover writer.
+/// Closes the bucket's write fence, then reports it drained once no accepted document waits, and
+/// no journalled eviction, no queued record and no job family record to hand over remains. The
+/// durable close comes first: an empty scan alone proves nothing about a pre-cutover writer.
 #[derive(Debug, PartialEq)]
 struct DrainStepOperation {
     realm_id: RealmId,
@@ -358,8 +377,12 @@ struct DrainStepOperation {
     /// Whether a later cutover gave the bucket back. A holder publishes what a lost chain leaves,
     /// so its topic stays open for the winning one.
     held: bool,
+    /// The activation this node knows.
+    present: Option<u64>,
     /// The check of a bucket that holds job families, after the one of the document outbox.
     families: Option<FamilyBlockerOperation>,
+    /// The frontier this node reported as its barrier; empty if a forced cutover did without.
+    barrier: irokle::ActorClock,
     stage: DrainStage,
 }
 
@@ -368,12 +391,20 @@ enum DrainStage {
     Close,
     Topic,
     Forget,
+    Records,
+    Documents,
     Blocker,
+    Position,
 }
 
 impl Operation for DrainStepOperation {
     type Output = StepPlan;
     type Error = IoError;
+
+    /// Without the mark that goes here, a shard is only compared once more.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<StepPlan>, IoError> {
         let Some(closed) = self.closed else {
@@ -420,21 +451,43 @@ impl Operation for DrainStepOperation {
             }
             DrainStage::Forget => {
                 result.done()?;
-                Ok(self.blocker())
+                // An accepted create is queued only once it is entered, so it is looked for first.
+                self.stage = DrainStage::Records;
+                let records =
+                    ShardRecordsOperation::leaving(self.realm_id, self.placement, self.local);
+                Ok(Next::Call(IoCall::child(records)))
             }
+            DrainStage::Records => match result.child::<bool, IoError>()? {
+                // A change that began before the cutover may read the settings after it.
+                Ok(true) => {
+                    self.stage = DrainStage::Documents;
+                    let last = self.present.max(self.closed).unwrap_or_default();
+                    let ids = (self.realm_id, self.placement);
+                    let close = CloseFenceOperation::of_documents(ids.0, ids.1, last);
+                    Ok(Next::Call(IoCall::child(close)))
+                }
+                waits => {
+                    debug!(?waits, "Transition drain waits for an accepted document");
+                    Ok(Next::Done(StepPlan::Pending))
+                }
+            },
+            DrainStage::Documents => match result.child::<(), IoError>()? {
+                Ok(()) => Ok(self.blocker()),
+                Err(error) => {
+                    debug!(%error, "Transition drain could not close the shard for documents");
+                    Ok(Next::Done(StepPlan::Pending))
+                }
+            },
             DrainStage::Blocker => {
                 let blocker = match result.child::<Option<DrainBlocker>, IoError>()? {
                     Ok(None) => {
                         if let Some(families) = self.families.take() {
                             return Ok(Next::Call(IoCall::child(families)));
                         }
-                        return Ok(Next::Done(StepPlan::Ready(
-                            RealmPlacementMutation::ReportDrained {
-                                transition_id: self.transition_id,
-                                bucket: self.placement.shard,
-                                reported_by: self.local,
-                            },
-                        )));
+                        // Read last: until here a queued change could still get a number.
+                        self.stage = DrainStage::Position;
+                        let topic = shard_topic_id(self.realm_id, &self.placement);
+                        return Ok(Next::Call(shard_call(ShardNetEffect::OwnPosition(topic))));
                     }
                     Ok(Some(blocker)) => format!("{blocker:?}"),
                     Err(error) => error.to_string(),
@@ -447,6 +500,20 @@ impl Operation for DrainStepOperation {
                 );
                 Ok(Next::Done(StepPlan::Pending))
             }
+            DrainStage::Position => Ok(Next::Done(match shard_answer(result)? {
+                ShardNetEvent::Position(Ok(Some(limit))) if self.is_complete(&limit) => {
+                    let limit = postcard::to_allocvec(&limit);
+                    self.report(Some(
+                        limit.map_err(|error| IoError::Codec(error.to_string()))?,
+                    ))
+                }
+                // A node without the topic has no history there that could end.
+                ShardNetEvent::Position(Ok(None)) | ShardNetEvent::NoNetwork => self.report(None),
+                answer => {
+                    debug!(?answer, "Transition drain cannot name its last change yet");
+                    StepPlan::Pending
+                }
+            })),
         }
     }
 }
@@ -466,14 +533,46 @@ impl DrainStepOperation {
             local,
             closed: bucket.map(|bucket| bucket.predecessor_epoch),
             held: false,
+            present: None,
             families: None,
+            barrier: (transition.barriers.iter())
+                .find(|barrier| barrier.bucket == placement.shard && barrier.reported_by == local)
+                .and_then(|barrier| postcard::from_bytes(&barrier.frontier).ok())
+                .unwrap_or_default(),
             stage: DrainStage::Close,
         }
     }
 
+    /// Whether `limit` covers what this node said it had written before the cutover. One restored
+    /// from an earlier backup lacks some of it until its peers gave it back.
+    fn is_complete(&self, limit: &DrainLimit) -> bool {
+        let topic = shard_topic_id(self.realm_id, &self.placement);
+        let own = irokle::PeerId::from_bytes(*self.local.as_bytes());
+        (self
+            .barrier
+            .iter()
+            .filter(|(actor, _)| actor.belongs_to(topic, own)))
+        .all(|(actor, number)| limit.last.get(actor) >= *number)
+    }
+
+    fn report(&self, limit: Option<Vec<u8>>) -> StepPlan {
+        StepPlan::Ready(RealmPlacementMutation::ReportDrained {
+            transition_id: self.transition_id,
+            bucket: self.placement.shard,
+            reported_by: self.local,
+            limit,
+            generation: self.present,
+        })
+    }
+
     fn blocker(&mut self) -> Next<StepPlan> {
         self.stage = DrainStage::Blocker;
-        let closed = self.closed.unwrap_or_default();
+        // What was accepted before the cutover may be queued after it, or after a second one. So every
+        // queued record counts, unless this node holds the bucket again and writes all the time.
+        let closed = match self.held {
+            true => self.closed.unwrap_or_default(),
+            false => u64::MAX,
+        };
         Next::Call(IoCall::child(DrainBlockerOperation::new(
             &self.placement,
             closed,
@@ -816,6 +915,8 @@ enum CompletionStage {
     Exists,
     Pull,
     Converge,
+    /// The registry entries of the shard's documents, which lists and searches here rest on.
+    Records,
     Root,
     Activation([u8; 32]),
     Sign,
@@ -871,10 +972,14 @@ impl Operation for CompletionStepOperation {
             }
             CompletionStage::Converge => {
                 match result.child::<Option<(NodeId, [u8; 32])>, IoError>()?? {
-                    Some(_) => self.root_call(),
+                    Some(_) => self.records(),
                     None => Ok(Next::Done(self.stalled())),
                 }
             }
+            CompletionStage::Records => match result.child::<bool, IoError>()?? {
+                true => self.root_call(),
+                false => Ok(Next::Done(StepPlan::Pending)),
+            },
             CompletionStage::Root => match shard_answer(result)? {
                 ShardNetEvent::Root(Ok(root)) => {
                     self.stage = CompletionStage::Activation(root);
@@ -934,6 +1039,12 @@ impl CompletionStepOperation {
         shard_topic_id(self.realm_id, &self.placement)
     }
 
+    fn records(&mut self) -> CompletionTurn {
+        self.stage = CompletionStage::Records;
+        let records = ShardRecordsOperation::new(self.realm_id, self.placement);
+        Ok(Next::Call(IoCall::child(records)))
+    }
+
     fn root_call(&mut self) -> CompletionTurn {
         self.stage = CompletionStage::Root;
         Ok(Next::Call(shard_call(ShardNetEffect::FrontierRoot {
@@ -971,7 +1082,7 @@ impl CompletionStepOperation {
         // A source-less bucket still binds its fenced frontier and topic genesis,
         // not its moving live fingerprint.
         if self.sources.is_empty() {
-            return self.root_call();
+            return self.records();
         }
         // Proofs dominate all reported fenced frontiers, including unreachable pull sources.
         self.stage = CompletionStage::Converge;

@@ -9,14 +9,13 @@ use super::create::{CreateEventPlan, PendingCreateApply};
 use super::links::LinkPlan;
 use super::reads::{group_authorization, realm_authorization, realm_config, relay_allowed};
 use super::registry::{
-    DeleteRegistryPlan, DocumentLifecyclePlan, GraphLifecyclePlan, PidMappingPlan,
-    PolicyDocumentPlan, RegistryUpsertPlan, Row, revision_entries, validate_metadata_event,
+    DocumentLifecyclePlan, GraphLifecyclePlan, PidMappingPlan, PolicyDocumentPlan, Row,
+    revision_entries, validate_metadata_event,
 };
 use super::{ApplyError, PlacementOutcome, Step, invalid};
 use crate::deferred_topics::DocumentSyncDependency;
 use crate::document::{DocumentChange, DocumentChangeKind, DocumentEvent, DocumentTarget};
 use crate::git::{GitPackRecord, GitRecord};
-use crate::id::NodeId;
 use crate::keyspaces::{
     SYNC_REVISION_KEYSPACE, VAULT_RETIRED_KEYSPACE, VAULT_REVISION_KEYSPACE,
     WATCH_INTEREST_KEYSPACE,
@@ -26,12 +25,12 @@ use crate::operation::TransactionMode;
 use crate::reducer::overlay::reduced_admin_target;
 use crate::register::{Admission, admit_write};
 use crate::row_plan::{PlanRows, PlanStop, Planned, RowPlan};
-use crate::storage_entries::sync_revision_key;
+use crate::storage_entries::{sync_revision_entry, sync_revision_key};
 use crate::structs::execution::notification_watch::interest_dirty_key;
 use crate::structs::execution::setting::SettingChannel;
 use crate::structs::identity::realm::RealmId;
 use crate::structs::identity::user::vault::{head_rows, record_rows, user_record_key};
-use crate::structs::persistent_id::PersistentIdMapping;
+use crate::structs::persistent_id::{PersistentIdMapping, persistent_id_change};
 use crate::structs::placement::policy::document::{
     PlacementPolicyDocument, verify_policy_authority,
 };
@@ -76,8 +75,6 @@ pub struct ApplyEventPlan {
     pub topic_id: irokle::TopicId,
     pub actor_id: irokle::ActorId,
     pub realm_id: RealmId,
-    /// This node, when it is known to the caller.
-    pub node: Option<NodeId>,
     pub identity: SyncQuarantineIdentity,
     pub event: DocumentEvent,
 }
@@ -195,70 +192,36 @@ impl ApplyEventPlan {
         if let Err(reason) = shared_verdict(self.topic_id, self.actor_id, &self.event) {
             return self.reject(reason);
         }
-        let DocumentEvent::Upsert { target, bytes, .. } = &self.event else {
+        let DocumentEvent::Upsert {
+            target,
+            bytes,
+            change,
+            ..
+        } = &self.event
+        else {
             return Err(ApplyError::Invalid(
                 "shared realm document verdict admitted a non-upsert event".to_string(),
             )
             .into());
         };
-        let writes = plain_upsert(rows, target, bytes)?;
+        let mut writes = plain_upsert(rows, target, bytes)?;
+        // An event from before the restore of its node may come late. A node info has an epoch.
+        if !matches!(target, DocumentTarget::NodeInfo { .. }) {
+            let stored = rows
+                .read(SYNC_REVISION_KEYSPACE, sync_revision_key(target))?
+                .map(|value| postcard::from_bytes::<DocumentChange>(value.as_ref()))
+                .transpose()
+                .map_err(invalid)?;
+            if stored.is_some_and(|last| last.current.generation > change.current.generation) {
+                return Ok(Planned::output(ApplyOutcome::Skipped));
+            }
+            writes.push(sync_revision_entry(target, change).map_err(invalid)?);
+        }
         Ok(Planned::changes(
             ApplyOutcome::applied(target.clone()),
             Vec::new(),
             writes,
         ))
-    }
-
-    fn registry(&self, rows: &mut PlanRows) -> EventStep {
-        let DocumentEvent::Upsert {
-            target:
-                target @ DocumentTarget::MetadataRegistry {
-                    group_id,
-                    document_id,
-                },
-            bytes,
-            ..
-        } = &self.event
-        else {
-            return Err(ApplyError::Invalid(
-                "metadata registry handler received a non-upsert event".to_string(),
-            )
-            .into());
-        };
-        let record = match postcard::from_bytes::<MetadataRegistryRecord>(bytes) {
-            Ok(record) => record,
-            Err(error) => {
-                return self.reject(format!("undecodable metadata registry record: {error}"));
-            }
-        };
-        if record.group_id != *group_id || record.document_id != *document_id {
-            return self.reject(format!(
-                "metadata registry target {group_id}/{document_id} does not match payload {}/{}",
-                record.group_id, record.document_id
-            ));
-        }
-        let plan = RegistryUpsertPlan {
-            node: self.node,
-            record,
-            primary_bytes: bytes.clone(),
-        };
-        let Planned {
-            output,
-            deletes,
-            writes,
-        } = plan.plan(rows)?;
-        Ok(match output {
-            PlacementOutcome::Accepted(()) => {
-                Planned::changes(ApplyOutcome::applied(target.clone()), deletes, writes)
-            }
-            PlacementOutcome::Deferred(dependency) => {
-                Planned::output(ApplyOutcome::Deferred(dependency))
-            }
-            PlacementOutcome::Rejected => {
-                return self
-                    .reject("metadata registry record has a mismatched placement configuration");
-            }
-        })
     }
 
     fn create_event(&self) -> EventStep {
@@ -298,6 +261,7 @@ impl ApplyEventPlan {
                 bytes: bytes.clone(),
                 lifecycle_revision: None,
                 message: None,
+                mapping: None,
             },
         ))))
     }
@@ -330,9 +294,26 @@ impl ApplyEventPlan {
             ));
         }
         let message = lifecycle.message().map(str::to_owned);
+        let mapping = lifecycle.mapping().cloned();
+        if let Some(mapping) = &mapping {
+            // The create vouches for its own persistent id only, as an event of its own would.
+            let entered = persistent_id_change(mapping, change.placement);
+            if let Err(reason) = validate_pid_mapping(*document_id, mapping, &entered) {
+                return self.reject(format!("invalid persistent id mapping: {reason}"));
+            }
+            // A relay brings a create as its author made it, with the active id of that author.
+            let author = mapping.revision.actor;
+            let created = (lifecycle.upsert()).is_some_and(|create| create.node_id == author)
+                && change.current.actor == author
+                && mapping.is_active();
+            if !created && !published_by(self.topic_id, self.actor_id, &author) {
+                return self.reject("persistent id mapping revision actor is not its publisher");
+            }
+        }
         match lifecycle {
             MetadataLifecycleRecord::Upsert { event: record }
-            | MetadataLifecycleRecord::UpsertWithMessage { event: record, .. } => {
+            | MetadataLifecycleRecord::UpsertWithMessage { event: record, .. }
+            | MetadataLifecycleRecord::Create { event: record, .. } => {
                 let record = *record;
                 let inner = postcard::to_allocvec(&record).map_err(invalid)?;
                 Ok(Planned::output(ApplyOutcome::Pending(Box::new(
@@ -344,13 +325,20 @@ impl ApplyEventPlan {
                         record,
                         bytes: inner,
                         message,
+                        mapping,
                     },
                 ))))
             }
-            MetadataLifecycleRecord::Delete { event } => {
-                let tombstone = event.tombstone.clone();
+            record @ (MetadataLifecycleRecord::Delete { .. }
+            | MetadataLifecycleRecord::DeleteSeen { .. }) => {
+                let tombstone = match &record {
+                    MetadataLifecycleRecord::DeleteSeen { delete } => {
+                        Some(delete.newest.tombstone.clone().hidden())
+                    }
+                    record => record.deletion().map(|event| event.tombstone.clone()),
+                };
                 let plan = DocumentLifecyclePlan {
-                    record: MetadataLifecycleRecord::Delete { event },
+                    record,
                     change: *change,
                 };
                 let Planned {
@@ -362,7 +350,7 @@ impl ApplyEventPlan {
                     true => Planned::changes(
                         ApplyOutcome::Applied {
                             target: target.clone(),
-                            tombstone: tombstone.is_deleted().then_some(Box::new(tombstone)),
+                            tombstone: tombstone.map(Box::new),
                             git_document: None,
                         },
                         deletes,
@@ -413,7 +401,7 @@ impl ApplyEventPlan {
             true => Planned::changes(
                 ApplyOutcome::Applied {
                     target: target.clone(),
-                    tombstone: record.is_deleted().then_some(Box::new(record)),
+                    tombstone: record.is_final().then_some(Box::new(record)),
                     git_document: None,
                 },
                 deletes,
@@ -516,7 +504,7 @@ impl ApplyEventPlan {
                 ..
             } => (target, Some(bytes.clone()), *change),
             DocumentEvent::Delete { target, change, .. } => (target, None, *change),
-            DocumentEvent::AdminOperation { .. } => {
+            DocumentEvent::AdminOperation { .. } | DocumentEvent::AdminState { .. } => {
                 return self.reject("repository link events are upserts or deletes");
             }
         };
@@ -708,10 +696,10 @@ impl ApplyEventPlan {
             DocumentEvent::Delete { target, change, .. } => {
                 delete_changes(rows, self.realm_id, target, change)
             }
-            DocumentEvent::AdminOperation { .. } => Err(ApplyError::Invalid(
-                "admin operations apply through their own plan".to_string(),
-            )
-            .into()),
+            DocumentEvent::AdminOperation { .. } | DocumentEvent::AdminState { .. } => Err(
+                ApplyError::Invalid("admin operations apply through their own plan".to_string())
+                    .into(),
+            ),
         };
         match planned {
             Ok(Planned {
@@ -750,7 +738,9 @@ impl RowPlan for ApplyEventPlan {
             DocumentTarget::NodeUsage { .. }
             | DocumentTarget::WatchInterest { .. }
             | DocumentTarget::NodeInfo { .. } => self.shared(rows),
-            DocumentTarget::MetadataRegistry { .. } if upsert(event) => self.registry(rows),
+            // Earlier builds sent the registry entry of a document apart from its own events, which
+            // enter it on the holders.
+            DocumentTarget::MetadataRegistry { .. } => Ok(Planned::output(ApplyOutcome::Skipped)),
             DocumentTarget::MetadataCreateEvent { .. } if upsert(event) => self.create_event(),
             DocumentTarget::MetadataDocumentLifecycle { .. } if upsert(event) => {
                 self.lifecycle(rows)
@@ -832,14 +822,12 @@ pub(super) fn family_target(target: &DocumentTarget) -> bool {
     )
 }
 
-/// Documents written as they arrive need no transaction; every other family fences its write.
+/// A Git row never changes under its key; every other family fences its write.
 fn event_mode(target: &DocumentTarget) -> TransactionMode {
     match target {
-        DocumentTarget::NodeUsage { .. }
-        | DocumentTarget::WatchInterest { .. }
-        | DocumentTarget::NodeInfo { .. }
-        | DocumentTarget::GitRecord { .. }
-        | DocumentTarget::GitPack { .. } => TransactionMode::None,
+        DocumentTarget::GitRecord { .. } | DocumentTarget::GitPack { .. } => {
+            TransactionMode::Separate
+        }
         _ => TransactionMode::Write,
     }
 }
@@ -1021,25 +1009,6 @@ fn upsert_changes(
             };
             Ok(unit(plan.plan(rows)?))
         }
-        DocumentTarget::MetadataRegistry {
-            group_id,
-            document_id,
-        } => {
-            let record: MetadataRegistryRecord = postcard::from_bytes(bytes).map_err(invalid)?;
-            if record.group_id != *group_id || record.document_id != *document_id {
-                return Err(wrong(format!(
-                    "replicated metadata registry target {group_id}/{document_id} does not match payload {}/{}",
-                    record.group_id, record.document_id
-                ))
-                .into());
-            }
-            let plan = RegistryUpsertPlan {
-                node: None,
-                record,
-                primary_bytes: bytes.to_vec(),
-            };
-            Ok(unit(plan.plan(rows)?))
-        }
         DocumentTarget::PersistentIdMapping { document_id } => {
             let mapping = PersistentIdMapping::from_bytes(bytes).map_err(invalid)?;
             validate_pid_mapping(*document_id, &mapping, change).map_err(ApplyError::Invalid)?;
@@ -1161,16 +1130,6 @@ fn delete_changes(
             validate_link(target, None, change).map_err(ApplyError::Invalid)?;
             link_changes(rows, realm_id, target, None, change)
         }
-        DocumentTarget::MetadataRegistry {
-            group_id,
-            document_id,
-        } => DeleteRegistryPlan {
-            realm_id,
-            group_id: *group_id,
-            document_id: *document_id,
-            change: *change,
-        }
-        .plan(rows),
         _ if reduced_admin_target(target).is_some() => Err(ApplyError::Invalid(
             "whole-document admin sync is unsupported; admin documents must sync as operations"
                 .to_string(),

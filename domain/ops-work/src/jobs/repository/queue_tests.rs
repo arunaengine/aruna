@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::jobs::repository::test_support::{
-    NOW_MS, child, job_id, link, link_bytes, local_scope, realm, registry_record, scope,
+    NOW_MS, child, first_rows, job_id, link, link_bytes, local_scope, realm, scope,
 };
 use crate::jobs::store::mutation::{Rows, run_in_memory};
 use aruna_core::events::StorageEvent;
@@ -31,15 +31,6 @@ fn no_record() -> IoResult {
     }))
 }
 
-fn registry_answer() -> IoResult {
-    crate::jobs::repository::test_support::event(Event::Storage(StorageEvent::ReadResult {
-        key: ByteView::from(Vec::new()),
-        value: Some(ByteView::from(
-            postcard::to_allocvec(&registry_record()).unwrap(),
-        )),
-    }))
-}
-
 fn check() -> CheckLinkOperation {
     let mut operation = CheckLinkOperation::new(local_scope(), link().link_id, entry(1), queued(1));
     operation.stamp(NOW_MS);
@@ -57,16 +48,25 @@ fn checked_holder(stored: &RepositoryLink) -> CheckLinkOperation {
     operation
         .next(IoResult::Values(vec![Some(link_bytes(stored))]))
         .unwrap();
-    operation.next(registry_answer()).unwrap();
+    let entry = Some(Value::from(vec![1]));
+    operation.next(IoResult::Values(vec![entry, None])).unwrap();
     operation
 }
 
 #[test]
 fn deleted_document_queues() {
-    let mut operation = QueueRowsOperation::new([link().document_id]);
+    // One read tells the documents with links from all the others.
+    let other = Ulid::from_bytes([0; 16]);
+    let mut operation = QueueRowsOperation::new([other, link().document_id]);
     operation.stamp(NOW_MS);
+    let first = [other, link().document_id].map(|document_id| {
+        let prefix = ByteView::from(link_prefix(document_id));
+        (REPOSITORY_LINK_KEYSPACE, prefix, None, 1)
+    });
+    assert_eq!(operation.first(), Ok(Next::Call(IoCall::pages(first))));
+    let row = (Key::from(vec![1]), Value::from(link_bytes(&link())));
     assert_eq!(
-        operation.first(),
+        operation.next(first_rows(vec![Vec::new(), vec![row]])),
         Ok(Next::Call(IoCall::child(DocumentLinksOperation::new(
             link().document_id
         ))))
@@ -91,8 +91,8 @@ fn deleted_document_queues() {
 fn linkless_document_skipped() {
     let mut operation = QueueRowsOperation::new([link().document_id]);
     operation.first().unwrap();
-    let answer = child::<Vec<RepositoryLink>, LinkError>(Ok(Vec::new()));
-    assert_eq!(operation.next(answer), Ok(Next::Done(Vec::new())));
+    let none = first_rows(vec![Vec::new()]);
+    assert_eq!(operation.next(none), Ok(Next::Done(Vec::new())));
 }
 
 fn queue_page(rows: Vec<(Key, Value)>) -> IoResult {
@@ -149,13 +149,11 @@ fn failed_changes_stay() {
 fn drain_removes_malformed() {
     let mut operation = drain();
     let key = ByteView::from(vec![1, 2]);
-    let row = (LINK_QUEUE_KEYSPACE, key.clone());
-    let answer = queue_page(vec![(key, ByteView::from(vec![0]))]);
-    assert_eq!(
-        operation.next(answer),
-        Ok(Next::Call(IoCall::Delete(vec![row])))
-    );
-    assert_eq!(operation.next(IoResult::Done), Ok(Next::Done(None)));
+    let answer = queue_page(vec![(key.clone(), ByteView::from(vec![0]))]);
+    let remove = SettleRowsOperation::delete(LINK_QUEUE_KEYSPACE, key, vec![0]);
+    assert_eq!(operation.next(answer), Ok(Next::Call(remove.into_call())));
+    let removed = child::<_, IoError>(Ok(()));
+    assert_eq!(operation.next(removed), Ok(Next::Done(None)));
 }
 
 #[test]
@@ -220,7 +218,7 @@ fn deleted_dataset_unlinks() {
         .next(IoResult::Values(vec![Some(link_bytes(&link()))]))
         .unwrap();
     assert_eq!(
-        operation.next(no_record()),
+        operation.next(IoResult::Values(vec![None, None])),
         Ok(Next::Call(IoCall::child(ApplyChangeOperation::new(
             local_scope(),
             link(),
@@ -229,6 +227,21 @@ fn deleted_dataset_unlinks() {
     );
     let deleted = child::<Option<RepositoryLink>, LinkError>(Ok(None));
     assert_eq!(operation.next(deleted), Ok(Next::Done(None)));
+}
+
+// A hidden dataset may return, so its links and their tokens stay and nothing is pushed meanwhile.
+#[test]
+fn hidden_dataset_waits() {
+    let mut operation = check();
+    operation.first().unwrap();
+    operation
+        .next(IoResult::Values(vec![Some(link_bytes(&link()))]))
+        .unwrap();
+    let aside = Some(Value::from(vec![1]));
+    assert_eq!(
+        operation.next(IoResult::Values(vec![None, aside])),
+        Ok(Next::Done(Some(NOW_MS + REVIEW_POLL_MS)))
+    );
 }
 
 #[test]

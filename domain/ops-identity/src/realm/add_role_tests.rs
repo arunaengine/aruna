@@ -128,7 +128,8 @@ fn deny_role_marks() {
     let mut operation = RoleWrite::new(operation.input.clone());
     let auth_doc = RealmAuthorizationDocument::default_realm_doc(realm_id);
     operation.first().unwrap();
-    let read = IoResult::Values(vec![Some(auth_doc.to_bytes(&actor).unwrap().into()), None]);
+    let document = Some(auth_doc.to_bytes(&actor).unwrap().into());
+    let read = IoResult::Values(vec![document, None, None]);
     assert!(matches!(
         operation.next(read),
         Ok(Next::Call(IoCall::Write(_)))
@@ -235,17 +236,20 @@ pub fn writes_role_atomically() {
     ));
 
     let mut operation = RoleWrite::new(input.clone());
+    let [nodes, _] = crate::auth::known_clocks::clock_reads(realm_id);
     assert_eq!(
         operation.first(),
         Ok(Next::Call(IoCall::Read(vec![
             (AUTH_KEYSPACE, (*realm_id.as_bytes()).into()),
             (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target),),
+            nodes,
         ])))
     );
 
     let turn = operation.next(IoResult::Values(vec![
         Some(auth_doc.to_bytes(&actor).unwrap().into()),
         Some(postcard::to_allocvec(&previous_state).unwrap().into()),
+        None,
     ]));
     match turn {
         Ok(Next::Call(IoCall::Write(writes))) => {

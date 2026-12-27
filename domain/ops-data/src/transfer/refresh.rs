@@ -13,7 +13,7 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE, DISTRIBUTION_KEYSPACE, NODE_STATE_KEYSPACE,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{read_row, values};
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
@@ -137,6 +137,11 @@ struct RangeWalk {
 impl Operation for RefreshRangesOperation {
     type Output = RefreshPass;
     type Error = RefreshError;
+
+    /// Only the refresh timer writes the round of a range.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<RefreshPass>, RefreshError> {
         Ok(Next::Call(IoCall::Page {

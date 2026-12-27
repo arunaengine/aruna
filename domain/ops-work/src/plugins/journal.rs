@@ -3,12 +3,14 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use crate::plugins::rows::seen_delete;
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::EVENT_JOURNAL_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::{
     DEDUP_RETENTION_MS, JOURNAL_RETENTION_MS, JOURNAL_ROW, SOURCE_ROW, SourceEvent, journal_key,
 };
+use aruna_core::rows::SettleRowsOperation;
 use ulid::Ulid;
 
 use super::rows::{Scan, StoreError, delete_call, done, page_call, page_of};
@@ -109,6 +111,11 @@ impl Operation for PruneJournal {
     type Output = usize;
     type Error = StoreError;
 
+    /// A kept row goes by its time alone, and no event gets a time that old again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<usize>, StoreError> {
         Ok(Next::Call(Self::kept_page()))
     }
@@ -146,18 +153,17 @@ impl Operation for PruneJournal {
                             self.now_ms > anchor.saturating_add(DEDUP_RETENTION_MS)
                         })
                     })
-                    .map(|(key, _)| (EVENT_JOURNAL_KEYSPACE, key))
+                    .map(|(key, seen)| seen_delete(EVENT_JOURNAL_KEYSPACE, key, seen))
                     .collect();
-                self.pruned += old.len();
                 let scan = more.then_some(scan);
                 if old.is_empty() {
                     return Ok(self.sources_next(scan));
                 }
                 self.phase = JournalPhase::DeletingSources(scan);
-                Ok(Next::Call(delete_call(old)))
+                Ok(Next::Call(SettleRowsOperation::new(old).counted()))
             }
             JournalPhase::DeletingSources(scan) => {
-                done(answer)?;
+                self.pruned += answer.child::<usize, IoError>()??;
                 Ok(self.sources_next(scan))
             }
         }
@@ -170,6 +176,7 @@ pub(crate) mod tests {
     use crate::plugins::rows::tests::page_result;
     use crate::plugins::rows::{scan_rows, write_rows};
     use crate::plugins::runs::tests::opened;
+    use aruna_core::calls::ChildOutcome;
     use aruna_core::plugin_runs::{SourceKind, journal_entries};
     use aruna_runner::driver::drive;
 
@@ -199,9 +206,10 @@ pub(crate) mod tests {
         let first = page_result(vec![old], Some(vec![SOURCE_ROW, 1]));
         assert!(matches!(
             prune.next(first).unwrap(),
-            Next::Call(IoCall::Delete(_))
+            Next::Call(IoCall::Child(_))
         ));
-        let next = prune.next(IoResult::Done).unwrap();
+        let settled = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(1usize)));
+        let next = prune.next(settled).unwrap();
         assert!(
             matches!(next, Next::Call(IoCall::Page { .. })),
             "then the next page"
@@ -255,7 +263,7 @@ pub(crate) mod tests {
             dir.path().join("meta"),
             fixture.actor.node_id,
             None,
-            None,
+            storage.clone(),
             aruna_rdf_graph::GraphOptions::default(),
         );
         storage.install_metadata_indexes(dir.path().join("meta"));

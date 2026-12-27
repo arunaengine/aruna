@@ -10,7 +10,7 @@ use aruna_core::metadata::{MetadataEffect, MetadataError, MetadataEvent};
 use aruna_p2p::frames::FrameError;
 use tokio::time::{Instant, timeout};
 
-use crate::driver::DriverContext;
+use crate::driver::{DriverContext, graph_call};
 
 /// Runs one metadata effect on the graph store, or answers that the store is missing.
 pub(super) async fn dispatch_metadata(effect: MetadataEffect, context: &DriverContext) -> Event {
@@ -21,7 +21,7 @@ pub(super) async fn dispatch_metadata(effect: MetadataEffect, context: &DriverCo
         });
     };
     let started = std::time::Instant::now();
-    let event = graph.run(effect).await;
+    let event = graph_call(Box::pin(graph.run(effect))).await;
     aruna_core::telemetry::record_stage("craqle", started.elapsed());
     Event::Metadata(event)
 }

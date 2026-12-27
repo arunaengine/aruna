@@ -722,6 +722,22 @@ jobs:
         if: ${{ !cancelled() && matrix.shard == 1 }}
         run: mv target/nextest/ci/junit.xml junit-s3.xml || true
 
+      # The tests that write to disk and reopen it run once more on the other database.
+      - name: Run the storage and restart cases on SQLite
+        env:
+          ARUNA_DATABASE: sqlite
+        run: >-
+          cargo-nextest nextest run
+          --cargo-metadata target/nextest/cargo-metadata.json
+          --binaries-metadata target/nextest/binaries-metadata.json
+          --target-dir-remap target --workspace-remap .
+          --profile ci --no-tests fail --partition count:${{ matrix.shard }}/6
+          -E 'package(aruna) & binary(regimes) & test(/^(storage|restart)_regime::/)'
+
+      - name: Keep the SQLite report
+        if: ${{ !cancelled() }}
+        run: mv target/nextest/ci/junit.xml junit-sqlite.xml || true
+
       # The node's Docker cases are ignored by default; this runner has a daemon.
       - name: Run the node Docker cases
         run: >-

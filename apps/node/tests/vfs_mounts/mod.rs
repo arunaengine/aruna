@@ -1,4 +1,4 @@
-//! Full-stack tests of the embedded SMB and NFS mounts on a real seed: Fjall storage, file
+//! Full-stack tests of the embedded SMB and NFS mounts on a real seed: disk storage, file
 //! blobs, the file server state, the S3 and REST listeners and loopback wire clients.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0

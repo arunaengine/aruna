@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::{DocumentSyncService, node_to_peer};
+use super::super::DocumentSyncService;
 use super::*;
 use crate::document_sync::cursor::applied_cursor_clock;
 use crate::document_sync::cursor::applied_cursor_value;
@@ -19,12 +19,10 @@ async fn applied_cursor_lineage() {
     // A cursor is trusted only while it describes the topic's current history:
     // another genesis, a rebuilt position, or unreadable bytes restart replay.
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([81; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(81).await,
         storage,
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -123,12 +121,10 @@ async fn applied_cursor_lineage() {
 #[tokio::test]
 async fn whole_admin_skipped() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([54u8; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(54).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -339,25 +335,26 @@ async fn publisher_impersonation_rejected() {
     for (target, event) in cases {
         let placement = admin_test_placement();
         let topic_id = target.sync_topic_id(realm_id, &placement);
-        let impersonator = ::irokle::actor_id_for(topic_id, node_to_peer(&node(64)));
+        // The key of another node signs in the name of the origin.
+        let bytes = event.signing_bytes(&placement).expect("event serializes");
+        let forged = iroh::SecretKey::from_bytes(&[64; 32]).sign(&bytes);
         assert!(
             matches!(
                 validate_admin_event(
                     &storage,
                     topic_id,
-                    impersonator,
                     &target,
                     &event,
                     realm_id,
                     &placement,
-                    &sign_as_origin(&event, &placement),
+                    &forged,
                     &mut ConfigValidationCache::default(),
                 )
                 .await
                 .expect("storage succeeds"),
-                AdminEventValidation::Rejected(_)
+                AdminEventValidation::Invalid(_)
             ),
-            "publisher impersonation must be rejected for {target:?}"
+            "impersonation of the origin must be rejected for {target:?}"
         );
     }
 }
@@ -369,7 +366,6 @@ async fn management_preserves_genesis() {
     let nil_actor = test_actor(65, UserId::nil(realm_id), realm_id);
     let config_target = DocumentTarget::RealmConfig { realm_id };
     let config_topic = config_target.sync_topic_id(realm_id, &PlacementRef::NIL);
-    let publisher = ::irokle::actor_id_for(config_topic, node_to_peer(&nil_actor.node_id));
     let ensure = test_admin_event(
         Ulid::from_parts(1_610, 1),
         AdminDocumentTarget::RealmConfig { realm_id },
@@ -384,7 +380,6 @@ async fn management_preserves_genesis() {
         validate_admin_event(
             &storage,
             config_topic,
-            publisher,
             &config_target,
             &ensure,
             realm_id,
@@ -414,7 +409,6 @@ async fn management_preserves_genesis() {
         validate_admin_event(
             &storage,
             config_topic,
-            publisher,
             &config_target,
             &description,
             realm_id,
@@ -431,26 +425,32 @@ async fn management_preserves_genesis() {
     let (_auth_dir, auth_storage) = test_storage();
     let auth_target = DocumentTarget::RealmAuthorization { realm_id };
     let auth_topic = auth_target.sync_topic_id(realm_id, &PlacementRef::NIL);
-    let auth_publisher = ::irokle::actor_id_for(auth_topic, node_to_peer(&nil_actor.node_id));
-    let genesis_role = test_admin_event(
+    let mut genesis_role = test_admin_event(
         Ulid::from_parts(1_612, 1),
         AdminDocumentTarget::Realm { realm_id },
         &nil_actor,
         1,
         AdminDocumentOperation::RealmRoleCreated {
             role: admin_role(
-                Ulid::from_parts(1_613, 1),
+                named_id(realm_id.as_bytes(), "realm_admin"),
                 "realm_admin",
                 &format!("/{realm_id}/admin/**"),
                 Permission::WRITE,
             ),
         },
     );
-    assert_eq!(
-        validate_admin_event(
-            &auth_storage,
+    genesis_role.known_clocks = Some(KnownClocks {
+        nodes: AdminDocumentClock::default().with_observed(nil_actor.node_id, 1),
+        ..KnownClocks::default()
+    });
+    // The first role names the config event that made its node a member, and waits for it.
+    for (storage, verdict) in [
+        (&storage, AdminEventValidation::Accepted),
+        (&auth_storage, AdminEventValidation::Waiting),
+    ] {
+        let judged = validate_admin_event(
+            storage,
             auth_topic,
-            auth_publisher,
             &auth_target,
             &genesis_role,
             realm_id,
@@ -458,10 +458,9 @@ async fn management_preserves_genesis() {
             &sign_as_origin(&genesis_role, &PlacementRef::NIL),
             &mut ConfigValidationCache::default(),
         )
-        .await
-        .expect("storage succeeds"),
-        AdminEventValidation::Accepted
-    );
+        .await;
+        assert_eq!(judged.expect("storage succeeds"), verdict);
+    }
 
     let server_actor = test_actor(66, UserId::local(Ulid::generate(), realm_id), realm_id);
     let mut server_config = RealmConfigDocument::new(realm_id, Vec::new(), 3);
@@ -506,12 +505,10 @@ async fn management_preserves_genesis() {
     ] {
         let placement = admin_test_placement();
         let topic_id = target.sync_topic_id(realm_id, &placement);
-        let publisher = ::irokle::actor_id_for(topic_id, node_to_peer(&server_actor.node_id));
         assert!(matches!(
             validate_admin_event(
                 &auth_storage,
                 topic_id,
-                publisher,
                 &target,
                 &event,
                 realm_id,
@@ -577,12 +574,10 @@ async fn inbound_rejects_pool() {
         1,
         AdminDocumentOperation::BandPoolAssigned { pool: forged },
     );
-    let forged_publisher = ::irokle::actor_id_for(topic, node_to_peer(&attacker.node_id));
     assert!(matches!(
         validate_admin_event(
             &storage,
             topic,
-            forged_publisher,
             &config_target,
             &forged_event,
             realm_id,
@@ -610,12 +605,10 @@ async fn inbound_rejects_pool() {
         1,
         AdminDocumentOperation::BandPoolAssigned { pool: orphan },
     );
-    let publisher = ::irokle::actor_id_for(topic, node_to_peer(&coordinator.node_id));
     assert!(matches!(
         validate_admin_event(
             &storage,
             topic,
-            publisher,
             &config_target,
             &orphan_event,
             realm_id,
@@ -639,7 +632,6 @@ async fn inbound_checks_grants() {
     let config_target = DocumentTarget::RealmConfig { realm_id };
     let admin_target = AdminDocumentTarget::RealmConfig { realm_id };
     let topic = config_target.sync_topic_id(realm_id, &PlacementRef::NIL);
-    let publisher = ::irokle::actor_id_for(topic, node_to_peer(&coordinator.node_id));
 
     let mut config = RealmConfigDocument::new(realm_id, Vec::new(), 3);
     config.ensure_node(coordinator.node_id, RealmNodeKind::Management);
@@ -697,7 +689,6 @@ async fn inbound_checks_grants() {
             validate_admin_event(
                 &storage,
                 topic,
-                publisher,
                 &config_target,
                 &event,
                 realm_id,
@@ -742,7 +733,6 @@ async fn inbound_checks_grants() {
         validate_admin_event(
             &storage,
             topic,
-            publisher,
             &config_target,
             &waiting,
             realm_id,
@@ -780,7 +770,6 @@ async fn malformed_targets_rejected() {
     let target = DocumentTarget::User { user_id };
     let placement = admin_test_placement();
     let topic_id = target.sync_topic_id(realm_id, &placement);
-    let publisher = ::irokle::actor_id_for(topic_id, node_to_peer(&actor.node_id));
 
     let wrong_target = test_admin_event(
         Ulid::from_parts(1_620, 1),
@@ -797,7 +786,6 @@ async fn malformed_targets_rejected() {
         validate_admin_event(
             &storage,
             topic_id,
-            publisher,
             &target,
             &wrong_target,
             realm_id,
@@ -807,7 +795,7 @@ async fn malformed_targets_rejected() {
         )
         .await
         .expect("storage succeeds"),
-        AdminEventValidation::Rejected(_)
+        AdminEventValidation::Invalid(_)
     ));
 
     let malformed = test_admin_event(
@@ -824,7 +812,6 @@ async fn malformed_targets_rejected() {
         validate_admin_event(
             &storage,
             topic_id,
-            publisher,
             &target,
             &malformed,
             realm_id,
@@ -846,12 +833,10 @@ async fn malformed_targets_rejected() {
 #[tokio::test]
 async fn rejection_advances_cursor() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([63; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(63).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -913,11 +898,12 @@ async fn rejection_advances_cursor() {
             entry: placement_entry(node(91)),
         },
     );
-    let mut reducer_invalid_event = test_admin_event(
+    // Numbers count per document, so the event of the other realm takes none here.
+    let reducer_invalid_event = test_admin_event(
         Ulid::from_parts(1_633, 1),
         AdminDocumentTarget::RealmConfig { realm_id },
         &local_actor,
-        2,
+        1,
         AdminDocumentOperation::PlacementStrategyUpserted {
             strategy: PlacementStrategy {
                 strategy_id: Ulid::from_parts(1_633, 2),
@@ -929,19 +915,16 @@ async fn rejection_advances_cursor() {
             },
         },
     );
-    reducer_invalid_event
-        .observed
-        .advance(local_actor.node_id, 1);
     let mut valid_event = test_admin_event(
         Ulid::from_parts(1_634, 1),
         AdminDocumentTarget::RealmConfig { realm_id },
         &local_actor,
-        3,
+        2,
         AdminDocumentOperation::NodePlacementSet {
             entry: placement_entry(local_actor.node_id),
         },
     );
-    valid_event.observed.advance(local_actor.node_id, 2);
+    valid_event.observed.advance(local_actor.node_id, 1);
     // Non-placement admin operations use the same publisher binding and must
     // not retain the old generic bypass.
     let unrelated_event = test_admin_event(
@@ -1061,12 +1044,10 @@ async fn unknown_report_quarantined() {
     // An invented transition report must not park realm-config replay: it is
     // quarantined after same-topic retry and the valid mutation still applies.
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([74; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(74).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -1185,12 +1166,10 @@ async fn plan_report_coalesce() {
     // Plan and report share one coalesced run, so the report is unknown on
     // the first pass and must be accepted by the post-flush retry.
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([75; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(75).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,

@@ -1,4 +1,4 @@
-//! Admits replicated metadata create, update and registry events of a reconcile pass as one batch.
+//! Admits replicated metadata create, update and mapping events of a reconcile pass as one batch.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -7,24 +7,36 @@ use std::collections::{BTreeMap, BTreeSet};
 use byteview::ByteView;
 use ulid::Ulid;
 
+use super::cursor::moved_cursor;
 use super::events::{ApplyEventPlan, ApplyOutcome};
 use super::followups::{FollowUpNode, followup_id, followup_row, order_rows};
 use super::quarantine::quarantine_entries;
 use super::registry::{
-    Row, accepted_create, create_fence, event_logged, lifecycle_stale, placement_fence,
-    revision_entries, same_create_event, validate_metadata_event,
+    PidMappingPlan, Returned, Row, accepted_create, create_fence, delete_record, event_logged,
+    lifecycle_stale, placement_fence, record_hidden, returned_record, same_create_event,
+    validate_metadata_event, want_fences,
 };
 use super::{ApplyError, PlacementOutcome, Step, invalid};
 use crate::deferred_topics::DocumentSyncDependency;
 use crate::document::{
     AppliedStep, DocumentChange, DocumentEvent, DocumentReconcileResult, DocumentTarget,
+    order_counter_key,
+};
+use crate::keyspaces::{
+    APPLIED_ORDER_KEYSPACE, EVENT_LOG_KEYSPACE, ID_MAPPING_KEYSPACE, PATH_CLAIM_KEYSPACE,
 };
 use crate::metadata::MetadataEventRecord;
 use crate::row_plan::{NeedsRows, PlanRows, PlanStop, Planned, RowPlan};
 use crate::storage_entries::{
-    commit_message_entry, create_acceptance_entry, create_projection_entries,
+    commit_message_entry, create_event_key, create_projection_entries, logged_event_key,
+    outbox_write_entry, registry_write_entries, shard_revision_entry, shard_revision_read,
 };
+use crate::structs::execution::notification::{
+    NotificationClass, NotificationKind, NotificationRecord, new_outbox_record,
+};
+use crate::structs::persistent_id::{PersistentIdMapping, persistent_id_key};
 use crate::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
+use crate::user::id::UserId;
 
 /// One replicated create or update waiting for the batch's single transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,9 +50,12 @@ pub struct PendingCreateApply {
     pub lifecycle_revision: Option<DocumentChange>,
     /// The author's commit message for the event's ARC snapshot.
     pub message: Option<String>,
+    /// The persistent id that became active together with a create.
+    pub mapping: Option<PersistentIdMapping>,
 }
 
-/// Stores one create event unless a delete or graph tombstone fences it out.
+/// Stores one create event unless a delete or graph tombstone fences it out or the document has
+/// another create.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateEventPlan {
     pub event: MetadataEventRecord,
@@ -56,9 +71,15 @@ impl RowPlan for CreateEventPlan {
         if create_fence(rows, &self.event)? {
             return Ok(Planned::output(()));
         }
+        let accepted = accepted_create(rows, self.event.record.document_id)?;
+        if self.event.is_create()
+            && accepted.is_some_and(|accepted| accepted.event_id != self.event.event_id)
+        {
+            return Ok(Planned::output(()));
+        }
         let writes = vec![(
             self.target.storage_keyspace(),
-            self.target.storage_key(),
+            logged_event_key(&self.event),
             ByteView::from(self.bytes.clone()),
         )];
         Ok(Planned::changes((), Vec::new(), writes))
@@ -77,16 +98,20 @@ pub struct CreateNote {
 #[derive(Debug, Default, PartialEq)]
 pub struct CreateBatchOutcome {
     pub accepted: Vec<(DocumentTarget, MetadataEventRecord)>,
-    /// Targets of the registry events that applied.
+    /// Targets of the mapping events that applied.
     pub applied: Vec<DocumentTarget>,
     /// Topics whose events wait for a dependency to replicate.
     pub deferred: Vec<(DocumentSyncDependency, irokle::TopicId)>,
     pub notes: Vec<CreateNote>,
     /// The first event that failed. Its topic keeps its cursor; the other topics moved on.
     pub failed: Option<ApplyError>,
+    /// The topics with an event that failed.
+    pub failed_topics: BTreeSet<irokle::TopicId>,
+    /// Whether it queued notices for users who deleted a document that is back.
+    pub notified: bool,
 }
 
-/// Applies the registry events a reconcile pass kept for its end, admits its pending creates and
+/// Applies the mapping events a reconcile pass kept for its end, admits its pending creates and
 /// writes the cursors that waited, with the evidence of everything rejected, in one transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateBatchPlan {
@@ -165,7 +190,11 @@ impl RowPlan for CreateBatchPlan {
         if self.is_empty() {
             return Ok(Planned::output(outcome));
         }
+        for (_, (space, key, _)) in &self.cursor_writes {
+            rows.want(space, key.clone());
+        }
         let mut run = BatchRun::default();
+        let (mut closed, mut returned_records) = (BTreeSet::new(), Vec::new());
         let mut rejections = self.rejections.clone();
         let mut writes = Vec::new();
         let mut held = BTreeSet::new();
@@ -185,6 +214,7 @@ impl RowPlan for CreateBatchPlan {
                 }
                 Err(PlanStop::Failed(error)) => {
                     held.insert(event.topic_id);
+                    outcome.failed_topics.insert(event.topic_id);
                     outcome.failed.get_or_insert(error);
                     continue;
                 }
@@ -207,17 +237,19 @@ impl RowPlan for CreateBatchPlan {
                 ApplyOutcome::Rejected(rejection) => rejections.push(*rejection),
                 ApplyOutcome::Skipped => {}
                 ApplyOutcome::Pending(_) => {
-                    let reason = "a create cannot join the registry events of a pass".to_string();
+                    let reason = "a create cannot join the mapping events of a pass".to_string();
                     return Err(ApplyError::Invalid(reason).into());
                 }
             }
         }
-        let joined = rows.end_run();
-        writes.extend(joined.writes);
         for candidate in &self.candidates {
             let apply = &candidate.apply;
+            if queued.is_some() {
+                let counter = order_counter_key(apply.record.record.document_id);
+                rows.want(APPLIED_ORDER_KEYSPACE, counter);
+            }
             // A candidate that needs rows does not stop the others, so one read serves them all.
-            let verdict = match run.check(rows, apply) {
+            let verdict = match run.check(rows, apply, &outcome.accepted) {
                 Ok(verdict) => verdict,
                 Err(PlanStop::NeedsRows) => {
                     waiting = true;
@@ -225,17 +257,45 @@ impl RowPlan for CreateBatchPlan {
                 }
                 Err(PlanStop::Failed(error)) => {
                     held.insert(apply.identity.topic);
+                    outcome.failed_topics.insert(apply.identity.topic);
                     outcome.failed.get_or_insert(error);
                     continue;
                 }
             };
             match verdict {
-                Verdict::Accept { with_revision } => {
-                    writes.extend(candidate.entries.iter().cloned());
+                Verdict::Accept {
+                    with_revision,
+                    returned,
+                    is_hidden,
+                } => {
+                    let (returned, document_id) = (*returned, apply.record.record.document_id);
+                    closed.extend(apply.record.closes().then_some(document_id));
+                    returned_records.extend(returned.output.record);
+                    let notices =
+                        kept_notices(&apply.record, returned.output.authors, rows.now_ms())?;
+                    outcome.notified |= !notices.is_empty();
+                    rows.stage(returned.deletes, notices);
+                    // Staged, so it meets the mapping events of this pass and never replaces a
+                    // newer one.
+                    if let Some(mapping) = &apply.mapping {
+                        match mapping_plan(apply, mapping).plan(rows) {
+                            Ok(planned) => rows.stage(planned.deletes, planned.writes),
+                            Err(PlanStop::NeedsRows) => {
+                                waiting = true;
+                                continue;
+                            }
+                            Err(stop) => return Err(stop),
+                        }
+                    }
+                    // The path of a hidden document is free until its record returns.
+                    let entries = candidate
+                        .entries
+                        .iter()
+                        .filter(|(space, ..)| !is_hidden || *space != PATH_CLAIM_KEYSPACE);
+                    writes.extend(entries.cloned());
                     // Staged as well, so an older change of this pass does not replace it.
                     if with_revision {
-                        rows.stage(Vec::new(), candidate.revision.to_vec());
-                        writes.extend(candidate.revision.iter().cloned());
+                        rows.stage(Vec::new(), candidate.revision.iter().cloned().collect());
                     }
                     if let Some((_, queued)) = &mut queued {
                         queued.targets.push(apply.target.clone());
@@ -247,6 +307,10 @@ impl RowPlan for CreateBatchPlan {
                         .push((apply.target.clone(), apply.record.clone()));
                 }
                 Verdict::Skip => {}
+                Verdict::Deleted { with_revision } => {
+                    let revision = candidate.revision.iter().filter(|_| with_revision);
+                    rows.stage(Vec::new(), revision.cloned().collect());
+                }
                 Verdict::Defer(dependency, message) => {
                     outcome.notes.push(note(apply, message));
                     held.insert(apply.identity.topic);
@@ -264,9 +328,18 @@ impl RowPlan for CreateBatchPlan {
                 }
             }
         }
+        // None of the changes accepted here is projected yet, so each that closes counts already.
+        for mut record in returned_records {
+            record.public &= !closed.contains(&record.document_id);
+            let entries = registry_write_entries(&record).map_err(invalid)?;
+            rows.stage(Vec::new(), entries);
+        }
+        let mut joined = rows.end_run();
         if waiting {
             return Err(NeedsRows.into());
         }
+        joined.writes.append(&mut writes);
+        let mut writes = joined.writes;
         if let Some((node, queued)) = queued
             && !identities.is_empty()
         {
@@ -285,12 +358,9 @@ impl RowPlan for CreateBatchPlan {
             // Fail closed: no topic may advance past evidence that does not fit.
             None => held.extend(rejections.iter().map(SyncRejection::topic_id)),
         }
-        writes.extend(
-            self.cursor_writes
-                .iter()
-                .filter(|(topic, _)| !held.contains(topic))
-                .map(|(_, write)| write.clone()),
-        );
+        for (_, cursor) in (self.cursor_writes.iter()).filter(|(topic, _)| !held.contains(topic)) {
+            writes.push(moved_cursor(rows, cursor)?);
+        }
         Ok(Planned::changes(outcome, joined.deletes, writes))
     }
 
@@ -303,14 +373,24 @@ impl RowPlan for CreateBatchPlan {
 #[derive(Clone, Debug, PartialEq)]
 struct Candidate {
     apply: PendingCreateApply,
-    revision: Vec<Row>,
+    revision: Option<Row>,
     entries: Vec<Row>,
 }
 
 /// What the batch does with one candidate.
 enum Verdict {
-    Accept { with_revision: bool },
+    Accept {
+        with_revision: bool,
+        /// What this change brings back of a hidden document.
+        returned: Box<Planned<Returned>>,
+        /// Whether the document stays hidden all the same.
+        is_hidden: bool,
+    },
     Skip,
+    /// The document is deleted for good. Only its newest revision may move on.
+    Deleted {
+        with_revision: bool,
+    },
     Defer(Option<DocumentSyncDependency>, &'static str),
     Reject(&'static str, &'static str),
 }
@@ -343,7 +423,43 @@ impl BatchRun {
         Ok(event)
     }
 
-    fn check(&mut self, rows: &mut PlanRows, apply: &PendingCreateApply) -> Step<Verdict> {
+    /// Decides about `apply` after the changes that the batch `accepted` before it.
+    fn check(
+        &mut self,
+        rows: &mut PlanRows,
+        apply: &PendingCreateApply,
+        accepted_before: &[(DocumentTarget, MetadataEventRecord)],
+    ) -> Step<Verdict> {
+        let document_id = apply.record.record.document_id;
+        want_fences(rows, &apply.record.record);
+        rows.want(EVENT_LOG_KEYSPACE, create_event_key(document_id));
+        if let Some(revision) = &apply.lifecycle_revision {
+            let (space, key) = shard_revision_read(&apply.target, &revision.placement);
+            rows.want(space, key);
+        }
+        if let Some(mapping) = &apply.mapping {
+            rows.want(ID_MAPPING_KEYSPACE, persistent_id_key(mapping.target));
+        }
+        if delete_record(rows, document_id)?.is_some() {
+            // The holders compare this revision, in whichever order the change and the deletion came.
+            let with_revision = match &apply.lifecycle_revision {
+                Some(revision) if !lifecycle_stale(rows, &apply.target, revision)? => {
+                    match placement_fence(rows, &apply.record.record)? {
+                        PlacementOutcome::Accepted(()) => true,
+                        PlacementOutcome::Deferred(dependency) => {
+                            return Ok(Verdict::Defer(
+                                Some(dependency),
+                                "Deferring a change of a deleted document until its placement \
+                                 strategy is available",
+                            ));
+                        }
+                        PlacementOutcome::Rejected => false,
+                    }
+                }
+                _ => false,
+            };
+            return Ok(Verdict::Deleted { with_revision });
+        }
         if create_fence(rows, &apply.record)? {
             return Ok(Verdict::Skip);
         }
@@ -372,7 +488,6 @@ impl BatchRun {
                 ));
             }
         }
-        let document_id = apply.record.record.document_id;
         let accepted = self.accepted(rows, document_id)?;
         if apply.record.is_create() {
             if accepted
@@ -401,8 +516,43 @@ impl BatchRun {
                 "Rejecting replicated metadata update with mismatched accepted create",
             ));
         }
-        Ok(Verdict::Accept { with_revision })
+        let returned = returned_record(rows, &apply.record, accepted_before)?;
+        Ok(Verdict::Accept {
+            with_revision,
+            is_hidden: returned.deletes.is_empty() && record_hidden(rows, &apply.record.record)?,
+            returned: Box::new(returned),
+        })
     }
+}
+
+/// The merge of a create's own persistent id into whatever this node already knows of it.
+fn mapping_plan(apply: &PendingCreateApply, mapping: &PersistentIdMapping) -> PidMappingPlan {
+    PidMappingPlan {
+        realm_id: apply.record.record.realm_id,
+        incoming: mapping.clone(),
+        placement: apply.record.record.placement,
+    }
+}
+
+/// Tells each user in `authors`, who deleted the document of `event` here, that this change keeps it.
+fn kept_notices(
+    event: &MetadataEventRecord,
+    authors: Vec<(Ulid, UserId)>,
+    now_ms: u64,
+) -> Step<Vec<Row>> {
+    let notices = authors.into_iter().map(|(deletion, recipient)| {
+        let kind = NotificationKind::DatasetKept {
+            path: event.record.document_path.clone(),
+            group_id: event.record.group_id,
+            document_id: event.record.document_id,
+            actor_user_id: event.user_id,
+        };
+        let class = NotificationClass::Direct;
+        let notice = NotificationRecord::new(deletion, recipient, class, kind, now_ms);
+        outbox_write_entry(&new_outbox_record(deletion, notice))
+            .map_err(|error| invalid(error).into())
+    });
+    notices.collect()
 }
 
 fn note(apply: &PendingCreateApply, message: &str) -> CreateNote {
@@ -415,8 +565,8 @@ fn note(apply: &PendingCreateApply, message: &str) -> CreateNote {
 
 fn candidate(apply: PendingCreateApply) -> Result<Candidate, ApplyError> {
     let revision = match &apply.lifecycle_revision {
-        Some(change) => revision_rows(&apply.target, change)?,
-        None => Vec::new(),
+        Some(change) => Some(shard_revision_entry(&apply.target, change).map_err(invalid)?),
+        None => None,
     };
     let mut entries = create_projection_entries(&apply.record).map_err(invalid)?;
     if let Some((_, _, value)) = entries.first_mut() {
@@ -425,19 +575,9 @@ fn candidate(apply: PendingCreateApply) -> Result<Candidate, ApplyError> {
     if let Some(message) = &apply.message {
         entries.push(commit_message_entry(&apply.record, message).map_err(invalid)?);
     }
-    if apply.record.is_create() {
-        entries.push(create_acceptance_entry(&apply.record).map_err(invalid)?);
-    }
     Ok(Candidate {
         apply,
         revision,
         entries,
-    })
-}
-
-fn revision_rows(target: &DocumentTarget, change: &DocumentChange) -> Result<Vec<Row>, ApplyError> {
-    revision_entries(target, change).map_err(|stop| match stop {
-        PlanStop::Failed(error) => error,
-        PlanStop::NeedsRows => ApplyError::Failed("revision rows read storage".to_string()),
     })
 }

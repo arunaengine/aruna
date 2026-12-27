@@ -16,7 +16,7 @@ use aruna_core::heartbeat::HeldHeartbeat;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::PLAN_EXPLAIN_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::scheduling::ExecutionPlan;
 use aruna_core::scheduling::inputs::MAX_PLAN_CANDIDATES;
 use aruna_core::structs::execution::job::family::{
@@ -155,6 +155,11 @@ enum RoundStep {
 impl Operation for WitnessRoundOperation {
     type Output = RoundOutcome;
     type Error = IoError;
+
+    /// Only the one drain of this node writes its plan row; records are only added.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     /// Both ids stay fixed for the whole run.
     fn seed(&mut self, entropy: u128) {

@@ -7,19 +7,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aruna_core::metadata::{
-    MAX_RESULT_BYTES, MetadataError, MetadataQueryResults, QUERY_MAX_ROWS, QUERY_PREFIXES,
+    MAX_RESULT_BYTES, MetadataBatch, MetadataError, MetadataQuadOp, MetadataQueryResults,
+    QUERY_MAX_ROWS, QUERY_PREFIXES,
 };
 use craqle::{
     Action as CraqleAction, AuthorizationError as CraqleAuthError, Authorizer as CraqleAuthorizer,
-    CraqleError, CraqleErrorKind, CraqleNode, DescribeRequest, GraphId, GraphPolicy,
-    GraphSearchRequest, QueryCancellation, QueryOptions, QueryRequest, QueryResults, SearchHit,
-    SearchRequest,
+    CraqleError, CraqleErrorKind, CraqleNode, DescribeRequest, EncodedTerm, GraphId, GraphPolicy,
+    GraphReplicaSnapshot, GraphSearchRequest, QueryCancellation, QueryOptions, QueryRequest,
+    QueryResults, SearchHit, SearchRequest,
 };
 use oxrdf::Term;
 use tokio::sync::Semaphore;
 use tracing::{Span, warn};
 
 use crate::GraphHandle;
+use crate::convert::transient_kind;
 use crate::run::{graph_ids, warn_slow_call};
 
 // Craqle rebuilds a describe context per hit, so search enrichment overlaps
@@ -31,9 +33,12 @@ const ENRICH_TASKS: usize = 8;
 pub enum ReadScope {
     /// Exactly these graphs; a query fails when one of them is missing.
     Graphs(Vec<String>),
-    /// Every graph the check accepts, asked per graph while craqle evaluates.
-    Visible(Arc<dyn Fn(&str) -> bool + Send + Sync>),
+    /// Every graph the check accepts, asked per graph while craqle evaluates, with the policy
+    /// that the graph has where the read finds it.
+    Visible(Arc<VisibleCheck>),
 }
+
+type VisibleCheck = dyn Fn(&str, &GraphPolicy) -> bool + Send + Sync;
 
 /// Properties of one described subject, as predicate IRI and object term.
 pub type Properties = Vec<(String, Term)>;
@@ -47,22 +52,22 @@ impl ReadScope {
     }
 }
 
-// Craqle's stored policy is ignored on purpose: the caller's scope is authoritative.
+// Craqle's stored policy decides nothing: the caller's scope is authoritative.
 enum ScopeAuthorizer {
     Graphs(HashSet<String>),
-    Visible(Arc<dyn Fn(&str) -> bool + Send + Sync>),
+    Visible(Arc<VisibleCheck>),
 }
 
 impl CraqleAuthorizer for ScopeAuthorizer {
     fn authorize(
         &self,
         graph: &GraphId,
-        _policy: &GraphPolicy,
+        policy: &GraphPolicy,
         action: CraqleAction,
     ) -> Result<(), CraqleAuthError> {
         let visible = match self {
             Self::Graphs(graphs) => graphs.contains(graph.as_str()),
-            Self::Visible(visible) => visible(graph.as_str()),
+            Self::Visible(visible) => visible(graph.as_str(), policy),
         };
         if matches!(action, CraqleAction::Read) && visible {
             return Ok(());
@@ -113,8 +118,9 @@ impl GraphHandle {
         let blocking_cancellation = cancellation.clone();
         let mut blocking = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            blocking_span
-                .in_scope(|| evaluate_query(&inner.node, scope, &sparql, blocking_cancellation))
+            blocking_span.in_scope(|| {
+                inner.with_node(|node| evaluate_query(node, scope, &sparql, blocking_cancellation))
+            })
         });
         let result = match tokio::time::timeout_at(deadline, &mut blocking).await {
             Ok(Ok(result)) => result,
@@ -145,7 +151,9 @@ impl GraphHandle {
             let blocking_span = span.clone();
             let _permit = self.inner.read_permits.clone().acquire_owned().await.ok();
             tokio::task::spawn_blocking(move || {
-                blocking_span.in_scope(|| search_scope(&inner.node, &task_scope, &query, limit))
+                blocking_span.in_scope(|| {
+                    inner.with_node(|node| search_scope(node, &task_scope, &query, limit))
+                })
             })
             .await
             .map_err(|error| MetadataError::TaskJoin(error.to_string()))?
@@ -197,7 +205,9 @@ impl GraphHandle {
         let inner = self.inner.clone();
         let authorizer = scope.authorizer();
         let describe: Describe = Arc::new(move |graph_iri, subject_iri| {
-            describe_subject(&inner.node, &authorizer, graph_iri, subject_iri)
+            let describe =
+                |node: &_| Ok(describe_subject(node, &authorizer, graph_iri, subject_iri));
+            inner.with_node(describe).unwrap_or_default()
         });
         describe_parallel(&self.inner.read_permits, targets, describe, span).await
     }
@@ -209,7 +219,10 @@ impl GraphHandle {
         let _permit = self.inner.read_permits.clone().acquire_owned().await.ok();
         tokio::task::spawn_blocking(move || {
             let scope = ReadScope::Graphs(vec![graph_iri.clone()]);
-            describe_subject(&inner.node, &scope.authorizer(), &graph_iri, &graph_iri)
+            let authorizer = scope.authorizer();
+            let describe =
+                |node: &_| Ok(describe_subject(node, &authorizer, &graph_iri, &graph_iri));
+            inner.with_node(describe).unwrap_or_default()
         })
         .await
         .unwrap_or_default()
@@ -223,7 +236,7 @@ impl GraphHandle {
         let inner = self.inner.clone();
         let _permit = self.inner.read_permits.clone().acquire_owned().await.ok();
         tokio::task::spawn_blocking(move || {
-            snapshot_iri_references(&inner.node, &GraphId::new(&graph_iri))
+            inner.with_node(|node| snapshot_iri_references(node, &GraphId::new(&graph_iri)))
         })
         .await
         .map_err(|error| MetadataError::TaskJoin(error.to_string()))?
@@ -391,8 +404,37 @@ fn query_error(error: CraqleError) -> MetadataError {
         | CraqleErrorKind::Unsupported
         | CraqleErrorKind::QueryLimit => MetadataError::InvalidInput(error.to_string()),
         CraqleErrorKind::Cancelled => MetadataError::TimedOut(error.to_string()),
+        // Such as an index that is behind: another holder or a later try may answer.
+        kind if transient_kind(kind) => {
+            warn!(%error, "A metadata query could not be read here");
+            MetadataError::LocalUnavailable(error.to_string())
+        }
         _ => MetadataError::Backend(error.to_string()),
     }
+}
+
+/// The IRI references of a graph that `batch` created, or `None` when it was there before. An
+/// RO-Crate with unreachable data entities is refused, so such a graph hides nothing.
+pub(crate) fn created_references(batch: &MetadataBatch) -> Option<Vec<(String, String, String)>> {
+    if !batch.base_clock.0.is_empty() {
+        return None;
+    }
+    let mut references = Vec::new();
+    for op in &batch.ops {
+        let MetadataQuadOp::Add {
+            subject,
+            predicate,
+            object,
+            ..
+        } = op
+        else {
+            return None;
+        };
+        let [subject, predicate, object] =
+            [subject, predicate, object].map(|term| EncodedTerm(term.clone()));
+        references.extend(iri_reference(&subject, &predicate, &object));
+    }
+    Some(references)
 }
 
 fn snapshot_iri_references(
@@ -402,40 +444,50 @@ fn snapshot_iri_references(
     let snapshot = node
         .graph_snapshot(graph)
         .map_err(|error| MetadataError::Backend(error.to_string()))?;
-    let orphaned = node
-        .graph_diagnostics(graph)
-        .map_err(|error| MetadataError::Backend(error.to_string()))?
-        .orphaned_entities
-        .into_iter()
-        .map(|entity| craqle::EncodedTerm::from_subject_id(&entity))
+    let diagnostics = node.graph_diagnostics(graph);
+    let diagnostics = diagnostics.map_err(|error| MetadataError::Backend(error.to_string()))?;
+    Ok(visible_references(snapshot, diagnostics.orphaned_entities))
+}
+
+/// The IRI references of `snapshot` without its orphaned entities, which nobody finds.
+pub(crate) fn visible_references(
+    snapshot: GraphReplicaSnapshot,
+    orphaned: Vec<String>,
+) -> Vec<(String, String, String)> {
+    let orphaned = (orphaned.into_iter())
+        .map(|entity| EncodedTerm::from_subject_id(&entity))
         .collect::<HashSet<_>>();
-    let mut references = Vec::new();
-    for quad in snapshot.quads {
-        if orphaned.contains(&quad.subject) || orphaned.contains(&quad.object) {
-            continue;
+    let visible = (snapshot.quads.iter())
+        .filter(|quad| !orphaned.contains(&quad.subject) && !orphaned.contains(&quad.object));
+    visible
+        .filter_map(|quad| iri_reference(&quad.subject, &quad.predicate, &quad.object))
+        .collect()
+}
+
+/// The reference a triple makes, if it makes one.
+fn iri_reference(
+    subject: &EncodedTerm,
+    predicate: &EncodedTerm,
+    object: &EncodedTerm,
+) -> Option<(String, String, String)> {
+    let subject = match subject.to_term() {
+        Some(Term::NamedNode(node)) => node.as_str().to_string(),
+        Some(Term::BlankNode(node)) => format!("_:{}", node.as_str()),
+        _ => return None,
+    };
+    let predicate = predicate.to_named_node()?;
+    let object = match object.to_term() {
+        Some(Term::NamedNode(object)) => object.as_str().to_string(),
+        // A literal `contentUrl` that names Aruna data is indexed like an IRI.
+        Some(Term::Literal(literal))
+            if CONTENT_URL_IRIS.contains(&predicate.as_str())
+                && names_aruna_data(literal.value()) =>
+        {
+            literal.value().to_string()
         }
-        let subject = match quad.subject.to_term() {
-            Some(Term::NamedNode(node)) => node.as_str().to_string(),
-            Some(Term::BlankNode(node)) => format!("_:{}", node.as_str()),
-            _ => continue,
-        };
-        let Some(predicate) = quad.predicate.to_named_node() else {
-            continue;
-        };
-        let object = match quad.object.to_term() {
-            Some(Term::NamedNode(object)) => object.as_str().to_string(),
-            // A literal `contentUrl` that names Aruna data is indexed like an IRI.
-            Some(Term::Literal(literal))
-                if CONTENT_URL_IRIS.contains(&predicate.as_str())
-                    && names_aruna_data(literal.value()) =>
-            {
-                literal.value().to_string()
-            }
-            _ => continue,
-        };
-        references.push((subject, predicate.as_str().to_string(), object));
-    }
-    Ok(references)
+        _ => return None,
+    };
+    Some((subject, predicate.as_str().to_string(), object))
 }
 
 const CONTENT_URL_IRIS: [&str; 2] = [
@@ -460,6 +512,17 @@ mod tests {
     use super::*;
     use oxrdf::Literal;
     use std::sync::Mutex;
+
+    #[test]
+    fn faults_stay_retryable() {
+        let fault = query_error(CraqleError::Io(std::io::Error::other("disk")));
+        assert!(
+            matches!(fault, MetadataError::LocalUnavailable(_)),
+            "{fault:?}"
+        );
+        let wrong = query_error(CraqleError::MultiGraphUpdateUnsupported);
+        assert!(matches!(wrong, MetadataError::InvalidInput(_)), "{wrong:?}");
+    }
 
     #[test]
     fn scope_refuses_writes() {

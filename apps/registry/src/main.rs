@@ -2,6 +2,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+// The proof that the opened store may cross threads exceeds the default limit.
+#![recursion_limit = "256"]
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,11 +17,14 @@ use aruna_registry::host::on_host;
 use aruna_registry::resolver::{ClientSource, Resolver, parse_proxies};
 use aruna_registry::store::Store;
 use aruna_registry::{RegistryState, resolve_router, resolver, router};
+use commonstorage::DatabaseKind;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 const LISTEN_VAR: &str = "ARUNA_REGISTRY_LISTEN";
 const DATA_VAR: &str = "ARUNA_REGISTRY_DATA";
+/// The database of the store, as for a node; Fjall if unset.
+const DATABASE_VAR: &str = "ARUNA_DATABASE";
 /// The host name the registry and admin routes answer on; every host if unset.
 const REGISTRY_HOST_VAR: &str = "ARUNA_REGISTRY_HOST";
 /// The host name the resolver routes answer on; every host if unset.
@@ -39,11 +45,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data = std::env::var(DATA_VAR).ok();
     let data = data.filter(|data| !data.trim().is_empty());
     let data = PathBuf::from(data.unwrap_or_else(|| "data".to_string()));
+    let database = std::env::var(DATABASE_VAR)
+        .map_or(Ok(DatabaseKind::default()), |name| name.parse())
+        .map_err(|_: commonstorage::Error| {
+            let known: Vec<_> = DatabaseKind::DURABLE
+                .iter()
+                .map(|kind| kind.label())
+                .collect();
+            format!(
+                "invalid {DATABASE_VAR} value: expected one of: {}",
+                known.join(", ")
+            )
+        })?;
     let admin_auth = AdminAuth::from_env()?;
     let admin_enabled = admin_auth.enabled();
     let state = Arc::new(
         RegistryState::new(
-            Store::open(&data)?,
+            Store::open_database(database, &data)?,
             EgressGuard::new(EgressPolicy::strict())?,
         )
         .with_admin(admin_auth),

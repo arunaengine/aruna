@@ -41,7 +41,7 @@ async fn concurrent_creates_succeed() -> Result<(), BoxError> {
         temp_dir.path().join("metadata"),
         node_id,
         None,
-        None,
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )?;
     storage.install_metadata_indexes(temp_dir.path().join("metadata"));

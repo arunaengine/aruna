@@ -327,6 +327,11 @@ impl Operation for ClearCursorsOperation {
     type Output = bool;
     type Error = BootstrapError;
 
+    /// Only the catch-up timer writes cursors, and it runs this between its walks.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<bool>, BootstrapError> {
         Ok(Next::Call(IoCall::Page {
             space: BOOTSTRAP_KEYSPACE,

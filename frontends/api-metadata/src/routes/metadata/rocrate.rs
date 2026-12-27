@@ -67,10 +67,11 @@ unreadable one because both answer 404.
   projected crate that `full` returns, with `projection_state` `materialized` and
   `winning_event_id` and `projected_event_id` naming the event the graph reflects; like the
   projected views it answers 503 while that graph is not materialized.
-- Metadata graphs merge as OR-Sets and only a valid crate is displayed: when the merged graph fails
-  Profile validation the displayed revision stays at the last valid render and the `raw` view also
-  carries `merged` with the invalid render and its finding count, which is what an editor opens.
-  The projected views render the merged graph either way.
+- Metadata graphs merge as OR-Sets, and every view shows the joined crate of all saves, on every
+  holder. Two saves at the same time can each fit the Profile of the dataset and break it together.
+  While the shown crate does not fit, the `raw` view also carries `merged`, with the same crate as
+  `rocrate` and the number of `findings`; `GET /metadata/{document_id}/profile/validation` lists
+  them. Without `merged` the crate fits, names no Profile or could not be checked yet.
 - The pagination fields are only populated for the `page` view, and in the `summary` and `page`
   views the crate's root identifier is rewritten to carry the requested view and cursor, so a
   partial crate is not mistaken for the full one.
@@ -592,7 +593,7 @@ as none."#,
         (status = 403, description = "Token belongs to another realm, or WRITE is denied on the document, or a path-restricted token names a file of Aruna that it may not read or that this node does not know", body = ErrorResponse),
         (status = 404, description = "No holder knows this document", body = ErrorResponse),
         (status = 412, description = "A newer edit landed after `expected_revision`; nothing was written", body = ErrorResponse),
-        (status = 503, description = "Realm placement view unreadable, the document has no usable holder, the revision exceeds the stored-document limit, or no holder accepted the forwarded write; the write was not accepted and may be retried", body = ErrorResponse)
+        (status = 503, description = "With the code `dataset_busy`: other changes to this document took too long, and nothing of this one was stored. Otherwise: realm placement view unreadable, the document has no usable holder, the revision exceeds the stored-document limit, or no holder confirmed the forwarded write, which may still be stored: read the document before you send it again", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -713,7 +714,7 @@ caller's own token.
         (status = 401, description = "Missing or invalid bearer token, or a holder rejected the forwarded credential", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or WRITE is denied on the document, or a path-restricted token names a file of Aruna that it may not read or that this node does not know", body = ErrorResponse),
         (status = 404, description = "No holder knows this document", body = ErrorResponse),
-        (status = 503, description = "Realm placement view unreadable, the document has no usable holder, the revision exceeds the stored-document limit, or no holder accepted the forwarded write; the write was not accepted and may be retried", body = ErrorResponse)
+        (status = 503, description = "With the code `dataset_busy`: other changes to this document took too long, and nothing of this one was stored. Otherwise: realm placement view unreadable, the document has no usable holder, the revision exceeds the stored-document limit, or no holder confirmed the forwarded write, which may still be stored: read the document before you send it again", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -818,7 +819,7 @@ caller's own token.
         (status = 403, description = "Token belongs to another realm, or WRITE is denied on the document", body = ErrorResponse),
         (status = 404, description = "No holder knows this document", body = ErrorResponse),
         (status = 412, description = "A newer edit landed after `expected_revision`; nothing was removed", body = ErrorResponse),
-        (status = 503, description = "Realm placement view unreadable, the document has no usable holder, the revision exceeds the stored-document limit, or no holder accepted the forwarded write; the removal was not accepted and may be retried", body = ErrorResponse)
+        (status = 503, description = "With the code `dataset_busy`: other changes to this document took too long, and nothing of this one was stored. Otherwise: realm placement view unreadable, the document has no usable holder, the revision exceeds the stored-document limit, or no holder confirmed the forwarded write, which may still be stored: read the document before you send it again", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -927,7 +928,7 @@ caller's own token.
         (status = 401, description = "Missing or invalid bearer token, or a holder rejected the forwarded credential", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or WRITE is denied on the document, or a path-restricted token names a file of Aruna that it may not read or that this node does not know", body = ErrorResponse),
         (status = 404, description = "No holder knows this document", body = ErrorResponse),
-        (status = 503, description = "Realm placement view unreadable, the document has no usable holder, the revision exceeds the stored-document limit, or no holder accepted the forwarded write; the write was not accepted and may be retried", body = ErrorResponse)
+        (status = 503, description = "With the code `dataset_busy`: other changes to this document took too long, and nothing of this one was stored. Otherwise: realm placement view unreadable, the document has no usable holder, the revision exceeds the stored-document limit, or no holder confirmed the forwarded write, which may still be stored: read the document before you send it again", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

@@ -10,6 +10,7 @@ use aruna_core::document::{ManifestHeader, ShardTransportMessage};
 use aruna_core::id::NodeId;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
+use aruna_core::structs::placement::transition::DrainLimit;
 use irokle::Storage as _;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -85,6 +86,11 @@ impl NetHandle {
         (digest, cursor)
     }
 
+    /// See [`own_position`].
+    pub fn own_position(&self, topic: irokle::TopicId) -> Result<Option<DrainLimit>, String> {
+        own_position(&self.document_sync_node(), topic)
+    }
+
     /// Hashes the topic lineage and the exact operation at every required frontier
     /// position. Later writes can extend the topic, but cannot change this root.
     pub fn shard_frontier_root(
@@ -133,10 +139,31 @@ pub async fn write_rejection(stream: &mut BiStream, reason: String) -> Result<()
     with_deadline(SHARD_IO_TIMEOUT, writing, write_reject(stream, reason)).await
 }
 
+/// The first event of `topic` and the last number of each series of `node` in it, or `None` without
+/// the topic. Only a sealed topic keeps both answers of one lineage.
+pub(crate) fn own_position(
+    node: &irokle::Irokle<irokle::DatabaseStorage>,
+    topic: irokle::TopicId,
+) -> Result<Option<DrainLimit>, String> {
+    let failed = |error| format!("failed to read the own position in a shard topic: {error}");
+    let Some(state) = node.storage().topic_state(&topic).map_err(failed)? else {
+        return Ok(None);
+    };
+    let clock = node.storage().actor_clock(&topic).map_err(failed)?;
+    let mut last = irokle::ActorClock::new();
+    for (actor, number) in clock.iter() {
+        if actor.belongs_to(topic, node.peer_id()) {
+            last.observe(*actor, *number);
+        }
+    }
+    let genesis = state.genesis;
+    Ok(Some(DrainLimit { genesis, last }))
+}
+
 /// The root [`NetHandle::shard_frontier_root`] answers, read from `storage`; with an empty
 /// frontier it is the topic's lineage root.
 pub(crate) fn frontier_root(
-    storage: &irokle::FjallStorage,
+    storage: &irokle::DatabaseStorage,
     topic: irokle::TopicId,
     frontier: &irokle::ActorClock,
 ) -> Result<[u8; 32], String> {

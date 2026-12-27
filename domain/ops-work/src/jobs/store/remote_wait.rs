@@ -43,6 +43,11 @@ impl Operation for WaitRowOperation {
     type Output = ();
     type Error = JobMutationError;
 
+    /// A wake goes once its waiter has it; a new one needs another lock and unlock.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, JobMutationError> {
         let call = self.call.take().unwrap_or(Err(not_finished()))?;
         Ok(Next::Call(call))

@@ -10,17 +10,22 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ulid::Ulid;
 
-use crate::errors::StorageError;
+use crate::errors::{ConversionError, StorageError};
 use crate::id::NodeId;
+use crate::metadata::deletion::SeenDelete;
 use crate::structs::identity::auth::AuthContext;
 use crate::structs::identity::realm::RealmId;
+use crate::structs::persistent_id::PersistentIdMapping;
 use crate::structs::storage::metadata_registry::{MetadataAuditOperation, MetadataRegistryRecord};
-use crate::types::GroupId;
+use crate::types::{GroupId, TxnId};
 use crate::user::id::UserId;
 
 pub mod api;
+pub mod deletion;
+pub mod graph_scope;
 pub mod protocol;
 pub mod rank;
+pub mod record_counts;
 
 pub const MAX_TOKEN_LEN: usize = 4096;
 
@@ -135,13 +140,13 @@ impl MetadataGraphPolicy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MetadataRequestDurability {
     /// Persist the metadata backend before acknowledging the request. The local flush strength is
-    /// controlled by `ARUNA_FJALL_PERSIST_MODE`: `buffer` flushes to OS buffers, while `sync_all` waits for
-    /// Fjall's data-and-metadata fsync path.
+    /// controlled by `ARUNA_FJALL_PERSIST_MODE`: `buffer` flushes to OS buffers, while `sync_all` waits until
+    /// data and metadata are on disk.
     #[default]
     Durable,
     /// Use when the metadata event has already been accepted by the WAL path. Craqle/document-sync
     /// projection persistence may be deferred, but this does not upgrade the WAL write beyond the
-    /// configured Fjall persist mode.
+    /// configured persist mode.
     WalAlreadyDurable,
 }
 
@@ -256,6 +261,7 @@ pub struct MetadataEventRecord {
     pub event_id: Ulid,
     pub record: MetadataRegistryRecord,
     pub user_id: UserId,
+    #[serde(deserialize_with = "crate::id::stored_node")]
     pub node_id: NodeId,
     pub payload: MetadataEventPayload,
     pub occurred_at_ms: u64,
@@ -280,31 +286,86 @@ impl MetadataEventRecord {
                 ..
             }
         );
-        !self.record.public && (saved || self.is_create())
+        !self.record.public && (saved || self.is_create() || self.restates())
+    }
+
+    /// Whether the event states the present graph of its document anew, as the migration writes the
+    /// first edit of an old form. It decides like a save of the whole crate that knew all of that
+    /// graph. The checkpoints that nodes write themselves name no user.
+    pub fn restates(&self) -> bool {
+        let holds_graph = matches!(
+            &self.payload,
+            MetadataEventPayload::Checkpoint { snapshot: Some(_) }
+        );
+        holds_graph && !self.user_id.is_nil()
+    }
+}
+
+/// Decides whether a closed document opens: once a public save is built whose author knew every
+/// private one, in whichever order they came.
+#[derive(Debug, Default, PartialEq)]
+pub struct OpeningRule {
+    known: Vec<craqle::VectorClock>,
+    /// What an opening has to know of each closing.
+    closings: Vec<craqle::VectorClock>,
+}
+
+impl OpeningRule {
+    /// Takes one event of the log of the document. Everybody knew the create, and all but whole
+    /// saves only repeat what their author knew.
+    pub fn take(&mut self, event: MetadataEventRecord, is_built: impl Fn(Ulid) -> bool) {
+        let restates = event.restates();
+        let (own, known) = match event.payload {
+            MetadataEventPayload::ApplyBatch {
+                batch,
+                authored: MetadataBatchSource::ReplaceRoCrate { .. },
+            } => {
+                let own = (craqle::ActorId::from_bytes(batch.actor), batch.counter);
+                (craqle::VectorClock([own].into()), batch.base_clock)
+            }
+            MetadataEventPayload::Checkpoint {
+                snapshot: Some(snapshot),
+            } if restates => (snapshot.clock.clone(), snapshot.clock),
+            _ => return,
+        };
+        if !event.record.public {
+            self.closings.push(own);
+        } else if is_built(event.event_id) {
+            self.known.push(known);
+        }
+    }
+
+    pub fn opens(&self) -> bool {
+        let knows = |known: &craqle::VectorClock| {
+            let mut dots = self.closings.iter().flat_map(|closing| &closing.0);
+            dots.all(|(&actor, &counter)| known.contains(&craqle::Dot { actor, counter }))
+        };
+        self.known.iter().any(knows)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataRawRevision {
-    /// The displayed revision: the last render that passed profile validation.
+    /// The displayed revision: the joined text of all changes, also when it breaks its Profile.
     pub jsonld: String,
     /// The last event whose merge is reflected in `jsonld`.
     pub winning_event_id: Ulid,
     pub context_digest: [u8; 32],
     pub dataset_digest: Option<[u8; 32]>,
+    /// Stored rows no longer hold it. An answer has it while the displayed text breaks its Profile.
     pub merged: Option<MetadataMergedRevision>,
 }
 
-/// The merged graph render while it fails profile validation. The editor opens
-/// it so the owner can fix the document; export keeps serving the displayed one.
+/// The displayed text while it breaks its Profile, with the number of findings. In a stored row
+/// from before, `jsonld` beside it is an older text that fitted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataMergedRevision {
     pub jsonld: String,
     pub findings: u32,
 }
 
-/// Most graphs a caller may name in one metadata read, and the rows per page of a full scan.
-pub const REGISTRY_CANDIDATE_LIMIT: usize = 1024;
+/// Most graphs a query or search may name in its filter.
+pub const GRAPH_FILTER_LIMIT: usize = 1024;
 /// Most solution rows one metadata query returns.
 pub const QUERY_MAX_ROWS: usize = 10_000;
 /// Most serialized bytes of one metadata query result.
@@ -320,7 +381,8 @@ PREFIX fts: <urn:craqle:fts:>\n";
 pub const EVENT_LIMIT: u32 = 1024;
 pub const RAW_BYTES_LIMIT: u64 = 16 * 1024 * 1024;
 
-/// What the history budget needs of one logged event, so a write never decodes the events.
+/// What the history budget needs of one logged event, so a write never decodes the events. The
+/// create has no row for it, since its event is one read away under the document id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventSize {
     pub node_id: NodeId,
@@ -328,7 +390,17 @@ pub struct EventSize {
     pub bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl EventSize {
+    pub fn of(event: &MetadataEventRecord) -> Result<Self, ConversionError> {
+        Ok(Self {
+            node_id: event.node_id,
+            bytes: postcard::experimental::serialized_size(event)? as u64,
+        })
+    }
+}
+
+/// What one origin may write into a history window and has written, counted from the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawOriginBudget {
     pub document_id: Ulid,
     pub node_id: NodeId,
@@ -523,7 +595,7 @@ fn raw_base(events: &[MetadataEventRecord]) -> Option<&MetadataEventRecord> {
     let bases = events
         .iter()
         .filter(|event| raw_base_jsonld(&event.payload).is_some());
-    bases.max_by_key(|event| (event.record.updated_at_ms, event.event_id))
+    bases.max_by_key(|event| event.event_id)
 }
 
 /// Whether the text that [`resolve_raw_revision`] makes of `events` holds a private change. One can
@@ -879,6 +951,17 @@ pub enum MetadataLifecycleRecord {
         event: Box<MetadataEventRecord>,
         message: String,
     },
+    /// A create with the persistent id that became active together with it, so the holders enter
+    /// both from one event. A later change of the persistent id has an event of its own.
+    Create {
+        event: Box<MetadataEventRecord>,
+        message: Option<String>,
+        mapping: Box<PersistentIdMapping>,
+    },
+    /// A deletion that names what its author had seen. [`Self::Delete`] names nothing and is final.
+    DeleteSeen {
+        delete: Box<SeenDelete>,
+    },
 }
 
 impl MetadataLifecycleRecord {
@@ -893,32 +976,59 @@ impl MetadataLifecycleRecord {
 
     pub fn document_id(&self) -> Ulid {
         match self {
-            Self::Upsert { event } | Self::UpsertWithMessage { event, .. } => {
-                event.record.document_id
-            }
+            Self::Upsert { event }
+            | Self::UpsertWithMessage { event, .. }
+            | Self::Create { event, .. } => event.record.document_id,
             Self::Delete { event } => event.tombstone.document_id,
+            Self::DeleteSeen { delete } => delete.newest.tombstone.document_id,
         }
     }
 
     pub fn event_id(&self) -> Ulid {
         match self {
-            Self::Upsert { event } | Self::UpsertWithMessage { event, .. } => event.event_id,
+            Self::Upsert { event }
+            | Self::UpsertWithMessage { event, .. }
+            | Self::Create { event, .. } => event.event_id,
             Self::Delete { event } => event.event_id,
+            Self::DeleteSeen { delete } => delete.newest.event_id,
         }
     }
 
     /// The upserted event; `None` for a delete.
     pub fn upsert(&self) -> Option<&MetadataEventRecord> {
         match self {
-            Self::Upsert { event } | Self::UpsertWithMessage { event, .. } => Some(event),
-            Self::Delete { .. } => None,
+            Self::Upsert { event }
+            | Self::UpsertWithMessage { event, .. }
+            | Self::Create { event, .. } => Some(event),
+            Self::Delete { .. } | Self::DeleteSeen { .. } => None,
+        }
+    }
+
+    /// The deletion, whether final or not; `None` for an upsert.
+    pub fn deletion(&self) -> Option<&MetadataDeleteRecord> {
+        match self {
+            Self::Delete { event } => Some(event),
+            Self::DeleteSeen { delete } => Some(&delete.newest),
+            Self::Upsert { .. } | Self::UpsertWithMessage { .. } | Self::Create { .. } => None,
         }
     }
 
     pub fn message(&self) -> Option<&str> {
         match self {
             Self::UpsertWithMessage { message, .. } => Some(message),
-            Self::Upsert { .. } | Self::Delete { .. } => None,
+            Self::Create { message, .. } => message.as_deref(),
+            Self::Upsert { .. } | Self::Delete { .. } | Self::DeleteSeen { .. } => None,
+        }
+    }
+
+    /// The persistent id a create brings along.
+    pub fn mapping(&self) -> Option<&PersistentIdMapping> {
+        match self {
+            Self::Create { mapping, .. } => Some(mapping),
+            Self::Upsert { .. }
+            | Self::UpsertWithMessage { .. }
+            | Self::Delete { .. }
+            | Self::DeleteSeen { .. } => None,
         }
     }
 }
@@ -932,6 +1042,11 @@ pub struct MetadataDeleteRecord {
 }
 
 impl MetadataDeleteRecord {
+    /// The place among the deletions of a document.
+    pub fn order(&self) -> (u64, Ulid) {
+        (self.tombstone.updated_at_ms, self.event_id)
+    }
+
     /// Whether this delete tombstones the document `document_id` of `group_id`.
     pub fn deletes_document(&self, group_id: GroupId, document_id: Ulid) -> bool {
         self.tombstone.is_deleted()
@@ -1176,7 +1291,10 @@ pub struct MetadataBatch {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GraphLifecycleStatus {
+    /// Gone for good: its rows and its graph are removed.
     Deleted,
+    /// Deleted for every reader, but kept, as a change that no deletion had seen brings it back.
+    Hidden,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1207,7 +1325,23 @@ impl GraphLifecycleRecord {
         }
     }
 
+    /// The same record for a graph that is only hidden.
+    pub fn hidden(self) -> Self {
+        Self {
+            status: GraphLifecycleStatus::Hidden,
+            ..self
+        }
+    }
+
+    /// Whether no reader may see the graph.
     pub fn is_deleted(&self) -> bool {
+        match self.status {
+            GraphLifecycleStatus::Deleted | GraphLifecycleStatus::Hidden => true,
+        }
+    }
+
+    /// Whether the graph never comes back, so that its rows may go.
+    pub fn is_final(&self) -> bool {
         matches!(self.status, GraphLifecycleStatus::Deleted)
     }
 }
@@ -1385,6 +1519,15 @@ pub enum MetadataEffect {
         graph_iri: String,
         batch: MetadataBatch,
     },
+    /// Stages `changes`, each a change of one graph or a question about it, in a new write
+    /// transaction that the asking run then owns: its later storage calls join it, its outcome
+    /// commits it. Only its first storage call may be this one, and never in a group of calls.
+    StageGraphs {
+        changes: Vec<MetadataEffect>,
+        /// Registry rows the run writes in the same transaction. They tell who may read the graphs
+        /// from then on, so a read that runs meanwhile knows which it has to check again.
+        records: Vec<MetadataRegistryRecord>,
+    },
     // Profile checks of unsaved candidates; nothing is committed.
     /// Structural RO-Crate findings of a candidate that carries no Profile tag.
     CheckStructure {
@@ -1426,17 +1569,23 @@ pub enum MetadataEffect {
         graph_iri: String,
         cursor: Ulid,
     },
+    /// Keeps the summary of a graph in this node's summary cache for a document cursor.
+    KeepSummary {
+        graph_iri: String,
+        cursor: Ulid,
+        jsonld: String,
+    },
     /// Writes the graph store and its sync journal to disk.
     FlushGraph,
-    // This node's registry cache.
-    /// The generation of the registry cache, read before a write whose row it caches later.
+    // This node's caches.
+    /// The generation of the registry records, read before a write whose row is told later.
     CacheGeneration,
-    /// Caches registry rows; with a generation, only when no fill or removal happened since.
+    /// Tells of changed registry rows, so no kept query result from before them is used again.
     CacheRecords {
         records: Vec<MetadataRegistryRecord>,
         generation: Option<u64>,
     },
-    /// Drops one document's row from the registry cache.
+    /// Tells of a removed registry row, like `CacheRecords`.
     UncacheRecord {
         document_id: Ulid,
     },
@@ -1453,27 +1602,21 @@ pub enum MetadataEffect {
         results: MetadataQueryResults,
         nodes_queried: usize,
     },
-    /// The live registry rows of one group, when the registry cache holds a fresh copy.
-    CachedGroup {
-        group_id: GroupId,
-    },
-    /// The registry cache's snapshot, an expired one included, with its generation.
-    RegistrySnapshot,
-    /// Stores a registry fill and the deletion state of its graphs, unless the registry cache
-    /// changed since `generation`.
-    StoreRegistry {
-        records: Vec<MetadataRegistryRecord>,
-        lifecycle: Vec<(String, bool)>,
-        generation: u64,
-    },
-    /// Re-stamps the deletion states a read resolved, unless the registry cache changed since
-    /// `generation`.
-    RefreshLifecycle {
-        lifecycle: Vec<(String, bool)>,
-        generation: u64,
+    /// The kept counts of the registry records, an old table included.
+    RecordCounts,
+    /// Keeps the counts of a scan of all registry records that took `took_ms`.
+    KeepCounts {
+        counts: std::sync::Arc<record_counts::RecordCounts>,
+        took_ms: u64,
     },
     /// The query cache's current stamp, taken before a read whose result it may keep.
     QueryCacheStamp,
+    /// Whether a write changed who may read one of `graph_iris` after the count `since` of a query
+    /// cache stamp, and of which of them only the registry tells. It may name too many.
+    ChangedGraphs {
+        graph_iris: Vec<String>,
+        since: u64,
+    },
     /// Waits up to 5 seconds while this node builds graphs slower than new documents arrive, then
     /// answers `CreateNoted`, or [`MetadataError::NodeBusy`] if the create is `refusable`.
     AwaitCreate {
@@ -1503,18 +1646,14 @@ pub enum MetadataEffect {
         graph_iri: String,
     },
     // Reads within a scope an operation decided.
-    /// One SPARQL query over exactly `graph_iris`, failing on a missing one, or, when not
-    /// `exact`, over those of them the store holds.
+    /// One SPARQL query over the graphs of `scope`.
     QueryScope {
-        graph_iris: Vec<String>,
-        exact: bool,
+        scope: graph_scope::GraphScope,
         sparql: String,
     },
-    /// A text search over the graphs of `records`, each hit named and described by its record;
-    /// `exact` as for a query.
+    /// A text search over the graphs of `scope`, each hit named and described by its record.
     SearchScope {
-        records: Vec<MetadataRegistryRecord>,
-        exact: bool,
+        scope: graph_scope::GraphScope,
         query: String,
         limit: usize,
         watermark: Option<rank::SearchWatermark>,
@@ -1551,6 +1690,7 @@ impl MetadataEffect {
             MetadataEffect::ContainsDot { .. } => "contains_dot",
             MetadataEffect::PlanBatch { .. } => "plan_batch",
             MetadataEffect::MergeBatch { .. } => "merge_batch",
+            MetadataEffect::StageGraphs { .. } => "stage_graphs",
             MetadataEffect::GraphSnapshot { .. } => "graph_snapshot",
             MetadataEffect::ExportVersioned { .. } => "export_versioned",
             MetadataEffect::InstallSnapshot { .. } => "install_snapshot",
@@ -1559,6 +1699,7 @@ impl MetadataEffect {
             MetadataEffect::CachedShapes { .. } => "cached_shapes",
             MetadataEffect::CacheShapes { .. } => "cache_shapes",
             MetadataEffect::ExportSummaryAt { .. } => "export_summary_at",
+            MetadataEffect::KeepSummary { .. } => "keep_summary",
             MetadataEffect::DescribeTitle { .. } => "describe_title",
             MetadataEffect::IriReferences { .. } => "iri_references",
             MetadataEffect::MergeRows { .. } => "merge_rows",
@@ -1566,11 +1707,10 @@ impl MetadataEffect {
             MetadataEffect::CacheGeneration => "cache_generation",
             MetadataEffect::CacheRecords { .. } => "cache_records",
             MetadataEffect::UncacheRecord { .. } => "uncache_record",
-            MetadataEffect::CachedGroup { .. } => "cached_group",
-            MetadataEffect::RegistrySnapshot => "registry_snapshot",
-            MetadataEffect::StoreRegistry { .. } => "store_registry",
-            MetadataEffect::RefreshLifecycle { .. } => "refresh_lifecycle",
+            MetadataEffect::RecordCounts => "record_counts",
+            MetadataEffect::KeepCounts { .. } => "keep_counts",
             MetadataEffect::QueryCacheStamp => "query_cache_stamp",
+            MetadataEffect::ChangedGraphs { .. } => "changed_graphs",
             MetadataEffect::AwaitCreate { .. } => "await_create",
             MetadataEffect::CreateFailed => "create_failed",
             MetadataEffect::CreatesBuilt { .. } => "creates_built",
@@ -1602,6 +1742,7 @@ impl MetadataEffect {
             | MetadataEffect::ExportRoCrate { graph_iri }
             | MetadataEffect::ExportRoCrateSummary { graph_iri }
             | MetadataEffect::ExportSummaryAt { graph_iri, .. }
+            | MetadataEffect::KeepSummary { graph_iri, .. }
             | MetadataEffect::DescribeTitle { graph_iri, .. }
             | MetadataEffect::IriReferences { graph_iri }
             | MetadataEffect::DeleteGraph { graph_iri }
@@ -1615,6 +1756,8 @@ impl MetadataEffect {
             MetadataEffect::ExportRoCratePage { graph_iri, .. } => Some(graph_iri.clone()),
             MetadataEffect::ListGraphs
             | MetadataEffect::EnsureIndexes
+            | MetadataEffect::StageGraphs { .. }
+            | MetadataEffect::ChangedGraphs { .. }
             | MetadataEffect::CheckStructure { .. }
             | MetadataEffect::CheckProfile { .. }
             | MetadataEffect::CachedShapes { .. }
@@ -1624,12 +1767,10 @@ impl MetadataEffect {
             | MetadataEffect::CacheGeneration
             | MetadataEffect::CacheRecords { .. }
             | MetadataEffect::UncacheRecord { .. }
-            | MetadataEffect::CachedGroup { .. }
             | MetadataEffect::QueryCacheGet { .. }
             | MetadataEffect::QueryCachePut { .. }
-            | MetadataEffect::RegistrySnapshot
-            | MetadataEffect::StoreRegistry { .. }
-            | MetadataEffect::RefreshLifecycle { .. }
+            | MetadataEffect::RecordCounts
+            | MetadataEffect::KeepCounts { .. }
             | MetadataEffect::QueryCacheStamp
             | MetadataEffect::AwaitCreate { .. }
             | MetadataEffect::CreateFailed
@@ -1744,9 +1885,23 @@ pub enum MetadataEvent {
         graph_iri: String,
         applied: bool,
     },
-    /// The graph store and its sync journal are on disk.
+    /// The open transaction with the staged changes and the answer to each in their order. A
+    /// change that was refused left nothing in the transaction.
+    GraphsStaged {
+        txn_id: TxnId,
+        answers: Vec<MetadataEvent>,
+    },
+    /// A record that a read within a checked scope rested on changed its readers meanwhile, so
+    /// the read answers nothing.
+    ScopeMoved,
+    /// Whether an asked graph got other readers, and those that may have or may get them now.
+    ChangedGraphs {
+        moved: bool,
+        graph_iris: Vec<String>,
+    },
+    /// The graph store is on disk.
     GraphFlushed,
-    /// The registry cache generation; a cache change answers with the generation after it.
+    /// The generation of the registry records; a change answers with the one after it.
     CacheGeneration {
         generation: u64,
     },
@@ -1768,25 +1923,16 @@ pub enum MetadataEvent {
         stamp: [u64; 2],
         entry: Option<Box<(MetadataQueryResults, usize)>>,
     },
-    /// The cached registry rows of one group, or `None` without a fresh copy.
-    CachedGroup {
-        records: Option<Vec<MetadataRegistryRecord>>,
+    /// The kept counts of the registry records, if any, and whether they are still fresh.
+    RecordCounts {
+        counts: Option<(std::sync::Arc<record_counts::RecordCounts>, bool)>,
     },
-    /// The registry cache's snapshot, whether it is still fresh, and the cache generation.
-    RegistrySnapshot {
-        records: Option<std::sync::Arc<Vec<MetadataRegistryRecord>>>,
-        fresh: bool,
-        generation: u64,
-    },
-    /// Whether a registry fill or deletion refresh was kept.
+    CountsKept,
     /// Whether the query cache kept a result.
     QueryCacheStored {
         accepted: bool,
     },
     CreateNoted,
-    RegistryStored {
-        accepted: bool,
-    },
     /// Whether the deletion cache marks the graph deleted.
     DeletionMark {
         deleted: bool,

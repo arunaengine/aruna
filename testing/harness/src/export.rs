@@ -99,8 +99,14 @@ pub async fn export_node(realm_id: RealmId, metadata: bool) -> BaoNode {
         storage.install_metadata_indexes(&path);
     }
     let graph_handle = metadata.then(|| {
-        aruna_rdf_graph::GraphHandle::open(&path, net.node_id(), None, None, Default::default())
-            .unwrap()
+        aruna_rdf_graph::GraphHandle::open(
+            &path,
+            net.node_id(),
+            None,
+            storage.clone(),
+            Default::default(),
+        )
+        .unwrap()
     });
     let driver = Arc::new(DriverContext {
         storage_handle: storage,

@@ -5,7 +5,8 @@
 use super::*;
 use aruna_core::calls::ChildOutcome;
 use aruna_core::document::{
-    DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget,
+    DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentOutboxRecord,
+    DocumentSyncRevision,
 };
 use aruna_core::events::StorageEvent;
 use aruna_core::id::NodeId;
@@ -13,12 +14,13 @@ use aruna_core::id_mint::run_entropy;
 use aruna_core::keyspaces::{
     COMMIT_MESSAGE_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE,
     DOCUMENT_LIFECYCLE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
-    METADATA_AUDIT_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
+    METADATA_AUDIT_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
 };
-use aruna_core::metadata::EventSize;
-use aruna_core::storage_entries::sync_revision_key;
+use aruna_core::metadata::{EventSize, MetadataLifecycleRecord};
+use aruna_core::storage_entries::{shard_revision_read, shard_revision_value};
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::placement::record::PlacementRef;
 
 use crate::metadata::checkpoint_window::{CheckpointWindowOperation, due};
 
@@ -128,31 +130,11 @@ fn create_event(record: &MetadataRegistryRecord) -> MetadataEventRecord {
         payload: MetadataEventPayload::Scaffold {
             name: "name".to_string(),
             description: "description".to_string(),
-            date_published: "date".to_string(),
+            date_published: "2026-01-01".to_string(),
             license: None,
         },
         occurred_at_ms: record.created_at_ms,
     }
-}
-
-fn create_size(record: &MetadataRegistryRecord) -> u64 {
-    postcard::experimental::serialized_size(&create_event(record)).unwrap() as u64
-}
-
-fn budget(record: &MetadataRegistryRecord, events: u32, encoded_bytes: u64) -> RawOriginBudget {
-    let mut budget = raw_quotas(
-        record.document_id,
-        &record.holder_node_ids,
-        actor().node_id,
-        create_size(record),
-    )
-    .unwrap()
-    .into_iter()
-    .find(|budget| budget.node_id == actor().node_id)
-    .unwrap();
-    budget.events = events;
-    budget.encoded_bytes = encoded_bytes;
-    budget
 }
 
 fn batch(record: &MetadataRegistryRecord) -> MetadataBatch {
@@ -214,11 +196,9 @@ fn page(values: Vec<(Key, Value)>, next: Option<Key>) -> IoResult {
     }))
 }
 
-/// The size row of the create, as the budget scan reads it.
-fn sizes(record: &MetadataRegistryRecord) -> IoResult {
-    let entries = aruna_core::storage_entries::logged_event_entries(&create_event(record)).unwrap();
-    let (_, key, size) = entries[1].clone();
-    page(vec![(key, size)], None)
+/// The size rows of a document with only its create, as the budget scan reads them: none.
+fn sizes() -> IoResult {
+    page(Vec::new(), None)
 }
 
 /// Steps a commit through the registry and window reads to its sidecar read.
@@ -230,27 +210,15 @@ fn to_sidecars(commit: &mut UpdateCommitOperation, stored: &MetadataRegistryReco
     commit.next(page(Vec::new(), None))
 }
 
-fn sidecars(
-    record: &MetadataRegistryRecord,
-    budget: Option<RawOriginBudget>,
-) -> Vec<Option<Value>> {
-    vec![
-        budget.as_ref().and_then(encoded),
-        encoded(&create_event(record)),
-    ]
+fn sidecars(record: &MetadataRegistryRecord) -> Vec<Option<Value>> {
+    vec![encoded(&create_event(record)), None]
 }
 
-/// Runs a commit with `budget` and the create's history to its writes.
-fn commit_rows(
-    commit: &mut UpdateCommitOperation,
-    record: &MetadataRegistryRecord,
-    budget: Option<RawOriginBudget>,
-) -> CommitTurn {
+/// Runs a commit with the create's history to its writes.
+fn commit_rows(commit: &mut UpdateCommitOperation, record: &MetadataRegistryRecord) -> CommitTurn {
     to_sidecars(commit, record).unwrap();
-    commit
-        .next(IoResult::Values(sidecars(record, budget)))
-        .unwrap();
-    commit.next(sizes(record))
+    commit.next(IoResult::Values(sidecars(record))).unwrap();
+    commit.next(sizes())
 }
 
 fn written(turn: CommitTurn) -> Rows {
@@ -258,10 +226,6 @@ fn written(turn: CommitTurn) -> Rows {
         Ok(Next::Call(IoCall::Write(rows))) => rows,
         other => panic!("expected the update's writes, got {other:?}"),
     }
-}
-
-fn first_budget(record: &MetadataRegistryRecord) -> Option<RawOriginBudget> {
-    Some(budget(record, 1, create_size(record)))
 }
 
 fn values_in<'a>(rows: &'a Rows, key_space: &str) -> Vec<&'a Value> {
@@ -289,12 +253,9 @@ fn update_event(
         DOCUMENT_INDEX_KEYSPACE,
         METADATA_AUDIT_KEYSPACE,
         SYNC_OUTBOX_KEYSPACE,
-        SYNC_REVISION_KEYSPACE,
-        DOCUMENT_LIFECYCLE_KEYSPACE,
         MATERIALIZATION_STATUS_KEYSPACE,
         MATERIALIZATION_JOB_KEYSPACE,
         DOCUMENT_JOB_KEYSPACE,
-        RAW_BUDGET_KEYSPACE,
     ] {
         assert!(
             !values_in(rows, key_space).is_empty(),
@@ -306,23 +267,14 @@ fn update_event(
     assert!(payload(&event.payload));
     let outbox = &outboxes(rows)[0];
     assert_eq!(outbox.outbox_id, event.event_id);
-    let (revision_key, revision): (_, DocumentChange) = rows
-        .iter()
-        .find(|(space, _, _)| *space == SYNC_REVISION_KEYSPACE)
-        .map(|(_, key, value)| (key, postcard::from_bytes(value).unwrap()))
-        .unwrap();
-    assert_eq!(revision_key, &sync_revision_key(&outbox.target));
-    assert_eq!(revision.current.event_id, event.event_id);
-    assert_eq!(revision.current.generation, event.record.updated_at_ms);
-    assert_eq!(revision.kind, DocumentChangeKind::Upsert);
-    let lifecycle: MetadataLifecycleRecord =
-        postcard::from_bytes(values_in(rows, DOCUMENT_LIFECYCLE_KEYSPACE)[0]).unwrap();
-    assert_eq!(
-        lifecycle,
-        MetadataLifecycleRecord::Upsert {
-            event: Box::new(event.clone())
-        }
-    );
+    let (space, key) = shard_revision_read(&outbox.target, &event.record.placement);
+    let revision = (rows.iter())
+        .find(|row| (row.0, &row.1) == (space, &key))
+        .map(|(_, _, value)| shard_revision_value(space, value).unwrap())
+        .expect("the revision is written");
+    assert_eq!(revision.event_id, event.event_id);
+    assert_eq!(revision.generation, event.record.updated_at_ms);
+    assert!(values_in(rows, DOCUMENT_LIFECYCLE_KEYSPACE).is_empty());
     event
 }
 
@@ -427,9 +379,8 @@ fn waiting_readers_kept() {
         }
         assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
         update.next(page(Vec::new(), None)).unwrap();
-        let sidecars = sidecars(&stored, first_budget(&stored));
-        update.next(IoResult::Values(sidecars)).unwrap();
-        let rows = written(update.next(sizes(&stored)));
+        update.next(IoResult::Values(sidecars(&stored))).unwrap();
+        let rows = written(update.next(sizes()));
         let event: MetadataEventRecord =
             postcard::from_bytes(values_in(&rows, EVENT_LOG_KEYSPACE)[0]).unwrap();
         assert_eq!(event.record.public, kept, "{newest}, {asked:?}");
@@ -445,7 +396,7 @@ fn waiting_readers_kept() {
     stored.public = true;
     let mut update = commit(&stored, replace(&stored, "Closed"));
     update.config.public = Some(false);
-    let rows = written(commit_rows(&mut update, &stored, first_budget(&stored)));
+    let rows = written(commit_rows(&mut update, &stored));
     let row = values_in(&rows, DOCUMENT_INDEX_KEYSPACE)[0];
     let row: MetadataRegistryRecord = postcard::from_bytes(row).unwrap();
     assert!(!row.public);
@@ -453,7 +404,7 @@ fn waiting_readers_kept() {
 
 /// The answer that `event` is the newest of its document's log.
 fn logged(event: &MetadataEventRecord) -> IoResult {
-    let key = event_log_key(event.record.document_id, event.event_id);
+    let key = aruna_core::storage_entries::logged_event_key(event);
     page(vec![(key, encoded(event).unwrap())], None)
 }
 
@@ -463,20 +414,19 @@ fn logged(event: &MetadataEventRecord) -> IoResult {
 fn logged_close_stays() {
     let mut stored = record(&actor());
     stored.public = true;
-    let closing = replacement(&stored, false);
-    for mutation in unnamed_changes(&stored) {
+    let (closing, _) = closed_document(&mut stored, 2);
+    let edit = UpdateDocumentMutation::ApplyBatch {
+        batch: Box::new(batch(&stored)),
+        authored: batch_source(&upsert()).unwrap(),
+    };
+    for mutation in [UpdateDocumentMutation::Checkpoint, edit] {
         let mut update = commit(&stored, mutation);
         update.config.public = None;
         update.snapshot = Some(None);
         update.first().unwrap();
-        let asked = update.next(IoResult::Values(vec![encoded(&stored)]));
-        let newest = StorageEffect::Last {
-            key_space: EVENT_LOG_KEYSPACE,
-            prefix: Some(event_log_prefix(stored.document_id)),
-            txn_id: None,
-        };
-        let newest = IoCall::Effect(Box::new(Effect::Storage(newest)));
-        assert_eq!(asked, Ok(Next::Call(newest)));
+        update
+            .next(IoResult::Values(vec![encoded(&stored)]))
+            .unwrap();
         update.next(logged(&closing)).unwrap();
         assert!(!update.update_event().unwrap().record.public);
     }
@@ -486,7 +436,7 @@ fn logged_close_stays() {
 fn replacement(record: &MetadataRegistryRecord, public: bool) -> MetadataEventRecord {
     let mut update = commit(record, replace(record, "Replaced"));
     update.config.public = Some(public);
-    let rows = written(commit_rows(&mut update, record, first_budget(record)));
+    let rows = written(commit_rows(&mut update, record));
     update_event(&rows, |payload| {
         matches!(payload, MetadataEventPayload::ApplyBatch { .. })
     })
@@ -565,8 +515,7 @@ fn commit_runs_ordered() {
         panic!("expected the sidecar reads");
     };
     assert_eq!(reads.len(), 2);
-    let Ok(Next::Call(IoCall::Effect(scan))) =
-        commit.next(IoResult::Values(sidecars(&record, first_budget(&record))))
+    let Ok(Next::Call(IoCall::Effect(scan))) = commit.next(IoResult::Values(sidecars(&record)))
     else {
         panic!("expected the history scan");
     };
@@ -579,9 +528,11 @@ fn commit_runs_ordered() {
             ..
         })
     ));
-    let rows = written(commit.next(sizes(&record)));
+    let rows = written(commit.next(sizes()));
     let event = update_event(&rows, is_replace);
     assert_eq!(event.record.last_event_id, event.event_id);
+    let stale = commit.next(IoResult::Done);
+    assert!(matches!(stale, Ok(Next::Call(IoCall::Delete(_)))));
     assert_eq!(commit.next(IoResult::Done), Ok(Next::Done(event.record)));
 }
 
@@ -594,11 +545,39 @@ fn update_keeps_placement() {
         shard: 11,
     };
     let mut commit = commit(&record, replace(&record, "Placement Preserved"));
-    let rows = written(commit_rows(&mut commit, &record, first_budget(&record)));
+    let rows = written(commit_rows(&mut commit, &record));
     assert_eq!(
         update_event(&rows, is_replace).record.placement,
         record.placement
     );
+}
+
+// The one row with the document's revision names the update, also without a holder to tell.
+#[test]
+fn update_writes_revision() {
+    for holders in [vec![actor().node_id], Vec::new()] {
+        let mut record = record(&actor());
+        record.placement = PlacementRef {
+            strategy_id: Ulid::from_bytes([5u8; 16]),
+            shard: 11,
+        };
+        let create = record.clone();
+        record.holder_node_ids = holders;
+        let mut commit = commit(&record, upsert());
+        to_sidecars(&mut commit, &record).unwrap();
+        commit.next(IoResult::Values(sidecars(&create))).unwrap();
+        let rows = written(commit.next(sizes()));
+        let document_id = record.document_id;
+        let target = DocumentTarget::MetadataDocumentLifecycle { document_id };
+        let (space, key) = shard_revision_read(&target, &record.placement);
+        let revisions: Vec<Ulid> = (rows.iter())
+            .filter(|row| (row.0, &row.1) == (space, &key))
+            .map(|row| shard_revision_value(space, &row.2).unwrap().event_id)
+            .collect();
+        let logged = rows.iter().find(|row| row.0 == EVENT_LOG_KEYSPACE).unwrap();
+        let event: MetadataEventRecord = postcard::from_bytes(&logged.2).unwrap();
+        assert_eq!(revisions, [event.event_id]);
+    }
 }
 
 #[test]
@@ -616,10 +595,8 @@ fn update_uses_fence() {
         .next(IoResult::Values(vec![encoded(&fenced)]))
         .unwrap();
     commit.next(page(Vec::new(), None)).unwrap();
-    commit
-        .next(IoResult::Values(sidecars(&record, first_budget(&record))))
-        .unwrap();
-    let rows = written(commit.next(sizes(&record)));
+    commit.next(IoResult::Values(sidecars(&record))).unwrap();
+    let rows = written(commit.next(sizes()));
     assert_eq!(
         update_event(&rows, is_data_upsert).record.placement,
         fenced.placement
@@ -665,7 +642,7 @@ fn fenced_commit(
         panic!("expected the sidecar and fence reads");
     };
     assert_eq!(reads.len(), 2 + closed.len(), "one read per fenced bucket");
-    let mut values = sidecars(&record, first_budget(&record));
+    let mut values = sidecars(&record);
     values.extend(
         closed
             .iter()
@@ -675,12 +652,34 @@ fn fenced_commit(
     (commit, record, turn)
 }
 
+// A server that gave the shard away changes its documents until it closes them for its last report.
+// What it holds is never asked for that fence.
+#[test]
+fn left_documents_close() {
+    for (closed, is_open) in [(None, true), (Some(1), false)] {
+        let mut record = record(&actor());
+        let realm = activated_config(&mut record);
+        let mut commit = commit(&record, upsert());
+        commit.config.actor.node_id = iroh::SecretKey::from_bytes(&[77; 32]).public();
+        commit.realm_config = Some(realm);
+        let Ok(Next::Call(IoCall::Read(reads))) = to_sidecars(&mut commit, &record) else {
+            panic!("expected the sidecar and fence reads");
+        };
+        assert_eq!(reads.len(), 4, "both fences are read");
+        let mut values = sidecars(&record);
+        let closed = closed.map(|generation: u64| Value::from(generation.to_be_bytes().to_vec()));
+        values.extend([None, closed]);
+        let turn = commit.next(IoResult::Values(values));
+        assert_eq!(turn != Err(UpdateDocumentError::PlacementFenced), is_open);
+    }
+}
+
 #[test]
 fn update_takes_bucket() {
     // An admitted update stamps the generation it resolved at onto every outbox row.
-    let (mut commit, record, turn) = fenced_commit(&[None, None]);
+    let (mut commit, _, turn) = fenced_commit(&[None]);
     assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
-    let rows = written(commit.next(sizes(&record)));
+    let rows = written(commit.next(sizes()));
     let outboxes = outboxes(&rows);
     assert!(!outboxes.is_empty(), "an admitted update publishes");
     for row in outboxes {
@@ -691,7 +690,7 @@ fn update_takes_bucket() {
 #[test]
 fn closed_fence_rejects() {
     // The departing holder closed generation one: nothing may commit after that.
-    let (_, _, turn) = fenced_commit(&[Some(1), None]);
+    let (_, _, turn) = fenced_commit(&[Some(1)]);
     assert_eq!(turn, Err(UpdateDocumentError::PlacementFenced));
 }
 
@@ -700,9 +699,7 @@ fn rejects_raw_limit() {
     let record = record(&actor());
     let mut commit = commit(&record, upsert());
     to_sidecars(&mut commit, &record).unwrap();
-    commit
-        .next(IoResult::Values(sidecars(&record, first_budget(&record))))
-        .unwrap();
+    commit.next(IoResult::Values(sidecars(&record))).unwrap();
     let full = (0..RAW_EVENT_LIMIT)
         .map(|index| (Key::from(vec![index as u8]), Value::from(vec![0])))
         .collect();
@@ -719,11 +716,10 @@ fn update_carries_message() {
         let operation = UpdateDocumentOperation::new(config(actor(), &record, upsert()))
             .with_message(message.map(str::to_owned));
         let mut commit = commit_of(operation, &record);
-        written(commit_rows(&mut commit, &record, first_budget(&record)))
+        written(commit_rows(&mut commit, &record))
     };
-    let lifecycles = |rows: &Rows| {
-        let stored = postcard::from_bytes(values_in(rows, DOCUMENT_LIFECYCLE_KEYSPACE)[0]).unwrap();
-        let sent = outboxes(rows)
+    let sent = |rows: &Rows| {
+        let sent: MetadataLifecycleRecord = outboxes(rows)
             .into_iter()
             .find_map(|outbox| match (outbox.target, outbox.event) {
                 (
@@ -733,7 +729,7 @@ fn update_carries_message() {
                 _ => None,
             })
             .expect("lifecycle outbox is written");
-        [stored, sent] as [MetadataLifecycleRecord; 2]
+        sent
     };
     let audit = |rows: &Rows| {
         postcard::from_bytes::<MetadataAuditRecord>(values_in(rows, METADATA_AUDIT_KEYSPACE)[0])
@@ -742,9 +738,10 @@ fn update_carries_message() {
 
     let plain = rows(None);
     assert!(values_in(&plain, COMMIT_MESSAGE_KEYSPACE).is_empty());
-    for lifecycle in lifecycles(&plain) {
-        assert!(matches!(lifecycle, MetadataLifecycleRecord::Upsert { .. }));
-    }
+    assert!(matches!(
+        sent(&plain),
+        MetadataLifecycleRecord::Upsert { .. }
+    ));
     assert!(!audit(&plain).details.unwrap_or_default().contains(';'));
 
     let noted = rows(Some("Add the raw file"));
@@ -752,18 +749,16 @@ fn update_carries_message() {
         .iter()
         .find(|(space, _, _)| *space == COMMIT_MESSAGE_KEYSPACE)
         .expect("message row is written");
-    let event = lifecycles(&noted)[0].upsert().cloned().expect("upsert");
+    let event = sent(&noted).upsert().cloned().expect("upsert");
     assert_eq!(
         *key,
-        event_log_key(event.record.document_id, event.event_id)
+        document_event_key(event.record.document_id, event.event_id)
     );
     assert_eq!(
         postcard::from_bytes::<String>(value).unwrap(),
         "Add the raw file"
     );
-    for lifecycle in lifecycles(&noted) {
-        assert_eq!(lifecycle.message(), Some("Add the raw file"));
-    }
+    assert_eq!(sent(&noted).message(), Some("Add the raw file"));
     let details = audit(&noted).details.unwrap_or_default();
     assert!(details.ends_with("; Add the raw file"), "{details}");
 }
@@ -774,7 +769,7 @@ fn journals_accepted_update() {
     let actor = actor();
     let record = record(&actor);
     let mut commit = commit(&record, upsert());
-    let rows = written(commit_rows(&mut commit, &record, first_budget(&record)));
+    let rows = written(commit_rows(&mut commit, &record));
     let journal: Vec<SourceEvent> = rows
         .iter()
         .filter(|(space, key, _)| {
@@ -814,7 +809,7 @@ fn guarded(expected: Ulid) -> CommitTurn {
     let mut config = config(actor(), &record, replace(&record, "pulled"));
     config.expected_revision = Some(expected);
     let mut commit = commit_of(UpdateDocumentOperation::new(config), &record);
-    commit_rows(&mut commit, &record, None)
+    commit_rows(&mut commit, &record)
 }
 
 #[test]
@@ -859,26 +854,74 @@ fn newer_row_conflicts() {
         let mut write = commit(planned, replace(planned, "Edit"));
         write.config.expected_revision = base;
         to_sidecars(&mut write, &row).unwrap();
-        let sidecars = sidecars(&old, first_budget(&old));
+        let sidecars = sidecars(&old);
         write.next(IoResult::Values(sidecars)).unwrap();
-        assert_eq!(write.next(sizes(&old)).err(), answer);
+        assert_eq!(write.next(sizes()).err(), answer);
     }
 }
 
+// The entry keeps one row in each index: that of the time before goes in the same commit.
 #[test]
-fn rebuilds_missing_budget() {
+fn update_moves_rows() {
     let record = record(&actor());
     let mut commit = commit(&record, upsert());
-    let rows = written(commit_rows(&mut commit, &record, None));
+    let rows = written(commit_rows(&mut commit, &record));
     let event = update_event(&rows, is_data_upsert);
-    let budget: RawOriginBudget =
-        postcard::from_bytes(values_in(&rows, RAW_BUDGET_KEYSPACE)[0]).unwrap();
-    assert_eq!(budget.events, 2);
-    assert_eq!(
-        budget.encoded_bytes,
-        create_size(&record) + postcard::experimental::serialized_size(&event).unwrap() as u64
+    let [group, recent, _] = aruna_core::storage_entries::registry_index_entries(&record);
+    let old = vec![(group.0, group.1), (recent.0, recent.1)];
+    for (_, key) in &old {
+        assert!(!rows.iter().any(|(_, written, _)| written == key));
+    }
+    let stale = commit.next(IoResult::Done);
+    assert_eq!(stale, Ok(Next::Call(IoCall::Delete(old))));
+    assert_eq!(commit.next(IoResult::Done), Ok(Next::Done(event.record)));
+}
+
+/// Size rows of `count` later events of `node`, as the budget scan reads them.
+fn later_sizes(record: &MetadataRegistryRecord, node_id: NodeId, count: u32) -> IoResult {
+    let size = postcard::to_allocvec(&EventSize { node_id, bytes: 1 }).unwrap();
+    let row = |index: u32| {
+        let event_id = Ulid::from_parts(1 << 20, u128::from(index));
+        let key = document_event_key(record.document_id, event_id);
+        (key, Value::from(size.clone()))
+    };
+    page((0..count).map(row).collect(), None)
+}
+
+#[test]
+fn counts_origin_events() {
+    // The create and this node's later events use up its share of the window; the events of
+    // another origin do not.
+    let other = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
+    let mut record = record(&actor());
+    record.holder_node_ids.push(other);
+    sort_node_ids(&mut record.holder_node_ids);
+    let create = create_event(&record);
+    let size = EventSize::of(&create).unwrap().bytes;
+    let quotas = raw_quotas(
+        record.document_id,
+        &record.holder_node_ids,
+        create.node_id,
+        size,
     );
-    assert_eq!(budget.node_id, actor().node_id);
+    let own = quotas
+        .unwrap()
+        .into_iter()
+        .find(|quota| quota.node_id == actor().node_id);
+    let limit = own.unwrap().event_limit;
+    let updated = |node_id: NodeId, count: u32| {
+        let mut commit = commit(&record, upsert());
+        to_sidecars(&mut commit, &record).unwrap();
+        commit.next(IoResult::Values(sidecars(&record))).unwrap();
+        commit.next(later_sizes(&record, node_id, count))
+    };
+    // The create is this node's first event.
+    assert_eq!(create.node_id, actor().node_id);
+    let rows = written(updated(actor().node_id, limit - 2));
+    update_event(&rows, is_data_upsert);
+    let spent = Err(UpdateDocumentError::RawLimit);
+    assert_eq!(updated(actor().node_id, limit - 1), spent);
+    written(updated(other, limit - 1));
 }
 
 #[test]
@@ -893,20 +936,7 @@ fn rejects_new_origin() {
     let mut commit = commit_of(operation, &current);
     to_sidecars(&mut commit, &current).unwrap();
     assert_eq!(
-        commit.next(IoResult::Values(sidecars(&original, None))),
-        Err(UpdateDocumentError::RawLimit)
-    );
-}
-
-#[test]
-fn rejects_origin_budget() {
-    // The exhausted budget is rejected at the sidecar read itself.
-    let record = record(&actor());
-    let mut commit = commit(&record, upsert());
-    to_sidecars(&mut commit, &record).unwrap();
-    let spent = Some(budget(&record, EVENT_LIMIT, 0));
-    assert_eq!(
-        commit.next(IoResult::Values(sidecars(&record, spent))),
+        commit.next(IoResult::Values(sidecars(&original))),
         Err(UpdateDocumentError::RawLimit)
     );
 }
@@ -918,7 +948,7 @@ fn rejects_no_holders() {
     let mut commit = commit(&record, upsert());
     to_sidecars(&mut commit, &record).unwrap();
     assert_eq!(
-        commit.next(IoResult::Values(sidecars(&record, None))),
+        commit.next(IoResult::Values(sidecars(&record))),
         Err(UpdateDocumentError::RawLimit)
     );
 }
@@ -1031,27 +1061,24 @@ fn checkpoint_opens_window() {
         .next(IoResult::Values(vec![encoded(&record)]))
         .unwrap();
     let window = vec![(
-        event_log_key(record.document_id, checkpoint.event_id),
+        document_event_key(record.document_id, checkpoint.event_id),
         Value::from(Vec::new()),
     )];
     commit.next(page(window, None)).unwrap();
-    // The earlier window exhausted its quota; the new window starts over. The read also
-    // returns the checkpoint event, which sets the window's quota.
-    let mut values = sidecars(&record, Some(budget(&record, EVENT_LIMIT, 0)));
+    // The new window starts over. The read also returns the checkpoint event, which sets the
+    // window's quota.
+    let mut values = sidecars(&record);
     values.push(encoded(&checkpoint));
     let Ok(Next::Call(IoCall::Effect(scan))) = commit.next(IoResult::Values(values)) else {
         panic!("expected the window scan");
     };
-    let at = IterStart::At(event_log_key(record.document_id, checkpoint.event_id));
+    let at = IterStart::At(document_event_key(record.document_id, checkpoint.event_id));
     assert!(
         matches!(*scan, Effect::Storage(StorageEffect::Iter { start: Some(ref start), .. }) if *start == at)
     );
     let entries = aruna_core::storage_entries::logged_event_entries(&checkpoint).unwrap();
     let (_, key, size) = entries[1].clone();
-    let rows = written(commit.next(page(vec![(key, size)], None)));
-    let budget: RawOriginBudget =
-        postcard::from_bytes(values_in(&rows, RAW_BUDGET_KEYSPACE)[0]).unwrap();
-    assert_eq!(budget.events, 2, "the checkpoint and this update count");
+    written(commit.next(page(vec![(key, size)], None)));
 }
 
 // The largest checkpoint asks for no other one. Behind it each origin keeps room until the next one
@@ -1090,7 +1117,7 @@ fn checkpoint_leaves_room() {
             let sizes = [(writer, bytes)].into_iter().chain(changes.iter().copied());
             let sizes = sizes.map(|(node_id, bytes)| EventSize { node_id, bytes });
             let rows = sizes.map(|size| (Key::from(Vec::new()), encoded(&size).unwrap()));
-            let mut window = CheckpointWindowOperation::new(record.document_id);
+            let mut window = CheckpointWindowOperation::new(record.document_id, None);
             window.first().unwrap();
             window
                 .next(page(vec![(Vec::new().into(), Vec::new().into())], None))
@@ -1156,9 +1183,191 @@ fn holders_keep_changes() {
     (record.establishing_event_id, record.last_event_id) = (newest, newest);
     record.holder_node_ids.extend(holders);
     sort_node_ids(&mut record.holder_node_ids);
-    let [one, other] = [7, 8].map(|seed| holder_change(&record, seed, [0, 0]).event_id);
+    let [one, other] = [(1, holders[0]), (2, holders[1])].map(|(process, node_id)| {
+        let writer = Actor { node_id, ..actor() };
+        let mut operation = UpdateDocumentOperation::new(config(writer, &record, upsert()));
+        operation.stamp(fixed_ms());
+        operation.seed(run_entropy(process, 1));
+        operation.first().unwrap();
+        operation
+            .next(IoResult::Values(vec![encoded(&record)]))
+            .unwrap();
+        operation.next(IoResult::Values(vec![None, None])).unwrap();
+        operation.planned_batch = Some(batch(&record));
+        let mut commit = operation.commit_operation().unwrap();
+        let rows = written(commit_rows(&mut commit, &record));
+        update_event(&rows, is_data_upsert).event_id
+    });
     assert!(one > newest && other > newest);
     assert_ne!(one, other, "the logs keep one of the changes");
+}
+
+// An id cannot follow the last millisecond that ids can name.
+#[test]
+fn refuses_last_time() {
+    let mut record = record(&actor());
+    record.last_event_id = Ulid::from_parts(u64::MAX >> 16, 1);
+    let mut operation = UpdateDocumentOperation::new(config(actor(), &record, upsert()));
+    let refused = to_plan(&mut operation, &record);
+    assert_eq!(refused, Err(UpdateDocumentError::RawLimit));
+}
+
+// The time of a change is that of its event, so that the changes of two holders are in the same
+// order by time and by event. It never falls below the time of the change before.
+#[test]
+fn time_follows_event() {
+    let mut record = record(&actor());
+    for (before_ms, expected_ms) in [(1, fixed_ms()), (fixed_ms() + 1_000, fixed_ms() + 1_000)] {
+        record.updated_at_ms = before_ms;
+        let mut commit = commit(&record, upsert());
+        commit.stamp(fixed_ms() + 500);
+        let rows = written(commit_rows(&mut commit, &record));
+        let event = update_event(&rows, is_data_upsert);
+        assert_eq!(event.record.updated_at_ms, expected_ms);
+    }
+}
+
+// A received change is in the log while its registry row is still missing, and the clock here is
+// behind it. A change that lost to it comes after it at the next try.
+#[test]
+fn retry_follows_log() {
+    let record = record(&actor());
+    let logged = Ulid::from_parts(fixed_ms() + 1_000, 1);
+    for mutation in [upsert(), UpdateDocumentMutation::Checkpoint] {
+        let lost = UpdateDocumentOperation::new(config(actor(), &record, mutation));
+        let mut retry = lost.fresh_copy();
+        assert_eq!(retry.on_conflict(1), AfterConflict::Rerun);
+        retry.stamp(fixed_ms());
+        retry.seed(ENTROPY);
+        let last = StorageEffect::Last {
+            key_space: EVENT_LOG_KEYSPACE,
+            prefix: Some(event_log_prefix(record.document_id)),
+            txn_id: None,
+        };
+        let read = IoCall::Effect(Box::new(Effect::Storage(last)));
+        assert_eq!(retry.first(), Ok(Next::Call(read)));
+        let row = (
+            document_event_key(record.document_id, logged),
+            Vec::new().into(),
+        );
+        let read = retry.next(page(vec![row], None));
+        assert!(matches!(read, Ok(Next::Call(IoCall::Read(_)))));
+        retry
+            .next(IoResult::Values(vec![encoded(&record), None]))
+            .unwrap();
+        retry.next(IoResult::Values(vec![None, None])).unwrap();
+        assert!(retry.event_id > logged);
+    }
+}
+
+// A document outlived a deletion whose author has a clock ahead of this one. A change keeps its own
+// time, so nobody holds it back, and the newer revision stays the one that the holders compare.
+#[test]
+fn newer_revision_stays() {
+    let record = record(&actor());
+    let document_id = record.document_id;
+    let target = DocumentTarget::MetadataDocumentLifecycle { document_id };
+    for (stored_ms, moves) in [(fixed_ms() - 1_000, true), (fixed_ms() + 1_000, false)] {
+        let change = DocumentChange {
+            base: None,
+            current: DocumentSyncRevision {
+                generation: stored_ms,
+                event_id: Ulid::from_parts(stored_ms, 1),
+                actor: actor().node_id,
+                updated_at_ms: stored_ms,
+            },
+            kind: DocumentChangeKind::Delete,
+            placement: record.placement,
+        };
+        let (space, key, stored) = shard_revision_entry(&target, &change).unwrap();
+        let mut commit = commit(&record, upsert());
+        to_sidecars(&mut commit, &record).unwrap();
+        let mut values = sidecars(&record);
+        values[1] = Some(stored);
+        commit.next(IoResult::Values(values)).unwrap();
+        let rows = written(commit.next(sizes()));
+        let revisions = rows.iter().filter(|row| (row.0, &row.1) == (space, &key));
+        assert_eq!(revisions.count(), usize::from(moves));
+        let logged = values_in(&rows, EVENT_LOG_KEYSPACE);
+        let event: MetadataEventRecord = postcard::from_bytes(logged[0]).unwrap();
+        assert_eq!(event.occurred_at_ms, fixed_ms());
+    }
+}
+
+/// The event at `closed_ms` with which another holder closed the public document `stored`, and the
+/// rows of a node that logged it and did not project it yet.
+fn closed_document(
+    stored: &mut MetadataRegistryRecord,
+    closed_ms: u64,
+) -> (MetadataEventRecord, Rows) {
+    use aruna_core::storage_entries as entries;
+    let peer = iroh::SecretKey::from_bytes(&[7; 32]).public();
+    stored.holder_node_ids.push(peer);
+    sort_node_ids(&mut stored.holder_node_ids);
+    let create = create_event(stored);
+    let mut closing = create.clone();
+    closing.node_id = peer;
+    closing.event_id = Ulid::from_parts(closed_ms, 1);
+    closing.record.last_event_id = closing.event_id;
+    (closing.record.updated_at_ms, closing.occurred_at_ms) = (closed_ms, closed_ms);
+    closing.record.public = false;
+    closing.payload = MetadataEventPayload::ApplyBatch {
+        batch: batch(stored),
+        authored: batch_source(&replace(stored, "Closed")).unwrap(),
+    };
+    let mut rows = entries::registry_write_entries(stored).unwrap();
+    rows.extend(entries::logged_event_entries(&create).unwrap());
+    rows.extend(entries::create_projection_entries(&closing).unwrap());
+    (closing, rows)
+}
+
+/// Lets a device edit the public document, whose closing event at `closed_ms` is only logged.
+async fn edit_closed(
+    closed_ms: u64,
+    skew_ms: u64,
+) -> (Ulid, Result<MetadataRegistryRecord, UpdateDocumentError>) {
+    use crate::metadata::projection::store_clock_skew;
+    use aruna_runner::driver::{drive, drive_retry};
+    use aruna_runner::testing::{test_context, write_entries};
+    use aruna_storage::storage::memory::MemoryStorage;
+
+    let mut stored = record(&actor());
+    stored.public = true;
+    let (closing, rows) = closed_document(&mut stored, closed_ms);
+    let mut edit = batch(&stored);
+    edit.actor = [8; 32];
+    let mutation = UpdateDocumentMutation::ApplyBatch {
+        batch: Box::new(edit),
+        authored: batch_source(&upsert()).unwrap(),
+    };
+    let mut input = config(actor(), &stored, mutation);
+    input.public = None;
+    let storage = MemoryStorage::open();
+    write_entries(&storage, rows).await;
+    let context = test_context(storage);
+    drive(store_clock_skew(skew_ms), &context).await.unwrap();
+    let build = || UpdateDocumentOperation::new(input.clone());
+    let edited = drive_retry(build, &context, b"closed").await;
+    (closing.event_id, edited)
+}
+
+// The clock here is past the closing event, so the edit of a device is accepted at its first try.
+#[tokio::test]
+async fn edit_keeps_closed() {
+    let (closing, edited) = edit_closed(fixed_ms(), 0).await;
+    let row = edited.expect("the edit is accepted");
+    assert!(row.last_event_id > closing);
+    assert!(!row.public, "the edit opened the document again");
+}
+
+// A holder with a clock ahead closed the document, and that event waits here for its projection.
+// The edit of a device must neither open the document again nor take the time of the event.
+#[tokio::test]
+async fn retry_keeps_private() {
+    for skew_ms in [u64::MAX, 0] {
+        let (expected, edited) = edit_closed(1 << 42, skew_ms).await;
+        assert_eq!(edited, Err(UpdateDocumentError::GraphPending { expected }));
+    }
 }
 
 /// The event of a save of `record` that the holder of `seed` starts and stores at these times.
@@ -1184,7 +1393,7 @@ fn holder_change(
     });
     let mut commit = operation.commit_operation().unwrap();
     commit.stamp(fixed_ms() + stored_ms);
-    let rows = written(commit_rows(&mut commit, record, None));
+    let rows = written(commit_rows(&mut commit, record));
     update_event(&rows, is_replace)
 }
 
@@ -1211,7 +1420,13 @@ async fn both_openings_finish() {
         let storage = MemoryStorage::open();
         storage.install_metadata_indexes(directory.path());
         let options = GraphOptions::default();
-        let graph = GraphHandle::open(directory.path(), actor().node_id, None, None, options);
+        let graph = GraphHandle::open(
+            directory.path(),
+            actor().node_id,
+            None,
+            storage.clone(),
+            options,
+        );
         let mut context = test_context(storage.clone());
         context.graph_handle = Some(graph.unwrap());
         for event in [&create_event(&closed), arriving[0], arriving[1]] {
@@ -1318,14 +1533,14 @@ async fn built_node(
     let document_id = create.record.document_id;
     let directory = tempfile::tempdir().unwrap();
     let storage = MemoryStorage::open();
-    storage.install_metadata_indexes(directory.path());
     let options = GraphOptions::default();
-    let graph = GraphHandle::open(directory.path(), actor().node_id, None, None, options);
+    let node_id = actor().node_id;
+    let graph = GraphHandle::open(directory.path(), node_id, None, storage.clone(), options);
     let mut context = test_context(storage.clone());
     context.graph_handle = Some(graph.unwrap());
     for events in [&[create][..]].iter().chain(steps) {
         for event in *events {
-            write_entries(&storage, entries::logged_event_entries(event).unwrap()).await;
+            write_entries(&storage, entries::create_projection_entries(event).unwrap()).await;
             let projected = project_create_events(&context, vec![(*event).clone()], None).await;
             projected.unwrap();
         }
@@ -1361,6 +1576,22 @@ async fn built_node(
         }
         for _ in 0..3 {
             process_materialization_batch(&context).await.unwrap();
+        }
+        // A build that waits for an earlier change is tried again in the next step.
+        for (_, job) in scan_prefix(&storage, DOCUMENT_JOB_KEYSPACE, &[]).await {
+            let mut job: MetadataMaterializationRecord = postcard::from_bytes(&job).unwrap();
+            let waited = StorageEffect::Delete {
+                key_space: MATERIALIZATION_JOB_KEYSPACE,
+                key: entries::materialization_job_key(&job),
+                txn_id: None,
+            };
+            storage.send_storage_effect(waited).await;
+            job.due_at_ms = 1;
+            let rows = vec![
+                entries::materialization_job_entry(&job).unwrap(),
+                entries::document_job_entry(&job).unwrap(),
+            ];
+            write_entries(&storage, rows).await;
         }
     }
     let waiting = materialization_jobs_exist(&context).await.unwrap();
@@ -1594,16 +1825,6 @@ async fn rejected_opening_stays() {
     }
 }
 
-// An id cannot follow the last millisecond that ids can name.
-#[test]
-fn refuses_last_time() {
-    let mut record = record(&actor());
-    record.last_event_id = Ulid::from_parts(u64::MAX >> 16, 1);
-    let mut operation = UpdateDocumentOperation::new(config(actor(), &record, upsert()));
-    let refused = to_plan(&mut operation, &record);
-    assert_eq!(refused, Err(UpdateDocumentError::RawLimit));
-}
-
 // A change that a device made and a checkpoint come after the last event too, also with a clock
 // behind it, so that the next change can name them as its base.
 #[test]
@@ -1652,38 +1873,21 @@ fn later_event_replans() {
     let later = MetadataEventRecord {
         event_id: Ulid::from_parts(fixed_ms() + 1, 1),
         node_id: iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
+        payload: MetadataEventPayload::Checkpoint { snapshot: None },
         ..create_event(&record)
     };
-    let sizes = [create_event(&record), later].map(|event| {
-        let entries = aruna_core::storage_entries::logged_event_entries(&event).unwrap();
-        (entries[1].1.clone(), entries[1].2.clone())
-    });
+    // The log counts a create without a size row, so only the later event has one.
+    let entries = aruna_core::storage_entries::logged_event_entries(&later).unwrap();
+    let size = (entries[1].1.clone(), entries[1].2.clone());
     let mut commit = commit(&record, upsert());
     to_sidecars(&mut commit, &record).unwrap();
-    commit
-        .next(IoResult::Values(sidecars(&record, first_budget(&record))))
-        .unwrap();
-    let refused = commit.next(page(sizes.to_vec(), None));
+    commit.next(IoResult::Values(sidecars(&record))).unwrap();
+    let refused = commit.next(page(vec![size], None));
     assert_eq!(refused, Err(IoError::Conflict.into()));
 }
 
-// The time of a change is that of its event, so that the changes of two holders are in the same
-// order by time and by event. It never falls below the time of the change before.
-#[test]
-fn time_follows_event() {
-    let mut record = record(&actor());
-    for (before_ms, expected_ms) in [(1, fixed_ms()), (fixed_ms() + 1_000, fixed_ms() + 1_000)] {
-        record.updated_at_ms = before_ms;
-        let mut commit = commit(&record, upsert());
-        commit.stamp(fixed_ms() + 500);
-        let rows = written(commit_rows(&mut commit, &record, None));
-        let event = update_event(&rows, is_data_upsert);
-        assert_eq!(event.record.updated_at_ms, expected_ms);
-    }
-}
-
-// A holder that refuses an opening sends the closed entry one millisecond newer. The next save is newer
-// still, also from a node with a clock behind that has not heard of the closed entry.
+// The next save is newer than the entry before it, also from a node with a clock behind and beside an
+// entry of the same event with a later time.
 #[test]
 fn next_save_newest() {
     let mut record = record(&actor());
@@ -1693,83 +1897,6 @@ fn next_save_newest() {
     let saved = holder_change(&record, 9, [1, 2]);
     let refused = (record.last_event_id, record.updated_at_ms + 1);
     assert!(saved.record.freshness() > refused, "{:?}", saved.record);
-}
-
-// A received change is in the log while its registry row is still missing, and the clock here is
-// behind it. A change that lost to it comes after it at the next try.
-#[test]
-fn retry_follows_log() {
-    let record = record(&actor());
-    let logged = Ulid::from_parts(fixed_ms() + 1_000, 1);
-    for mutation in [upsert(), UpdateDocumentMutation::Checkpoint] {
-        let lost = UpdateDocumentOperation::new(config(actor(), &record, mutation));
-        let mut retry = lost.fresh_copy();
-        assert_eq!(retry.on_conflict(1), AfterConflict::Rerun);
-        retry.stamp(fixed_ms());
-        retry.seed(ENTROPY);
-        let last = StorageEffect::Last {
-            key_space: EVENT_LOG_KEYSPACE,
-            prefix: Some(event_log_prefix(record.document_id)),
-            txn_id: None,
-        };
-        let read = IoCall::Effect(Box::new(Effect::Storage(last)));
-        assert_eq!(retry.first(), Ok(Next::Call(read)));
-        let row = (event_log_key(record.document_id, logged), Vec::new().into());
-        let read = retry.next(page(vec![row], None));
-        assert!(matches!(read, Ok(Next::Call(IoCall::Read(_)))));
-        retry
-            .next(IoResult::Values(vec![encoded(&record), None]))
-            .unwrap();
-        retry.next(IoResult::Values(vec![None, None])).unwrap();
-        assert!(retry.event_id > logged);
-    }
-}
-
-// A holder with a clock ahead closed the document, and that event waits here for its projection.
-// The edit of a device must neither open the document again nor take the time of the event.
-#[tokio::test]
-async fn retry_keeps_private() {
-    use aruna_core::storage_entries as entries;
-    use aruna_runner::driver::drive_retry;
-    use aruna_runner::testing::{test_context, write_entries};
-    use aruna_storage::storage::memory::MemoryStorage;
-
-    let mut stored = record(&actor());
-    stored.public = true;
-    let peer = iroh::SecretKey::from_bytes(&[7; 32]).public();
-    stored.holder_node_ids.push(peer);
-    sort_node_ids(&mut stored.holder_node_ids);
-    let create = create_event(&stored);
-    let ahead_ms = 1u64 << 42;
-    let mut closing = create.clone();
-    closing.node_id = peer;
-    closing.event_id = Ulid::from_parts(ahead_ms, 1);
-    closing.record.last_event_id = closing.event_id;
-    (closing.record.updated_at_ms, closing.occurred_at_ms) = (ahead_ms, ahead_ms);
-    closing.record.public = false;
-    closing.payload = MetadataEventPayload::ApplyBatch {
-        batch: batch(&stored),
-        authored: batch_source(&upsert()).unwrap(),
-    };
-    let mut rows = entries::registry_write_entries(&stored).unwrap();
-    rows.push(entries::create_acceptance_entry(&create).unwrap());
-    rows.extend(entries::logged_event_entries(&create).unwrap());
-    rows.extend(entries::create_projection_entries(&closing).unwrap());
-
-    let mut edit = batch(&stored);
-    edit.actor = [8; 32];
-    let mutation = UpdateDocumentMutation::ApplyBatch {
-        batch: Box::new(edit),
-        authored: batch_source(&upsert()).unwrap(),
-    };
-    let mut input = config(actor(), &stored, mutation);
-    input.public = None;
-    let storage = MemoryStorage::open();
-    write_entries(&storage, rows).await;
-    let build = || UpdateDocumentOperation::new(input.clone());
-    let edited = drive_retry(build, &test_context(storage), b"private").await;
-    let expected = closing.event_id;
-    assert_eq!(edited, Err(UpdateDocumentError::GraphPending { expected }));
 }
 
 fn fixed_ms() -> u64 {
@@ -1792,7 +1919,7 @@ fn update_source_pinned() {
         let operation = UpdateDocumentOperation::new(config(actor(), &record, upsert()));
         let mut commit = commit_of(operation, &record);
         assert_eq!(commit.event_id, fixed_id());
-        let mut rows = written(commit_rows(&mut commit, &record, first_budget(&record)));
+        let mut rows = written(commit_rows(&mut commit, &record));
         // The plugin journal keys its rows with its own unique id.
         rows.retain(|(space, _, _)| *space != aruna_core::keyspaces::EVENT_JOURNAL_KEYSPACE);
         rows
@@ -1824,4 +1951,151 @@ fn errors_map() {
         commit.next(IoResult::Done),
         Err(UpdateDocumentError::Io(IoError::Unexpected { .. }))
     ));
+}
+
+/// The first edit of an old form as the migration writes it: by its user, with the graph of now and
+/// the readers of now.
+fn restated(
+    record: &MetadataRegistryRecord,
+    (at_ms, public): (u64, bool),
+    snapshot: &craqle::GraphReplicaSnapshot,
+) -> MetadataEventRecord {
+    let mut edit = holder_change(record, 7, [at_ms, at_ms]);
+    edit.record.public = public;
+    edit.payload = MetadataEventPayload::Checkpoint {
+        snapshot: Some(Box::new(snapshot.clone())),
+    };
+    assert!(edit.restates());
+    edit
+}
+
+/// What a node that gets the changes one after another shows everybody after each of them, and
+/// what its graph holds at the end.
+async fn shown_steps(
+    create: &MetadataEventRecord,
+    changes: &[MetadataEventRecord],
+) -> (Vec<Vec<String>>, Box<craqle::GraphReplicaSnapshot>) {
+    let mut shown = Vec::new();
+    let mut last = None;
+    for count in 0..=changes.len() {
+        let steps: Vec<Vec<_>> = changes[..count].iter().map(|change| vec![change]).collect();
+        let steps: Vec<&[_]> = steps.iter().map(|step| &step[..]).collect();
+        let (_, row, _, (graph, _)) = built_node(create, &steps, None).await;
+        let texts = graph.quads.iter().map(|quad| quad.object.0.clone());
+        shown.push(texts.filter(|_| row.public).collect());
+        last = Some(graph);
+    }
+    (shown, last.expect("the graph of the create"))
+}
+
+fn holds(texts: &[String], word: &str) -> bool {
+    texts.contains(&format!("\"{word}\""))
+}
+
+// A document from before release 3.0.0-alpha.134 was created public, and an old edit closed it and
+// added private words. A node that gets it only after the migration closes it as well, with these
+// words, and so nobody reads the private change after them.
+#[tokio::test]
+async fn migrated_closing_counts() {
+    let shared = shared_record(true);
+    let root = shared.graph_iri.as_str();
+    let create = create_event(&shared);
+    let private = worded_save(&shared, (7, 1, 2), (root, "private"), false);
+    let (_, _, _, (now, _)) = built_node(&create, &[&[&private]], None).await;
+    let mut later = worded_change(&shared, (8, 1, 3), (root, "later"));
+    later.record.public = false;
+    let changes = [restated(&shared, (2, false), &now), later];
+    let (shown, graph) = shown_steps(&create, &changes).await;
+    assert!(holds(&shown[0], "name"), "it was created public");
+    assert_eq!(shown[1..], [Vec::<String>::new(), Vec::new()]);
+    let held: Vec<_> = graph
+        .quads
+        .iter()
+        .map(|quad| quad.object.0.clone())
+        .collect();
+    assert!(holds(&held, "private") && holds(&held, "later"));
+}
+
+// An old edit opened a document with new words. A late node opens it too, and never shows the
+// words of the private create.
+#[tokio::test]
+async fn migrated_opening_counts() {
+    let shared = shared_record(false);
+    let create = create_event(&shared);
+    let opening = worded_save(&shared, (7, 1, 2), (&shared.graph_iri, "open"), true);
+    let (_, _, _, (mut now, _)) = built_node(&create, &[&[&opening]], None).await;
+    let name = now
+        .quads
+        .iter_mut()
+        .find(|quad| quad.object.0 == "\"name\"");
+    let name = name.expect("the name from the create");
+    name.object.0 = "\"new name\"".to_string();
+    name.dots = vec![craqle::Dot {
+        actor: craqle::ActorId::from_bytes([7; 32]),
+        counter: 1,
+    }];
+    let (shown, _) = shown_steps(&create, &[restated(&shared, (2, true), &now)]).await;
+    assert!(shown[0].is_empty(), "it was created private");
+    assert!(holds(&shown[1], "open"), "{:?}", shown[1]);
+    assert!(holds(&shown[1], "new name") && !holds(&shown[1], "name"));
+}
+
+// After an old public edit a save closed the document with private words, which the graph of now
+// holds. A late node gets that graph with the old edit and shows these words at no step.
+#[tokio::test]
+async fn migrated_words_hidden() {
+    let shared = shared_record(true);
+    let root = shared.graph_iri.as_str();
+    let create = create_event(&shared);
+    let closing = worded_save(&shared, (8, 1, 3), (root, "private"), false);
+    let (_, _, _, (now, _)) = built_node(&create, &[&[&closing]], None).await;
+    let changes = [restated(&shared, (2, false), &now), closing.clone()];
+    let (shown, _) = shown_steps(&create, &changes).await;
+    assert!(shown.iter().all(|texts| !holds(texts, "private")));
+    assert!(shown[2].is_empty(), "closed at the end");
+    // With the readers of then, the first step would show them.
+    let changes = [restated(&shared, (2, true), &now), closing];
+    assert!(holds(&shown_steps(&create, &changes).await.0[1], "private"));
+
+    // Only a save that knew all of that graph opens the document again.
+    for knew in [true, false] {
+        let mut opening = worded_save(&shared, (9, 1, 4), (root, "again"), true);
+        if let MetadataEventPayload::ApplyBatch { batch, .. } = &mut opening.payload
+            && knew
+        {
+            batch.base_clock = now.clock.clone();
+        }
+        let changes = [restated(&shared, (2, false), &now), opening];
+        let (shown, _) = shown_steps(&create, &changes).await;
+        assert_eq!(!shown[2].is_empty(), knew);
+    }
+}
+
+// The old edit comes from one holder and a newer change from another, so a late node may get the
+// newer one first. That one waits for the graph of the old edit, which is joined all the same, and
+// both orders end alike.
+#[tokio::test]
+async fn late_edit_joins() {
+    let shared = shared_record(true);
+    let root = shared.graph_iri.as_str();
+    let create = create_event(&shared);
+    let private = worded_save(&shared, (7, 1, 2), (root, "private"), false);
+    let (_, _, _, (now, _)) = built_node(&create, &[&[&private]], None).await;
+    let edit = restated(&shared, (2, false), &now);
+    let mut later = worded_change(&shared, (8, 1, 3), (root, "later"));
+    later.record.public = false;
+    if let MetadataEventPayload::ApplyBatch { batch, .. } = &mut later.payload {
+        batch.base_clock = now.clock.clone();
+    }
+    let (waiting, ..) = built_node(&create, &[&[&later]], None).await;
+    assert!(waiting, "the newer change knew more than this node has");
+    let mut ends = Vec::new();
+    for steps in [[&[&edit][..], &[&later]], [&[&later], &[&edit]]] {
+        let (waiting, row, status, graph) = built_node(&create, &steps, None).await;
+        assert!(!waiting, "both changes are built");
+        assert!(!row.public, "the old edit closed the document");
+        assert_eq!(status.event_id, later.event_id);
+        ends.push((row, graph));
+    }
+    assert_eq!(ends[0], ends[1]);
 }

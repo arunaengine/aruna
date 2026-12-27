@@ -1,4 +1,4 @@
-//! Tests that memory storage answers every storage effect as Fjall storage does.
+//! Tests that memory storage answers every storage effect as storage on disk does.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -29,20 +29,22 @@ use super::handle::StorageHandle;
 use super::hot_cache::cached_slot;
 use super::memory::MemoryStorage;
 use super::preimage::tagged;
-use super::worker::FjallStorage;
+use super::tests::{every_kind, open_kind};
 
 const SPACE: &str = "rows";
 const OTHER: &str = "other";
 const USAGE: &str = "usage_stats";
 const COUNTERS: &str = "range_counters";
 
-/// Runs `scenario` on Fjall storage and on memory storage; both must answer alike.
+/// Runs `scenario` on every durable database and on memory storage; all must answer alike.
 async fn parity(scenario: impl AsyncFn(&StorageHandle) -> Vec<String>) -> Vec<String> {
-    let dir = tempdir().unwrap();
-    let fjall = FjallStorage::open_test(dir.path().to_str().unwrap()).unwrap();
-    let expected = scenario(&fjall).await;
     let memory = scenario(&MemoryStorage::open()).await;
-    assert_eq!(expected, memory, "memory storage answers as Fjall storage");
+    every_kind(async |kind| {
+        let dir = tempdir().unwrap();
+        let expected = scenario(&open_kind(kind, dir.path())).await;
+        assert_eq!(expected, memory, "memory storage answers as {kind} storage");
+    })
+    .await;
     memory
 }
 

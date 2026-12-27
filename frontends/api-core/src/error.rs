@@ -443,6 +443,7 @@ impl IntoResponse for ServerError {
                 | ServerError::ServiceUnavailableReason(_)
                 | ServerError::NoManagementNode
                 | ServerError::Refused(StatusCode::TOO_MANY_REQUESTS, ..)
+                | ServerError::Refused(_, "dataset_busy", _)
         ) || matches!(&self, ServerError::MetadataProfileValidation(findings) if profile_validation_unavailable(findings))
         {
             response.headers_mut().insert(
@@ -786,6 +787,21 @@ mod tests {
         let response = ServerError::Refused(busy, "download_capacity", "full".to_string());
         assert_eq!(
             (response.into_response().headers()).get(axum::http::header::RETRY_AFTER),
+            Some(&axum::http::HeaderValue::from_static("1"))
+        );
+    }
+
+    // A client sends such a change again without asking, since the code says nothing was stored.
+    #[test]
+    fn busy_dataset_typed() {
+        use aruna_ops_data::metadata::update_document::UpdateDocumentError;
+        let expected = ulid::Ulid::nil();
+        let refused = ServerError::from(UpdateDocumentError::GraphPending { expected });
+        assert_eq!(refused.error_code(), "dataset_busy");
+        let response = refused.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers().get(axum::http::header::RETRY_AFTER),
             Some(&axum::http::HeaderValue::from_static("1"))
         );
     }

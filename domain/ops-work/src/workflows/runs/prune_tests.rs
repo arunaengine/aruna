@@ -534,7 +534,7 @@ async fn keeps_owed_runs() {
         write_value(store, WORKFLOW_RUN_KEYSPACE, run_key(run_id), value).await;
     }
     let holders = [aruna_ops_identity::testing::node(7)].into();
-    let row = encode_owed(&holders);
+    let row = encode_owed(1, &holders);
     write_value(store, RUN_DELIVERY_KEYSPACE, run_key(owed), row).await;
     let prune = PruneRunsOperation::new(10_000).with_retention(1_000);
     assert_eq!(drive(prune, &ctx).await.unwrap().runs, 1);

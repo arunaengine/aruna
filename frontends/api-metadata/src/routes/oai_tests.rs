@@ -56,7 +56,8 @@ async fn fixture_with(limits: RoCrateLimits, with_graph: bool) -> Fixture {
     );
     let node_id = iroh::SecretKey::from_bytes(&[3u8; 32]).public();
     let graph_handle = with_graph.then(|| {
-        GraphHandle::open(dir.path(), node_id, None, None, GraphOptions::default()).unwrap()
+        let port = storage_handle.clone();
+        GraphHandle::open(dir.path(), node_id, None, port, GraphOptions::default()).unwrap()
     });
     let ctx = Arc::new(DriverContext {
         storage_handle,
@@ -217,7 +218,7 @@ async fn store_record(fixture: &Fixture, record: &MetadataRegistryRecord) {
         occurred_at_ms: record.updated_at_ms,
         details: None,
     };
-    let writes = create_outbox_entries(record, &audit, Ulid::generate(), None).unwrap();
+    let writes = create_outbox_entries(record, Some(&audit), Ulid::generate(), None).unwrap();
     store(&fixture.ctx, writes).await;
 }
 
@@ -357,9 +358,13 @@ async fn earliest_skips_denied() {
         .unwrap();
     seed_group(&fixture, denied, vec![deny_read()]).await;
 
-    let body = identify(&fixture.ctx, "https://example.test/api/v1/oai")
-        .await
-        .unwrap();
+    let body = identify(
+        &fixture.ctx,
+        fixture.realm_id,
+        "https://example.test/api/v1/oai",
+    )
+    .await
+    .unwrap();
     let earliest = format_from(1_000 + tail).unwrap();
     assert!(body.contains(&format!(
         "<earliestDatestamp>{earliest}</earliestDatestamp>"
@@ -582,9 +587,13 @@ async fn formats_check_identifier() {
 async fn identify_uses_earliest() {
     let fixture = fixture(RoCrateLimits::default()).await;
     seed_records(&fixture, 3, true).await;
-    let body = identify(&fixture.ctx, "https://example.test/api/v1/oai")
-        .await
-        .unwrap();
+    let body = identify(
+        &fixture.ctx,
+        fixture.realm_id,
+        "https://example.test/api/v1/oai",
+    )
+    .await
+    .unwrap();
     assert!(body.contains("<baseURL>https://example.test/api/v1/oai</baseURL>"));
     let earliest = format_from(1_000).unwrap();
     assert!(body.contains(&format!(
@@ -1245,12 +1254,9 @@ async fn skips_sole_last() {
     drive(RebuildIndexOperation::new(), &fixture.ctx)
         .await
         .unwrap();
-    let head = drive(
-        VisiblePageOperation::new((0, 10_000), None, 1),
-        &fixture.ctx,
-    )
-    .await
-    .unwrap();
+    let node = (fixture.realm_id, fixture.ctx.node_id());
+    let page = PublicListOperation::new(node, (0, 10_000), None, 1);
+    let head = drive(page, &fixture.ctx).await.unwrap();
     let token = encode_token((0, 10_000), head.entries[0].0.as_ref().to_vec());
     let tail = list_records(&fixture, Some(&token)).await.unwrap();
     assert_eq!(tail, "<ListRecords><resumptionToken /></ListRecords>");

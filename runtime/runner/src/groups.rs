@@ -1,4 +1,4 @@
-//! Runs effect groups for the effect loop: all-at-once groups, windows and member deadlines.
+//! Runs effect groups for the effect loop: all-at-once groups, windows, sets and member deadlines.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -10,9 +10,12 @@ use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
 use std::collections::VecDeque;
+use std::future::poll_fn;
+use std::task::{Context, Poll};
 use tokio::time::Instant;
 use tracing::{trace, warn};
 
+use super::sets::run_set;
 use super::{Dispatch, Drive, DriverContext, RunState, hold_backends, managed_effect};
 
 /// Whether a group refuses `effect`: storage must see transaction work in emission order, and a
@@ -98,7 +101,7 @@ impl<'a> GroupRun<'a> {
     }
 
     /// Starts waiting members while fewer than `limit` run.
-    fn fill(&mut self, holds: &mut Vec<GroupHold>) {
+    pub(super) fn fill(&mut self, holds: &mut Vec<GroupHold>) {
         while self.running.len() + self.delays.len() < self.limit
             && let Some((index, member)) = self.waiting.pop_front()
         {
@@ -150,17 +153,21 @@ impl<'a> GroupRun<'a> {
         })
     }
 
+    /// Whether no member runs or waits.
+    pub(super) fn idle(&self) -> bool {
+        self.running.is_empty() && self.delays.is_empty() && self.waiting.is_empty()
+    }
+
+    /// One result for each member, as long as none finished.
+    pub(super) fn unfinished(&self) -> Vec<GroupResult> {
+        std::iter::repeat_with(|| GroupResult::Unfinished)
+            .take(self.added)
+            .collect()
+    }
+
     /// The next finished member; `None` once no member runs.
     async fn next(&mut self) -> Option<(usize, GroupResult)> {
-        match (self.running.is_empty(), self.delays.is_empty()) {
-            (true, true) => None,
-            (false, true) => self.running.next().await,
-            (true, false) => self.delays.next().await,
-            (false, false) => tokio::select! {
-                Some(done) = self.running.next() => Some(done),
-                Some(done) = self.delays.next() => Some(done),
-            },
-        }
+        poll_fn(|cx| self.poll_next(cx)).await
     }
 
     /// Drops pure delay members once the operation has finished and will ignore their wake.
@@ -168,6 +175,17 @@ impl<'a> GroupRun<'a> {
         self.waiting
             .retain(|(_, member)| !matches!(member, Effect::Delay(_)));
         self.delays.clear();
+    }
+
+    pub(super) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<(usize, GroupResult)>> {
+        let running = self.running.poll_next_unpin(cx);
+        if matches!(running, Poll::Ready(Some(_))) {
+            return running;
+        }
+        match self.delays.poll_next_unpin(cx) {
+            Poll::Ready(None) => running,
+            delays => delays,
+        }
     }
 
     /// Starts nothing more and waits for the started members, which always finish or stop at
@@ -219,12 +237,17 @@ pub(super) async fn run_group<'a>(
             .min(),
             protect_managed: true,
         },
-        (false, GroupForm::Window) => MemberStop {
+        (false, GroupForm::Window | GroupForm::Tasks | GroupForm::Set) => MemberStop {
             at: deadline,
             protect_managed: true,
         },
     };
-    let mut run = GroupRun::new(dispatch, context, limit, stop);
+    // The members of a set all run at once; the limit bounds their graph calls.
+    let running = match form {
+        GroupForm::Set => members.len(),
+        _ => limit,
+    };
+    let mut run = GroupRun::new(dispatch, context, running, stop);
     run.add(members);
     trace!(members = run.added, "Running effect group");
     let expired = state.expired;
@@ -232,10 +255,13 @@ pub(super) async fn run_group<'a>(
         true => GroupEnd::CleanupExpired,
         false => GroupEnd::Expired,
     };
-    if let GroupForm::Window = form {
+    if let GroupForm::Window | GroupForm::Tasks = form {
         return run_window(executable, &mut run, &mut state.holds, cut_end).await;
     }
-    let results = run_all(&mut run, &mut state.holds).await;
+    let results = match form {
+        GroupForm::Set => run_set(&mut run, &mut state.holds, context, limit).await,
+        _ => run_all(&mut run, &mut state.holds).await,
+    };
     // An unfinished member past the group deadline is a result; past the run deadline the
     // run has expired, as after a single effect that timed out.
     let unfinished = results
@@ -255,9 +281,7 @@ pub(super) async fn run_all(
     run: &mut GroupRun<'_>,
     holds: &mut Vec<GroupHold>,
 ) -> Vec<GroupResult> {
-    let mut results: Vec<GroupResult> = std::iter::repeat_with(|| GroupResult::Unfinished)
-        .take(run.added)
-        .collect();
+    let mut results = run.unfinished();
     loop {
         run.fill(holds);
         let Some((index, result)) = run.next().await else {

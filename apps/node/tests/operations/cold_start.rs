@@ -7,18 +7,18 @@ use std::time::Instant;
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::handle::Handle;
-use aruna_core::keyspaces::METADATA_INDEX_KEYSPACE;
 use aruna_core::metadata::{
     MetadataCrateRequest, MetadataEffect, MetadataEvent, MetadataGraphPolicy, MetadataQueryResults,
     MetadataRequestDurability,
 };
-use aruna_core::storage_entries::metadata_registry_key;
+use aruna_core::storage_entries::registry_write_entries;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::GroupId;
 use aruna_ops_data::metadata::local_query::LocalQueryOperation;
-use aruna_ops_data::metadata::registry_cache::{RegistryReadOperation, WarmCachesOperation};
+use aruna_ops_data::metadata::realm_counts::RealmDocumentsOperation;
+use aruna_ops_data::metadata::registry_cache::WarmCachesOperation;
 use aruna_rdf_graph::{GraphHandle, GraphOptions, MetadataSearchStorage};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_storage::storage::worker::FjallStorage;
@@ -44,7 +44,7 @@ fn open_handle(
         metadata_dir,
         node_id,
         None,
-        None,
+        storage.clone(),
         GraphOptions::default().with_search_storage(MetadataSearchStorage::Memory),
     )?;
     storage.install_metadata_indexes(metadata_dir);
@@ -62,12 +62,16 @@ fn open_handle(
     })
 }
 
+fn document_id(index: usize) -> Ulid {
+    Ulid::from_parts(index as u64 + 1, 7)
+}
+
 fn graph_iri(index: usize) -> String {
-    format!("https://w3id.org/aruna/cold-{index:05}")
+    MetadataRegistryRecord::graph_iri_for(document_id(index))
 }
 
 fn registry_record(group_id: GroupId, index: usize) -> MetadataRegistryRecord {
-    let document_id = Ulid::generate();
+    let document_id = document_id(index);
     MetadataRegistryRecord {
         realm_id: REALM,
         group_id,
@@ -90,16 +94,10 @@ async fn write_registry_records(
     records: &[MetadataRegistryRecord],
 ) -> Result<(), BoxError> {
     for chunk in records.chunks(512) {
-        let writes = chunk
-            .iter()
-            .map(|record| {
-                Ok((
-                    METADATA_INDEX_KEYSPACE,
-                    metadata_registry_key(record.group_id, record.document_id),
-                    postcard::to_allocvec(record)?.into(),
-                ))
-            })
-            .collect::<Result<Vec<_>, BoxError>>()?;
+        let mut writes = Vec::new();
+        for record in chunk {
+            writes.extend(registry_write_entries(record)?);
+        }
         match storage
             .send_effect(Effect::Storage(StorageEffect::BatchWrite {
                 writes,
@@ -203,13 +201,12 @@ async fn first_cold_query() -> Result<(), BoxError> {
     let cold = timed_query(&handle, "first query (true cold)").await?;
     let warm = timed_query(&handle, "second query (warm)").await?;
 
-    // Cold fill of the handle-owned list-path registry cache over the same storage.
-    let list_fill_started = Instant::now();
-    let listed = drive(RegistryReadOperation::new(), &handle).await?;
+    // The first count of a large node goes through all its records once.
+    let count_started = Instant::now();
+    let counted = drive(RealmDocumentsOperation::new(None), &handle).await?;
     println!(
-        "registry cache cold fill: {:?} ({} records)",
-        list_fill_started.elapsed(),
-        listed.len()
+        "first count: {:?} ({counted:?} records)",
+        count_started.elapsed()
     );
 
     // Warmed boot path: a third handle primed by the warm-up operation before the

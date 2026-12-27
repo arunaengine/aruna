@@ -124,6 +124,8 @@ pub struct ShardPlan {
     pub summary: RestoreShardSummary,
     pub shared_groups: BTreeMap<Vec<NodeId>, Vec<::irokle::TopicId>>,
     pub shared_join_groups: BTreeMap<Vec<NodeId>, Vec<::irokle::TopicId>>,
+    /// Shards held here alone: nothing to restore, but former holders still have limits there.
+    pub sole_groups: BTreeMap<ShardGroup, Vec<::irokle::TopicId>>,
     pub rank0_groups: BTreeMap<ShardGroup, Vec<::irokle::TopicId>>,
     pub join_groups: BTreeMap<ShardGroup, Vec<::irokle::TopicId>>,
 }
@@ -140,6 +142,7 @@ pub fn plan_shard_groups(
         summary: RestoreShardSummary::default(),
         shared_groups: BTreeMap::new(),
         shared_join_groups: BTreeMap::new(),
+        sole_groups: BTreeMap::new(),
         rank0_groups: BTreeMap::new(),
         join_groups: BTreeMap::new(),
     };
@@ -194,25 +197,25 @@ pub fn plan_shard_groups(
                 .filter(|candidate| *candidate != node_id)
                 .collect();
             co_members.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-            if co_members.is_empty() {
-                continue;
-            }
             let mut publishers = membership.publishers;
             publishers.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
             let topic = shard_topic_id(realm_id, &placement);
             let retained: BTreeSet<NodeId> = draining_former_holders(config, &placement)
                 .into_iter()
                 .collect();
-            let groups = if local_is_rank0 {
+            let groups = if co_members.is_empty() {
+                &mut plan.sole_groups
+            } else if local_is_rank0 {
+                plan.summary.shard_topics += 1;
                 &mut plan.rank0_groups
             } else {
+                plan.summary.shard_topics += 1;
                 &mut plan.join_groups
             };
             groups
                 .entry((co_members, publishers, retained))
                 .or_default()
                 .push(topic);
-            plan.summary.shard_topics += 1;
         }
     }
     plan

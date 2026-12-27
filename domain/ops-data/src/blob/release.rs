@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{BlobEffect, Effect, IterStart, StorageEffect};
 use aruna_core::errors::BlobError;
 use aruna_core::events::{BlobEvent, Event, StorageEvent};
@@ -15,7 +15,7 @@ use aruna_core::keyspaces::{
     IMPORTED_OBJECT_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::{PrefixPages, read_row, values};
+use aruna_core::rows::{HeldChange, PrefixPages, read_row, values};
 use aruna_core::structs::storage::backend_import::{
     BackendImport, ImportedObject, claim_key, names_version, object_key, version_key,
 };
@@ -44,9 +44,9 @@ const RULE_PAGE: usize = 128;
 const DROP_PAGES: usize = 16;
 
 /// The value of a pending delete claim, of one whose delete was sent, and of the tombstone of
-/// a deleted backend version. Only a pending claim is ever cleared.
+/// a deleted backend version. Only a pending claim, or one whose delete was refused, is cleared.
 const PENDING: &[u8] = b"";
-const DELETING: &[u8] = b"deleting";
+pub(super) const DELETING: &[u8] = b"deleting";
 const TOMBSTONE: &[u8] = b"deleted";
 
 type Turn<T> = Result<Next<T>, MigrationError>;
@@ -187,7 +187,10 @@ impl Operation for ReleaseRenamedOperation {
             ReleaseStep::Claim => self.claim_read(result.value()?),
             ReleaseStep::Tail => Ok(Next::Done(result.child::<bool, MigrationError>()??)),
             ReleaseStep::Claimed => {
-                result.done()?;
+                // Another release marked the claim meanwhile, so this one looks at it again.
+                if !result.child::<bool, IoError>()?? {
+                    return Ok(Next::Done(false));
+                }
                 self.step = ReleaseStep::Synced;
                 Ok(Next::Call(IoCall::Sync))
             }
@@ -202,13 +205,14 @@ impl Operation for ReleaseRenamedOperation {
             ReleaseStep::Released => match result.child::<Released, MigrationError>()?? {
                 Released::Kept => {
                     self.step = ReleaseStep::Cleared;
-                    Ok(Next::Call(claim_call(self.claim()?, None)))
+                    let pending = Some(PENDING.to_vec().into());
+                    Ok(Next::Call(held_claim(self.claim()?, pending, None)))
                 }
                 Released::Deleted => Ok(Next::Done(true)),
                 Released::Retry => Ok(Next::Done(false)),
             },
             ReleaseStep::Cleared => {
-                result.done()?;
+                result.child::<bool, IoError>()??;
                 Ok(Next::Done(true))
             }
             // Records that something else still uses stay for the ordinary reclaim.
@@ -261,7 +265,7 @@ impl ReleaseRenamedOperation {
             }
             _ => {
                 self.step = ReleaseStep::Claimed;
-                Ok(Next::Call(claim_call(&claim, Some(PENDING))))
+                Ok(Next::Call(held_claim(&claim, value, Some(PENDING))))
             }
         }
     }
@@ -350,6 +354,11 @@ enum DropStep {
 impl Operation for DropClaimsOperation {
     type Output = bool;
     type Error = MigrationError;
+
+    /// The mark of a delete that is sent while this runs must not go with the other claims.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 
     fn first(&mut self) -> Turn<bool> {
         self.next_page()
@@ -441,6 +450,11 @@ enum FinishStep {
 impl Operation for FinishDeleteOperation {
     type Output = bool;
     type Error = MigrationError;
+
+    /// A claim marked deleting is only ever finished, so its tombstone follows every answer.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Turn<bool> {
         if !self.file.has_blob {
@@ -598,7 +612,7 @@ impl Operation for ForgetDeletedOperation {
                 false => Ok(Next::Done(false)),
             },
             ForgetStep::Cleared => {
-                result.done()?;
+                result.child::<bool, IoError>()??;
                 Ok(Next::Done(true))
             }
         }
@@ -619,7 +633,8 @@ impl ForgetDeletedOperation {
             return Ok(Next::Done(true));
         }
         self.step = ForgetStep::Cleared;
-        Ok(Next::Call(claim_call(&self.claim, None)))
+        let tombstone = Some(TOMBSTONE.to_vec().into());
+        Ok(Next::Call(held_claim(&self.claim, tombstone, None)))
     }
 }
 
@@ -648,6 +663,7 @@ enum ClaimedStep {
     Deleting,
     DeletingSynced,
     Delete,
+    Refused,
     Tombstone,
     TombstoneSynced,
     Dropped,
@@ -658,6 +674,11 @@ enum ClaimedStep {
 impl Operation for ReleaseClaimedOperation {
     type Output = Released;
     type Error = MigrationError;
+
+    /// Each mark must be stored and synced before the delete it announces is sent.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
@@ -705,7 +726,11 @@ impl Operation for ReleaseClaimedOperation {
                 if !self.file.has_blob {
                     return Ok(Next::Done(Released::Retry));
                 }
-                // From here the claim is never cleared: the delete may land whatever it answers.
+                // The storage keeps such a file for sure, so no mark may outlive a stop.
+                if self.file.version.is_empty() && self.etag.is_none() {
+                    return Ok(Next::Done(Released::Kept));
+                }
+                // From here only a refusal clears the claim: the delete may land after any error.
                 let write = claim_call(&self.claim, Some(DELETING));
                 self.call(ClaimedStep::Deleting, write)
             }
@@ -720,6 +745,10 @@ impl Operation for ReleaseClaimedOperation {
                 self.call(ClaimedStep::Delete, delete)
             }
             ClaimedStep::Delete => self.deleted(result.event()?),
+            ClaimedStep::Refused => {
+                result.child::<bool, IoError>()??;
+                Ok(Next::Done(Released::Kept))
+            }
             ClaimedStep::Tombstone => {
                 result.done()?;
                 self.call(ClaimedStep::TombstoneSynced, IoCall::Sync)
@@ -806,7 +835,11 @@ impl ReleaseClaimedOperation {
                 self.call(ClaimedStep::Tombstone, write)
             }
             // A storage that cannot delete this exact version surely kept the file and its row.
-            Ok(BlobEvent::Error(BlobError::CleanupUnsupported)) => Ok(Next::Done(Released::Kept)),
+            Ok(BlobEvent::Error(BlobError::CleanupUnsupported)) => {
+                let deleting = Some(DELETING.to_vec().into());
+                let clear = held_claim(&self.claim, deleting, None);
+                self.call(ClaimedStep::Refused, clear)
+            }
             Ok(event) => {
                 let event = Event::blob(event);
                 {
@@ -1351,20 +1384,38 @@ enum Released {
 /// Stores the claim with `value` and its entry under the file's rule, which removes the rule's
 /// claims with the rule, or drops both with `None`.
 fn claim_call(claim: &Claim, value: Option<&[u8]>) -> IoCall {
-    let Some(value) = value else {
-        return IoCall::Delete(vec![
-            (DELETE_CLAIM_KEYSPACE, claim.key.clone()),
-            (CLAIM_INDEX_KEYSPACE, claim.index.clone()),
-        ]);
+    let change = claim_change(claim, value);
+    match value {
+        Some(_) => IoCall::Write(change.writes),
+        None => IoCall::Delete(change.deletes),
+    }
+}
+
+/// As [`claim_call`], but only while the claim row still holds `seen`; answers whether it did.
+fn held_claim(claim: &Claim, seen: Option<Value>, value: Option<&[u8]>) -> IoCall {
+    let held = vec![(DELETE_CLAIM_KEYSPACE, claim.key.clone(), seen)];
+    let change = HeldChange {
+        held,
+        ..claim_change(claim, value)
     };
-    IoCall::Write(vec![
-        (
-            DELETE_CLAIM_KEYSPACE,
-            claim.key.clone(),
-            value.to_vec().into(),
-        ),
-        (CLAIM_INDEX_KEYSPACE, claim.index.clone(), Vec::new().into()),
-    ])
+    change.into_call()
+}
+
+fn claim_change(claim: &Claim, value: Option<&[u8]>) -> HeldChange {
+    let (row, index) = (claim.key.clone(), claim.index.clone());
+    match value {
+        Some(value) => HeldChange {
+            writes: vec![
+                (DELETE_CLAIM_KEYSPACE, row, value.to_vec().into()),
+                (CLAIM_INDEX_KEYSPACE, index, Vec::new().into()),
+            ],
+            ..HeldChange::default()
+        },
+        None => HeldChange {
+            deletes: vec![(DELETE_CLAIM_KEYSPACE, row), (CLAIM_INDEX_KEYSPACE, index)],
+            ..HeldChange::default()
+        },
+    }
 }
 
 fn imported_row(value: &Option<Value>) -> Result<Option<ImportedObject>, MigrationError> {

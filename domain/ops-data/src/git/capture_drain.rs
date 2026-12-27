@@ -1,5 +1,5 @@
 //! Snapshots the graph each queued capture mark holds, per document in capture sequence order,
-//! and deletes the mark only after the snapshot, so a crash never loses one.
+//! and deletes the mark only after the snapshot; a node without a Git store only deletes them.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -10,7 +10,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::StorageReadError;
 use aruna_core::git::{CaptureMark, GitNode};
 use aruna_core::keyspaces::MATERIALIZATION_CAPTURE_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::{Key, Value};
 use byteview::ByteView;
@@ -18,6 +18,7 @@ use tracing::warn;
 use ulid::Ulid;
 
 use super::GitError;
+use super::calls::{configured_call, has_store};
 use super::snapshot::capture;
 use crate::metadata::record_reads::DocumentRecordOperation;
 
@@ -41,12 +42,16 @@ pub struct CaptureDrainOperation {
     /// The single mark key and payload currently being snapshotted.
     current: Option<(Key, CaptureMark)>,
     failed: bool,
+    /// Whether this node has a Git store, asked once per run.
+    storing: Option<bool>,
     step: CaptureStep,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum CaptureStep {
     Page,
+    /// Whether this node has a Git store, asked with the first page.
+    Store,
     Record,
     Capture,
     Delete,
@@ -58,6 +63,11 @@ impl Operation for CaptureDrainOperation {
     type Output = Option<Duration>;
     type Error = IoError;
 
+    /// A mark has its own sequence and is written once; a failed snapshot keeps it.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Turn {
         self.page()
     }
@@ -65,6 +75,11 @@ impl Operation for CaptureDrainOperation {
     fn next(&mut self, result: IoResult) -> Turn {
         match std::mem::replace(&mut self.step, CaptureStep::Page) {
             CaptureStep::Page => self.take(result),
+            CaptureStep::Store => {
+                let answered = has_store(result);
+                self.storing = Some(answered.map_err(|_| IoError::Unfinished)?);
+                self.take_next()
+            }
             CaptureStep::Record => {
                 match result.child::<Option<MetadataRegistryRecord>, StorageReadError>()? {
                     Ok(record) => {
@@ -101,6 +116,7 @@ impl CaptureDrainOperation {
             known: None,
             current: None,
             failed: false,
+            storing: None,
             step: CaptureStep::Page,
         }
     }
@@ -124,10 +140,19 @@ impl CaptureDrainOperation {
             return Ok(Next::Done(self.failed.then_some(CAPTURE_RETRY_AFTER)));
         }
         self.pending = rows.into();
+        if self.storing.is_none()
+            && let Some(document_id) = self.pending.iter().find_map(|(key, _)| mark_document(key))
+        {
+            self.step = CaptureStep::Store;
+            return Ok(Next::Call(configured_call(document_id)));
+        }
         self.take_next()
     }
 
     fn take_next(&mut self) -> Turn {
+        if self.storing == Some(false) {
+            return self.drop_page();
+        }
         while let Some((key, value)) = self.pending.pop_front() {
             self.after = Some(key.clone());
             if is_hold(&key) {
@@ -150,13 +175,32 @@ impl CaptureDrainOperation {
             }
             self.known = None;
             self.step = CaptureStep::Record;
-            let read = DocumentRecordOperation::new(document_id);
+            let read = DocumentRecordOperation::new(document_id).or_hidden();
             return Ok(Next::Call(IoCall::child(read)));
         }
         self.page()
     }
 
-    /// Snapshots the current mark's graph; a deleted document has no snapshot to take.
+    /// Deletes all marks of the page at once, since no snapshot can be taken here; holds stay.
+    fn drop_page(&mut self) -> Turn {
+        let rows = std::mem::take(&mut self.pending);
+        self.after = rows
+            .back()
+            .map(|(key, _)| key.clone())
+            .or(self.after.take());
+        let marks: Vec<_> = (rows.into_iter())
+            .filter(|(key, _)| !is_hold(key))
+            .map(|(key, _)| (MATERIALIZATION_CAPTURE_KEYSPACE, key))
+            .collect();
+        if marks.is_empty() {
+            return self.page();
+        }
+        self.step = CaptureStep::Delete;
+        Ok(Next::Call(IoCall::Delete(marks)))
+    }
+
+    /// Snapshots the current mark's graph, also of a hidden document, whose history then misses
+    /// nothing when it returns; one that is gone has no snapshot to take.
     fn snapshot(&mut self) -> Turn {
         let (key, mark) = self.current.as_ref().ok_or(IoError::Unfinished)?;
         let Some((_, Some(record))) = &self.known else {
@@ -211,6 +255,8 @@ fn past_document(document: Ulid) -> Key {
 mod tests {
     use super::*;
     use aruna_core::calls::ChildOutcome;
+    use aruna_core::events::Event;
+    use aruna_core::git::GitAnswer;
     use aruna_core::storage_entries::{capture_key, document_job_key};
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::placement::record::PlacementRef;
@@ -300,12 +346,59 @@ mod tests {
         child(Ok::<(), GitError>(()))
     }
 
+    fn git_answer(answer: GitAnswer) -> IoResult {
+        IoResult::Event(Box::new(Event::Git(Box::new(answer))))
+    }
+
+    /// A drain that was told whether its node has a Git store, up to its first page.
+    fn paging(storing: bool) -> CaptureDrainOperation {
+        let mut drain = CaptureDrainOperation::new(GitNode::default());
+        assert_eq!(drain.first(), paged(None));
+        drain.storing = Some(storing);
+        drain
+    }
+
+    // The first page asks whether this node has a Git store at all, and only then goes on.
+    #[test]
+    fn store_asked_once() {
+        let mut drain = CaptureDrainOperation::new(GitNode::default());
+        drain.first().unwrap();
+        let asked = drain.next(one(queued(0, "first")));
+        assert_eq!(asked, Ok(Next::Call(configured_call(DOCUMENT))));
+        let record_read = IoCall::child(DocumentRecordOperation::new(DOCUMENT).or_hidden());
+        let configured = git_answer(GitAnswer::Configured(false));
+        assert_eq!(drain.next(configured), Ok(Next::Call(record_read)));
+        assert_eq!(drain.storing, Some(true));
+    }
+
+    // Without a Git store the marks of a page go in one delete, and the holds of running jobs
+    // stay.
+    #[test]
+    fn storeless_page_dropped() {
+        let mut drain = CaptureDrainOperation::new(GitNode::default());
+        drain.first().unwrap();
+        let hold = (document_job_key(DOCUMENT, EVENT), Value::from(Vec::new()));
+        let last = capture_key(DOCUMENT, 2);
+        let rows = vec![queued(1, "first"), hold, queued(2, "second")];
+        drain.next(page(rows)).unwrap();
+        let none = git_answer(GitAnswer::Failed("no store".to_string()));
+        let marks = [1, 2].map(|sequence| {
+            let key = capture_key(DOCUMENT, sequence);
+            (MATERIALIZATION_CAPTURE_KEYSPACE, key)
+        });
+        assert_eq!(
+            drain.next(none),
+            Ok(Next::Call(IoCall::Delete(marks.to_vec())))
+        );
+        assert_eq!(drain.next(IoResult::Done), paged(Some(last)));
+        assert_eq!(drain.next(page(Vec::new())), Ok(Next::Done(None)));
+    }
+
     /// Runs a drain up to the snapshot of one queued mark. The drain asks for no status: a newer
     /// event's failure never decides about this mark.
     fn snapshotting() -> CaptureDrainOperation {
-        let mut drain = CaptureDrainOperation::new(GitNode::default());
-        assert_eq!(drain.first(), paged(None));
-        let record_read = IoCall::child(DocumentRecordOperation::new(DOCUMENT));
+        let mut drain = paging(true);
+        let record_read = IoCall::child(DocumentRecordOperation::new(DOCUMENT).or_hidden());
         let next = drain.next(one(queued(0, "first")));
         assert_eq!(next, Ok(Next::Call(record_read)));
         assert_eq!(drain.next(found()), snapshot_of("first"));
@@ -346,8 +439,7 @@ mod tests {
     // A job's hold waits for its finish without a snapshot, and stops no queued mark.
     #[test]
     fn hold_passed_over() {
-        let mut drain = CaptureDrainOperation::new(GitNode::default());
-        drain.first().unwrap();
+        let mut drain = paging(true);
         let hold = (document_job_key(DOCUMENT, EVENT), Value::from(Vec::new()));
         let after = Some(hold.0.clone());
         assert_eq!(drain.next(one(hold)), paged(after));
@@ -358,8 +450,7 @@ mod tests {
     // Graphs of one winning event go in their capture sequence, the order their finishes ran.
     #[test]
     fn sequence_orders_marks() {
-        let mut drain = CaptureDrainOperation::new(GitNode::default());
-        drain.first().unwrap();
+        let mut drain = paging(true);
         drain.next(one(queued(1, "first"))).unwrap();
         assert_eq!(drain.next(found()), snapshot_of("first"));
         assert_eq!(drain.next(done()), deleted(1));
@@ -382,8 +473,7 @@ mod tests {
     // A mark that does not decode goes without a snapshot.
     #[test]
     fn unreadable_mark_deleted() {
-        let mut drain = CaptureDrainOperation::new(GitNode::default());
-        drain.first().unwrap();
+        let mut drain = paging(true);
         let row = (capture_key(DOCUMENT, 0), Value::from(vec![0xff]));
         assert_eq!(drain.next(one(row)), deleted(0));
     }
@@ -392,10 +482,9 @@ mod tests {
     // snapshot succeeds; a middle failure keeps the failed mark and every later mark of that doc.
     #[test]
     fn preserves_every_revision() {
-        let mut drain = CaptureDrainOperation::new(GitNode::default());
-        drain.first().unwrap();
+        let mut drain = paging(true);
         let rows = vec![queued(1, "first"), queued(2, "second"), queued(3, "third")];
-        let record_read = IoCall::child(DocumentRecordOperation::new(DOCUMENT));
+        let record_read = IoCall::child(DocumentRecordOperation::new(DOCUMENT).or_hidden());
         assert_eq!(drain.next(page(rows.clone())), Ok(Next::Call(record_read)));
         assert_eq!(drain.next(found()), snapshot_of("first"));
         assert_eq!(drain.next(done()), deleted(1));
@@ -409,8 +498,7 @@ mod tests {
         );
 
         // If revision 2 fails, revision 1 was deleted individually while 2 and 3 remain queued.
-        let mut partial = CaptureDrainOperation::new(GitNode::default());
-        partial.first().unwrap();
+        let mut partial = paging(true);
         partial.next(page(rows)).unwrap();
         assert_eq!(partial.next(found()), snapshot_of("first"));
         assert_eq!(partial.next(done()), deleted(1));

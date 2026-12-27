@@ -14,7 +14,7 @@ use aruna_core::keyspaces::{
     RUN_LOG_KEYSPACE, WORKFLOW_CACHE_KEYSPACE, WORKFLOW_CRATE_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
     WORKFLOW_TASK_KEYSPACE,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::identity::RETENTION_MS;
 use aruna_core::structs::execution::workflow_run::{
     WorkflowCacheRecord, WorkflowRunRecord, run_key, run_prefix,
@@ -91,6 +91,11 @@ type PruneNext = Result<Next<PruneReport>, CatalogError>;
 impl Operation for PruneRunsOperation {
     type Output = PruneReport;
     type Error = CatalogError;
+
+    /// A finished run and its ended firing never change again; the cache may lose entries.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> PruneNext {
         if self.run_cursor.is_none()

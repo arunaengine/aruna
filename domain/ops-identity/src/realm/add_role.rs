@@ -268,7 +268,7 @@ impl RoleWrite {
     fn new(input: RealmRoleConfig) -> Self {
         Self {
             input,
-            write: WriteStage::default(),
+            write: WriteStage::with_clocks(),
             written: None,
         }
     }
@@ -333,7 +333,7 @@ impl RoleWrite {
                 self.input.actor.node_id,
                 document_target.clone(),
                 Vec::new(),
-                DocumentOutboxEvent::admin(event.clone()),
+                DocumentOutboxEvent::known_admin(event.clone(), &self.write.known_clocks),
                 // No realm config in reach here; the stage-2 topic flip resolves
                 // the real ref for this target.
                 aruna_core::structs::placement::record::PlacementRef::NIL,

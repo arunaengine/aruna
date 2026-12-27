@@ -37,6 +37,7 @@ fn check(document: u8) -> DocumentMatchOperation {
         auth: None,
         query: query(),
         document_id: Ulid::from_bytes([document; 16]),
+        shards: None,
         stage: MatchStage::Record,
     }
 }

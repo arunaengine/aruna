@@ -21,7 +21,7 @@ use crate::document::{
 use crate::effects::{Effect, NetEffect};
 use crate::events::{Event, NetEvent};
 use crate::keyspaces::APPLIED_OPS_KEYSPACE;
-use crate::operation::Operation;
+use crate::operation::{Operation, TransactionMode};
 use crate::rows::values;
 use crate::structs::identity::realm::RealmId;
 use crate::structs::placement::record::PlacementRef;
@@ -69,6 +69,11 @@ enum Phase {
 impl Operation for ReplayOverflowOperation {
     type Output = ();
     type Error = ApplyError;
+
+    /// Runs only in a pass that holds the reconcile scope, which owns the sweep rows.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> ReplayNext {
         Ok(Next::Call(IoCall::Page {
@@ -261,7 +266,7 @@ impl ReplayOverflowOperation {
                 sweep.next = next;
                 sweep.events = events
                     .into_iter()
-                    .filter_map(|(event, actor)| replay_event(event, actor))
+                    .filter_map(|(event, _)| replay_event(event))
                     .collect();
                 self.next_event()
             }
@@ -276,12 +281,12 @@ impl ReplayOverflowOperation {
         };
         let plan = ValidateAdminPlan {
             topic_id: sweep.topic_id,
-            actor_id: item.actor,
             target: item.target.clone(),
             event: item.event.clone(),
             realm_id,
             placement: item.placement,
             signature: item.signature,
+            ahead: Default::default(),
             cache: sweep.snapshot.clone(),
         };
         sweep.current = Some(item);
@@ -350,7 +355,6 @@ pub fn overflow_key(topic_id: irokle::TopicId) -> ByteView {
 /// One distribution snapshot of a replayed page.
 #[derive(Debug, Clone, PartialEq)]
 struct ReplayEvent {
-    actor: irokle::ActorId,
     target: DocumentTarget,
     event: AdminDocumentEvent,
     placement: PlacementRef,
@@ -396,7 +400,7 @@ fn delete_rows(keys: Vec<Key>) -> IoCall {
     )
 }
 
-fn replay_event(event: DocumentEvent, actor: irokle::ActorId) -> Option<ReplayEvent> {
+fn replay_event(event: DocumentEvent) -> Option<ReplayEvent> {
     let DocumentEvent::AdminOperation {
         target,
         event,
@@ -407,7 +411,6 @@ fn replay_event(event: DocumentEvent, actor: irokle::ActorId) -> Option<ReplayEv
         return None;
     };
     matches!(event.target, AdminDocumentTarget::Distribution { .. }).then(|| ReplayEvent {
-        actor,
         target,
         event: *event,
         placement,

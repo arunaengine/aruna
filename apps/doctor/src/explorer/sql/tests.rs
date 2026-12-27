@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::tests::fixtures::named_kind;
 use aruna_core::keyspaces::{
     BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, CONNECTOR_SECRET_KEYSPACE, GROUP_KEYSPACE,
     JOB_KEYSPACE, KEYSPACE_CATALOG, NODE_STATE_KEY, NODE_STATE_KEYSPACE, ONBOARDING_KEYSPACE,
@@ -23,7 +24,7 @@ use aruna_core::structs::storage::blob::{
 use aruna_core::structs::storage::multipart::MultipartUpload;
 use aruna_core::structs::storage::replication_queue::BlobJobRecord;
 use base64::Engine as _;
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase};
+use commonstorage::{Database, KeyspaceOptions, OpenOptions};
 use rusqlite::Connection;
 use rusqlite::types::Value;
 use tempfile::{TempDir, tempdir};
@@ -67,15 +68,13 @@ fn sample_row(keyspace: &str) -> StoredRow {
 }
 
 fn write_rows(path: &Path, rows: Vec<StoredRow>) {
-    let db = OptimisticTxDatabase::builder(path).open().unwrap();
-    let mut write = db.write_tx().unwrap();
+    let db = Database::open(named_kind(), path, OpenOptions::new()).unwrap();
+    let mut batch = db.batch();
     for (keyspace, key, value) in rows {
-        let rows = db
-            .keyspace(&keyspace, KeyspaceCreateOptions::default)
-            .unwrap();
-        write.insert(rows, key, value);
+        let rows = db.keyspace(&keyspace, KeyspaceOptions::default()).unwrap();
+        batch.insert(&rows, key, value);
     }
-    let _ = write.commit().unwrap();
+    batch.commit().unwrap();
 }
 
 /// A folder with a sample database in `db`; exports go beside it.
@@ -425,7 +424,7 @@ fn refuses_every_write() {
 #[test]
 fn refuses_running_node() {
     let (_temp, path) = sample_database();
-    let running = OptimisticTxDatabase::builder(&path).open().unwrap();
+    let running = Database::open(named_kind(), &path, OpenOptions::new()).unwrap();
     let error = open(&path).err().unwrap().to_string();
     assert!(error.contains("is in use; stop the node first"), "{error}");
     drop(running);

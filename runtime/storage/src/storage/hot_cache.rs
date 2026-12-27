@@ -1,5 +1,5 @@
-//! Caches committed point reads of read-mostly keyspaces outside transactions. The write actor
-//! drops changed rows before it replies, so a read after an answered write never sees old data.
+//! Caches committed point reads of read-mostly keyspaces outside transactions, and keeps the
+//! fronts of the queues. The write actor drops changed rows before it replies to a write.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -15,6 +15,8 @@ use aruna_core::keyspaces::{
 use byteview::ByteView;
 use ulid::Ulid;
 
+use super::queue_fronts::{QueueFronts, row_queue};
+
 /// Keyspaces whose point reads are cached; a row names one by its index here.
 const CACHED_KEYSPACES: [&str; 5] = [
     REALM_CONFIG_KEYSPACE,
@@ -26,7 +28,8 @@ const CACHED_KEYSPACES: [&str; 5] = [
 /// Entries across all cached keyspaces; a full cache is cleared before the next new entry.
 pub(super) const CAPACITY: usize = 4096;
 
-/// The index of a cached keyspace and a key in it.
+/// The index of a cached keyspace and a key in it. A row stored in a queue names it by the
+/// index of the queue, counted on after the cached keyspaces.
 pub(super) type Row = (usize, ByteView);
 
 /// The index of `key_space` in the cached keyspaces, if it is one.
@@ -41,6 +44,7 @@ pub(super) struct HotCache {
     /// Moves at the start and end of every change, so a read fetched before it is never kept.
     generation: AtomicU64,
     state: RwLock<State>,
+    pub(super) fronts: QueueFronts,
 }
 
 #[derive(Debug, Default)]
@@ -94,7 +98,8 @@ impl HotCache {
 
     /// Marks a commit of `rows` as running; it must be followed by `finish` with the same rows.
     pub(super) fn begin(&self, rows: &[Row]) {
-        if rows.is_empty() {
+        self.fronts.begin_commit(queued(rows));
+        if !rows.iter().any(cached) {
             return;
         }
         let mut state = self.state.write();
@@ -104,7 +109,8 @@ impl HotCache {
 
     /// Drops `rows` once their commit ended, whatever its outcome.
     pub(super) fn finish(&self, rows: &[Row]) {
-        if rows.is_empty() {
+        self.fronts.end_commit(queued(rows));
+        if !rows.iter().any(cached) {
             return;
         }
         let mut state = self.state.write();
@@ -119,6 +125,16 @@ impl HotCache {
     pub(super) fn len(&self) -> usize {
         self.state.read().entries.len()
     }
+}
+
+fn cached((slot, _): &Row) -> bool {
+    *slot < CACHED_KEYSPACES.len()
+}
+
+/// The rows stored in queues, each with the index of its queue.
+fn queued(rows: &[Row]) -> impl Iterator<Item = (usize, &ByteView)> {
+    rows.iter()
+        .filter_map(|(slot, key)| Some((slot.checked_sub(CACHED_KEYSPACES.len())?, key)))
 }
 
 /// The write actor's side of the cache: the shared cache and the cached rows each open
@@ -137,20 +153,31 @@ impl CacheWriter {
         }
     }
 
-    /// Cached rows `effect` writes or deletes; none without a cache.
+    /// Cached rows `effect` writes or deletes and queue rows it writes; none without a cache.
     pub(super) fn rows(&self, effect: &StorageEffect) -> Vec<Row> {
         if self.shared.is_none() {
             return Vec::new();
         }
         let row = |key_space: &str, key: &ByteView| Some((cached_slot(key_space)?, key.clone()));
+        let written = |key_space: &str, key: &ByteView| {
+            let queue = || {
+                Some((
+                    CACHED_KEYSPACES.len() + row_queue(key_space, key)?,
+                    key.clone(),
+                ))
+            };
+            row(key_space, key).or_else(queue)
+        };
         match effect {
-            StorageEffect::Write { key_space, key, .. }
-            | StorageEffect::Delete { key_space, key, .. } => {
+            StorageEffect::Write { key_space, key, .. } => {
+                written(key_space, key).into_iter().collect()
+            }
+            StorageEffect::Delete { key_space, key, .. } => {
                 row(key_space, key).into_iter().collect()
             }
             StorageEffect::BatchWrite { writes, .. } => writes
                 .iter()
-                .filter_map(|(key_space, key, _)| row(key_space, key))
+                .filter_map(|(key_space, key, _)| written(key_space, key))
                 .collect(),
             StorageEffect::BatchDelete { deletes, .. } => deletes
                 .iter()

@@ -68,9 +68,9 @@ async fn run_effect(effect: ShardNetEffect, net: &NetHandle) -> ShardNetEvent {
             members,
             publishers,
             retained,
-            verified,
+            limits,
         }) => outcome(
-            net.reconcile_shard_membership(&topics, members, publishers, &retained, &verified)
+            net.reconcile_shard_membership(&topics, members, publishers, &retained, &limits)
                 .await,
         ),
         ShardNetEffect::Probe { topics, peers } => {
@@ -101,6 +101,7 @@ async fn run_effect(effect: ShardNetEffect, net: &NetHandle) -> ShardNetEvent {
                 cursor,
             }
         }
+        ShardNetEffect::OwnPosition(topic) => ShardNetEvent::Position(net.own_position(topic)),
         ShardNetEffect::FrontierRoot { topic, frontier } => {
             ShardNetEvent::Root(net.shard_frontier_root(topic, &frontier))
         }

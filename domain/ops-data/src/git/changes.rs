@@ -167,6 +167,15 @@ pub fn summary(before: Option<&Value>, after: &Value) -> String {
     }
 }
 
+/// The line in the message of a snapshot that breaks its Profile.
+pub fn misfit_note(findings: u32) -> String {
+    let count = match findings {
+        1 => "1 finding".to_string(),
+        _ => format!("{findings} findings"),
+    };
+    format!("This version does not fit the Profile of the dataset: {count}.")
+}
+
 fn root_name(value: &Value) -> String {
     value["@graph"]
         .as_array()
@@ -229,6 +238,8 @@ mod tests {
             "Update Heat study: add Bob, add Cy, add Di"
         );
         assert!(summary(Some(&first), &crowded).ends_with("and 2 more"));
+        assert!(misfit_note(1).ends_with("Profile of the dataset: 1 finding."));
+        assert!(misfit_note(2).ends_with("Profile of the dataset: 2 findings."));
     }
 
     #[test]

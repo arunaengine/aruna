@@ -1,12 +1,12 @@
-//! Applies one causal batch of a sync topic: screens each event, buffers realm config runs, and
-//! retries admin events that waited for state of the same batch.
+//! Applies one causal batch of a sync topic: screens each event, buffers realm config runs, retries
+//! admin events that waited for state of the same batch, and lets others wait in rows of their own.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use tracing::warn;
+use tracing::{debug, warn};
 use ulid::Ulid;
 
 use super::admin::{AdminFollowUp, AdminOperationPlan, ConfigRunPlan};
@@ -16,13 +16,15 @@ use super::events::{ApplyEventPlan, ApplyOutcome, family_target};
 use super::followups::{FollowUpNode, QueuedApply};
 use super::quarantine::{SupersededInfoPlan, superseded_by};
 use super::reconcile::net_answer;
+use super::stated::StatePlan;
 use super::validate::{CheckedPlan, ConfigSnapshot, ValidateAdminPlan};
+use super::waiting::{RefusedPlan, WaitPlan, WaitingEvent, waiting_key};
 use super::{ApplyError, plan_call};
 use crate::admin_checks::coalescible_config_op;
-use crate::admin_documents::{AdminDocumentEvent, AdminDocumentTarget};
+use crate::admin_documents::{AdminDocumentClock, AdminDocumentEvent, AdminDocumentTarget};
 use crate::calls::{IoCall, IoError, IoResult, Next};
 use crate::config_authority::AdminEventValidation;
-use crate::deferred_topics::{DocumentSyncDependency, satisfied_dependencies};
+use crate::deferred_topics::{DocumentSyncDependency, satisfied_dependencies, stated_dependencies};
 use crate::document::{
     BatchEvent, DocumentEffect, DocumentEvent, DocumentNetEvent, DocumentTarget,
 };
@@ -47,10 +49,12 @@ pub struct BatchOutcome {
     pub cross_topic: BTreeSet<DocumentSyncDependency>,
     pub satisfied: BTreeSet<DocumentSyncDependency>,
     pub deferred_creates: bool,
-    /// Registry events nothing later in the batch depends on; the pass applies them in one commit.
+    /// Events nothing later in the batch depends on; the pass applies them in one commit.
     pub late_events: Vec<ApplyEventPlan>,
     /// A distribution snapshot could not be parked because the bound was reached.
     pub overflowed: bool,
+    /// Admin events were counted or refused, so others that name them may be ready now.
+    pub took_in: bool,
 }
 
 /// Applies the events of one batch in order and reports what the pass does next.
@@ -63,10 +67,12 @@ pub struct ApplyBatchOperation {
     outcome: BatchOutcome,
     /// Config events that apply together; the last one keys the run's follow-up row.
     run: Vec<AdminItem>,
+    /// The clock of the events in `run`, which the next one may name.
+    run_clock: AdminDocumentClock,
     /// The node whose drain runs the follow-ups, stored with each apply when set.
     followups: Option<FollowUpNode>,
     snapshot: Option<Arc<ConfigSnapshot>>,
-    /// Registry events since the last event of another kind, kept for the end of the pass.
+    /// Events since the last one that must observe them, kept for the end of the pass.
     late: Vec<ApplyEventPlan>,
     /// How many of the next events apply at once, because a later event must observe them.
     direct: usize,
@@ -74,6 +80,8 @@ pub struct ApplyBatchOperation {
     retrying: VecDeque<DeferredAdmin>,
     still_waiting: Vec<DeferredAdmin>,
     progressed: bool,
+    /// Whether the events come from their waiting rows, which they leave when they are decided.
+    released: bool,
     wait: Option<Wait>,
 }
 
@@ -100,6 +108,20 @@ enum Wait {
     RetryApplied(Box<AdminItem>),
     RetrySynced(Option<RealmId>, Box<AdminItem>),
     RetryParked(Box<AdminItem>),
+    /// An event moves into its waiting row.
+    Kept(Turn),
+    /// The state of a whole document is installed where there is none.
+    Stated(SyncQuarantineIdentity, Box<DocumentEvent>),
+    /// The clocks take in refused events, which then become evidence.
+    Refused(Vec<SyncRejection>, Turn),
+}
+
+/// Where the batch goes on after an event that does not count now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Turn {
+    Next,
+    NextRetry,
+    Finish,
 }
 
 impl Operation for ApplyBatchOperation {
@@ -197,6 +219,21 @@ impl Operation for ApplyBatchOperation {
                 result.child::<(), ApplyError>()??;
                 self.retry_done(*item)
             }
+            Wait::Stated(identity, event) => {
+                let installed = result.child::<Result<bool, String>, ApplyError>()??;
+                self.stated(identity, *event, installed)
+            }
+            Wait::Kept(turn) => {
+                result.child::<(), ApplyError>()??;
+                self.go_on(turn)
+            }
+            Wait::Refused(evidence, turn) => {
+                // A full quarantine leaves a released event in its row for a later pass.
+                self.outcome.took_in |= result.child::<bool, ApplyError>()??;
+                self.forget_config();
+                self.outcome.rejections.extend(evidence);
+                self.go_on(turn)
+            }
         }
     }
 }
@@ -220,6 +257,7 @@ impl ApplyBatchOperation {
                 ..BatchOutcome::default()
             },
             run: Vec::new(),
+            run_clock: AdminDocumentClock::default(),
             followups: None,
             snapshot: None,
             late: Vec::new(),
@@ -228,8 +266,15 @@ impl ApplyBatchOperation {
             retrying: VecDeque::new(),
             still_waiting: Vec::new(),
             progressed: false,
+            released: false,
             wait: None,
         }
+    }
+
+    /// Takes the events from their waiting rows instead of a topic.
+    pub fn releasing(mut self) -> Self {
+        self.released = true;
+        self
     }
 
     /// Stores each apply's follow-ups for `node`'s drain in the apply's own transaction.
@@ -268,18 +313,33 @@ impl ApplyBatchOperation {
         QueuedApply<P>: RowPlan<Output = P::Output, Error = ApplyError> + Clone,
     {
         let identity = items.last()?.identity;
-        let checks = items.iter().map(|item| self.check_plan(item, None));
+        let mut ahead = AdminDocumentClock::default();
+        let checks = items.iter().map(|item| {
+            // The clocks an event names decide about it, so only the config itself is read again.
+            let config = matches!(item.target, DocumentTarget::RealmConfig { .. });
+            let cache = self.snapshot.clone().filter(|_| !config);
+            let check = self.check_plan(item, ahead.clone(), cache);
+            ahead.advance(item.event.origin_node_id, item.event.origin_seq);
+            check
+        });
         let checks = checks.collect();
+        let waited = items.iter().filter(|_| self.released);
+        let waited = waited.map(|item| waiting_key(&item.event)).collect();
         Some(match self.followups {
             Some(node) => plan_call(CheckedPlan {
                 checks,
+                waited,
                 plan: QueuedApply {
                     plan,
                     node,
                     identity,
                 },
             }),
-            None => plan_call(CheckedPlan { checks, plan }),
+            None => plan_call(CheckedPlan {
+                checks,
+                waited,
+                plan,
+            }),
         })
     }
 
@@ -290,8 +350,18 @@ impl ApplyBatchOperation {
         result: IoResult,
     ) -> Result<Result<T, AdminEventValidation>, ApplyError> {
         let installed = result.child::<Result<T, AdminEventValidation>, ApplyError>()??;
-        self.snapshot = None;
+        self.forget_config();
         Ok(installed)
+    }
+
+    /// Drops the snapshot when the events of this batch change the config in it. For all others it
+    /// stays, as their verdict rests on the clocks they name.
+    fn forget_config(&mut self) {
+        let realm_id = self.realm_id;
+        let config = DocumentTarget::RealmConfig { realm_id };
+        if config.sync_topic_id(realm_id, &PlacementRef::NIL) == self.topic_id {
+            self.snapshot = None;
+        }
     }
 
     /// Applies the run and keeps its events until the answer. No call without a run.
@@ -302,11 +372,16 @@ impl ApplyBatchOperation {
         Some(self.call(wait, call))
     }
 
+    fn take_run(&mut self) -> Vec<AdminItem> {
+        self.run_clock = AdminDocumentClock::default();
+        std::mem::take(&mut self.run)
+    }
+
     /// Whether the run applied; its events count only then.
     fn flushed(&mut self, result: IoResult) -> Result<bool, ApplyError> {
         let applied = self.installed::<()>(result)?.is_ok();
         if applied {
-            for item in std::mem::take(&mut self.run) {
+            for item in self.take_run() {
                 self.finish_admin(&item);
             }
         }
@@ -315,7 +390,7 @@ impl ApplyBatchOperation {
 
     /// Checks the events of a refused run again, before `next` and the current event.
     fn repeat_run(&mut self, next: Option<AdminItem>) -> BatchNext {
-        let run = std::mem::take(&mut self.run).into_iter();
+        let run = self.take_run().into_iter();
         let events = (run.chain(next).map(AdminItem::batch_event)).chain(self.current.take());
         for event in events.collect::<Vec<_>>().into_iter().rev() {
             self.events.push_front(event);
@@ -348,7 +423,8 @@ impl ApplyBatchOperation {
                 None => self.start_retry(),
             });
         };
-        if !self.late.is_empty() && !registry_upsert(&batch_event.event) {
+        let waits = joins_pass(&batch_event.event) || creates_document(&batch_event.event);
+        if !self.late.is_empty() && !waits {
             self.apply_late();
             return None;
         }
@@ -362,21 +438,29 @@ impl ApplyBatchOperation {
             event,
             actor,
             actor_seq,
+            position,
             publisher_allowed,
         } = self.current.take()?;
         let identity = SyncQuarantineIdentity {
             topic: self.topic_id,
             actor,
             actor_seq,
+            position,
         };
         let target_topic = event
             .target()
             .sync_topic_id(self.realm_id, &event.placement());
+        // An admin event has the signature of its origin, or of the realm, and says what was known.
+        // It counts whoever brings it, also when that node holds the shard no longer.
+        let signed = matches!(
+            event,
+            DocumentEvent::AdminOperation { .. } | DocumentEvent::AdminState { .. }
+        );
         match screen_event(
             self.topic_id,
             target_topic,
             event.target(),
-            publisher_allowed,
+            publisher_allowed || signed,
         ) {
             EventScreen::Apply => {}
             EventScreen::Drop => return None,
@@ -405,6 +489,24 @@ impl ApplyBatchOperation {
                 let check = self.check_call(&item);
                 Some(self.call(Wait::Checked(Box::new(item)), check))
             }
+            DocumentEvent::AdminState {
+                target,
+                state,
+                placement,
+            } => {
+                let plan = StatePlan {
+                    target: target.clone(),
+                    signed: (*state).clone(),
+                    realm_id: self.realm_id,
+                };
+                let call = self.apply_call(plan, identity);
+                let event = DocumentEvent::AdminState {
+                    target,
+                    state,
+                    placement,
+                };
+                Some(self.call(Wait::Stated(identity, Box::new(event)), call))
+            }
             event => {
                 let direct = self.direct > 0;
                 self.direct = self.direct.saturating_sub(1);
@@ -425,11 +527,10 @@ impl ApplyBatchOperation {
                     topic_id: self.topic_id,
                     actor_id: actor,
                     realm_id: self.realm_id,
-                    node: self.followups.map(|followups| followups.node_id),
                     identity,
                     event,
                 };
-                if registry_upsert(&plan.event) && !direct {
+                if joins_pass(&plan.event) && !direct {
                     self.late.push(plan);
                     return None;
                 }
@@ -441,50 +542,51 @@ impl ApplyBatchOperation {
                     self.on_event(planned.output);
                     return None;
                 }
+                if !self.late.is_empty() {
+                    self.current = Some(kept_event(plan));
+                    self.apply_late();
+                    return None;
+                }
                 let call = self.apply_call(plan, identity);
                 Some(self.call(Wait::Applied(cleanup), call))
             }
         }
     }
 
-    /// Puts the kept registry events back in front, so they apply one by one before the current
-    /// event, which must observe them.
+    /// Puts the kept events back in front, so they apply one by one before the current event, which
+    /// must observe them.
     fn apply_late(&mut self) {
         let current = self.current.take();
         self.direct = self.late.len();
-        let late = std::mem::take(&mut self.late).into_iter().map(|plan| {
-            let ApplyEventPlan {
-                event, identity, ..
-            } = plan;
-            BatchEvent {
-                event,
-                actor: identity.actor,
-                actor_seq: identity.actor_seq,
-                publisher_allowed: true,
-            }
-        });
+        let late = std::mem::take(&mut self.late).into_iter().map(kept_event);
         for event in late.chain(current).rev() {
             self.events.push_front(event);
         }
     }
 
     fn check_call(&self, item: &AdminItem) -> IoCall {
-        plan_call(self.check_plan(item, self.snapshot.clone()))
+        let ahead = match self.run.first() {
+            Some(first) if first.event.target == item.event.target => self.run_clock.clone(),
+            _ => AdminDocumentClock::default(),
+        };
+        plan_call(self.check_plan(item, ahead, self.snapshot.clone()))
     }
 
+    /// The check of `item` after the events `ahead` covers, which apply together with it.
     fn check_plan(
         &self,
         item: &AdminItem,
+        ahead: AdminDocumentClock,
         cache: Option<Arc<ConfigSnapshot>>,
     ) -> ValidateAdminPlan {
         ValidateAdminPlan {
             topic_id: self.topic_id,
-            actor_id: item.identity.actor,
             target: item.target.clone(),
             event: item.event.clone(),
             realm_id: self.realm_id,
             placement: item.placement,
             signature: item.signature,
+            ahead,
             cache,
         }
     }
@@ -499,11 +601,22 @@ impl ApplyBatchOperation {
     fn on_checked(&mut self, item: AdminItem, validation: AdminEventValidation) -> BatchNext {
         match validation {
             AdminEventValidation::Accepted => self.apply_admin(item),
-            AdminEventValidation::Rejected(reason) => {
-                warn!(topic_id = %self.topic_id, event_id = %item.event.event_id, %reason, "Rejecting invalid or unauthorized admin operation");
+            AdminEventValidation::Invalid(reason) => {
+                warn!(topic_id = %self.topic_id, event_id = %item.event.event_id, %reason, "Rejecting an admin operation that is not one of its origin");
                 self.outcome.rejections.push(item.rejection(reason));
                 self.advance()
             }
+            AdminEventValidation::Rejected(reason) => {
+                if !self.run.is_empty() {
+                    // The clock must not pass checked events that are not installed yet.
+                    self.current = Some(item.batch_event());
+                    let flushed = self.flush(Wait::Flushed);
+                    return flushed.unwrap_or_else(|| Err(IoError::Unfinished.into()));
+                }
+                warn!(topic_id = %self.topic_id, event_id = %item.event.event_id, %reason, "Rejecting invalid or unauthorized admin operation");
+                self.refuse(vec![(item, reason)], Turn::Next)
+            }
+            AdminEventValidation::Waiting => self.keep_waiting(item, Turn::Next),
             AdminEventValidation::Deferred { dependency, reason } => {
                 warn!(topic_id = %self.topic_id, event_id = %item.event.event_id, %reason, "Deferring admin operation until prerequisite state is available");
                 self.deferred.push(DeferredAdmin {
@@ -513,6 +626,73 @@ impl ApplyBatchOperation {
                 });
                 self.advance()
             }
+        }
+    }
+
+    /// Goes on after a state event: what waited for the document can count now.
+    fn stated(
+        &mut self,
+        identity: SyncQuarantineIdentity,
+        event: DocumentEvent,
+        installed: Result<bool, String>,
+    ) -> BatchNext {
+        match (installed, event) {
+            // Also when it was here already: a pass may have stopped before it released what waited.
+            (Ok(_), DocumentEvent::AdminState { target, state, .. }) => {
+                let dependencies = stated_dependencies(&state.payload.state);
+                self.outcome.satisfied.extend(dependencies);
+                self.outcome.applied_targets.push(target);
+                self.outcome.took_in = true;
+                self.forget_config();
+            }
+            (Ok(_), _) => {}
+            (Err(reason), event) => {
+                warn!(topic_id = %self.topic_id, %reason, "Rejecting the state of an admin document");
+                let rejection = SyncRejection::new(identity, event, reason);
+                self.outcome.rejections.push(rejection);
+            }
+        }
+        self.advance()
+    }
+
+    /// Lets an event wait in a row of its own, so that the topic goes on without it.
+    fn keep_waiting(&mut self, item: AdminItem, turn: Turn) -> BatchNext {
+        if self.released {
+            return self.go_on(turn);
+        }
+        debug!(topic_id = %self.topic_id, event_id = %item.event.event_id, "An admin operation waits for the events it names");
+        let event = item.event.clone();
+        let waiting = WaitingEvent {
+            identity: item.identity,
+            event: item.batch_event().event,
+            since_ms: 0,
+        };
+        self.call(Wait::Kept(turn), plan_call(WaitPlan { event, waiting }))
+    }
+
+    /// Takes refused events into the clocks of their documents and keeps the evidence.
+    fn refuse(&mut self, items: Vec<(AdminItem, String)>, turn: Turn) -> BatchNext {
+        let events = items.iter().map(|(item, _)| item.event.clone()).collect();
+        let evidence = items.into_iter();
+        let evidence: Vec<_> = evidence
+            .map(|(item, reason)| item.rejection(reason))
+            .collect();
+        let (stored, kept) = match self.released {
+            true => (evidence, Vec::new()),
+            false => (Vec::new(), evidence),
+        };
+        let plan = RefusedPlan {
+            events,
+            evidence: stored,
+        };
+        self.call(Wait::Refused(kept, turn), plan_call(plan))
+    }
+
+    fn go_on(&mut self, turn: Turn) -> BatchNext {
+        match turn {
+            Turn::Next => self.advance(),
+            Turn::NextRetry => self.next_retry(),
+            Turn::Finish => Ok(Next::Done(std::mem::take(&mut self.outcome))),
         }
     }
 
@@ -545,6 +725,7 @@ impl ApplyBatchOperation {
     }
 
     fn join_run(&mut self, item: AdminItem) -> BatchNext {
+        (self.run_clock).advance(item.event.origin_node_id, item.event.origin_seq);
         self.run.push(item);
         self.advance()
     }
@@ -554,10 +735,11 @@ impl ApplyBatchOperation {
             .satisfied
             .extend(satisfied_dependencies(&item.target, &item.event));
         self.outcome.applied_targets.push(item.target.clone());
+        self.outcome.took_in = true;
     }
 
     fn admin_done(&mut self, item: AdminItem) -> BatchNext {
-        self.snapshot = None;
+        self.forget_config();
         self.finish_admin(&item);
         self.advance()
     }
@@ -641,22 +823,18 @@ impl ApplyBatchOperation {
             self.progressed = false;
             return self.next_retry();
         }
-        if !self.progressed {
-            self.reject_unresolved(waiting);
-        }
-        Ok(Next::Done(std::mem::take(&mut self.outcome)))
-    }
-
-    fn reject_unresolved(&mut self, waiting: Vec<DeferredAdmin>) {
+        let mut unresolved = Vec::new();
         for deferred in waiting {
             if let Some(dependency) = deferred.dependency {
                 self.outcome.cross_topic.insert(dependency);
                 continue;
             }
             warn!(topic_id = %self.topic_id, event_id = %deferred.item.event.event_id, reason = %deferred.reason, "Rejecting admin operation whose same-topic prerequisite is absent");
-            self.outcome
-                .rejections
-                .push(deferred.item.rejection(deferred.reason));
+            unresolved.push((deferred.item, deferred.reason));
+        }
+        match unresolved.is_empty() {
+            true => self.go_on(Turn::Finish),
+            false => self.refuse(unresolved, Turn::Finish),
         }
     }
 
@@ -671,11 +849,16 @@ impl ApplyBatchOperation {
                 let call = call.ok_or(IoError::Unfinished)?;
                 self.call(Wait::RetryApplied(Box::new(item)), call)
             }
-            AdminEventValidation::Rejected(reason) => {
-                warn!(topic_id = %self.topic_id, event_id = %item.event.event_id, %reason, "Rejecting deferred admin operation after prerequisite replay");
+            AdminEventValidation::Invalid(reason) => {
+                warn!(topic_id = %self.topic_id, event_id = %item.event.event_id, %reason, "Rejecting an admin operation that is not one of its origin");
                 self.outcome.rejections.push(item.rejection(reason));
                 self.next_retry()
             }
+            AdminEventValidation::Rejected(reason) => {
+                warn!(topic_id = %self.topic_id, event_id = %item.event.event_id, %reason, "Rejecting deferred admin operation after prerequisite replay");
+                self.refuse(vec![(item, reason)], Turn::NextRetry)
+            }
+            AdminEventValidation::Waiting => self.keep_waiting(item, Turn::NextRetry),
             AdminEventValidation::Deferred { dependency, reason } => {
                 self.still_waiting.push(DeferredAdmin {
                     item,
@@ -688,7 +871,7 @@ impl ApplyBatchOperation {
     }
 
     fn retry_done(&mut self, item: AdminItem) -> BatchNext {
-        self.snapshot = None;
+        self.forget_config();
         self.finish_admin(&item);
         self.progressed = true;
         self.next_retry()
@@ -721,6 +904,7 @@ impl AdminItem {
         BatchEvent {
             actor: self.identity.actor,
             actor_seq: self.identity.actor_seq,
+            position: self.identity.position,
             publisher_allowed: true,
             event: DocumentEvent::AdminOperation {
                 target: self.target,
@@ -743,14 +927,27 @@ struct DeferredAdmin {
     reason: String,
 }
 
-fn registry_upsert(event: &DocumentEvent) -> bool {
+/// Whether an event waits for the end of the pass, where many apply in one commit. Such an event
+/// reads single rows only, so each sees what those before it changed.
+fn joins_pass(event: &DocumentEvent) -> bool {
     matches!(
         event,
         DocumentEvent::Upsert {
-            target: DocumentTarget::MetadataRegistry { .. },
+            target: DocumentTarget::PersistentIdMapping { .. },
             ..
         }
     )
+}
+
+/// The batch event a screened `plan` came from.
+fn kept_event(plan: ApplyEventPlan) -> BatchEvent {
+    BatchEvent {
+        event: plan.event,
+        actor: plan.identity.actor,
+        actor_seq: plan.identity.actor_seq,
+        position: plan.identity.position,
+        publisher_allowed: true,
+    }
 }
 
 /// Whether an event may hold a metadata create or update, which waits for the end of the pass.

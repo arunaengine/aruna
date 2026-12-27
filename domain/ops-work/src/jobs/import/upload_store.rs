@@ -4,7 +4,7 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::ROCRATE_UPLOAD_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::values;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::{RoCrateUploadRecord, upload_key};
@@ -112,6 +112,10 @@ impl DeleteUploadOperation {
 impl Operation for DeleteUploadOperation {
     type Output = ();
     type Error = UploadStoreError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 
     fn first(&mut self) -> Result<Next<()>, UploadStoreError> {
         Ok(Next::Call(IoCall::Read(vec![upload_row(self.upload_id)])))

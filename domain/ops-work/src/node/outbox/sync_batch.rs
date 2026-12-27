@@ -16,7 +16,7 @@ use irokle::TopicId;
 use ulid::Ulid;
 
 use crate::node::outbox::finish_batch::{FinishBatchOperation, FinishedBatch};
-use aruna_ops_identity::sync::outbox::batches::{DrainSubBatch, DrainSyncOutcome};
+use aruna_ops_identity::sync::outbox::batches::{DrainSubBatch, DrainSyncOutcome, RowStamp};
 use aruna_ops_identity::sync::reconcile::SyncTopicsOperation;
 
 type SyncTurn = Result<Next<FinishedBatch>, IoError>;
@@ -28,8 +28,10 @@ pub struct SyncBatchOperation {
     serving: (NodeId, RealmId),
     generation: Ulid,
     batch: Option<DrainSubBatch>,
-    /// Each record's topic, admin origin and stamped lineage, in the order of the record keys.
-    entries: Vec<(TopicId, Option<NodeId>, Option<[u8; 32]>)>,
+    /// The topic, admin origin and stamp of each record whose row is left, by its position in
+    /// `keys`.
+    entries: Vec<(TopicId, Option<NodeId>, RowStamp)>,
+    keys: Vec<Vec<u8>>,
     /// Whether the sync failed, mostly because a peer is absent. The events are in the oplog then.
     undelivered: bool,
     finishing: bool,
@@ -39,14 +41,21 @@ pub struct SyncBatchOperation {
 
 impl SyncBatchOperation {
     pub fn new(serving: (NodeId, RealmId), generation: Ulid, batch: DrainSubBatch) -> Self {
+        let left = (0..batch.record_keys.len()).filter(|index| !batch.stamp(*index).settled);
+        let left = left.filter_map(|index| {
+            let entry = (
+                *batch.topics.get(index)?,
+                *batch.origins.get(index)?,
+                batch.stamp(index),
+            );
+            Some((entry, batch.record_keys[index].clone()))
+        });
+        let (entries, keys) = left.unzip();
         Self {
             serving,
             generation,
-            entries: (batch.topics.iter().copied())
-                .zip(batch.origins.iter().copied())
-                .enumerate()
-                .map(|(index, (topic, origin))| (topic, origin, batch.stamp(index).lineage))
-                .collect(),
+            entries,
+            keys,
             batch: Some(batch),
             undelivered: false,
             finishing: false,
@@ -70,7 +79,13 @@ impl Operation for SyncBatchOperation {
         };
         let (node_id, realm_id) = self.serving;
         let (topics, peers) = (std::mem::take(&mut batch.topics), batch.peers.clone());
-        let sync = SyncTopicsOperation::new(realm_id, topics, peers).queuing_metadata(node_id);
+        // Only an admin event can release or change what waits here, so a batch without one needs no
+        // pass and nothing from its peers, which bring their own events.
+        let sync = match batch.origins.iter().all(Option::is_none) {
+            true => SyncTopicsOperation::delivering(realm_id, topics, peers),
+            false => SyncTopicsOperation::new(realm_id, topics, peers),
+        };
+        let sync = sync.queuing_metadata(node_id);
         self.started_ms = self.now_ms;
         Ok(Next::Call(IoCall::child(sync)))
     }
@@ -81,9 +96,9 @@ impl Operation for SyncBatchOperation {
             // A record in the oplog lets a later record of its topic go out on the lineage the
             // finish verified, as that sync carries it in order; a lost record holds both domains.
             if finished.outcome.retry_needed {
-                for (index, &(topic, origin, lineage)) in self.entries.iter().enumerate() {
+                for (index, &(topic, origin, stamp)) in self.entries.iter().enumerate() {
                     let outcome = &mut finished.outcome;
-                    match lineage.filter(|_| !finished.lost.contains(&index)) {
+                    match stamp.lineage.filter(|_| !finished.lost.contains(&index)) {
                         Some(lineage) => {
                             // An absent peer holds back its topic, not all that the origin sends.
                             let origin = origin.filter(|_| !self.undelivered);
@@ -110,11 +125,12 @@ impl Operation for SyncBatchOperation {
             sync_elapsed: Duration::from_millis(elapsed),
             ..DrainSyncOutcome::default()
         };
-        // Each record's topic and stamp, in the order of the record keys.
-        let stamps = (0..batch.record_keys.len()).map(|index| batch.stamp(index));
-        let topics = self.entries.iter().map(|(topic, ..)| *topic);
-        let guards = topics.zip(stamps).collect();
-        let finished = (batch.record_keys, batch.targets);
+        let guards = self
+            .entries
+            .iter()
+            .map(|(topic, _, stamp)| (*topic, *stamp));
+        let guards = guards.collect();
+        let finished = (std::mem::take(&mut self.keys), batch.targets);
         let finish = FinishBatchOperation::new(
             Some(self.serving),
             self.generation,
@@ -133,8 +149,6 @@ mod tests {
     use super::*;
     use aruna_core::calls::ChildOutcome;
 
-    use aruna_ops_identity::sync::outbox::batches::RowStamp;
-
     fn batch() -> DrainSubBatch {
         let peer = iroh::SecretKey::from_bytes(&[2; 32]).public();
         DrainSubBatch {
@@ -147,6 +161,7 @@ mod tests {
             stamps: vec![RowStamp {
                 lineage: Some([5; 32]),
                 digest: None,
+                settled: false,
             }],
         }
     }
@@ -203,6 +218,30 @@ mod tests {
         };
         let wait = (None, TopicId::hash(b"topic"), [5; 32]);
         assert_eq!(done.outcome.sync_waits, vec![wait]);
+    }
+
+    // A record whose row is gone is synced but leaves nothing to finish, so a failed sync of it
+    // holds back no later record.
+    #[test]
+    fn settled_record_passes() {
+        let local = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let serving = (local, RealmId::from_bytes([3; 32]));
+        let mut settled = batch();
+        settled.stamps[0].settled = true;
+        let mut run = SyncBatchOperation::new(serving, Ulid::from_parts(1, 1), settled);
+        assert!(run.keys.is_empty() && run.entries.is_empty());
+        run.first().unwrap();
+        let failed = Err::<DocumentReconcileResult, _>(ApplyError::Failed("down".to_string()));
+        run.next(IoResult::Child(ChildOutcome::new(failed)))
+            .unwrap();
+        let mut finished = FinishedBatch::default();
+        finished.outcome.retry_needed = true;
+        let finished = Ok::<_, IoError>(finished);
+        let Ok(Next::Done(done)) = run.next(IoResult::Child(ChildOutcome::new(finished))) else {
+            panic!("the batch finishes");
+        };
+        let outcome = done.outcome;
+        assert!(outcome.sync_waits.is_empty() && outcome.blocked_topics.is_empty());
     }
 
     // A record the finish found off its lineage is no longer in the oplog: it blocks its topic

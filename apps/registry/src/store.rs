@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use aruna_core::federation::{RealmTotals, Registration, Signed};
 use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
 use aruna_core::structs::identity::realm::RealmId;
-use fjall::{Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch};
+use commonstorage::{Database, DatabaseKind, Keyspace, KeyspaceOptions, OpenOptions, WriteBatch};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -81,7 +81,7 @@ pub enum StoreError {
     #[error(transparent)]
     Admin(#[from] AdminError),
     #[error(transparent)]
-    Fjall(#[from] fjall::Error),
+    Database(#[from] commonstorage::Error),
     #[error(transparent)]
     Encoding(#[from] postcard::Error),
 }
@@ -106,18 +106,24 @@ pub struct Store {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        let db = Database::builder(path).open()?;
-        if db.keyspace_exists(NODE_STATE_KEYSPACE) {
+        Self::open_database(DatabaseKind::default(), path)
+    }
+
+    /// Opens the store on the database of `kind`. Every write is a batch, so the database keeps
+    /// no records of transactions.
+    pub fn open_database(kind: DatabaseKind, path: &Path) -> Result<Self, StoreError> {
+        let db = Database::open(kind, path, OpenOptions::new().transactions(false))?;
+        if db.keyspace_exists(NODE_STATE_KEYSPACE)? {
             return Err(StoreError::NodeDatabase);
         }
-        let entries = db.keyspace("entries", KeyspaceCreateOptions::default)?;
-        let issued = db.keyspace("issued", KeyspaceCreateOptions::default)?;
-        let admin = db.keyspace("admin", KeyspaceCreateOptions::default)?;
-        let audit = db.keyspace("audit", KeyspaceCreateOptions::default)?;
-        let names = db.keyspace("names", KeyspaceCreateOptions::default)?;
-        let totals = db.keyspace("totals", KeyspaceCreateOptions::default)?;
-        let listing = db.keyspace("listing", KeyspaceCreateOptions::default)?;
-        let marks = db.keyspace("marks", KeyspaceCreateOptions::default)?;
+        let entries = db.keyspace("entries", KeyspaceOptions::default())?;
+        let issued = db.keyspace("issued", KeyspaceOptions::default())?;
+        let admin = db.keyspace("admin", KeyspaceOptions::default())?;
+        let audit = db.keyspace("audit", KeyspaceOptions::default())?;
+        let names = db.keyspace("names", KeyspaceOptions::default())?;
+        let totals = db.keyspace("totals", KeyspaceOptions::default())?;
+        let listing = db.keyspace("listing", KeyspaceOptions::default())?;
+        let marks = db.keyspace("marks", KeyspaceOptions::default())?;
         let store = Self {
             db,
             entries,
@@ -302,7 +308,7 @@ impl Store {
     }
 
     /// Puts the realm's listing row where `rank` places it, or removes it for `None`.
-    fn place_listing(&self, batch: &mut OwnedWriteBatch, realm_id: &RealmId, rank: Option<u8>) {
+    fn place_listing(&self, batch: &mut WriteBatch, realm_id: &RealmId, rank: Option<u8>) {
         for other in [APPROVED_RANK, LISTED_RANK] {
             if Some(other) != rank {
                 batch.remove(&self.listing, listing_key(other, realm_id));
@@ -554,13 +560,13 @@ pub(crate) mod tests {
     #[test]
     fn refuses_node_database() {
         let dir = tempfile::tempdir().unwrap();
-        let node = Database::builder(dir.path()).open().unwrap();
-        (node.keyspace(NODE_STATE_KEYSPACE, KeyspaceCreateOptions::default)).unwrap();
+        let open = || Database::open(DatabaseKind::default(), dir.path(), OpenOptions::new());
+        let node = open().unwrap();
+        (node.keyspace(NODE_STATE_KEYSPACE, KeyspaceOptions::default())).unwrap();
         drop(node);
         let refused = Store::open(dir.path()).err();
         assert!(matches!(refused, Some(StoreError::NodeDatabase)));
-        let node = Database::builder(dir.path()).open().unwrap();
-        assert!(!node.keyspace_exists("marks"));
+        assert!(!open().unwrap().keyspace_exists("marks").unwrap());
     }
 
     #[test]
@@ -726,9 +732,15 @@ pub(crate) mod tests {
     // opening it again changes nothing.
     #[test]
     fn fills_old_listing() {
+        for database in DatabaseKind::DURABLE {
+            fill_after_restart(*database);
+        }
+    }
+
+    fn fill_after_restart(database: DatabaseKind) {
         use crate::admin::RealmStatus;
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::open_database(database, dir.path()).unwrap();
         let (listed, hidden) = (seeded_entry(3, 100), seeded_entry(4, 100));
         store.register(&listed.0, &listed.1, 100).unwrap();
         store.register(&hidden.0, &hidden.1, 100).unwrap();
@@ -747,7 +759,7 @@ pub(crate) mod tests {
         drop(store);
 
         for _ in 0..2 {
-            let store = Store::open(dir.path()).unwrap();
+            let store = Store::open_database(database, dir.path()).unwrap();
             let (page, _) = store.listing_page(100, None, 10).unwrap();
             let realms: Vec<RealmId> = (page.iter())
                 .map(|(entry, _, _)| entry.registration.payload.descriptor.payload.realm_id)

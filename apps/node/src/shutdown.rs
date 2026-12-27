@@ -313,7 +313,8 @@ impl NodeShutdown {
             }
         }
 
-        // 8. Flush the metadata store.
+        // 8. End the metadata store, whose threads commit into the node database, before the
+        //    final sync of that database.
         let mut metadata_flushed = self.graph_handle.is_none();
         if let Some(graph_handle) = self.graph_handle.as_ref() {
             phase(
@@ -324,8 +325,8 @@ impl NodeShutdown {
                     METADATA_SLICE,
                 ),
                 async {
-                    if let Err(error) = graph_handle.flush_persistence().await {
-                        error!(error = %error, "Failed to flush metadata persistence during shutdown");
+                    if let Err(error) = graph_handle.close().await {
+                        error!(error = %error, "Failed to close the metadata store during shutdown");
                     } else {
                         metadata_flushed = true;
                     }

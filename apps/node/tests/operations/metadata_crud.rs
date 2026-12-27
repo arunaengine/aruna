@@ -9,18 +9,16 @@ use std::time::Duration;
 use aruna::tasks::incoming::restore::start_task_queues;
 use aruna_clock::testing::poll_until;
 use aruna_core::calls::{IoCall, IoResult, Next};
-use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
-use aruna_core::document_apply::PlacementOutcome;
-use aruna_core::document_apply::registry::RegistryUpsertPlan;
+use aruna_core::document::DocumentTarget;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE, EVENT_LOG_KEYSPACE,
     GROUP_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
-    METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
-    REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    SYNC_OUTBOX_KEYSPACE,
 };
-use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
+use aruna_core::metadata::api::{CreateDocumentPayload, MetadataListOrder, UpdateDocumentMutation};
 use aruna_core::metadata::{
     DeadLetterRecord, EVENT_LIMIT, GraphLifecycleRecord, MaterializationState,
     MaterializationStatusRecord, MetadataBatchSource, MetadataEffect, MetadataEvent,
@@ -28,21 +26,20 @@ use aruna_core::metadata::{
     MetadataQueryResults, RAW_BYTES_LIMIT,
 };
 use aruna_core::operation::Operation;
+use aruna_core::placement::choose_origin_bucket;
 use aruna_core::placement::resolver::{
     PlacementResolutionContext, strategy_for_target, subject_bytes,
 };
-use aruna_core::placement::{choose_origin_bucket, resolve_shard_holders};
-use aruna_core::row_plan::PlanOperation;
 use aruna_core::storage_entries::{
     create_event_entry, create_projection_entries, dead_letter_entry, document_job_entry,
     document_job_key, event_log_prefix, graph_lifecycle_entry, materialization_job_entry,
     materialization_status_key, metadata_document_key, metadata_registry_key,
-    pending_projection_key, registry_write_entries,
+    pending_projection_key, registry_index_entries, registry_write_entries,
 };
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
-use aruna_core::structs::placement::record::{NodePlacementEntry, PlacementRef};
+use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structured_id::StructuredId;
 use aruna_ops_data::metadata::api::MetadataApiError;
@@ -57,12 +54,11 @@ use aruna_ops_data::metadata::forward::routed::status::LocalStatusOperation;
 use aruna_ops_data::metadata::get_document::{GetDocumentError, GetDocumentOperation};
 use aruna_ops_data::metadata::iri_index::ReferenceLookupOperation;
 use aruna_ops_data::metadata::list_documents::ListDocumentsOperation;
+use aruna_ops_data::metadata::listing_page::{RecordPageOperation, RecordWalk};
 use aruna_ops_data::metadata::local_query::LocalQueryOperation;
 use aruna_ops_data::metadata::materialization_queue::RequeueParkedOperation;
 use aruna_ops_data::metadata::profile::validation::ValidationStatusOperation;
 use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
-use aruna_ops_data::metadata::registry_cache::RegistryReadOperation;
-use aruna_ops_data::metadata::text_search::LocalSearchOperation;
 use aruna_ops_data::metadata::update_document::{
     UpdateDocumentConfig, UpdateDocumentError, UpdateDocumentOperation,
 };
@@ -73,9 +69,7 @@ use aruna_scheduler::TaskHandle;
 use aruna_storage::storage::memory::MemoryStorage;
 use aruna_test_harness::metadata::{SecondNode, deliver_changes, process_materialization_batch};
 use aruna_test_harness::projection::{drain_projection_queue, project_create_events};
-use aruna_test_harness::projection::{
-    project_logged_event, replay_event_log, schedule_projection_drain,
-};
+use aruna_test_harness::projection::{project_logged_event, replay_event_log};
 use byteview::ByteView;
 use tempfile::TempDir;
 use ulid::Ulid;
@@ -542,7 +536,7 @@ async fn late_verdict_counts() -> Result<(), Box<dyn std::error::Error>> {
     let private = replace_crate(&test, &record, (false, "Crate 2")).await?;
     process_materialization_batch(context).await?;
     let stale = async |record: &MetadataRegistryRecord| {
-        let verdict = ValidationStatusOperation::new(record.clone());
+        let verdict = ValidationStatusOperation::new(None, record.clone());
         drive(verdict, context)
             .await
             .map(|verdict| verdict.stale_reason)
@@ -599,7 +593,7 @@ async fn pending_reopen_waits() -> Result<(), Box<dyn std::error::Error>> {
     deliver_changes(context, vec![reopened, closed]).await;
     assert_eq!(shown().await, Err(MetadataApiError::NotFound));
     let row = drive(DocumentRecordOperation::new(open.document_id), context).await?;
-    let before = ValidationStatusOperation::new(row.ok_or("the entry")?);
+    let before = ValidationStatusOperation::new(Some(test.actor.node_id), row.ok_or("the entry")?);
     let before = drive(before, context).await?.dataset_revision;
     assert_eq!(before, open.last_event_id, "the one from before");
 
@@ -701,7 +695,7 @@ async fn opening_checks_window() -> Result<(), Box<dyn std::error::Error>> {
     // The log holds each text twice, in the crate and in its graph changes.
     let text = |letter: &str, parts: u64| letter.repeat((RAW_BYTES_LIMIT / 64 * parts) as usize);
     let window_due = async |holders: u64| {
-        let window = CheckpointWindowOperation::new(record.document_id);
+        let window = CheckpointWindowOperation::new(record.document_id, None);
         let share = (
             u64::from(EVENT_LIMIT - 1) / holders,
             RAW_BYTES_LIMIT / holders,
@@ -730,9 +724,10 @@ async fn opening_checks_window() -> Result<(), Box<dyn std::error::Error>> {
     let expected = MetadataEventPayload::Checkpoint { snapshot: None };
     assert!(checkpoint == Some(&expected), "it was still closed");
     assert!(!window_due(3).await?, "a checkpoint asks for no other one");
+    // The run went on with the checkpoint, so the document is open and shows the new crate alone.
     let opened = format!("\"{}\"", text("b", 12));
-    let early = open_names(&test).await?;
-    assert!(early == [opened.clone()], "{} names", early.len());
+    let shown = open_names(&test).await?;
+    assert!(shown == [opened.as_str()], "{} names", shown.len());
 
     // A node that starts now reads its log again.
     replay_event_log(context).await?;
@@ -853,6 +848,7 @@ async fn checkpoint_before_closing() -> Result<(), Box<dyn std::error::Error>> {
         let events = read_create_events(&source, record.document_id).await?;
         let closing = events.last().ok_or("the logged closing")?.clone();
         let mut checkpoint = later(closing.clone(), &closed);
+        checkpoint.user_id = aruna_core::user::id::UserId::nil(record.realm_id);
         let snapshot = Some(snapshot);
         checkpoint.payload = MetadataEventPayload::Checkpoint { snapshot };
         together.push(checkpoint);
@@ -981,27 +977,15 @@ fn made_by(seed: u8, mut change: MetadataEventRecord) -> MetadataEventRecord {
     change
 }
 
-/// The newest entry that this node sends to the others.
-async fn newest_sent(
+/// The entry that this holder answers to a node that only lists the document.
+async fn held_entry(
     test: &TestContext,
+    document_id: Ulid,
 ) -> Result<MetadataRegistryRecord, Box<dyn std::error::Error>> {
-    let storage = &test.context.storage_handle;
-    let sent = aruna_runner::testing::scan_prefix(storage, SYNC_OUTBOX_KEYSPACE, &[]).await;
-    let sent = sent.iter().filter_map(|(_, row)| {
-        let row: DocumentOutboxRecord = postcard::from_bytes(row).ok()?;
-        match (row.target, row.event) {
-            (
-                DocumentTarget::MetadataRegistry { .. },
-                DocumentOutboxEvent::Upsert { bytes, .. },
-            ) => Some((row.outbox_id, postcard::from_bytes(&bytes).ok()?)),
-            _ => None,
-        }
-    });
-    let newest = sent.max_by_key(|(_, entry): &(_, MetadataRegistryRecord)| entry.freshness());
-    let (outbox_id, entry) = newest.ok_or("a sent entry")?;
-    // An open entry goes out under the id of its event, and an id goes out only once.
-    assert!(entry.public || outbox_id != entry.last_event_id);
-    Ok(entry)
+    let read = DocumentRecordOperation::new(document_id);
+    Ok(drive(read, test.context.as_ref())
+        .await?
+        .ok_or("the entry")?)
 }
 
 /// Changes the same entry at another node.
@@ -1054,10 +1038,10 @@ async fn late_close_counts() -> Result<(), Box<dyn std::error::Error>> {
     let shown = open_names(&test).await?;
     assert!(shown.is_empty(), "read without an account: {shown:?}");
 
-    // Other nodes may have the open entry of the newer change, so this one tells them.
-    let sent = newest_sent(&test).await?;
+    // A node that only lists the document hears the same.
+    let held = held_entry(&test, record.document_id).await?;
     assert_eq!(
-        (sent.public, sent.last_event_id),
+        (held.public, held.last_event_id),
         (false, entry.last_event_id)
     );
     Ok(())
@@ -1186,7 +1170,7 @@ async fn unknown_closing_wins() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 // This node opens a closed document while another one saves it for few readers again. The opening opens
-// nothing, and the nodes that only list the document hear that their open entry does not count.
+// nothing, and the nodes that only list the document hear that it is closed.
 #[tokio::test]
 async fn refused_opening_told() -> Result<(), Box<dyn std::error::Error>> {
     let test = build_offline_context().await?;
@@ -1198,16 +1182,14 @@ async fn refused_opening_told() -> Result<(), Box<dyn std::error::Error>> {
     let mut other = SecondNode::join(context, &closed).await;
     let closing = save_there(&mut other, &closed, (false, "Other private words")).await;
     let opening = replace_crate(&test, &record, (true, "Open words")).await?;
-    assert!(newest_sent(&test).await?.public, "sent with the save");
     deliver_changes(context, vec![closing]).await;
     for _ in 0..2 {
         drain_projection_queue(context).await?;
-        let sent = newest_sent(&test).await?;
+        let held = held_entry(&test, record.document_id).await?;
         assert_eq!(
-            (sent.public, sent.last_event_id),
+            (held.public, held.last_event_id),
             (false, opening.last_event_id)
         );
-        assert_eq!(sent.updated_at_ms, opening.updated_at_ms + 1, "sent once");
     }
     assert!(open_names(&test).await?.is_empty());
 
@@ -1215,12 +1197,12 @@ async fn refused_opening_told() -> Result<(), Box<dyn std::error::Error>> {
     process_materialization_batch(context).await?;
     drain_projection_queue(context).await?;
     assert_eq!(open_names(&test).await?, ["\"Last words\""]);
-    assert!(newest_sent(&test).await?.public);
+    assert!(held_entry(&test, record.document_id).await?.public);
     Ok(())
 }
 
-// One holder learns of a closing before the opening that did not know it, the other one afterwards. A
-// node that only lists the document has it closed in every order, until the next opening.
+// One holder learns of a closing before the opening that did not know it, the other one afterwards. Both
+// answer a node that only lists the document the same, closed until the next opening.
 #[tokio::test]
 async fn listing_follows_holders() -> Result<(), Box<dyn std::error::Error>> {
     let holders = [
@@ -1228,48 +1210,36 @@ async fn listing_follows_holders() -> Result<(), Box<dyn std::error::Error>> {
         build_offline_context().await?,
     ];
     let record = built_document(&holders[0], "datasets/listed").await?;
+    let id = record.document_id;
     let closed = replace_crate(&holders[0], &record, (false, "Private words")).await?;
     process_materialization_batch(&holders[0].context).await?;
-    let before = read_create_events(&holders[0], record.document_id).await?;
+    let before = read_create_events(&holders[0], id).await?;
     deliver_changes(&holders[1].context, before).await;
     let mut other = SecondNode::join(&holders[0].context, &closed).await;
     let mut third = SecondNode::join(&holders[0].context, &closed).await;
     let closing = save_there(&mut other, &closed, (false, "Other private words")).await;
     let opening = save_there(&mut third, &closed, (true, "Open words")).await;
     let opening = made_by(78, later(opening, &closing.record));
-    let mut refused = Vec::new();
+    let mut answers = Vec::new();
     for (holder, changes) in [[&closing, &opening], [&opening, &closing]]
         .iter()
         .enumerate()
     {
         for change in changes {
             deliver_changes(&holders[holder].context, vec![(*change).clone()]).await;
-            drain_projection_queue(&holders[holder].context).await?;
         }
-        refused.push(newest_sent(&holders[holder]).await?);
+        answers.push(held_entry(&holders[holder], id).await?);
     }
-    assert_eq!(refused[0], refused[1], "both holders send the same");
+    assert_eq!(answers[0], answers[1], "both holders answer the same");
+    let shown = (answers[0].public, answers[0].last_event_id);
+    assert_eq!(shown, (false, opening.event_id));
 
-    let next = replace_crate(&holders[0], &record, (true, "Last words")).await?;
-    for (entries, open) in [
-        (vec![&opening.record, &refused[0]], false),
-        (vec![&refused[0], &opening.record], false),
-        (vec![&opening.record, &refused[0], &next], true),
-        (vec![&next, &refused[0], &opening.record], true),
-    ] {
-        let listing = build_offline_context().await?;
-        for entry in entries {
-            let received = RegistryUpsertPlan {
-                node: None,
-                primary_bytes: postcard::to_allocvec(entry)?,
-                record: entry.clone(),
-            };
-            let applied = drive(PlanOperation::new(received), &listing.context).await?;
-            assert_eq!(applied, PlacementOutcome::Accepted(()));
-        }
-        let read = DocumentRecordOperation::new(record.document_id);
-        let listed = drive(read, &listing.context).await?;
-        assert_eq!(listed.map(|entry| entry.public), Some(open));
+    replace_crate(&holders[0], &record, (true, "Last words")).await?;
+    process_materialization_batch(&holders[0].context).await?;
+    let next = read_create_events(&holders[0], id).await?.pop();
+    deliver_changes(&holders[1].context, vec![next.ok_or("the opening")?]).await;
+    for holder in &holders {
+        assert!(held_entry(holder, id).await?.public);
     }
     Ok(())
 }
@@ -1311,59 +1281,6 @@ async fn closed_crate_hidden() -> Result<(), Box<dyn std::error::Error>> {
         names.is_empty(),
         "read after the document closed: {names:?}"
     );
-    Ok(())
-}
-
-// A node that handed a document over gets its entry, but no longer its changes. Once somebody opens
-// the document, a query and a search there show the older text to nobody new.
-#[tokio::test]
-async fn handed_over_hidden() -> Result<(), Box<dyn std::error::Error>> {
-    let test = build_offline_context().await?;
-    let context = test.context.as_ref();
-    let record = built_document(&test, "datasets/handed-over").await?;
-    seed_group(&test, record.group_id).await?;
-    let holder = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
-    let mut config = test.config.clone();
-    config.ensure_node(holder, RealmNodeKind::Server);
-    config.placement_map.push(NodePlacementEntry {
-        node_id: test.actor.node_id,
-        location: String::new(),
-        weight: 1,
-        full: true,
-        draining: false,
-        labels: BTreeMap::new(),
-    });
-    assert_eq!(resolve_shard_holders(&config, &record.placement), [holder]);
-    let row = (
-        REALM_CONFIG_KEYSPACE,
-        ByteView::from(*test.actor.realm_id.as_bytes()),
-        ByteView::from(config.to_bytes(&test.actor)?),
-    );
-    aruna_runner::testing::write_entries(&context.storage_handle, vec![row]).await;
-
-    let graph_iri = record.graph_iri.clone();
-    let opened = MetadataRegistryRecord {
-        public: true,
-        updated_at_ms: record.updated_at_ms + 1,
-        last_event_id: record.last_event_id.increment().expect("a later id"),
-        ..record
-    };
-    let received = RegistryUpsertPlan {
-        node: Some(test.actor.node_id),
-        primary_bytes: postcard::to_allocvec(&opened)?,
-        record: opened,
-    };
-    let applied = drive(PlanOperation::new(received), context).await?;
-    assert_eq!(applied, PlacementOutcome::Accepted(()));
-
-    let graph = context.graph_handle.as_ref().ok_or("a graph store")?;
-    assert!(graph.contains_graph(graph_iri).await?);
-    graph.flush_search_updates().await?;
-    let names = open_names(&test).await?;
-    let (stranger, asked) = ((test.actor.realm_id, None), ("Crate".to_string(), 5));
-    let search = LocalSearchOperation::new(stranger, (None, None), asked, None);
-    let hits = drive(search, context).await?;
-    assert_eq!((names.len(), hits.len()), (0, 0), "{names:?}, {hits:?}");
     Ok(())
 }
 
@@ -1524,8 +1441,8 @@ async fn queue_recovers_create() -> Result<(), Box<dyn std::error::Error>> {
         drive(ListDocumentsOperation::new(group_id), test.context.as_ref()).await?;
     assert!(before_recovery.is_empty());
 
-    schedule_projection_drain(test.context.as_ref(), Duration::ZERO).await?;
-    let task_handle = TaskHandle::new();
+    // No wake outlives a stop, so only the marker brings the document back.
+    let task_handle = (test.context.task_handle.clone()).ok_or("the context runs tasks")?;
     let shutdown = aruna_scheduler::shutdown::Shutdown::new();
     start_task_queues(
         test.context.clone(),
@@ -1752,14 +1669,7 @@ async fn projector_cleans_registry() -> Result<(), Box<dyn std::error::Error>> {
         "Deleted Repair Dataset",
     );
     write_registry_rows(&test, &record).await?;
-    let graph = test.context.graph_handle.as_ref().expect("graph store");
-    let warm = cached_group(&test, group_id).await?;
-    assert_eq!(warm, vec![record.clone()]);
-    let cache = MetadataEffect::CacheRecords {
-        records: vec![record.clone()],
-        generation: None,
-    };
-    graph.run(cache).await;
+    assert_eq!(group_records(&test, group_id).await?, vec![record.clone()]);
     write_tombstone(&test, &record).await?;
 
     let projected = project_create_events(
@@ -1771,19 +1681,23 @@ async fn projector_cleans_registry() -> Result<(), Box<dyn std::error::Error>> {
 
     assert_eq!(projected, 0);
     assert_projection_absent(&test, &record).await?;
-    let visible = cached_group(&test, group_id).await?;
-    assert!(visible.is_empty());
+    assert_eq!(group_records(&test, group_id).await?, Vec::new());
     Ok(())
 }
 
-// The group's records in the registry cache, filling it when empty.
-async fn cached_group(
+// The group's records as a listing finds them.
+async fn group_records(
     test: &TestContext,
     group_id: Ulid,
 ) -> Result<Vec<MetadataRegistryRecord>, Box<dyn std::error::Error>> {
-    let registry = drive(RegistryReadOperation::new(), &test.context).await?;
-    let in_group = registry.iter().filter(|record| record.group_id == group_id);
-    Ok(in_group.cloned().collect())
+    let walk = RecordWalk {
+        group_id: Some(group_id),
+        order: MetadataListOrder::Recent,
+        after: None,
+        pending: false,
+    };
+    let page = drive(RecordPageOperation::new(walk, 100), &test.context).await?;
+    Ok(page.records)
 }
 
 fn build_create_event(
@@ -1961,15 +1875,9 @@ async fn assert_projection_absent(
         .await?
         .is_none()
     );
-    assert!(
-        read_storage_value(
-            test,
-            METADATA_HOLDERS_KEYSPACE,
-            metadata_registry_key(record.group_id, record.document_id),
-        )
-        .await?
-        .is_none()
-    );
+    for (key_space, key, _) in registry_index_entries(record) {
+        assert!(read_storage_value(test, key_space, key).await?.is_none());
+    }
     assert_eq!(iter_keyspace_count(test, SYNC_OUTBOX_KEYSPACE).await?, 0);
     assert_eq!(
         iter_keyspace_count(test, MATERIALIZATION_JOB_KEYSPACE).await?,
@@ -2062,7 +1970,7 @@ async fn build_context() -> Result<TestContext, Box<dyn std::error::Error>> {
         metadata_dir.path(),
         node_id,
         None,
-        None,
+        storage_handle.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )?;
     storage_handle.install_metadata_indexes(metadata_dir.path());
@@ -2101,7 +2009,7 @@ async fn build_offline_context() -> Result<TestContext, Box<dyn std::error::Erro
         metadata_dir.path(),
         node_id,
         None,
-        None,
+        storage_handle.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )?;
     storage_handle.install_metadata_indexes(metadata_dir.path());

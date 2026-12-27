@@ -6,6 +6,7 @@
 #![recursion_limit = "512"]
 
 pub mod application;
+mod apply_queue;
 pub mod backup;
 pub mod bootstrap;
 pub mod compute_setup;

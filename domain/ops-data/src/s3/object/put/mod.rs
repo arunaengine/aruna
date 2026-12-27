@@ -579,7 +579,7 @@ impl Operation for PutObjectOperation {
             PutObjectState::WriteIntent => self.intent_written(result),
             PutObjectState::SyncIntent => self.intent_synced(result),
             PutObjectState::DropIntent => {
-                result.done()?;
+                result.child::<bool, IoError>()??;
                 self.call(PutObjectState::SyncDroppedIntent, IoCall::Sync)
             }
             PutObjectState::SyncDroppedIntent => {
@@ -676,10 +676,11 @@ impl Operation for PutObjectOperation {
         }
     }
 
+    /// Before the publication only the intents of this write's own version change.
     fn transaction(&self) -> TransactionMode {
         match self.publishing {
             true => TransactionMode::Write,
-            false => TransactionMode::None,
+            false => TransactionMode::Separate,
         }
     }
 

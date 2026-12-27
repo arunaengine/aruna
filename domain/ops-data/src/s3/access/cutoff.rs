@@ -8,7 +8,7 @@ use aruna_core::document::DocumentTarget;
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{SHARE_LINK_KEYSPACE, USER_ACCESS_KEYSPACE};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{PrefixPages, read_row};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::blob::UserAccess;
@@ -175,6 +175,11 @@ impl CutoffSweepOperation {
 impl Operation for CutoffSweepOperation {
     type Output = usize;
     type Error = CutoffSweepError;
+
+    /// Only a revoke changes a stored link, and it ends the link as this sweep does.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<usize>, CutoffSweepError> {
         let target = DocumentTarget::RealmConfig {

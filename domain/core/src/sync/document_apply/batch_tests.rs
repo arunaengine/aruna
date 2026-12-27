@@ -5,7 +5,7 @@
 use ulid::Ulid;
 
 use super::super::fixtures::{
-    actor, batch_event, check_plan, checked, child, config_target, config_topic, failed,
+    actor, batch_event, check_plan, checked, child, config_target, config_topic, failed, identity,
     info_target, info_upsert, info_upsert_epoch, node, realm, run_event, signature, single_event,
     snapshot_event, wrapped,
 };
@@ -13,6 +13,9 @@ use super::*;
 use crate::calls::IoError;
 use crate::document::{AppliedStep, DocumentChange, DocumentChangeKind, DocumentSyncRevision};
 use crate::events::{Event, NetEvent};
+use crate::metadata::{MetadataEventPayload, MetadataEventRecord};
+use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
+use crate::user::id::UserId;
 
 type Answer = Result<Next<BatchOutcome>, ApplyError>;
 
@@ -29,14 +32,44 @@ fn admin_plan(event: AdminDocumentEvent) -> Answer {
     let checks = vec![check_plan(event.clone())];
     let target = config_target();
     let plan = AdminOperationPlan { target, event };
-    Ok(Next::Call(plan_call(CheckedPlan { checks, plan })))
+    Ok(Next::Call(plan_call(CheckedPlan {
+        checks,
+        waited: Vec::new(),
+        plan,
+    })))
+}
+
+/// The checks of events that apply together: each sees the ones before it.
+fn run_checks(events: &[AdminDocumentEvent]) -> Vec<ValidateAdminPlan> {
+    let mut ahead = AdminDocumentClock::default();
+    let checks = events.iter().map(|event| {
+        let mut check = check_plan(event.clone());
+        check.ahead = ahead.clone();
+        ahead.advance(event.origin_node_id, event.origin_seq);
+        check
+    });
+    checks.collect()
+}
+
+/// The refusal of `event`, whose evidence is stored here only when it waited.
+fn refusal(event: AdminDocumentEvent, waited: Option<&str>) -> Answer {
+    let evidence =
+        waited.map(|reason| SyncRejection::new(identity(), wrapped(event.clone()), reason));
+    Ok(Next::Call(plan_call(RefusedPlan {
+        events: vec![event],
+        evidence: evidence.into_iter().collect(),
+    })))
 }
 
 fn run_plan(events: Vec<AdminDocumentEvent>) -> Answer {
-    let checks = events.iter().cloned().map(check_plan).collect();
+    let checks = run_checks(&events);
     let target = config_target();
     let plan = ConfigRunPlan { target, events };
-    Ok(Next::Call(plan_call(CheckedPlan { checks, plan })))
+    Ok(Next::Call(plan_call(CheckedPlan {
+        checks,
+        waited: Vec::new(),
+        plan,
+    })))
 }
 
 /// The answer of an install whose events passed their checks once more.
@@ -88,14 +121,6 @@ fn upsert(target: DocumentTarget) -> DocumentEvent {
     }
 }
 
-fn identity() -> SyncQuarantineIdentity {
-    SyncQuarantineIdentity {
-        topic: config_topic(),
-        actor: actor(),
-        actor_seq: 1,
-    }
-}
-
 // A batch that queues follow-ups runs each apply with its follow-up row, keyed by the event.
 #[test]
 fn queued_apply_event() {
@@ -110,7 +135,6 @@ fn queued_apply_event() {
         topic_id: config_topic(),
         actor_id: actor(),
         realm_id: realm(),
-        node: Some(followups.node_id),
         identity: identity(),
         event,
     };
@@ -130,7 +154,6 @@ fn applies_document_event() {
         topic_id: config_topic(),
         actor_id: actor(),
         realm_id: realm(),
-        node: None,
         identity: identity(),
         event,
     };
@@ -162,40 +185,79 @@ fn placed() -> PlacementRef {
     }
 }
 
-fn registry_target(document: u64) -> DocumentTarget {
-    DocumentTarget::MetadataRegistry {
-        group_id: Ulid::from_parts(5, 5),
+fn mapping_target(document: u64) -> DocumentTarget {
+    DocumentTarget::PersistentIdMapping {
         document_id: Ulid::from_parts(document, 6),
     }
 }
 
+/// The create event of a document on the shard topic of `placed`.
+fn create_event(document: u64, actor_seq: u64) -> BatchEvent {
+    let (document_id, event_id) = (Ulid::from_parts(document, 6), Ulid::from_parts(document, 7));
+    let path = "datasets/registry";
+    let record = MetadataRegistryRecord {
+        realm_id: realm(),
+        group_id: Ulid::from_parts(5, 5),
+        document_id,
+        document_path: path.to_string(),
+        graph_iri: MetadataRegistryRecord::graph_iri_for(document_id),
+        public: true,
+        permission_path: path.to_string(),
+        placement: placed(),
+        holder_node_ids: vec![node()],
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        establishing_event_id: event_id,
+        last_event_id: event_id,
+    };
+    let record = MetadataEventRecord {
+        event_id,
+        record,
+        user_id: UserId::nil(realm()),
+        node_id: node(),
+        payload: MetadataEventPayload::RoCrate {
+            jsonld: "{}".to_string(),
+        },
+        occurred_at_ms: 1,
+    };
+    let target = DocumentTarget::MetadataCreateEvent {
+        document_id,
+        event_id,
+    };
+    let mut created = shard_event(target, actor_seq);
+    if let DocumentEvent::Upsert { bytes, .. } = &mut created.event {
+        *bytes = postcard::to_allocvec(&record).unwrap();
+    }
+    created
+}
+
 fn shard_batch(events: Vec<BatchEvent>) -> ApplyBatchOperation {
-    let topic = registry_target(1).sync_topic_id(realm(), &placed());
+    let topic = mapping_target(1).sync_topic_id(realm(), &placed());
     ApplyBatchOperation::new(topic, realm(), events, Vec::new())
 }
 
 /// The single apply `next` asks for, compared by the event it carries.
 fn applies(next: Answer, event: &BatchEvent) -> bool {
-    let topic_id = registry_target(1).sync_topic_id(realm(), &placed());
+    let topic_id = mapping_target(1).sync_topic_id(realm(), &placed());
     let plan = ApplyEventPlan {
         topic_id,
         actor_id: event.actor,
         realm_id: realm(),
-        node: None,
         identity: SyncQuarantineIdentity {
             topic: topic_id,
             actor: event.actor,
             actor_seq: event.actor_seq,
+            position: 0,
         },
         event: event.event.clone(),
     };
     next == Ok(Next::Call(plan_call(plan)))
 }
 
-// Registry events that end a batch take no commit of their own.
+// Mapping events that end a batch take no commit of their own.
 #[test]
-fn keeps_trailing_registry() {
-    let events = [1, 2].map(|seq| shard_event(registry_target(seq), seq));
+fn keeps_trailing_mappings() {
+    let events = [1, 2].map(|seq| shard_event(mapping_target(seq), seq));
     let outcome = done(shard_batch(events.to_vec()).first());
     let kept: Vec<_> = (outcome.late_events.iter())
         .map(|plan| (plan.identity.actor_seq, plan.event.clone()))
@@ -205,11 +267,44 @@ fn keeps_trailing_registry() {
     assert!(outcome.applied_targets.is_empty());
 }
 
+// Persistent ids and new documents of a topic mix freely, as a node that catches up receives them,
+// and still take no commit of their own.
+#[test]
+fn keeps_mixed_events() {
+    let events = [
+        shard_event(mapping_target(1), 1),
+        create_event(2, 2),
+        shard_event(mapping_target(2), 3),
+    ];
+    let outcome = done(shard_batch(events.to_vec()).first());
+    let kept: Vec<_> = (outcome.late_events.iter())
+        .map(|plan| plan.identity.actor_seq)
+        .collect();
+    assert_eq!(kept, [1, 3]);
+    assert_eq!(outcome.pending_creates.len(), 1);
+}
+
+// A create that cannot wait, here for its broken payload, observes the events before it.
+#[test]
+fn broken_create_flushes() {
+    let target = DocumentTarget::MetadataCreateEvent {
+        document_id: Ulid::from_parts(2, 6),
+        event_id: Ulid::from_parts(2, 7),
+    };
+    let events = [shard_event(mapping_target(1), 1), shard_event(target, 2)];
+    let mut batch = shard_batch(events.to_vec());
+    assert!(applies(batch.first(), &events[0]));
+    assert!(applies(
+        batch.next(child(ApplyOutcome::Skipped)),
+        &events[1]
+    ));
+}
+
 // Thousands of events that need no call run in a loop, so a long catch-up needs no deep stack.
 #[test]
 fn long_batch_loops() {
     let run = || {
-        let events = (1..=5_000).map(|seq| shard_event(registry_target(seq), seq));
+        let events = (1..=5_000).map(|seq| shard_event(mapping_target(seq), seq));
         done(shard_batch(events.collect()).first())
             .late_events
             .len()
@@ -218,18 +313,18 @@ fn long_batch_loops() {
     assert_eq!(small.spawn(run).unwrap().join().unwrap(), 5_000);
 }
 
-// An event of another kind observes the registry events before it, so they apply first and in
+// An event of another kind observes the mapping events before it, so they apply first and in
 // order; the ones after it are kept again.
 #[test]
-fn registry_precedes_others() {
+fn mappings_precede_others() {
     let graph = DocumentTarget::MetadataGraphLifecycle {
         graph_iri: "urn:graph:one".to_string(),
     };
     let events = [
-        shard_event(registry_target(1), 1),
-        shard_event(registry_target(2), 2),
+        shard_event(mapping_target(1), 1),
+        shard_event(mapping_target(2), 2),
         shard_event(graph, 3),
-        shard_event(registry_target(3), 4),
+        shard_event(mapping_target(3), 4),
     ];
     let mut batch = shard_batch(events.to_vec());
     assert!(applies(batch.first(), &events[0]));
@@ -359,6 +454,7 @@ fn drops_obsolete_rejections() {
         event,
         actor: identity.actor,
         actor_seq: identity.actor_seq,
+        position: 0,
         publisher_allowed: true,
     };
     for (applied, kept) in [(true, 1), (false, 2)] {
@@ -393,6 +489,7 @@ fn drops_obsolete_rejections() {
         event: replay_event,
         actor: replay_id.actor,
         actor_seq: replay_id.actor_seq,
+        position: 0,
         publisher_allowed: true,
     };
     let mut batch = ApplyBatchOperation::new(
@@ -434,11 +531,11 @@ fn routes_family_admin() {
         topic_id: topic,
         actor_id: actor(),
         realm_id: realm(),
-        node: None,
         identity: SyncQuarantineIdentity {
             topic,
             actor: actor(),
             actor_seq: 1,
+            position: 0,
         },
         event,
     };
@@ -450,7 +547,8 @@ fn coalesces_config_runs() {
     let (one, two) = (run_event(1), run_event(2));
     let mut batch = operation(vec![wrapped(one.clone()), wrapped(two.clone())]);
     assert_eq!(batch.first(), check(one.clone()));
-    assert_eq!(batch.next(accepted()), check(two.clone()));
+    let second = run_checks(&[one.clone(), two.clone()]).remove(1);
+    assert_eq!(batch.next(accepted()), Ok(Next::Call(plan_call(second))));
     assert_eq!(batch.next(accepted()), run_plan(vec![one, two]));
     let outcome = done(batch.next(installed(())));
     assert_eq!(
@@ -494,7 +592,11 @@ fn flags_full_parking() {
         target: config_target(),
         event: snapshot,
     };
-    let install = plan_call(CheckedPlan { checks, plan });
+    let install = plan_call(CheckedPlan {
+        checks,
+        waited: Vec::new(),
+        plan,
+    });
     assert_eq!(batch.next(accepted()), Ok(Next::Call(install)));
     let outcome = done(batch.next(installed(Handled::Full)));
     assert!(outcome.overflowed);
@@ -506,9 +608,84 @@ fn records_rejected_admin() {
     let mut batch = operation(vec![wrapped(single_event(1))]);
     batch.first().unwrap();
     let refused = checked(AdminEventValidation::Rejected("no".to_string()));
-    let outcome = done(batch.next(refused));
+    assert_eq!(batch.next(refused), refusal(single_event(1), None));
+    let outcome = done(batch.next(child(true)));
     assert_eq!(outcome.rejections[0].reason, "no");
-    assert!(outcome.applied_targets.is_empty());
+    assert!(outcome.applied_targets.is_empty() && outcome.took_in);
+
+    // An event that is not one of its origin says nothing about that node's clock.
+    let mut batch = operation(vec![wrapped(single_event(1))]);
+    batch.first().unwrap();
+    let foreign = checked(AdminEventValidation::Invalid("forged".to_string()));
+    let outcome = done(batch.next(foreign));
+    assert_eq!(outcome.rejections[0].reason, "forged");
+    assert!(!outcome.took_in);
+}
+
+// A refusal moves the clock of the config, so the checked events of the run are installed first.
+#[test]
+fn run_precedes_refusal() {
+    let (one, two) = (run_event(1), run_event(2));
+    let events = [&one, &two].map(|event| wrapped(event.clone()));
+    let mut batch = operation(events.to_vec());
+    batch.first().unwrap();
+    batch.next(accepted()).unwrap();
+    let no = || checked(AdminEventValidation::Rejected("no".to_string()));
+    assert_eq!(batch.next(no()), run_plan(vec![one]));
+    assert_eq!(batch.next(installed(())), check(two.clone()));
+    assert_eq!(batch.next(no()), refusal(two, None));
+    assert_eq!(done(batch.next(child(true))).rejections.len(), 1);
+}
+
+// An event that names what is not here gets its own row, and the topic goes on without it. From
+// that row it leaves with its install, or with its refusal, but not while it waits on.
+#[test]
+fn waiting_leaves_decided() {
+    let waiting = || checked(AdminEventValidation::Waiting);
+    let event = single_event(1);
+    let mut batch = operation(vec![wrapped(event.clone())]);
+    batch.first().unwrap();
+    let keep = plan_call(WaitPlan {
+        event: event.clone(),
+        waiting: WaitingEvent {
+            identity: identity(),
+            event: wrapped(event.clone()),
+            since_ms: 0,
+        },
+    });
+    assert_eq!(batch.next(waiting()), Ok(Next::Call(keep)));
+    assert_eq!(done(batch.next(child(()))), BatchOutcome::default());
+
+    let released = || {
+        let mut batch = operation(vec![wrapped(single_event(1))]).releasing();
+        batch.first().unwrap();
+        batch
+    };
+    assert_eq!(done(released().next(waiting())), BatchOutcome::default());
+    let mut batch = released();
+    let install = plan_call(CheckedPlan {
+        checks: vec![check_plan(event.clone())],
+        waited: vec![waiting_key(&event)],
+        plan: AdminOperationPlan {
+            target: config_target(),
+            event: event.clone(),
+        },
+    });
+    assert_eq!(batch.next(accepted()), Ok(Next::Call(install)));
+    let mut batch = released();
+    let no = checked(AdminEventValidation::Rejected("no".to_string()));
+    assert_eq!(batch.next(no), refusal(event, Some("no")));
+    let outcome = done(batch.next(child(true)));
+    assert!(outcome.rejections.is_empty() && outcome.took_in);
+}
+
+// An admin event counts whoever brings it: its origin may have left the shard since it made it.
+#[test]
+fn admin_needs_origin() {
+    let mut event = batch_event(wrapped(single_event(1)));
+    event.publisher_allowed = false;
+    let mut batch = ApplyBatchOperation::new(config_topic(), realm(), vec![event], Vec::new());
+    assert_eq!(batch.first(), check(single_event(1)));
 }
 
 #[test]
@@ -538,13 +715,18 @@ fn install_checks_again() {
     batch.first().unwrap();
     batch.next(accepted()).unwrap();
     batch.next(accepted()).unwrap();
-    assert_eq!(batch.next(refused::<()>()), check(one));
+    assert_eq!(batch.next(refused::<()>()), check(one.clone()));
     let no = checked(AdminEventValidation::Rejected("no".to_string()));
-    assert_eq!(batch.next(no), check(two.clone()));
+    assert_eq!(batch.next(no), refusal(one, None));
+    assert_eq!(batch.next(child(true)), check(two.clone()));
     assert_eq!(batch.next(accepted()), run_plan(vec![two]));
     assert_eq!(batch.next(installed(())), check(single.clone()));
-    assert_eq!(batch.next(accepted()), admin_plan(single));
-    let outcome = done(batch.next(refused::<AdminFollowUp>()));
+    assert_eq!(batch.next(accepted()), admin_plan(single.clone()));
+    assert_eq!(
+        batch.next(refused::<AdminFollowUp>()),
+        refusal(single, None)
+    );
+    let outcome = done(batch.next(child(true)));
     let reasons: Vec<_> = (outcome.rejections.iter())
         .map(|rejection| rejection.reason.as_str())
         .collect();
@@ -560,8 +742,9 @@ fn settles_unresolved_admin() {
     batch.first().unwrap();
     assert_eq!(batch.next(deferred(Some(dependency))), check(local.clone()));
     assert_eq!(batch.next(deferred(None)), check(crossing));
-    assert_eq!(batch.next(deferred(Some(dependency))), check(local));
-    let outcome = done(batch.next(deferred(None)));
+    assert_eq!(batch.next(deferred(Some(dependency))), check(local.clone()));
+    assert_eq!(batch.next(deferred(None)), refusal(local, None));
+    let outcome = done(batch.next(child(true)));
     assert_eq!(outcome.cross_topic, BTreeSet::from([dependency]));
     assert_eq!(outcome.rejections.len(), 1);
     assert_eq!(outcome.rejections[0].reason, "waiting");

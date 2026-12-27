@@ -3,14 +3,13 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::node_layout::{FJALL_MARKER, refuse_newer, stored_layout};
+use super::node_layout::{open_stopped, refuse_newer, stored_layout};
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
 use aruna_core::keyspaces::COMPUTE_DEPARTURE_KEYSPACE;
 use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, decode_floor, encode_floor};
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, PersistMode, Readable};
+use commonstorage::{Durability, OpenOptions};
 use serde::Serialize;
-use std::path::Path;
 
 /// What the repair found in the floor row, and the floor it wrote or would write.
 #[derive(Debug, Serialize)]
@@ -45,26 +44,21 @@ fn floor_output(
     apply: bool,
     now_secs: u64,
 ) -> Result<FloorOutput, ExplorerError> {
-    if !Path::new(database_path).join(FJALL_MARKER).is_file() {
-        return Err(ExplorerError::MissingDatabase(database_path.to_string()));
-    }
-    // Opening takes the store lock, so this refuses while the node runs.
-    let db = OptimisticTxDatabase::builder(Path::new(database_path)).open()?;
+    let db = open_stopped(database_path, OpenOptions::new())?;
     refuse_newer(stored_layout(&db)?)?;
-    let open = || db.keyspace(COMPUTE_DEPARTURE_KEYSPACE, KeyspaceCreateOptions::default);
-    // Opening a missing keyspace would create it; a node without one holds no floor.
-    let found = match db.keyspace_exists(COMPUTE_DEPARTURE_KEYSPACE) {
-        true => db.read_tx().get(open()?, HEARTBEAT_FLOOR_KEY)?,
-        false => None,
+    // A node without the keyspace holds no floor.
+    let rows = db.existing_keyspace(COMPUTE_DEPARTURE_KEYSPACE)?;
+    let found = match &rows {
+        Some(rows) => rows.get(HEARTBEAT_FLOOR_KEY)?,
+        None => None,
     };
     let floor = found.as_deref().and_then(|row| decode_floor(row).ok());
     let unreadable = found.is_some() && floor.is_none();
     let replacement = unreadable.then_some(clock_floor(now_secs));
-    if let (true, Some(replacement)) = (apply, replacement) {
-        let mut txn = db.write_tx()?.durability(Some(PersistMode::SyncAll));
-        txn.insert(open()?, HEARTBEAT_FLOOR_KEY, encode_floor(replacement));
-        txn.commit()?
-            .map_err(|_| ExplorerError::Refused("conflicted with a running node".to_string()))?;
+    if let (true, Some(rows), Some(replacement)) = (apply, &rows, replacement) {
+        let mut batch = db.batch().durability(Durability::SyncAll);
+        batch.insert(rows, HEARTBEAT_FLOOR_KEY, encode_floor(replacement));
+        batch.commit()?;
     }
     Ok(FloorOutput {
         database_path: database_path.to_string(),
@@ -79,6 +73,7 @@ fn floor_output(
 mod tests {
     use super::super::tests::{read, write};
     use super::*;
+    use std::path::Path;
     use tempfile::tempdir;
 
     const NOW: u64 = 1_800_000_000;

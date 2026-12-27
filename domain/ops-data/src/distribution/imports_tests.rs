@@ -6,6 +6,8 @@ use aruna_core::calls::ChildOutcome;
 
 use super::*;
 use crate::distribution::test_record::{member, record, secret};
+use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::{assert_serial, write_entries};
 
 fn node(seed: u8) -> NodeId {
     secret(seed).public()
@@ -168,6 +170,24 @@ fn handover_row(set_id: Ulid, range_id: Ulid) -> IoResult {
     }
 }
 
+/// Drops the handover row while it and the set `record` it was decided from are as they were read.
+fn dropped_row((set_id, range_id): (Ulid, Ulid), record: Option<Value>) -> IoCall {
+    let IoResult::Page { rows, .. } = handover_row(set_id, range_id) else {
+        panic!("a page of one row");
+    };
+    let (key, value) = rows[0].clone();
+    let set = Key::from(set_id.to_bytes().to_vec());
+    let change = HeldChange {
+        held: vec![
+            (NODE_STATE_KEYSPACE, key.clone(), Some(value)),
+            (DISTRIBUTION_KEYSPACE, set, record),
+        ],
+        deletes: vec![(NODE_STATE_KEYSPACE, key)],
+        ..HeldChange::default()
+    };
+    change.into_call()
+}
+
 // A row whose set is gone is dropped; one of a range coordinated here starts its jobs.
 #[test]
 fn continues_coordinated_ranges() {
@@ -182,9 +202,10 @@ fn continues_coordinated_ranges() {
         gone.next(handover_row(set_id, range_id)),
         Ok(Next::Call(record_read(set_id)))
     );
-    let delete = state_delete(handover_key(set_id, range_id));
+    let delete = dropped_row((set_id, range_id), None);
     assert_eq!(gone.next(none()), Ok(Next::Call(delete)));
-    assert_eq!(gone.next(IoResult::Done), Ok(Next::Done(Vec::new())));
+    let dropped = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(true)));
+    assert_eq!(gone.next(dropped), Ok(Next::Done(Vec::new())));
 
     let mut here = ContinueImportsOperation::new(node(1));
     here.first().unwrap();
@@ -193,6 +214,35 @@ fn continues_coordinated_ranges() {
         here.next(row(bytes)),
         Ok(Next::Call(IoCall::Child(_)))
     ));
+}
+
+// Imports kept for a new transfer while an old row is dropped stay.
+#[tokio::test]
+async fn new_transfer_stays() {
+    let (snapshot, bytes) = record(true);
+    let key = handover_key(snapshot.set_id(), snapshot.config.ranges[0].range_id);
+    let kept = |from| {
+        let kept = Kept {
+            from: node(from),
+            pending: Vec::new(),
+            ready: Vec::new(),
+        };
+        let value = Value::from(postcard::to_allocvec(&kept).unwrap());
+        (NODE_STATE_KEYSPACE, Key::from(key.clone()), value)
+    };
+    let set = Key::from(snapshot.set_id().to_bytes().to_vec());
+    let resume = async |context: DriverContext| {
+        // The bucket of the set is missing here, which ends the run after the decision.
+        let _ = drive(ContinueImportsOperation::new(node(1)), &context).await;
+    };
+    let transfer = async |context: DriverContext| {
+        let rows = vec![
+            (DISTRIBUTION_KEYSPACE, set.clone(), bytes.clone().into()),
+            kept(3),
+        ];
+        write_entries(&context.storage_handle, rows).await;
+    };
+    assert_serial(&[kept(2)], resume, transfer).await;
 }
 
 // Handover keys name their set and range; other keys name nothing.
@@ -274,7 +324,8 @@ fn continues_handover_pages() {
     let next = Some(marker.clone());
     op.next(IoResult::Page { rows, next }).unwrap();
     op.next(none()).unwrap();
-    let page = op.next(IoResult::Done);
+    let dropped = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(true)));
+    let page = op.next(dropped);
     assert!(matches!(
         page,
         Ok(Next::Call(IoCall::Page { after: Some(after), .. })) if after == marker
@@ -376,7 +427,7 @@ fn drops_rebound_bucket() {
     let (snapshot, bytes) = record(true);
     let set_id = snapshot.set_id();
     let range = snapshot.config.ranges[0].range_id;
-    let delete = || state_delete(handover_key(set_id, range));
+    let delete = || dropped_row((set_id, range), Some(bytes.clone().into()));
 
     let matched = binding(&snapshot, 1, 5);
     let other = aruna_core::structs::storage::distribution::DistributionBinding {
@@ -396,7 +447,8 @@ fn drops_rebound_bucket() {
             op.next(IoResult::Child(ChildOutcome::new(candidate))),
             Ok(Next::Call(delete()))
         );
-        assert_eq!(op.next(IoResult::Done), Ok(Next::Done(Vec::new())));
+        let dropped = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(true)));
+        assert_eq!(op.next(dropped), Ok(Next::Done(Vec::new())));
     }
 
     let mut op = ContinueImportsOperation::new(node(1));

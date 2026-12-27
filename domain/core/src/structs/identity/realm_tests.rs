@@ -124,6 +124,21 @@ fn config_digest_changes() {
     assert_ne!(config.digest().unwrap(), changed.digest().unwrap());
 }
 
+// The config a thread remembers is never answered for other bytes, and damaged bytes still fail.
+#[test]
+fn remembers_last_config() {
+    let config = RealmConfigDocument::new(RealmId([4u8; 32]), Vec::new(), 3);
+    let mut changed = config.clone();
+    changed.description = "changed".to_string();
+    let bytes = [&config, &changed].map(|config| postcard::to_allocvec(config).unwrap());
+
+    for _ in 0..2 {
+        assert_eq!(RealmConfigDocument::from_bytes(&bytes[0]).unwrap(), config);
+        assert_eq!(RealmConfigDocument::from_bytes(&bytes[1]).unwrap(), changed);
+        assert!(RealmConfigDocument::from_bytes(&bytes[1][..40]).is_err());
+    }
+}
+
 #[test]
 fn config_bytes_canonical() {
     // Pins the canonical wire form. Postcard is positional, so the field

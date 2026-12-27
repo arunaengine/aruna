@@ -85,7 +85,7 @@ impl AddIdentifiersOperation {
 
     fn write(&mut self, merged: PersistentIdMapping) -> AddTurn {
         let outbox_id = self.ids.mint(self.now_ms);
-        let writes = transition_entries(&self.input.route, &merged, outbox_id)?;
+        let writes = transition_entries(&self.input.route, &merged, Some(outbox_id))?;
         self.step = Step::Write;
         self.merged = Some(merged);
         Ok(Next::Call(IoCall::Write(writes)))
@@ -273,6 +273,7 @@ pub(crate) mod tests {
             peers: Vec::new(),
             actor: iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
             generation: 3,
+            leaving: false,
         };
         let mut op = AddIdentifiersOperation::new(AddIdentifiersInput {
             document_id,

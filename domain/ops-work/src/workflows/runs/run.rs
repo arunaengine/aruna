@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -14,12 +14,13 @@ use aruna_core::id::NodeId;
 use aruna_core::jobs::{JobEffect, JobRunOutcome};
 use aruna_core::keyspaces::RUN_DELIVERY_KEYSPACE;
 use aruna_core::operation::Operation;
+use aruna_core::row_plan::{PlanOperation, PlanRows, PlanStop, Planned, RowPlan};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::{JobError, JobResultPayload};
 use aruna_core::structs::execution::workflow::{StoredWorkflowLanguage, ToolRecord};
 use aruna_core::structs::execution::workflow_run::{
-    RunState, StepRecord, WorkflowRunRecord, WorkflowRunSpec, WorkflowTaskRecord, encode_owed,
-    run_key,
+    RunState, StepRecord, WorkflowRunRecord, WorkflowRunSpec, WorkflowTaskRecord, decode_owed,
+    encode_owed, run_key,
 };
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::routing::NodeRouting;
@@ -1459,15 +1460,37 @@ impl Operation for FinalizeRunOperation {
                 }
                 // Written before the job settles: a crash or error before it runs this step again.
                 self.step = FinalizeStep::Owe;
-                let owed = encode_owed(&missed).into();
-                let row = (RUN_DELIVERY_KEYSPACE, run_key(self.run_id), owed);
-                Ok(Next::Call(IoCall::Write(vec![row])))
+                let run_id = self.run_id;
+                let build = move || PlanOperation::new(OwePlan(run_id, missed.clone()));
+                Ok(Next::Call(IoCall::retry_with(build, &run_id.to_bytes())))
             }
             FinalizeStep::Owe => {
-                result.done()?;
+                result.child::<(), CatalogError>()??;
                 Ok(Next::Done(()))
             }
         }
+    }
+}
+
+/// Adds holders to the run's delivery row and counts the miss. The end and the cancel of a run both
+/// finalize it, and each may have missed others, or the same ones with a newer copy.
+#[derive(Debug, PartialEq)]
+pub(super) struct OwePlan(pub(super) Ulid, pub(super) BTreeSet<NodeId>);
+
+impl RowPlan for OwePlan {
+    type Output = ();
+    type Error = CatalogError;
+
+    fn plan(&self, rows: &mut PlanRows) -> Result<Planned<()>, PlanStop<CatalogError>> {
+        let key = run_key(self.0);
+        let stored = rows.read(RUN_DELIVERY_KEYSPACE, key.clone())?;
+        // A row that does not read names no holder.
+        let stored = stored.and_then(|row| decode_owed(&row).ok());
+        let (misses, mut owed) = stored.unwrap_or_default();
+        owed.extend(&self.1);
+        let owed = encode_owed(misses.wrapping_add(1), &owed).into();
+        let row = (RUN_DELIVERY_KEYSPACE, key, owed);
+        Ok(Planned::changes((), Vec::new(), vec![row]))
     }
 }
 

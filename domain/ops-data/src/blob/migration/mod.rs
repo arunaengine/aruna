@@ -30,7 +30,7 @@ use aruna_core::keyspaces::{
     STORAGE_ROUTING_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::{read_row, values};
+use aruna_core::rows::{SettleRowsOperation, SettledRow, read_row, values};
 use aruna_core::structs::checksum::HASH_MD5;
 use aruna_core::structs::storage::backend_import::{
     BackendImport, ImportedObject, PlainPath, WriteIntent, claim_key, import_key, intent_key,
@@ -748,8 +748,20 @@ impl MigrateVersionOperation {
             let refusal = self.refusal.take().unwrap_or(BlobError::PathTaken);
             return Err(refusal.into());
         }
-        let deletes = self.intent_deletes();
-        self.call(MigrateState::DropIntent, deletes)
+        let (Some(target), Some(old)) = (self.plain.as_ref(), self.old.as_ref()) else {
+            return Err(MigrateVersionError::NotFinished);
+        };
+        // An intent another move stored at the same path since then stays.
+        let intent = self.write_intent(target, old.created_by);
+        let rows = intent_rows(&self.written_intent, &intent)?.into_iter();
+        let rows = rows.map(|(space, key, seen)| SettledRow {
+            space,
+            key,
+            seen,
+            write: None,
+        });
+        let settle = SettleRowsOperation::new(rows.collect());
+        self.call(MigrateState::DropIntent, settle.into_call())
     }
 
     fn intent_deletes(&self) -> IoCall {
@@ -954,10 +966,11 @@ impl MigrateVersionOperation {
 
     /// A refused write moved no byte, so its intents go for good before the move fails.
     fn handle_dropped(&mut self, result: IoResult) -> Turn {
-        result.done()?;
         if self.state == MigrateState::DropIntent {
+            result.child::<(), IoError>()??;
             return self.call(MigrateState::SyncDroppedIntent, IoCall::Sync);
         }
+        result.done()?;
         self.written_intent.clear();
         Err(self.refusal.take().unwrap_or(BlobError::PathTaken).into())
     }

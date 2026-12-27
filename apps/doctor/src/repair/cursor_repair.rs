@@ -3,24 +3,25 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::topic_rows;
+use super::node_layout::{open_stopped, refuse_newer, stored_layout};
+use super::topic_rows::{self, open_sync};
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
-use aruna_core::keyspaces::EVENT_LOG_KEYSPACE;
+use aruna_core::keyspaces::{CRAQLE_GRAPHS_KEYSPACE, CRAQLE_ROWS_KEYSPACE, EVENT_LOG_KEYSPACE};
 use aruna_core::metadata::{
     MetadataActor, MetadataEventRecord, deterministic_materialization_actor,
 };
-use aruna_core::storage_entries::{event_log_key, event_log_prefix};
+use aruna_core::storage_entries::{event_log_prefix, logged_event_key};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use commonstorage::{Database, DatabaseKind, Durability, Keyspace};
+use commonstorage::{OpenOptions, Readable};
 use craqle::{
-    GraphId, GraphPolicy, PolicyTag, TopicCursorRepairAudit, VectorClock, topic_cursor_digest,
+    Dot, GraphId, GraphPolicy, PolicyTag, TopicCursorRepairAudit, VectorClock, topic_cursor_digest,
 };
-use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
-use fjall::{OptimisticTxDatabase, Readable};
-use irokle::{ActorClock, FjallStorage, OpId, Storage, TopicId};
+use irokle::{ActorClock, OpId, Storage, TopicId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use ulid::Ulid;
 
 const CURSOR_VERSION: u8 = 2;
@@ -31,25 +32,27 @@ const TOPIC_DOMAIN: &str = "craqle-graph-topic-v1";
 const META_PREFIX: u8 = b'M';
 const CLOCK_PREFIX: u8 = b'K';
 const TERM_DOMAIN: &[u8] = b"craqle-term/v1\0";
+/// The first byte of a graph in one row.
+const ROW_FORMAT: u8 = 1;
 
 /// Craqle's version 2 applied topic cursor, checked by version, topic and checksum.
 #[derive(Serialize, Deserialize)]
-struct CursorPayload {
+pub(crate) struct CursorPayload {
     version: u8,
     topic: TopicId,
     epoch: u64,
-    genesis: OpId,
-    clock: ActorClock,
+    pub(crate) genesis: OpId,
+    pub(crate) clock: ActorClock,
     target: Option<ActorClock>,
 }
 
 /// Craqle's stored graph metadata, field for field; its clock is the fallback clock.
 #[derive(Serialize, Deserialize)]
-struct GraphMeta {
-    policy: GraphPolicy,
+pub(crate) struct GraphMeta {
+    pub(crate) policy: GraphPolicy,
     policy_tag: PolicyTag,
-    clock: VectorClock,
-    irokle_topic: Option<[u8; 32]>,
+    pub(crate) clock: VectorClock,
+    pub(crate) irokle_topic: Option<[u8; 32]>,
     rocrate_context: Option<String>,
     rocrate_license: Option<String>,
     rocrate_license_digest: Option<[u8; 32]>,
@@ -74,10 +77,6 @@ struct CursorEnvelope {
 pub struct CursorRepair {
     pub database_path: String,
     pub graph: String,
-    /// Craqle store; defaults to `<database_path>/craqle`.
-    pub craqle_path: Option<String>,
-    /// Document sync store; defaults to `<database_path>/document-sync`.
-    pub sync_path: Option<String>,
     pub apply: bool,
 }
 
@@ -137,35 +136,25 @@ fn repair_output(request: &CursorRepair) -> Result<RepairOutput, ExplorerError> 
             ))
         })?;
     let storage = Path::new(&request.database_path);
-    let craqle_path = request
-        .craqle_path
-        .as_ref()
-        .map_or_else(|| storage.join("craqle"), PathBuf::from);
-    let sync_path = request
-        .sync_path
-        .as_ref()
-        .map_or_else(|| storage.join("document-sync"), PathBuf::from);
     // Opening a path that holds no database would create one, and an inspection writes nothing.
-    for path in [
-        storage.to_path_buf(),
-        craqle_path.join("store"),
-        sync_path.clone(),
-    ] {
-        if !fjall_database(&path) {
-            return Err(ExplorerError::Refused(format!(
-                "{} is not an existing database",
-                path.display()
-            )));
-        }
+    if DatabaseKind::detect(storage)?.is_none() {
+        return Err(ExplorerError::Refused(format!(
+            "{} is not an existing database",
+            storage.display()
+        )));
     }
     let graph = GraphId::new(&request.graph);
-    let writers = local_writers(storage, document_id)?;
-    // Both stores stay open, and so locked, from validation through the durable write; the
-    // locks also refuse while the node runs.
-    let sync = FjallStorage::open(&sync_path)?;
-    let (db, graphs) = open_graphs(&craqle_path)?;
+    // The database stays open, and so locked, from validation through the durable write; the lock
+    // also refuses while the node runs.
+    let db = open_stopped(storage, OpenOptions::new())?;
+    // A newer release's graph is not this release's to change, and an earlier one's not to read.
+    refuse_newer(stored_layout(&db)?)?;
+    let sync = open_sync(&db)?;
+    let writers = local_writers(&db, document_id)?;
+    let graphs = graph_rows(&db)?;
     let topic = graph_topic(&graph);
-    let applied = applied_dots(&db, &graphs, &graph)?;
+    let applied = applied_dots(&db, &graph)?
+        .ok_or_else(|| ExplorerError::Refused(format!("graph {graph} not found")))?;
     let bound = graphs.get(store_key(BINDING_PREFIX, &topic))?;
     if bound.as_deref() != Some(request.graph.as_bytes()) {
         return Err(ExplorerError::Refused(format!(
@@ -270,17 +259,13 @@ fn store_key(prefix: u8, topic: &TopicId) -> [u8; 33] {
     key
 }
 
-fn open_graphs(craqle_path: &Path) -> Result<(Database, Keyspace), ExplorerError> {
-    let store = craqle_path.join("store");
-    let not_craqle =
-        || ExplorerError::Refused(format!("{} is not a Craqle store", store.display()));
-    let db = Database::builder(&store).open()?;
-    // Opening a missing keyspace would create it, and an inspection must write nothing.
-    if !db.keyspace_exists("graphs") || !db.keyspace_exists("terms") {
-        return Err(not_craqle());
-    }
-    let graphs = db.keyspace("graphs", KeyspaceCreateOptions::default)?;
-    Ok((db, graphs))
+/// The rows of the metadata graphs in the node database. An inspection writes nothing, so it
+/// creates no missing keyspace.
+fn graph_rows(db: &Database) -> Result<Keyspace, ExplorerError> {
+    db.existing_keyspace(CRAQLE_GRAPHS_KEYSPACE)?
+        .ok_or_else(|| {
+            ExplorerError::Refused("the node never stored any metadata graph".to_string())
+        })
 }
 
 /// Compare-and-replace with an audit record, as Craqle's authorized cursor repair writes it.
@@ -318,46 +303,134 @@ fn replace_cursor(
     batch.insert(graphs, key, replacement.to_vec());
     batch.insert(graphs, audit_key, audit_value);
     batch.commit()?;
-    db.persist(PersistMode::SyncAll)?;
+    db.sync(Durability::SyncAll)?;
     Ok(audit)
 }
 
-/// The graph's applied clock, read from Craqle's keys: a node start would rebuild search,
-/// repair diagnostics and settle validation work in the store.
-fn applied_dots(
-    db: &Database,
-    graphs: &Keyspace,
-    graph: &GraphId,
-) -> Result<VectorClock, ExplorerError> {
-    let term = format!("<{}>", graph.as_str());
+/// The graph's applied clock, or `None` without the graph. It is read from Craqle's rows: a node
+/// start would convert the store, rebuild search and repair diagnostics in it.
+fn applied_dots(db: &Database, graph: &GraphId) -> Result<Option<VectorClock>, ExplorerError> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(TERM_DOMAIN);
-    hasher.update(term.as_bytes());
+    hasher.update(format!("<{}>", graph.as_str()).as_bytes());
     let hash = hasher.finalize();
     let id = &hash.as_bytes()[..16];
-    let graph_key = |prefix: u8| [&[prefix][..], id].concat();
-    let terms = db.keyspace("terms", KeyspaceCreateOptions::default)?;
-    let known = terms.get(id)?.as_deref() == Some(term.as_bytes());
-    let Some(meta) = graphs.get(graph_key(META_PREFIX))?.filter(|_| known) else {
-        return Err(ExplorerError::Refused(format!("graph {graph} not found")));
+    let stored = |space: &str, key: &[u8]| match db.existing_keyspace(space)? {
+        Some(rows) => rows.get(key),
+        None => Ok(None),
     };
-    match graphs.get(graph_key(CLOCK_PREFIX))? {
-        Some(clock) => postcard::from_bytes(&clock)
-            .map_err(|error| ExplorerError::Decode(format!("graph clock: {error}"))),
+    if let Some(row) = stored(CRAQLE_ROWS_KEYSPACE, id)? {
+        return Ok(GraphRow::decode(&row)?.meta.map(|meta| meta.clock));
+    }
+    // A larger graph, and any graph of format 1.0, has a row for each part.
+    let part = |prefix: u8| stored(CRAQLE_GRAPHS_KEYSPACE, &[&[prefix][..], id].concat());
+    let Some(meta) = part(META_PREFIX)? else {
+        return Ok(None);
+    };
+    match part(CLOCK_PREFIX)? {
+        Some(clock) => graph_clock(&clock).map(Some),
         // Craqle reads this fallback until a data mutation writes the separate clock key.
-        None => metadata_clock(&meta),
+        None => Ok(Some(graph_meta(&meta)?.clock)),
     }
 }
 
-/// The clock inside Craqle's stored graph metadata; any other length is malformed.
-fn metadata_clock(bytes: &[u8]) -> Result<VectorClock, ExplorerError> {
+/// A small graph, which Craqle keeps in one row since its format 1.1.
+pub(crate) struct GraphRow {
+    pub(crate) meta: Option<GraphMeta>,
+    /// The last counter of each actor in the log.
+    pub(crate) heads: Vec<Dot>,
+    /// The term ids of subject, predicate and object of each quad, with its dots.
+    pub(crate) quads: Vec<([u128; 3], Vec<Dot>)>,
+}
+
+impl GraphRow {
+    /// Reads the whole row, so that a damaged one never passes. The clock of the metadata is the
+    /// applied one here.
+    pub(crate) fn decode(row: &[u8]) -> Result<Self, ExplorerError> {
+        let (parts, heads, quads) = split_row(row).ok_or_else(|| {
+            ExplorerError::Decode("graph row: damaged or of a later release".to_string())
+        })?;
+        let [clock, meta] = parts;
+        let mut meta = meta.map(graph_meta).transpose()?;
+        if let (Some(meta), Some(clock)) = (&mut meta, clock) {
+            meta.clock = graph_clock(clock)?;
+        }
+        Ok(Self { meta, heads, quads })
+    }
+}
+
+type RowParts<'a> = ([Option<&'a [u8]>; 2], Vec<Dot>, Vec<([u128; 3], Vec<Dot>)>);
+
+/// Splits a graph in one row into its clock and metadata, its heads and its quads. Craqle writes
+/// numbers as postcard does: four counts, three sizes, actors, terms, and then the parts.
+fn split_row(row: &[u8]) -> Option<RowParts<'_>> {
+    let ((format, counts, sizes), mut rest) =
+        postcard::take_from_bytes::<(u8, [u64; 4], [u64; 3])>(row).ok()?;
+    let [actors, terms, heads, quads] = counts;
+    let mut take = |size: u64| {
+        let (taken, left) = rest.split_at_checked(usize::try_from(size).ok()?)?;
+        rest = left;
+        Some(taken)
+    };
+    let actors = take(actors.checked_mul(32)?)?.as_chunks::<32>().0;
+    let terms = take(terms.checked_mul(16)?)?.as_chunks::<16>().0;
+    // A size is one more than the length, and zero without the part.
+    let mut part = |size: u64| match size.checked_sub(1) {
+        Some(size) => take(size).map(Some),
+        None => Some(None),
+    };
+    let parts = [part(sizes[0])?, part(sizes[1])?];
+    // The lowest bit of this length tells whether the diagnostics share the bytes of the clock.
+    take(sizes[2].saturating_sub(1) / 2)?;
+    let heads = take_dots(&mut rest, actors, heads)?;
+    let (mut found, mut dots) = (Vec::new(), Vec::new());
+    for _ in 0..quads {
+        let mut ids = [0; 3];
+        for id in &mut ids {
+            let place = usize::try_from(take_number(&mut rest)?).ok()?;
+            *id = u128::from_be_bytes(*terms.get(place)?);
+        }
+        // Without dots of its own a quad has those of the one before it.
+        let count = take_number(&mut rest)?;
+        if count > 0 {
+            dots = take_dots(&mut rest, actors, count)?;
+        }
+        found.push((ids, dots.clone()));
+    }
+    (format == ROW_FORMAT && rest.is_empty()).then_some((parts, heads, found))
+}
+
+fn take_dots(rest: &mut &[u8], actors: &[[u8; 32]], count: u64) -> Option<Vec<Dot>> {
+    let dot = |_| {
+        let actor = usize::try_from(take_number(rest)?).ok()?;
+        Some(Dot {
+            actor: craqle::ActorId::from_bytes(*actors.get(actor)?),
+            counter: take_number(rest)?,
+        })
+    };
+    (0..count).map(dot).collect()
+}
+
+fn take_number(rest: &mut &[u8]) -> Option<u64> {
+    let (number, left) = postcard::take_from_bytes(rest).ok()?;
+    *rest = left;
+    Some(number)
+}
+
+pub(crate) fn graph_clock(bytes: &[u8]) -> Result<VectorClock, ExplorerError> {
+    postcard::from_bytes(bytes)
+        .map_err(|error| ExplorerError::Decode(format!("graph clock: {error}")))
+}
+
+/// Craqle's stored graph metadata; any other length is malformed.
+pub(crate) fn graph_meta(bytes: &[u8]) -> Result<GraphMeta, ExplorerError> {
     let malformed = |reason: String| ExplorerError::Decode(format!("graph metadata: {reason}"));
     let (meta, rest) = postcard::take_from_bytes::<GraphMeta>(bytes)
         .map_err(|error| malformed(error.to_string()))?;
     if !rest.is_empty() {
         return Err(malformed(format!("{} trailing bytes", rest.len())));
     }
-    Ok(meta.clock)
+    Ok(meta)
 }
 
 fn encode_cursor(payload: CursorPayload) -> Result<Vec<u8>, ExplorerError> {
@@ -368,7 +441,7 @@ fn encode_cursor(payload: CursorPayload) -> Result<Vec<u8>, ExplorerError> {
         .map_err(|error| ExplorerError::Decode(format!("applied cursor: {error}")))
 }
 
-fn decode_cursor(topic: &TopicId, bytes: &[u8]) -> Result<CursorPayload, ExplorerError> {
+pub(crate) fn decode_cursor(topic: &TopicId, bytes: &[u8]) -> Result<CursorPayload, ExplorerError> {
     let envelope: CursorEnvelope = postcard::from_bytes(bytes)
         .map_err(|error| ExplorerError::Decode(format!("applied cursor: {error}")))?;
     let payload = postcard::to_allocvec(&envelope.payload)
@@ -409,37 +482,29 @@ fn actor_overlap(
         .collect()
 }
 
-/// Fjall recovers a database only where its version marker exists and creates one anywhere else.
-fn fjall_database(path: &Path) -> bool {
-    path.join("version").is_file()
-}
-
 /// The actors Aruna writes this document's graph with locally, each with its derivation: the
 /// node id, and per logged event its materialization actor and the document actor its node
 /// starts there. These are domain-separated hashes, so none is an Irokle topic actor.
 fn local_writers(
-    database_path: &Path,
+    db: &Database,
     document_id: Ulid,
 ) -> Result<BTreeMap<[u8; 32], String>, ExplorerError> {
-    let db = OptimisticTxDatabase::builder(database_path).open()?;
-    // Runs before the repair writes: a newer release's graph is not this release's to change.
-    super::node_layout::refuse_newer(super::node_layout::stored_layout(&db)?)?;
-    let state = topic_rows::persisted_node_state(&db)?
+    let state = topic_rows::persisted_node_state(db)?
         .ok_or_else(|| ExplorerError::Refused("node has no stored identity".to_string()))?;
     let node_id = iroh::SecretKey::from_bytes(&state.net_secret_key).public();
     let mut writers = BTreeMap::from([(*node_id.as_bytes(), "this node".to_string())]);
-    // Opening a missing keyspace would create it.
-    if !db.keyspace_exists(EVENT_LOG_KEYSPACE) {
+    let Some(events) = db.existing_keyspace(EVENT_LOG_KEYSPACE)? else {
         return Ok(writers);
-    }
-    let events = db.keyspace(EVENT_LOG_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let read = db.read_tx();
+    };
+    let read = db.snapshot();
     for entry in read.prefix(&events, event_log_prefix(document_id)) {
         let (key, value) = entry.into_inner()?;
         let event: MetadataEventRecord = postcard::from_bytes(&value)
             .map_err(|error| ExplorerError::Decode(format!("metadata event: {error}")))?;
         let id = event.event_id;
-        if key.as_ref() != event_log_key(document_id, id).as_ref() {
+        if event.record.document_id != document_id
+            || key.as_ref() != logged_event_key(&event).as_ref()
+        {
             return Err(ExplorerError::Decode(format!(
                 "metadata event {id} is stored under another key"
             )));
@@ -477,7 +542,7 @@ fn branch_view(epoch: u64, genesis: &OpId, clock: &ActorClock) -> BranchView {
 
 #[cfg(test)]
 thread_local! {
-    /// Runs right before the cursor write, so a test can check that both stores stay locked.
+    /// Runs right before the cursor write, so a test can check that the database stays locked.
     static BEFORE_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }

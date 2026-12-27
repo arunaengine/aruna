@@ -263,6 +263,7 @@ fn decision() -> AdminDocumentEvent {
         origin_node_id: plan.coordinator,
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
+        known_clocks: None,
         actor: Actor {
             node_id: plan.coordinator,
             user_id: auth().user_id,
@@ -399,11 +400,12 @@ fn deleted_group_republished() {
     assert_eq!(operation.stage, DeleteStage::Publish);
 }
 
+// A deletion from before the history of the realm has no event left to publish, and all know it.
 #[test]
-fn lost_decision_unavailable() {
+fn old_decision_answers() {
     let record = stored_record(GroupDeletePhase::Deleted, false);
     let (_, turn) = routed((None, Some(record)));
-    assert!(matches!(turn, Err(GroupDeletionError::Unavailable(_))));
+    assert_eq!(turn, Ok(Next::Done(())));
 }
 
 #[test]

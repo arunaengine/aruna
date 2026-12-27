@@ -8,7 +8,10 @@ use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::types::{Key, TxnId};
 use aruna_storage::storage::handle::StorageHandle;
+use aruna_storage::storage::lifecycle::{CACHE_BYTES, SLOW_CALL};
+use aruna_storage::storage::persistence::FjallPersistPolicy;
 use aruna_storage::storage::worker::FjallStorage;
+use commonstorage::DatabaseKind;
 
 const KEYSPACE: &str = "admin_document_state";
 
@@ -70,8 +73,18 @@ fn committed(event: &Event) -> bool {
 
 #[tokio::test]
 async fn long_txn_conflicts() {
+    for kind in DatabaseKind::DURABLE {
+        println!("database: {kind}");
+        conflict_long_txn(*kind).await;
+    }
+}
+
+async fn conflict_long_txn(kind: DatabaseKind) {
     let dir = tempfile::tempdir().expect("temp dir");
-    let storage = FjallStorage::open_test(dir.path().to_str().expect("path")).expect("storage");
+    let (path, policy) = (dir.path().to_str(), FjallPersistPolicy::Buffer);
+    let path = path.expect("path");
+    let storage =
+        FjallStorage::open_database(kind, path, policy, CACHE_BYTES, SLOW_CALL).expect("storage");
     write(&storage, "state", "v0", None).await;
 
     let long = start_txn(&storage, false).await;

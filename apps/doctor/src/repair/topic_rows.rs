@@ -3,23 +3,26 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::bundle::{refuse_old_stores, refuse_retired};
 use crate::explorer::ExplorerError;
 use aruna_core::document::DocumentOutboxRecord;
-use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
+use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE, SYNC_SPACE_PREFIX};
 use aruna_core::structs::identity::node_state::PersistedNodeState;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::sync_quarantine::{QUARANTINE_USAGE_KEY, SyncQuarantineUsage};
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
-use irokle::{FjallStorage, Storage, TopicId};
-use std::path::Path;
+use commonstorage::{Database, Durability, Keyspace, KeyspaceOptions, Readable};
+use irokle::storage::StoragePressure;
+use irokle::{DatabaseStorage, Storage, TopicId};
 
 /// Rows one purge transaction deletes: large, since each step rescans the rows earlier steps
 /// deleted, but within irokle's 128 MiB transaction buffer.
 const PURGE_STEP: usize = 250_000;
 /// Block cache for the purge; the 32 MiB default rereads each table block per removed op.
-const PURGE_CACHE: u64 = 1 << 30;
-/// Fan-out cursors of the document sync store.
+pub(super) const PURGE_CACHE: u64 = 1 << 30;
+/// Fan-out cursors of document sync.
 const FANOUT_KEYSPACE: &str = "document-sync-fanout";
+/// Marks of the events this node published, by topic id.
+const PUBLISHED_KEYSPACE: &str = "document-sync-published";
 
 /// Rows of the node database to delete, and the topics to purge after they are gone.
 #[derive(Default)]
@@ -33,31 +36,29 @@ pub(super) struct InfoCleanup {
 
 /// The node database keyspaces the cleanup reads and writes.
 pub(super) struct InfoRows<'a> {
-    pub(super) applied: &'a OptimisticTxKeyspace,
-    pub(super) quarantine: &'a OptimisticTxKeyspace,
-    pub(super) usage: &'a OptimisticTxKeyspace,
-    pub(super) outbox: &'a OptimisticTxKeyspace,
+    pub(super) applied: &'a Keyspace,
+    pub(super) quarantine: &'a Keyspace,
+    pub(super) usage: &'a Keyspace,
+    pub(super) outbox: &'a Keyspace,
 }
 
-pub(super) fn cursor_key(topic_id: &TopicId) -> Vec<u8> {
+pub(crate) fn cursor_key(topic_id: &TopicId) -> Vec<u8> {
     [b"topic-cursor/".as_slice(), topic_id.as_bytes()].concat()
 }
 
 /// The realm of the node, or `None` before it joined one.
-pub(super) fn node_realm(db: &OptimisticTxDatabase) -> Result<Option<RealmId>, ExplorerError> {
+pub(super) fn node_realm(db: &Database) -> Result<Option<RealmId>, ExplorerError> {
     Ok(persisted_node_state(db)?.map(|state| state.realm_id))
 }
 
 /// The node's stored identity, or `None` before it has one.
 pub(super) fn persisted_node_state(
-    db: &OptimisticTxDatabase,
+    db: &Database,
 ) -> Result<Option<PersistedNodeState>, ExplorerError> {
-    // Opening a missing keyspace would create it.
-    if !db.keyspace_exists(NODE_STATE_KEYSPACE) {
+    let Some(states) = db.existing_keyspace(NODE_STATE_KEYSPACE)? else {
         return Ok(None);
-    }
-    let states = db.keyspace(NODE_STATE_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let Some(state) = db.read_tx().get(&states, NODE_STATE_KEY)? else {
+    };
+    let Some(state) = db.snapshot().get(&states, NODE_STATE_KEY)? else {
         return Ok(None);
     };
     postcard::from_bytes::<PersistedNodeState>(&state)
@@ -67,12 +68,12 @@ pub(super) fn persisted_node_state(
 
 /// Collects the cursor, quarantine and `queued` outbox rows of `topics` in the node database.
 pub(super) fn topic_rows(
-    db: &OptimisticTxDatabase,
+    db: &Database,
     topics: &[TopicId],
     rows: InfoRows<'_>,
     mut queued: impl FnMut(&DocumentOutboxRecord) -> bool,
 ) -> Result<InfoCleanup, ExplorerError> {
-    let read = db.read_tx();
+    let read = db.snapshot();
     let mut cleanup = InfoCleanup {
         topics: topics.to_vec(),
         ..InfoCleanup::default()
@@ -110,20 +111,37 @@ pub(super) fn topic_rows(
     Ok(cleanup)
 }
 
-/// Purges `topics` and their fan-out cursors from the document sync store, in order. Returns ops
-/// and cursors deleted.
+/// The document sync rows in the open node database. Refuses a node that never stored any.
+pub(super) fn open_sync(db: &Database) -> Result<DatabaseStorage, ExplorerError> {
+    if let Some(folder) = db.path() {
+        refuse_old_stores(folder, &folder.join("craqle"))?;
+    }
+    refuse_retired(db)?;
+    // Opening them writes rows, and an inspection writes none. A migrated node has no such row
+    // before its first start.
+    let records = db.existing_keyspace(&format!("{SYNC_SPACE_PREFIX}records"))?;
+    if records.map_or(Ok(true), |records| records.is_empty())? {
+        let reason = "the node never stored any document sync rows";
+        return Err(ExplorerError::Refused(reason.to_string()));
+    }
+    let (durability, pressure) = (Durability::SyncAll, StoragePressure::default());
+    let sync = DatabaseStorage::open_shared(db.clone(), SYNC_SPACE_PREFIX, durability, pressure)?;
+    Ok(sync)
+}
+
+/// Purges `topics` with their fan-out cursors and marks from the document sync rows, in order.
+/// Returns ops and cursors deleted.
 pub(super) fn purge_topics(
-    sync_path: &Path,
+    storage: &DatabaseStorage,
     topics: &[TopicId],
 ) -> Result<(usize, usize), ExplorerError> {
     if topics.is_empty() {
         return Ok((0, 0));
     }
-    let db = OptimisticTxDatabase::builder(sync_path)
-        .cache_size(PURGE_CACHE)
-        .open()?;
-    let fanout = db.keyspace(FANOUT_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let storage = FjallStorage::from_database(db.clone())?;
+    let name = format!("{SYNC_SPACE_PREFIX}{FANOUT_KEYSPACE}");
+    let fanout = (storage.database()).keyspace(&name, KeyspaceOptions::default())?;
+    let name = format!("{SYNC_SPACE_PREFIX}{PUBLISHED_KEYSPACE}");
+    let marks = (storage.database()).keyspace(&name, KeyspaceOptions::default())?;
     let (mut ops, mut cursors) = (0, 0);
     for topic_id in topics {
         for provisional in storage.provisional_topics()? {
@@ -135,6 +153,8 @@ pub(super) fn purge_topics(
             fanout.remove(cursor_key(topic_id))?;
             cursors += 1;
         }
+        // Without its cursor the topic applies again, and a mark would leave out the own events.
+        marks.remove(topic_id.as_bytes())?;
         ops += storage.purge_topic(topic_id, PURGE_STEP)?;
     }
     Ok((ops, cursors))
@@ -157,7 +177,7 @@ pub(super) mod tests {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
     }
 
-    pub(in crate::repair) fn genesis(storage: &FjallStorage, topic_id: TopicId) {
+    pub(in crate::repair) fn genesis(storage: &DatabaseStorage, topic_id: TopicId) {
         let signer = Ed25519Signer::from_bytes(&[5u8; 32]);
         let genesis = TopicGenesis {
             event_type_id: "test".to_string(),

@@ -13,20 +13,20 @@ use crate::document::{
 use crate::errors::ConversionError;
 use crate::id::NodeId;
 use crate::keyspaces::{
-    COMMIT_MESSAGE_KEYSPACE, CREATE_ACCEPTANCE_KEYSPACE, DEAD_LETTER_KEYSPACE,
-    DOCUMENT_CONFLICT_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE,
-    DOCUMENT_LIFECYCLE_KEYSPACE, DOCUMENT_STATE_KEYSPACE, EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE,
-    GRAPH_LIFECYCLE_KEYSPACE, IRI_INDEX_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
-    MATERIALIZATION_STATUS_KEYSPACE, METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE,
-    NOTIFICATION_INBOX_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
-    PRUNE_INDEX_KEYSPACE, PRUNE_JOB_KEYSPACE, RAW_BUDGET_KEYSPACE, SHARD_MANIFEST_KEYSPACE,
-    SUBJECT_INDEX_KEYSPACE, SYNC_CONFLICT_KEYSPACE, SYNC_REVISION_KEYSPACE, UPDATED_INDEX_KEYSPACE,
-    VALIDATION_STATUS_KEYSPACE, WATCH_SUBSCRIPTIONS_KEYSPACE,
+    COMMIT_MESSAGE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE,
+    DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE,
+    DOCUMENT_STATE_KEYSPACE, EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
+    GROUP_UPDATED_KEYSPACE, HIDDEN_RECORD_KEYSPACE, IRI_INDEX_KEYSPACE,
+    MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE, METADATA_INDEX_KEYSPACE,
+    NOTIFICATION_INBOX_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE, PATH_CLAIM_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE, PRUNE_INDEX_KEYSPACE, PRUNE_JOB_KEYSPACE, RECENT_INDEX_KEYSPACE,
+    SHARD_MANIFEST_KEYSPACE, SUBJECT_INDEX_KEYSPACE, SYNC_CONFLICT_KEYSPACE,
+    SYNC_REVISION_KEYSPACE, VALIDATION_STATUS_KEYSPACE, WATCH_SUBSCRIPTIONS_KEYSPACE,
 };
 use crate::metadata::{
     DeadLetterRecord, EventSize, GraphLifecycleRecord, GraphPruneRecord, IriIndexRecord,
-    MaterializationStatusRecord, MetadataEventRecord, MetadataLifecycleRecord,
-    MetadataMaterializationRecord, ProfileValidationStatus, RawOriginBudget,
+    MaterializationStatusRecord, MetadataDeleteRecord, MetadataEventRecord,
+    MetadataLifecycleRecord, MetadataMaterializationRecord, ProfileValidationStatus,
 };
 use crate::reducer::{AdminConflict, AdminDocumentState};
 use crate::structs::execution::notification::{
@@ -88,36 +88,101 @@ pub fn metadata_registry_key(group_id: GroupId, document_id: Ulid) -> Key {
     ByteView::from(bytes)
 }
 
-/// Registry index key: `updated_at_ms (big-endian) || document_id`. It omits a realm prefix while
-/// nodes are single-realm and registry-complete; multi-realm support must add one.
-pub fn updated_index_key(updated_at_ms: u64, document_id: Ulid) -> Key {
+/// `group_id || updated_at_ms (big-endian) || document_id`.
+pub fn group_updated_key(group_id: GroupId, updated_at_ms: u64, document_id: Ulid) -> Key {
+    let mut bytes = Vec::with_capacity(40);
+    bytes.extend_from_slice(&group_id.to_bytes());
+    bytes.extend_from_slice(&updated_at_ms.to_be_bytes());
+    bytes.extend_from_slice(&document_id.to_bytes());
+    ByteView::from(bytes)
+}
+
+/// The group, time and document of a [`group_updated_key`].
+pub fn parse_group_updated(key: &[u8]) -> Result<(GroupId, u64, Ulid), ConversionError> {
+    let key: &[u8; 40] = key.try_into()?;
+    let updated_at_ms = u64::from_be_bytes(key[16..24].try_into()?);
+    let document_id = Ulid::from_bytes(key[24..].try_into()?);
+    Ok((
+        Ulid::from_bytes(key[..16].try_into()?),
+        updated_at_ms,
+        document_id,
+    ))
+}
+
+/// `updated_at_ms (big-endian) || document_id`.
+pub fn recent_index_key(updated_at_ms: u64, document_id: Ulid) -> Key {
     let mut bytes = Vec::with_capacity(24);
     bytes.extend_from_slice(&updated_at_ms.to_be_bytes());
     bytes.extend_from_slice(&document_id.to_bytes());
     ByteView::from(bytes)
 }
 
-pub fn parse_updated_key(key: &[u8]) -> Result<(u64, Ulid), ConversionError> {
-    if key.len() != 24 {
-        return Err(ConversionError::InvalidLength(format!(
-            "expected 24-byte metadata updated index key, got {}",
-            key.len()
-        )));
-    }
+/// The time and document of a [`recent_index_key`].
+pub fn parse_recent_key(key: &[u8]) -> Result<(u64, Ulid), ConversionError> {
+    let key: &[u8; 24] = key.try_into()?;
     let updated_at_ms = u64::from_be_bytes(key[..8].try_into()?);
-    let document_id = Ulid::from_bytes(key[8..24].try_into()?);
-    Ok((updated_at_ms, document_id))
+    Ok((updated_at_ms, Ulid::from_bytes(key[8..].try_into()?)))
 }
 
-/// The timestamp-index entry for a registry record. Written in the same batch as
-/// the record so the new key is atomic; the prior key (at the old timestamp) is
-/// left for lazy cleanup, which only ever over-lists and never under-lists.
-pub fn updated_index_entry(record: &MetadataRegistryRecord) -> (KeySpace, Key, Value) {
-    (
-        UPDATED_INDEX_KEYSPACE,
-        updated_index_key(record.updated_at_ms, record.document_id),
-        ByteView::from(Vec::new()),
-    )
+/// The value of a [`group_updated_key`] row: whether everybody may read the record, and its shard.
+fn group_updated_value(record: &MetadataRegistryRecord) -> Value {
+    let mut bytes = Vec::with_capacity(21);
+    bytes.push(u8::from(record.public));
+    bytes.extend_from_slice(&record.placement.strategy_id.to_bytes());
+    bytes.extend_from_slice(&record.placement.shard.to_be_bytes());
+    ByteView::from(bytes)
+}
+
+/// Whether everybody may read the record of a [`group_updated_key`] row, and its shard.
+pub fn parse_updated_value(value: &[u8]) -> Result<(bool, PlacementRef), ConversionError> {
+    let bytes: [u8; 21] = value.try_into()?;
+    let [public, place @ ..] = bytes;
+    let (strategy_id, shard) = place.split_at(16);
+    let placement = PlacementRef {
+        strategy_id: Ulid::from_bytes(strategy_id.try_into()?),
+        shard: u32::from_be_bytes(shard.try_into()?),
+    };
+    Ok((public != 0, placement))
+}
+
+/// The start of the rows that claim the normalized `document_path` in a group: the zero byte
+/// parts them from longer paths.
+pub fn path_claim_prefix(group_id: GroupId, document_path: &str) -> Vec<u8> {
+    [&group_id.to_bytes()[..], document_path.as_bytes(), &[0]].concat()
+}
+
+/// The claim a record makes on its path; the value is the event that made it.
+pub fn path_claim_entry(record: &MetadataRegistryRecord) -> (KeySpace, Key, Value) {
+    let event_id = record.establishing_event_id.to_bytes().to_vec();
+    (PATH_CLAIM_KEYSPACE, path_claim_key(record), event_id.into())
+}
+
+fn path_claim_key(record: &MetadataRegistryRecord) -> Key {
+    let mut bytes = path_claim_prefix(record.group_id, &record.document_path);
+    bytes.extend_from_slice(&record.document_id.to_bytes());
+    ByteView::from(bytes)
+}
+
+/// One row of the claims index.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PathClaim<'a> {
+    pub document_path: &'a str,
+    pub document_id: Ulid,
+    pub event_id: Ulid,
+}
+
+/// Reads a row of [`path_claim_entry`].
+pub fn parse_path_claim<'a>(
+    (key, value): (&'a [u8], &[u8]),
+) -> Result<PathClaim<'a>, ConversionError> {
+    let invalid = || ConversionError::InvalidLength(format!("a path claim of {} bytes", key.len()));
+    let (rest, document_id) = key.split_last_chunk::<16>().ok_or_else(invalid)?;
+    let path = rest.get(16..).and_then(|path| path.strip_suffix(&[0]));
+    Ok(PathClaim {
+        document_path: std::str::from_utf8(path.ok_or_else(invalid)?).map_err(|_| invalid())?,
+        document_id: Ulid::from_bytes(*document_id),
+        event_id: Ulid::from_bytes(value.try_into()?),
+    })
 }
 
 pub fn metadata_registry_prefix(group_id: GroupId) -> Key {
@@ -157,10 +222,6 @@ pub fn iri_reference_document(key: &[u8]) -> Option<Ulid> {
     Some(Ulid::from_bytes(bytes))
 }
 
-pub fn create_acceptance_key(document_id: Ulid) -> Key {
-    metadata_document_key(document_id)
-}
-
 pub fn graph_lifecycle_key(graph_iri: &str) -> Key {
     ByteView::from(blake3::hash(graph_iri.as_bytes()).as_bytes().to_vec())
 }
@@ -173,15 +234,53 @@ pub fn event_log_prefix(document_id: Ulid) -> Key {
     ByteView::from(document_id.to_bytes().to_vec())
 }
 
-pub fn event_log_key(document_id: Ulid, event_id: Ulid) -> Key {
+/// The log key of a document's create event. A document accepts one create, so its key names the
+/// document alone: a lookup without the event id finds it, and it sorts before all later events.
+pub fn create_event_key(document_id: Ulid) -> Key {
+    event_log_prefix(document_id)
+}
+
+/// The key of one event of a document: its log row, unless it is the create, and its side rows.
+pub fn document_event_key(document_id: Ulid, event_id: Ulid) -> Key {
     let mut bytes = Vec::with_capacity(32);
     bytes.extend_from_slice(&document_id.to_bytes());
     bytes.extend_from_slice(&event_id.to_bytes());
     ByteView::from(bytes)
 }
 
+/// The key the event log holds `event` under.
+pub fn logged_event_key(event: &MetadataEventRecord) -> Key {
+    let document_id = event.record.document_id;
+    match event.is_create() {
+        true => create_event_key(document_id),
+        false => document_event_key(document_id, event.event_id),
+    }
+}
+
+/// The two log rows an event known by its id alone can be in, for [`logged_event_value`].
+pub fn logged_event_reads(document_id: Ulid, event_id: Ulid) -> [(KeySpace, Key); 2] {
+    [
+        document_event_key(document_id, event_id),
+        create_event_key(document_id),
+    ]
+    .map(|key| (EVENT_LOG_KEYSPACE, key))
+}
+
+/// Takes the two values of an event's [`logged_event_reads`] and answers the row that holds it.
+/// The create row holds another event when it starts with another event id.
+pub fn logged_event_value(
+    event_id: Ulid,
+    values: &mut impl Iterator<Item = Option<Value>>,
+) -> Option<Value> {
+    let (later, create) = (values.next().flatten(), values.next().flatten());
+    let other = |value: &Value| {
+        postcard::take_from_bytes::<Ulid>(value).is_ok_and(|(logged, _)| logged != event_id)
+    };
+    later.or(create.filter(|value| !other(value)))
+}
+
 pub fn pending_projection_key(document_id: Ulid, event_id: Ulid) -> Key {
-    event_log_key(document_id, event_id)
+    document_event_key(document_id, event_id)
 }
 
 pub fn pending_projection_target(key: &[u8]) -> Option<(Ulid, Ulid)> {
@@ -223,13 +322,6 @@ pub fn profile_validation_key(document_id: Ulid) -> Key {
 
 pub fn raw_revision_key(document_id: Ulid) -> Key {
     ByteView::from(document_id.to_bytes().to_vec())
-}
-
-pub fn raw_budget_key(document_id: Ulid, node_id: NodeId) -> Key {
-    let mut bytes = Vec::with_capacity(48);
-    bytes.extend_from_slice(&document_id.to_bytes());
-    bytes.extend_from_slice(node_id.as_bytes());
-    ByteView::from(bytes)
 }
 
 pub fn document_job_prefix(document_id: Ulid) -> Key {
@@ -369,25 +461,22 @@ pub fn create_event_entry(
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
         EVENT_LOG_KEYSPACE,
-        event_log_key(event.record.document_id, event.event_id),
+        logged_event_key(event),
         postcard::to_allocvec(event)?.into(),
     ))
 }
 
-/// The event log row of `event` and its size row, which are always written together.
+/// The event log row of `event` and, unless it is the create, its size row, which are always
+/// written together.
 pub fn logged_event_entries(
     event: &MetadataEventRecord,
 ) -> Result<Vec<(KeySpace, Key, Value)>, ConversionError> {
     let log = create_event_entry(event)?;
-    let size = EventSize {
-        node_id: event.node_id,
-        bytes: log.2.len() as u64,
-    };
-    let size = (
-        EVENT_SIZE_KEYSPACE,
-        log.1.clone(),
-        postcard::to_allocvec(&size)?.into(),
-    );
+    if event.is_create() {
+        return Ok(vec![log]);
+    }
+    let size = postcard::to_allocvec(&EventSize::of(event)?)?;
+    let size = (EVENT_SIZE_KEYSPACE, log.1.clone(), size.into());
     Ok(vec![log, size])
 }
 
@@ -398,18 +487,8 @@ pub fn commit_message_entry(
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
         COMMIT_MESSAGE_KEYSPACE,
-        event_log_key(event.record.document_id, event.event_id),
+        document_event_key(event.record.document_id, event.event_id),
         postcard::to_allocvec(message)?.into(),
-    ))
-}
-
-pub fn raw_budget_entry(
-    budget: &RawOriginBudget,
-) -> Result<(KeySpace, Key, Value), ConversionError> {
-    Ok((
-        RAW_BUDGET_KEYSPACE,
-        raw_budget_key(budget.document_id, budget.node_id),
-        postcard::to_allocvec(budget)?.into(),
     ))
 }
 
@@ -420,16 +499,6 @@ pub fn profile_validation_entry(
         VALIDATION_STATUS_KEYSPACE,
         profile_validation_key(status.document_id),
         postcard::to_allocvec(status)?.into(),
-    ))
-}
-
-pub fn create_acceptance_entry(
-    event: &MetadataEventRecord,
-) -> Result<(KeySpace, Key, Value), ConversionError> {
-    Ok((
-        CREATE_ACCEPTANCE_KEYSPACE,
-        create_acceptance_key(event.record.document_id),
-        postcard::to_allocvec(event)?.into(),
     ))
 }
 
@@ -454,6 +523,7 @@ pub fn create_projection_entries(
     let mut entries = logged_event_entries(event)?;
     entries.push(pending_projection_entry(event));
     entries.extend(checkpoint_entry(event));
+    entries.extend(event.is_create().then(|| path_claim_entry(&event.record)));
     Ok(entries)
 }
 
@@ -466,7 +536,7 @@ pub fn checkpoint_entry(event: &MetadataEventRecord) -> Option<(KeySpace, Key, V
     .then(|| {
         (
             crate::keyspaces::METADATA_CHECKPOINT_KEYSPACE,
-            event_log_key(event.record.document_id, event.event_id),
+            document_event_key(event.record.document_id, event.event_id),
             ByteView::from(Vec::new()),
         )
     })
@@ -556,18 +626,38 @@ pub fn shard_manifest_entry(
     )))
 }
 
-/// Manifest row for a metadata document lifecycle record, built from the same
-/// revision change its sidecar carries so the manifest and the sidecar agree.
-pub fn lifecycle_manifest_entry(
-    record: &MetadataLifecycleRecord,
-    delete_actor: NodeId,
-    placement: PlacementRef,
-) -> Result<Option<(KeySpace, Key, Value)>, ConversionError> {
-    let target = DocumentTarget::MetadataDocumentLifecycle {
-        document_id: record.document_id(),
-    };
-    let change = lifecycle_revision_change(record, delete_actor, placement);
-    shard_manifest_entry(&target, &change)
+/// The one row that holds the newest revision of a metadata document or its persistent id: its
+/// entry in the shard manifest, or a sync revision while no shard governs it.
+pub fn shard_revision_entry(
+    target: &DocumentTarget,
+    change: &DocumentChange,
+) -> Result<(KeySpace, Key, Value), ConversionError> {
+    match shard_manifest_entry(target, change)? {
+        Some(entry) => Ok(entry),
+        None => sync_revision_entry(target, change),
+    }
+}
+
+/// The row a [`shard_revision_entry`] of `target` under `placement` is written to.
+pub fn shard_revision_read(target: &DocumentTarget, placement: &PlacementRef) -> (KeySpace, Key) {
+    match *placement == PlacementRef::NIL || !target.uses_shard_topic() {
+        true => (SYNC_REVISION_KEYSPACE, sync_revision_key(target)),
+        false => (
+            SHARD_MANIFEST_KEYSPACE,
+            shard_manifest_key(placement, target),
+        ),
+    }
+}
+
+/// The revision a row of [`shard_revision_read`] holds.
+pub fn shard_revision_value(
+    space: KeySpace,
+    value: &[u8],
+) -> Result<DocumentSyncRevision, ConversionError> {
+    Ok(match space {
+        SHARD_MANIFEST_KEYSPACE => postcard::from_bytes::<ShardManifestEntry>(value)?.revision,
+        _ => postcard::from_bytes::<DocumentChange>(value)?.current,
+    })
 }
 
 pub fn sync_conflict_entry(
@@ -586,9 +676,21 @@ pub fn lifecycle_revision_change(
     delete_actor: NodeId,
     placement: PlacementRef,
 ) -> DocumentChange {
+    let deleted = |event: &MetadataDeleteRecord| DocumentChange {
+        base: None,
+        current: DocumentSyncRevision {
+            generation: event.tombstone.updated_at_ms,
+            event_id: event.event_id,
+            actor: delete_actor,
+            updated_at_ms: event.tombstone.updated_at_ms,
+        },
+        kind: DocumentChangeKind::Delete,
+        placement,
+    };
     match record {
         MetadataLifecycleRecord::Upsert { event }
-        | MetadataLifecycleRecord::UpsertWithMessage { event, .. } => DocumentChange {
+        | MetadataLifecycleRecord::UpsertWithMessage { event, .. }
+        | MetadataLifecycleRecord::Create { event, .. } => DocumentChange {
             base: None,
             current: DocumentSyncRevision {
                 generation: event.record.updated_at_ms,
@@ -599,39 +701,8 @@ pub fn lifecycle_revision_change(
             kind: DocumentChangeKind::Upsert,
             placement,
         },
-        MetadataLifecycleRecord::Delete { event } => DocumentChange {
-            base: None,
-            current: DocumentSyncRevision {
-                generation: event.tombstone.updated_at_ms,
-                event_id: event.event_id,
-                actor: delete_actor,
-                updated_at_ms: event.tombstone.updated_at_ms,
-            },
-            kind: DocumentChangeKind::Delete,
-            placement,
-        },
-    }
-}
-
-/// Build the revision carried by a graph lifecycle outbox event. Graph
-/// lifecycle records do not own an event id, so the sync event id is supplied
-/// by the outbox publisher and becomes the deterministic tie-breaker.
-pub fn graph_revision_change(
-    record: &GraphLifecycleRecord,
-    event_id: Ulid,
-    actor: NodeId,
-    placement: PlacementRef,
-) -> DocumentChange {
-    DocumentChange {
-        base: None,
-        current: DocumentSyncRevision {
-            generation: record.updated_at_ms,
-            event_id,
-            actor,
-            updated_at_ms: record.updated_at_ms,
-        },
-        kind: DocumentChangeKind::Upsert,
-        placement,
+        MetadataLifecycleRecord::Delete { event } => deleted(event),
+        MetadataLifecycleRecord::DeleteSeen { delete } => deleted(&delete.newest),
     }
 }
 
@@ -644,7 +715,7 @@ pub fn lifecycle_revision_entry(
         document_id: record.document_id(),
     };
     let change = lifecycle_revision_change(record, delete_actor, placement);
-    sync_revision_entry(&target, &change)
+    shard_revision_entry(&target, &change)
 }
 
 pub fn materialization_status_entry(
@@ -870,23 +941,10 @@ pub fn registry_write_entries(
             metadata_document_key(record.document_id),
             record_bytes,
         ),
-        (
-            METADATA_HOLDERS_KEYSPACE,
-            metadata_registry_key(record.group_id, record.document_id),
-            postcard::to_allocvec(&record.holder_node_ids)?.into(),
-        ),
-        updated_index_entry(record),
+        group_updated_entry(record),
+        recent_index_entry(record),
+        path_claim_entry(record),
     ])
-}
-
-/// The timestamp-index key of a record being removed. Only the record itself
-/// carries the `updated_at_ms` half of the key, so the row must be read before
-/// the delete batch is built or the key leaks with no later write to supersede it.
-pub fn updated_index_delete(record: &MetadataRegistryRecord) -> (KeySpace, Key) {
-    (
-        UPDATED_INDEX_KEYSPACE,
-        updated_index_key(record.updated_at_ms, record.document_id),
-    )
 }
 
 pub fn registry_delete_entries(record: &MetadataRegistryRecord) -> Vec<(KeySpace, Key)> {
@@ -899,11 +957,70 @@ pub fn registry_delete_entries(record: &MetadataRegistryRecord) -> Vec<(KeySpace
         ),
         (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id)),
         (
-            METADATA_HOLDERS_KEYSPACE,
-            metadata_registry_key(group_id, document_id),
+            GROUP_UPDATED_KEYSPACE,
+            group_updated_key(group_id, record.updated_at_ms, document_id),
         ),
-        updated_index_delete(record),
+        (
+            RECENT_INDEX_KEYSPACE,
+            recent_index_key(record.updated_at_ms, document_id),
+        ),
+        (PATH_CLAIM_KEYSPACE, path_claim_key(record)),
     ]
+}
+
+/// The registry record of a hidden document, which no reader looks for.
+pub fn hidden_record_entry(
+    record: &MetadataRegistryRecord,
+) -> Result<(KeySpace, Key, Value), ConversionError> {
+    let (space, key) = hidden_record_row(record.document_id);
+    Ok((space, key, postcard::to_allocvec(record)?.into()))
+}
+
+/// Who deleted a document on this node, kept beside its hidden record until it returns.
+pub fn deletion_author_entry(
+    (document_id, event_id): (Ulid, Ulid),
+    user_id: &UserId,
+) -> Result<(KeySpace, Key, Value), ConversionError> {
+    let key = document_event_key(document_id, event_id);
+    Ok((
+        HIDDEN_RECORD_KEYSPACE,
+        key,
+        postcard::to_allocvec(user_id)?.into(),
+    ))
+}
+
+pub fn hidden_record_row(document_id: Ulid) -> (KeySpace, Key) {
+    (HIDDEN_RECORD_KEYSPACE, metadata_document_key(document_id))
+}
+
+/// The rows that find a record by its group, its time and its path.
+pub fn registry_index_entries(record: &MetadataRegistryRecord) -> [(KeySpace, Key, Value); 3] {
+    [
+        group_updated_entry(record),
+        recent_index_entry(record),
+        path_claim_entry(record),
+    ]
+}
+
+fn group_updated_entry(record: &MetadataRegistryRecord) -> (KeySpace, Key, Value) {
+    let key = group_updated_key(record.group_id, record.updated_at_ms, record.document_id);
+    (GROUP_UPDATED_KEYSPACE, key, group_updated_value(record))
+}
+
+fn recent_index_entry(record: &MetadataRegistryRecord) -> (KeySpace, Key, Value) {
+    let key = recent_index_key(record.updated_at_ms, record.document_id);
+    (RECENT_INDEX_KEYSPACE, key, ByteView::from(Vec::new()))
+}
+
+/// The index rows of `before` that no longer lead to the record once it is `after`.
+pub fn stale_index_deletes(
+    before: &MetadataRegistryRecord,
+    after: &MetadataRegistryRecord,
+) -> Vec<(KeySpace, Key)> {
+    let kept = registry_delete_entries(after);
+    let mut deletes = registry_delete_entries(before);
+    deletes.retain(|row| !kept.contains(row));
+    deletes
 }
 
 #[cfg(test)]

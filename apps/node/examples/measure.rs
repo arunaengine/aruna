@@ -23,7 +23,11 @@ use aruna_core::events::{Event, GroupEvent, GroupResult, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::{API_STATE_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE};
+use aruna_core::keyspaces::{
+    API_STATE_KEYSPACE, APPLIED_SYNC_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE,
+    MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+};
 use aruna_core::operation::Operation;
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::execution::notification::{
@@ -51,15 +55,18 @@ use aruna_ops_identity::sync::notification_outbox::{
 use aruna_p2p::NetHandle;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_storage::storage::handle::StorageHandle;
-use aruna_storage::storage::worker::FjallStorage;
+use aruna_storage::storage::persistence::FjallPersistPolicy;
 use aruna_test_harness::projection::project_logged_events;
+use commonstorage::KeyspaceOptions;
 use convergence::{NO_PROGRESS_TIMEOUT, wait_empty_queues, wait_for_visibility};
 use futures_util::StreamExt;
+use futures_util::future::join_all;
 use tempfile::TempDir;
+use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, sleep};
 use topology::{
     BoxError, TestNode, WriterSettings, build_realm_nodes, init_logging, make_runtime,
-    mixed_payload, node_targets, run_writers, scaffold_payload, shutdown_nodes,
+    mixed_payload, node_targets, open_store, run_writers, scaffold_payload, shutdown_nodes,
 };
 use ulid::Ulid;
 
@@ -70,7 +77,12 @@ const SPREAD_WRITERS: usize = 64;
 const SPREAD_DOCS: usize = 16;
 const SAMPLE_DOCS: usize = 100;
 const DRAIN_WRITERS: usize = 32;
-const DRAIN_DOCS: usize = 128;
+const DRAIN_DOCS: usize = 512;
+const SCALE_DOCS: usize = 18_432;
+const SCALE_POLL: Duration = Duration::from_millis(100);
+const SCALE_QUIET: usize = 20;
+const VISIBLE_BATCH: usize = 64;
+const VISIBLE_POLL: Duration = Duration::from_millis(20);
 const TAIL_WRITERS: usize = 24;
 const TAIL_DOCS: usize = 500;
 const TAIL_PERIOD: Duration = Duration::from_millis(40);
@@ -98,13 +110,17 @@ fn main() -> Result<(), BoxError> {
 
 /// Workloads in run order; each runs in its own child process, so the nodes, stores and
 /// background tasks of one workload cannot slow down or starve the next one.
-const WORKLOADS: [&str; 10] = [
+const WORKLOADS: [&str; 14] = [
     "create-1",
     "create-8",
     "create-32",
     "create-64",
     "spread",
     "converge",
+    "scale-1",
+    "scale-3",
+    "scale-6",
+    "scale-12",
     "tail",
     "outbox",
     "single",
@@ -195,6 +211,9 @@ async fn run_workload(workload: &str) -> Result<(), BoxError> {
             .position(|&level| level == writers)
             .ok_or("unknown writer level")?;
         return measure_creates(91 + level as u8, writers).await;
+    }
+    if let Some(nodes) = workload.strip_prefix("scale-") {
+        return measure_scale(nodes.parse()?).await;
     }
     match workload {
         "spread" => measure_spread().await,
@@ -311,20 +330,25 @@ async fn measure_drain() -> Result<(), BoxError> {
     let nodes = build_realm_nodes(&realm_id, REALM_NODES).await?;
     let result = converge_all(realm_id, &nodes).await;
     shutdown_nodes(nodes).await;
-    let (docs, seconds) = result?;
+    let (docs, create_seconds, seconds) = result?;
     report(
         "metadata_converge",
-        &format!("writers={DRAIN_WRITERS}"),
+        &format!("writers={DRAIN_WRITERS} create_seconds={create_seconds:.3}"),
         docs,
         seconds,
     );
     Ok(())
 }
 
-async fn converge_all(realm_id: RealmId, nodes: &[TestNode]) -> Result<(usize, f64), BoxError> {
+async fn converge_all(
+    realm_id: RealmId,
+    nodes: &[TestNode],
+) -> Result<(usize, f64, f64), BoxError> {
     let targets = node_targets(nodes);
     let started = Instant::now();
-    let created = run_writers(
+    let stages = std::env::var("MEASURE_STAGES").is_ok();
+    let watch = stages.then(|| tokio::spawn(print_stages(contexts(nodes), started)));
+    let mut created = run_writers(
         &WriterSettings {
             realm_id,
             group_id: Ulid::generate(),
@@ -337,11 +361,210 @@ async fn converge_all(realm_id: RealmId, nodes: &[TestNode]) -> Result<(usize, f
         &targets,
     )
     .await?;
+    let create_seconds = started.elapsed().as_secs_f64();
+    created.sort_by_key(|(_, _, at)| *at);
     let pairs = pairs_of(&created);
     let all = contexts(nodes);
-    wait_for_visibility(&all, &pairs).await?;
+    wait_nodes_visible(&all, &pairs).await?;
     wait_empty_queues(&all).await?;
-    Ok((pairs.len(), started.elapsed().as_secs_f64()))
+    let seconds = started.elapsed().as_secs_f64();
+    if let Some(watch) = watch {
+        watch.abort();
+    }
+    Ok((pairs.len(), create_seconds, seconds))
+}
+
+/// The work of one document in a realm of `count` nodes, which create the same documents
+/// together. The nodes share one machine, so only the processor time and the entries per document
+/// tell how the throughput of separate nodes grows with their number.
+async fn measure_scale(count: usize) -> Result<(), BoxError> {
+    let realm_id = RealmId([126u8; 32]);
+    let nodes = build_realm_nodes(&realm_id, count).await?;
+    let result = scale_all(realm_id, &nodes).await;
+    shutdown_nodes(nodes).await;
+    let (documents, detail, seconds) = result?;
+    report("metadata_scale", &detail, documents, seconds);
+    Ok(())
+}
+
+async fn scale_all(
+    realm_id: RealmId,
+    nodes: &[TestNode],
+) -> Result<(usize, String, f64), BoxError> {
+    let settings = WriterSettings {
+        realm_id,
+        group_id: Ulid::generate(),
+        label: "scale".to_string(),
+        period: None,
+        payload: mixed_payload,
+    };
+    let per_writer = SCALE_DOCS / DRAIN_WRITERS;
+    let (started, processor) = (Instant::now(), processor_seconds());
+    let stages = std::env::var("MEASURE_STAGES").is_ok();
+    let watch = stages.then(|| tokio::spawn(print_stages(contexts(nodes), started)));
+    let created = run_writers(&settings, DRAIN_WRITERS, per_writer, &node_targets(nodes)).await?;
+    // All work is done once no queue and no node's documents have changed for a while.
+    let (mut seen, mut ended, mut quiet) = ((0, 0), (started.elapsed(), processor), 0);
+    while quiet < SCALE_QUIET {
+        sleep(SCALE_POLL).await;
+        let mut waiting = 0;
+        let mut entries = 0;
+        for context in contexts(nodes) {
+            let database = context.storage_handle.database().ok_or("no database")?;
+            let count = move |space: &str| {
+                let rows = database.keyspace(space, KeyspaceOptions::default());
+                rows.map_or(0, |rows| rows.iter().count())
+            };
+            let counts = tokio::task::spawn_blocking(move || {
+                let queues = [
+                    SYNC_OUTBOX_KEYSPACE,
+                    PENDING_PROJECTION_KEYSPACE,
+                    APPLIED_SYNC_KEYSPACE,
+                    MATERIALIZATION_JOB_KEYSPACE,
+                    MATERIALIZATION_CAPTURE_KEYSPACE,
+                ];
+                let waiting: usize = queues.into_iter().map(&count).sum();
+                (waiting, count(DOCUMENT_INDEX_KEYSPACE))
+            });
+            let (queued, documents) = counts.await?;
+            waiting += queued;
+            entries += documents;
+        }
+        if (waiting, entries) != seen {
+            (seen, quiet) = ((waiting, entries), 0);
+            ended = (started.elapsed(), processor_seconds());
+        } else {
+            quiet += 1;
+        }
+    }
+    if let Some(watch) = watch {
+        watch.abort();
+    }
+    let documents = created.len();
+    if std::env::var("MEASURE_ROWS").is_ok() {
+        print_rows(&nodes[0].context, documents).await?;
+    }
+    let (elapsed, ended) = ended;
+    let work = (ended - processor) * 1000.0 / documents as f64;
+    let detail = format!(
+        "nodes={} waiting={} entries_per_document={:.2} processor_ms_per_document={work:.2}",
+        nodes.len(),
+        seen.0,
+        seen.1 as f64 / documents as f64,
+    );
+    Ok((documents, detail, elapsed.as_secs_f64()))
+}
+
+/// Prints for each keyspace of a node how many rows and bytes one document adds.
+async fn print_rows(context: &DriverContext, documents: usize) -> Result<(), BoxError> {
+    let database = context.storage_handle.database().ok_or("no database")?;
+    let counted = tokio::task::spawn_blocking(move || -> Result<Vec<_>, BoxError> {
+        let mut counted = Vec::new();
+        for space in database.keyspace_names()? {
+            let rows = database.keyspace(&space, KeyspaceOptions::default())?;
+            let (mut count, mut bytes) = (0usize, 0usize);
+            for row in rows.iter() {
+                let (key, value) = row.into_inner()?;
+                (count, bytes) = (count + 1, bytes + key.len() + value.len());
+            }
+            counted.push((space, count, bytes));
+        }
+        Ok(counted)
+    });
+    for (space, count, bytes) in counted.await?? {
+        let (rows, bytes) = (count as f64 / documents as f64, bytes / documents);
+        if rows >= 0.01 {
+            println!("rows keyspace={space} per_document={rows:.2} bytes={bytes}");
+        }
+    }
+    Ok(())
+}
+
+/// The processor time this process has used so far; zero where the system does not tell it.
+fn processor_seconds() -> f64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let fields = stat.rsplit(')').next().unwrap_or_default();
+    let ticks: Vec<f64> = (fields.split_whitespace().skip(11).take(2))
+        .filter_map(|field| field.parse().ok())
+        .collect();
+    // Linux counts these in hundredths of a second on all platforms the nodes run on.
+    ticks.iter().sum::<f64>() / 100.0
+}
+
+/// Prints once a second how many rows wait in each queue on the way of a document, and how many
+/// documents each node has logged and entered.
+async fn print_stages(contexts: Vec<Arc<DriverContext>>, started: Instant) {
+    const STAGES: [(&str, &str); 7] = [
+        ("outbox", SYNC_OUTBOX_KEYSPACE),
+        ("logged", EVENT_LOG_KEYSPACE),
+        ("unprojected", PENDING_PROJECTION_KEYSPACE),
+        ("followups", APPLIED_SYNC_KEYSPACE),
+        ("entered", DOCUMENT_INDEX_KEYSPACE),
+        ("jobs", MATERIALIZATION_JOB_KEYSPACE),
+        ("captures", MATERIALIZATION_CAPTURE_KEYSPACE),
+    ];
+    loop {
+        let at = started.elapsed().as_secs_f64();
+        for (node, context) in contexts.iter().enumerate() {
+            let Some(database) = context.storage_handle.database() else {
+                return;
+            };
+            let counts = tokio::task::spawn_blocking(move || {
+                STAGES.map(|(name, space)| {
+                    let rows = database.keyspace(space, KeyspaceOptions::default());
+                    let rows = rows.map_or(0, |rows| rows.iter().count());
+                    format!("{name}={rows}")
+                })
+            });
+            let counts = counts.await.unwrap_or_default().join(" ");
+            println!("stages second={at:.1} node={node} {counts}");
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Checks all nodes at once and the documents in their order. While one is on its way, only that
+/// one is asked for, so that the check neither holds the run up nor loads the nodes.
+async fn wait_nodes_visible(
+    contexts: &[Arc<DriverContext>],
+    pairs: &[(GroupId, Ulid)],
+) -> Result<(), BoxError> {
+    let mut checks = JoinSet::new();
+    for (context, pairs) in contexts
+        .iter()
+        .map(|context| (context.clone(), pairs.to_vec()))
+    {
+        checks.spawn(async move {
+            for batch in pairs.chunks(VISIBLE_BATCH) {
+                let (mut missing, mut progress) = (batch.to_vec(), Instant::now());
+                let mut waiting = false;
+                while !missing.is_empty() {
+                    let asked = if waiting { 1 } else { missing.len() };
+                    let reads = missing[..asked].iter().map(|(group_id, document_id)| {
+                        let read = GetDocumentOperation::new(*group_id, *document_id);
+                        drive(read, context.as_ref())
+                    });
+                    let mut hidden = join_all(reads).await.into_iter().map(|read| read.is_err());
+                    let before = missing.len();
+                    missing.retain(|_| hidden.next().unwrap_or(true));
+                    waiting = missing.len() == before;
+                    if !waiting {
+                        progress = Instant::now();
+                    } else if progress.elapsed() > NO_PROGRESS_TIMEOUT {
+                        return Err(format!("{} documents stay hidden", missing.len()));
+                    }
+                    if waiting {
+                        sleep(VISIBLE_POLL).await;
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+    while let Some(checked) = checks.join_next().await {
+        checked??;
+    }
+    Ok(())
 }
 
 /// The propagation tail load: paced writers while a sampler creates one probe document
@@ -749,7 +972,8 @@ async fn measure_objects(single: &Node) -> Result<(), BoxError> {
 /// One node outside any realm with production storage and a file system blob backend.
 async fn spawn_single() -> Result<Node, BoxError> {
     let dir = tempfile::tempdir()?;
-    let storage = FjallStorage::open(dir.path().to_str().ok_or("invalid storage path")?)?;
+    let path = dir.path().to_str().ok_or("invalid storage path")?;
+    let storage = open_store(path, FjallPersistPolicy::default())?;
     let blob_root = dir.path().join("blobstore");
     std::fs::create_dir_all(&blob_root)?;
     let net = NetHandle::new(aruna_runner::testing::local_net(), storage.clone()).await?;
@@ -802,7 +1026,8 @@ fn read_failed() -> IoError {
 /// another, and the same reads as one effect group.
 async fn measure_runner() -> Result<(), BoxError> {
     let dir = tempfile::tempdir()?;
-    let storage = FjallStorage::open(dir.path().to_str().ok_or("invalid storage path")?)?;
+    let path = dir.path().to_str().ok_or("invalid storage path")?;
+    let storage = open_store(path, FjallPersistPolicy::default())?;
     let writes = (0..RUNNER_READS)
         .map(|index| {
             let key = format!("runner/{index:04}").into_bytes();

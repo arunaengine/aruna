@@ -10,7 +10,7 @@ use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::federation::{FederationSettings, valid_federation_url};
 use aruna_core::id_mint::IdMint;
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::reducer::paths::{CONFIG_FEDERATION_PATH, config_oidc_path};
+use aruna_core::reducer::paths::config_oidc_path;
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::storage_entries::{
     conflict_write_entries, reducer_state_entry, stale_conflict_deletes,
@@ -330,7 +330,7 @@ impl ProviderWrite {
         let admin_event = reducer_state.apply_operation(
             &self.config.actor,
             operation,
-            self.write.ids.mint(self.write.now_ms),
+            self.write.ids.mint_event(self.write.now_ms),
         )?;
         // Materialized reducer state keeps local and replicated conflict outcomes equal.
         apply_reducer_provider(&mut document, &reducer_state, self.provider_id());
@@ -341,7 +341,7 @@ impl ProviderWrite {
                 AdminDocumentOperation::ConfigFederationSet {
                     settings: Box::new(settings),
                 },
-                self.write.ids.mint(self.write.now_ms),
+                self.write.ids.mint_event(self.write.now_ms),
             )?);
             apply_reducer_federation(&mut document, &reducer_state);
             self.federation_changed = true;
@@ -384,10 +384,6 @@ impl ProviderWrite {
         document: &RealmConfigDocument,
         reducer_state: &AdminDocumentState,
     ) -> Result<Option<FederationSettings>, SetProviderError> {
-        // Two saved settings that conflict wait for a person: a write here would drop one of them.
-        if (reducer_state.conflicts).contains_key(CONFIG_FEDERATION_PATH) {
-            return Ok(None);
-        }
         let Some(current) = document.federation.as_ref() else {
             return Ok(None);
         };

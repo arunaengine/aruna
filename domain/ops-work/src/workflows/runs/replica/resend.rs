@@ -3,15 +3,16 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::rows::{SettleRowsOperation, SettledRow};
 use std::collections::{BTreeSet, VecDeque};
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::RUN_DELIVERY_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::workflow_run::{decode_owed, encode_owed, run_key};
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::types::Key;
+use aruna_core::types::{Key, Value};
 use tracing::warn;
 use ulid::Ulid;
 
@@ -28,7 +29,7 @@ const ROWS: usize = 256;
 pub struct ResendOwedOperation {
     local: (NodeId, RealmId),
     after: Option<Key>,
-    rows: VecDeque<(Ulid, BTreeSet<NodeId>)>,
+    rows: VecDeque<(Ulid, Owed, Value)>,
     away: BTreeSet<NodeId>,
     step: ResendStep,
 }
@@ -36,9 +37,13 @@ pub struct ResendOwedOperation {
 #[derive(Debug, PartialEq)]
 enum ResendStep {
     Page,
-    Send(Ulid, BTreeSet<NodeId>),
+    /// The run, its replicas still owed the entry, and the stored row.
+    Send(Ulid, Owed, Value),
     Settle,
 }
+
+/// What a delivery row holds: its count of misses and the holders.
+type Owed = (u64, BTreeSet<NodeId>);
 
 impl Operation for ResendOwedOperation {
     type Output = ();
@@ -56,12 +61,16 @@ impl Operation for ResendOwedOperation {
                 // A row that does not read names no run or holder, so it is passed over.
                 let readable = rows.iter().filter_map(|(key, value)| {
                     let id = <[u8; 16]>::try_from(&key[..]).ok()?;
-                    Some((Ulid::from_bytes(id), decode_owed(value).ok()?))
+                    Some((
+                        Ulid::from_bytes(id),
+                        decode_owed(value).ok()?,
+                        value.clone(),
+                    ))
                 });
                 self.rows.extend(readable);
                 self.next_row()
             }
-            ResendStep::Send(run_id, owed) => {
+            ResendStep::Send(run_id, (misses, owed), seen) => {
                 let left: BTreeSet<NodeId> = match result.child::<SendReport, CatalogError>()? {
                     Ok(sent) => {
                         let skipped = owed.intersection(&self.away).copied();
@@ -77,20 +86,27 @@ impl Operation for ResendOwedOperation {
                         return self.next_row();
                     }
                 };
-                // The row goes once no holder lacks the copy, else it keeps the holders `left`.
+                // The row goes once no holder lacks the copy, else it keeps the holders `left`. One
+                // that a newer copy wrote meanwhile stays for the next pass.
                 let key = run_key(run_id);
-                let call = match left.is_empty() {
-                    true => IoCall::Delete(vec![(RUN_DELIVERY_KEYSPACE, key)]),
+                let write = match left.is_empty() {
+                    true => None,
                     false if left == owed => return self.next_row(),
                     false => {
-                        let row = (RUN_DELIVERY_KEYSPACE, key, encode_owed(&left).into());
-                        IoCall::Write(vec![row])
+                        let left = encode_owed(misses, &left).into();
+                        Some((RUN_DELIVERY_KEYSPACE, key.clone(), left))
                     }
                 };
-                Ok(Next::Call(call))
+                let settle = SettleRowsOperation::new(vec![SettledRow {
+                    space: RUN_DELIVERY_KEYSPACE,
+                    key,
+                    seen,
+                    write,
+                }]);
+                Ok(Next::Call(settle.into_call()))
             }
             ResendStep::Settle => {
-                result.done()?;
+                result.child::<(), IoError>()??;
                 self.next_row()
             }
         }
@@ -111,13 +127,13 @@ impl ResendOwedOperation {
     /// Sends the next row's copy to its holders that missed none in this pass, or reads the next
     /// page once every row of this one is done.
     fn next_row(&mut self) -> Result<Next<()>, CatalogError> {
-        while let Some((run_id, owed)) = self.rows.pop_front() {
-            let targets: BTreeSet<NodeId> = owed.difference(&self.away).copied().collect();
+        while let Some((run_id, owed, seen)) = self.rows.pop_front() {
+            let targets: BTreeSet<NodeId> = owed.1.difference(&self.away).copied().collect();
             if targets.is_empty() {
                 continue;
             }
             let send = ReplicateLogOperation::new(run_id, self.local, 0).with_peers(targets);
-            self.step = ResendStep::Send(run_id, owed);
+            self.step = ResendStep::Send(run_id, owed, seen);
             return Ok(Next::Call(IoCall::child(send)));
         }
         match self.after.is_some() {

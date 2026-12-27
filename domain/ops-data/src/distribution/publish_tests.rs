@@ -7,14 +7,18 @@ use aruna_core::document::DocumentOutboxRecord;
 use aruna_core::events::StorageEvent;
 use aruna_core::handle::Handle;
 use aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE;
+use aruna_core::node::state::{SetDrainOperation, restored_row};
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use aruna_core::structs::storage::distribution::presets::replica_layout;
+use aruna_core::structs::storage::distribution::request::PublishRefusal;
 use aruna_core::structs::storage::distribution::snapshot::install;
 use aruna_core::structs::storage::distribution::statement::{SetRoot, Statement, StatementKind};
 use aruna_core::structs::storage::distribution::{DistributionConfig, DistributionSettings};
 use aruna_core::types::Value;
 use aruna_ops_identity::sync::outbox::record::{outbox_key, write_outbox_effect};
+use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::effect_adapters::queue_lag::probe_outbox_lag;
+use aruna_runner::testing::write_entries;
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
 
@@ -115,7 +119,76 @@ fn view_value(snapshot: DistributionSnapshot) -> Value {
 fn begin(operation: &mut PublishOperation, values: [Option<Value>; 4]) -> PublishNext {
     assert_eq!(operation.transaction(), TransactionMode::Write);
     operation.first().unwrap();
-    operation.next(IoResult::Values(values.into()))
+    let mut values = Vec::from(values);
+    values.extend([None, None]);
+    operation.next(IoResult::Values(values))
+}
+
+// Peers may hold later revisions of a publisher that was restored. It signs none of its own before
+// it has heard from them, or two revisions of one number would end the set.
+#[test]
+fn restored_publisher_waits() {
+    let created = next_snapshot(realm(), None, &create()).unwrap();
+    let settings = DistributionRequest::ChangeSettings {
+        settings: DistributionSettings::default(),
+    };
+    let time = |ms: u64| Some(Value::from(ms.to_be_bytes().to_vec()));
+    let begun = |restored, contact| {
+        let mut operation = operation(PUBLISHER, settings.clone());
+        operation.first().unwrap();
+        let view = Some(view_value(created.clone()));
+        let values = vec![view, None, Some(config_value()), None, restored, contact];
+        operation.next(IoResult::Values(values))
+    };
+    assert_eq!(begun(time(300), None), Err(PublishError::Behind));
+    assert_eq!(begun(time(300), time(299)), Err(PublishError::Behind));
+    let refusal = PublishRefusal::from(PublishError::Behind);
+    assert!(matches!(refusal, PublishRefusal::Unavailable(_)));
+    for (restored, contact) in [(time(300), time(300)), (None, None), (None, time(1))] {
+        let check = begun(restored, contact);
+        assert!(matches!(check, Ok(Next::Call(IoCall::Read(_)))));
+    }
+    // A set it does not know yet may be one it made after the backup; only a new one is its own.
+    let unknown = |request| {
+        let mut operation = operation(PUBLISHER, request);
+        operation.first().unwrap();
+        let values = vec![None, None, Some(config_value()), None, time(300), None];
+        operation.next(IoResult::Values(values))
+    };
+    assert_eq!(unknown(settings.clone()), Err(PublishError::Behind));
+    let check = unknown(create());
+    assert!(matches!(check, Ok(Next::Call(IoCall::Read(_)))));
+}
+
+// Undraining compute deletes the restore mark, also before the node has heard from a peer.
+#[tokio::test]
+async fn undrained_publisher_waits() {
+    let context = DriverContext::storage_only(MemoryStorage::open());
+    let created = next_snapshot(realm(), None, &create()).unwrap();
+    let time = Value::from(300u64.to_be_bytes().to_vec());
+    let settings = DistributionRequest::ChangeSettings {
+        settings: DistributionSettings::default(),
+    };
+    let publish = operation(PUBLISHER, settings);
+    let config = publish.config_target();
+    let set_key = root().set_id().to_bytes().to_vec().into();
+    let ((mark_space, mark), [(time_space, time_key), _]) = (restored_row(), behind_rows());
+    let rows = vec![
+        (DISTRIBUTION_KEYSPACE, set_key, view_value(created)),
+        (
+            config.storage_keyspace(),
+            config.storage_key(),
+            config_value(),
+        ),
+        (mark_space, mark, time.clone()),
+        (time_space, time_key, time),
+    ];
+    write_entries(&context.storage_handle, rows).await;
+    assert_eq!(
+        drive(SetDrainOperation::new(false), &context).await,
+        Ok(true)
+    );
+    assert_eq!(drive(publish, &context).await, Err(PublishError::Behind));
 }
 
 fn signed_reply(next: PublishNext) -> IoResult {

@@ -15,15 +15,18 @@ use std::sync::atomic::Ordering;
 use aruna_core::effects::{IterEnd, IterStart, StorageEffect};
 use aruna_core::errors::StorageError;
 use aruna_core::events::StorageEvent;
+use aruna_core::handle::CommitPart;
 use aruna_core::keyspaces::{NODE_STATS_KEYSPACE, USAGE_PREIMAGE_KEYSPACE};
+use aruna_core::node::state::{author_series_row, decode_series};
 use aruna_core::structs::storage::usage::{
     USAGE_COMPLETE_KEY, USAGE_SHADOW_PREFIX, dirty_share_key, usage_shadow_key,
 };
 use byteview::ByteView;
+use commonstorage::{Database, Error, ErrorKind, WriteTransaction};
 use tracing::warn;
 use ulid::Ulid;
 
-use super::faults::{Fault, FaultPlan, Verdict, WatchedCall, failed};
+use super::faults::{Fault, FaultPlan, Pause, Verdict, WatchedCall, failed};
 use super::handle::{
     CleanupEntry, CleanupKind, MAX_CLEANUP_ATTEMPTS, StorageHandle, cleanup_effect, effect_txn_id,
     finish_cleanup, observe_cleanup, storage_effect_mutates,
@@ -58,10 +61,16 @@ impl MemoryStorage {
     /// The store a restart finds: the committed rows of `ended` behind a new handle, without its
     /// open transactions. `ended` keeps none of them.
     pub fn reopen(ended: &StorageHandle) -> StorageHandle {
-        let handle = Self::open();
+        let mut handle = Self::open();
         if let (Some(ended), Some(opened)) = (&ended.memory, &handle.memory) {
-            let rows = std::mem::take(&mut ended.0.lock().rows);
-            opened.0.lock().rows = rows;
+            let mut ended = ended.0.lock();
+            ended.attached.clear();
+            let rows = std::mem::take(&mut ended.rows);
+            let mut opened = opened.0.lock();
+            let (space, key) = author_series_row();
+            let row = rows.get(space, &key, rows.sequence);
+            handle.author_series = decode_series(row.as_deref()).expect("the series decodes");
+            (opened.rows, opened.database) = (rows, ended.database.clone());
         }
         handle
     }
@@ -79,6 +88,21 @@ impl MemoryStorage {
         (handle.memory.as_ref())
             .map(|memory| memory.0.lock().faults.calls())
             .unwrap_or_default()
+    }
+
+    /// Lets `at` calls of `handle` pass and holds the next one back until the pause is resumed.
+    pub fn pause(handle: &StorageHandle, at: usize) -> Pause {
+        (handle.memory.as_ref())
+            .map(|memory| memory.0.lock().faults.pause(at))
+            .unwrap_or_default()
+    }
+
+    /// Lets every call of `handle` wait for a number of scheduler turns drawn from `seed`, so the
+    /// calls of tasks that share the store interleave as the seed says.
+    pub fn shuffle(handle: &StorageHandle, seed: u64) {
+        if let Some(memory) = handle.memory.as_ref() {
+            memory.0.lock().faults.shuffle(seed);
+        }
     }
 
     /// Returns once a fault ended the node of `handle`.
@@ -136,6 +160,8 @@ impl MemoryStore {
         Self(Mutex::new(State {
             rows: Committed::default(),
             txns: HashMap::new(),
+            database: Database::memory(),
+            attached: HashMap::new(),
             commits: 0,
             usage: HashMap::new(),
             config_txns: HashSet::new(),
@@ -147,6 +173,48 @@ impl MemoryStore {
             metrics: handle.metrics.clone(),
             faults: FaultPlan::default(),
         }))
+    }
+
+    /// Waits for the drawn turns, and when the next call is the one a test holds back.
+    pub(super) async fn wait_turn(&self) {
+        let turns = self.0.lock().faults.turns();
+        for _ in 0..turns {
+            tokio::task::yield_now().await;
+        }
+        let pause = self.0.lock().faults.waits();
+        if let Some(pause) = pause {
+            pause.hold().await;
+        }
+    }
+
+    pub(super) fn database(&self) -> Database {
+        self.0.lock().database.clone()
+    }
+
+    /// The latest committed values of these rows, which this store keeps beside its database.
+    pub(super) fn stored_rows(&self, reads: &[(&'static str, ByteView)]) -> Vec<Option<ByteView>> {
+        let state = self.0.lock();
+        let latest = state.rows.sequence;
+        let rows = reads.iter();
+        rows.map(|(key_space, key)| state.rows.get(key_space, key, latest))
+            .collect()
+    }
+
+    /// Opens a write transaction that commits together with `txn` and ends `part`.
+    pub(super) fn attach(
+        &self,
+        txn: WriteTransaction,
+        part: Box<dyn CommitPart>,
+    ) -> Result<Ulid, StorageError> {
+        let mut state = self.0.lock();
+        match state.start(false) {
+            StorageEvent::TransactionStarted { txn_id } => {
+                state.attached.insert(txn_id, (txn, part));
+                Ok(txn_id)
+            }
+            StorageEvent::Error { error } => Err(error),
+            _ => Err(StorageError::InvalidEffect),
+        }
     }
 
     /// Whether a fault ended the node, so nobody hears an answer any more.
@@ -207,6 +275,9 @@ impl Txn {
 struct State {
     rows: Committed,
     txns: HashMap<Ulid, Txn>,
+    /// Where backends keep rows of their own, and their transactions that are open.
+    database: Database,
+    attached: HashMap<Ulid, (WriteTransaction, Box<dyn CommitPart>)>,
     /// Write commits applied so far, the sequence a commit answers.
     commits: u64,
     usage: HashMap<Ulid, PendingChanges>,
@@ -518,8 +589,9 @@ impl State {
         };
         let bounds = byte_bounds(bounds);
         let snapshot = self.mark(txn_id, key_space, &bounds)?;
+        let backwards = matches!(start, Some(IterStart::Before(_)));
         collect_page(
-            self.scan(txn_id, key_space, snapshot, &bounds, false),
+            self.scan(txn_id, key_space, snapshot, &bounds, backwards),
             limit,
             |row| row,
         )
@@ -594,6 +666,7 @@ impl State {
             return StorageEvent::Error { error };
         }
         self.usage.remove(&txn_id);
+        self.attached.remove(&txn_id);
         self.txn_rows.remove(&txn_id);
         self.usage_views.remove(&txn_id);
         self.config_txns.remove(&txn_id);
@@ -613,6 +686,7 @@ impl State {
         }
         let config_txn = self.config_txns.remove(&txn_id);
         let cached = self.cache.take(txn_id);
+        let attached = self.attached.remove(&txn_id);
         self.usage_views.remove(&txn_id);
         let rows = self.txn_rows.remove(&txn_id).unwrap_or_default();
         let mut txn = match self.txns.remove(&txn_id) {
@@ -638,16 +712,19 @@ impl State {
         let conflict = !txn.changes.is_empty()
             && (txn.reads.iter())
                 .any(|(key_space, bounds)| self.rows.changed(key_space, bounds, txn.snapshot));
-        if !conflict {
+        // The rows of a backend go first, since only their commit may still fail.
+        let attached = commit_attached(attached, conflict);
+        if attached.is_ok() {
             self.commit_rows(txn.changes);
         }
         self.cache.finish(&cached);
-        if config_txn && !conflict {
+        if config_txn && attached.is_ok() {
             self.note_config();
         }
-        if conflict {
-            let error = StorageError::TransactionConflict;
-            return StorageEvent::Error { error };
+        match attached {
+            Ok(Some(part)) => part.publish(),
+            Ok(None) => {}
+            Err(error) => return StorageEvent::Error { error },
         }
         self.commits += 1;
         let sequence = self.commits;
@@ -729,10 +806,14 @@ impl State {
         start: Option<&IterStart>,
         limit: usize,
     ) -> Result<PageResult, StorageError> {
+        let backwards = matches!(start, Some(IterStart::Before(_)));
+        if backwards && is_source(key_space) {
+            return Err(StorageError::InvalidEffect);
+        }
         let page = match page_bounds(prefix, start) {
             Some(bounds) => {
                 let bounds = byte_bounds(bounds);
-                let rows = self.rows.scan(key_space, snapshot, None, &bounds, false);
+                let rows = (self.rows).scan(key_space, snapshot, None, &bounds, backwards);
                 collect_page(rows, limit, |row| row)?
             }
             None => (Vec::new(), None),
@@ -862,6 +943,7 @@ impl State {
     /// Rolls a fenced transaction back and retires its cleanup entry through `Aborted`.
     fn retire(&mut self, txn_id: Ulid) {
         self.usage.remove(&txn_id);
+        self.attached.remove(&txn_id);
         self.txn_rows.remove(&txn_id);
         self.config_txns.remove(&txn_id);
         self.cache.take(txn_id);
@@ -1003,7 +1085,7 @@ impl Committed {
         }
     }
 
-    /// Drops every live row of a keyspace outside optimistic conflict tracking; like Fjall, a
+    /// Drops every live row of a keyspace outside optimistic conflict tracking; as on disk, a
     /// snapshot from `floor` on still reads the old rows, and closed delete histories are pruned.
     fn clear(&mut self, key_space: &str, floor: u64) {
         let Some(space) = self.spaces.get_mut(key_space) else {
@@ -1064,6 +1146,33 @@ impl Iterator for Merge<'_> {
             }
         }
     }
+}
+
+/// Commits the rows of a backend unless the rows beside them already lost a `conflict`, and
+/// answers the part to publish.
+fn commit_attached(
+    attached: Option<(WriteTransaction, Box<dyn CommitPart>)>,
+    conflict: bool,
+) -> Result<Option<Box<dyn CommitPart>>, StorageError> {
+    let Some((txn, part)) = attached else {
+        return match conflict {
+            true => Err(StorageError::TransactionConflict),
+            false => Ok(None),
+        };
+    };
+    let outcome = match conflict {
+        true => Err(Error::new(ErrorKind::Conflict, "a later commit won")),
+        false => txn.commit(),
+    };
+    let Err(error) = outcome else {
+        return Ok(Some(part));
+    };
+    part.refuse(&error);
+    Err(match error.is_unapplied() {
+        true if error.is_conflict() => StorageError::TransactionConflict,
+        true => StorageError::RolledBack(Box::new(StorageError::WriteError(error.to_string()))),
+        false => StorageError::CommitFailed,
+    })
 }
 
 fn sided<'a>(

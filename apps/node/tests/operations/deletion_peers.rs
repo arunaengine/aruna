@@ -32,7 +32,6 @@ async fn connect_fixture(fixture: &mut Fixture, seed: u8) -> NetHandle {
             realm_id: fixture.plan.realm_id,
             discovery_method: DiscoveryMethod::None,
             relay_method: RelayMethod::None,
-            sync_storage_path: Some(fixture.dir.path().join("sync")),
             ..Default::default()
         },
         fixture.context.storage_handle.clone(),
@@ -43,7 +42,7 @@ async fn connect_fixture(fixture: &mut Fixture, seed: u8) -> NetHandle {
         fixture.dir.path().join("metadata"),
         net.node_id(),
         Some(net.document_sync_node()),
-        Some(net.document_sync_database()),
+        fixture.context.storage_handle.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .unwrap();

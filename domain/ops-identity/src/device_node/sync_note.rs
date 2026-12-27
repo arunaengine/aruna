@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::SYNC_STATE_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::types::Key;
 use byteview::ByteView;
 use serde::{Deserialize, Serialize};
@@ -60,6 +60,8 @@ pub enum SyncNote {
     Contact,
     /// The realm did not answer the last contact attempt.
     Failure,
+    /// A run of all sync passes started.
+    Started,
     /// A sync pass finished, which also ends the run it belonged to.
     Finished,
 }
@@ -72,7 +74,7 @@ pub enum NoteError {
 
 /// Records one note in the device sync state at `now_ms`. A failed read or write fails the
 /// note; the state is a view for the owner, and the next note writes it again.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NoteSyncOperation {
     note: SyncNote,
     now_ms: u64,
@@ -95,6 +97,7 @@ impl NoteSyncOperation {
             SyncNote::Failure => {
                 state.last_contact_ms.take()?;
             }
+            SyncNote::Started => state.run_started_ms = Some(self.now_ms),
             SyncNote::Finished => {
                 state.last_contact_ms = Some(self.now_ms);
                 state.last_sync_ms = Some(self.now_ms);
@@ -108,6 +111,10 @@ impl NoteSyncOperation {
 impl Operation for NoteSyncOperation {
     type Output = ();
     type Error = NoteError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 
     fn first(&mut self) -> Result<Next<()>, NoteError> {
         let row = (SYNC_STATE_KEYSPACE, sync_state_key());
@@ -138,6 +145,8 @@ impl Operation for NoteSyncOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aruna_runner::driver::{DriverContext, drive_retry};
+    use aruna_runner::testing::assert_serial;
 
     fn stored(state: &DeviceSyncState) -> IoResult {
         IoResult::Values(vec![Some(postcard::to_allocvec(state).unwrap().into())])
@@ -220,5 +229,25 @@ mod tests {
         assert!(!stale.realm_reachable(now));
         assert!(!stale.run_active(now));
         assert!(!DeviceSyncState::default().realm_reachable(now));
+    }
+
+    // A finished pass noted while a contact is noted is kept.
+    #[tokio::test]
+    async fn finished_note_stays() {
+        let running = DeviceSyncState {
+            run_started_ms: Some(5),
+            ..DeviceSyncState::default()
+        };
+        let state = postcard::to_allocvec(&running).unwrap().into();
+        let note = |note, now_ms| {
+            async move |context: DriverContext| {
+                let note = || NoteSyncOperation::new(note, now_ms);
+                drive_retry(note, &context, b"note").await.unwrap();
+            }
+        };
+        let contact = note(SyncNote::Contact, 4);
+        let finished = note(SyncNote::Finished, 9);
+        let rows = [(SYNC_STATE_KEYSPACE, sync_state_key(), state)];
+        assert_serial(&rows, contact, finished).await;
     }
 }

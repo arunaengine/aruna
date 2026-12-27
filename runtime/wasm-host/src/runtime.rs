@@ -102,6 +102,10 @@ pub struct Compiled {
     pre: InstancePre<Session>,
 }
 
+/// The stack of one plugin run. The node's work for a call of the plugin runs on it too, and an
+/// overflow would end the whole node.
+const STACK_BYTES: usize = 4 * 1024 * 1024;
+
 /// The node plugin runtime. Cloning shares the engine, cache and admission slots.
 #[derive(Clone)]
 pub struct Runtime {
@@ -125,6 +129,7 @@ impl Runtime {
         let mut engine_config = Config::new();
         engine_config.consume_fuel(true);
         engine_config.epoch_interruption(true);
+        engine_config.async_stack_size(STACK_BYTES);
         let engine = Engine::new(&engine_config).map_err(wasm_error)?;
         spawn_ticker(&engine);
         let mut linker = Linker::new(&engine);

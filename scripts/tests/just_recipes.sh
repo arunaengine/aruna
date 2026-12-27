@@ -195,8 +195,8 @@ test_recipe_list() {
       | sort \
       | tr '\n' ' '
   )"
-  check_eq "recipe list is exactly the thirteen public recipes" \
-    "check lint local local-cluster local-cluster-oidc local-new preview preview-no-oidc stop style test test-fast test-fast-workspace " "$names"
+  check_eq "recipe list is exactly the fourteen public recipes" \
+    "check lint local local-cluster local-cluster-oidc local-new preview preview-no-oidc stop style test test-databases test-fast test-fast-workspace " "$names"
 }
 
 test_dry_runs() {

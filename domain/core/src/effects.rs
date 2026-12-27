@@ -158,6 +158,13 @@ pub enum GroupForm {
     /// the operation returns while the window is open join it as new members, and
     /// `GroupEvent::Closed` follows once no member runs or waits.
     Window,
+    /// As `Window`, with each member on a task of its own, so that members that calculate a lot
+    /// share the cores. While the caller holds a scope they stay on its task, under its hold.
+    Tasks,
+    /// As `All` without a deadline, for members that take the same steps for other rows. What
+    /// they ask of storage at the same time, outside a transaction, goes out as one call, and
+    /// graph calls that run at once end together. All members run; `limit` is for graph calls.
+    Set,
 }
 
 #[derive(Debug, PartialEq)]
@@ -881,19 +888,22 @@ pub enum StoragePriority {
     Bulk,
 }
 
-/// Lower bound for a [`StorageEffect::Iter`] scan.
+/// Where a [`StorageEffect::Iter`] scan begins, and whether it runs backwards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IterStart {
     /// Exclusive cursor: iteration begins at the first key greater than this.
     After(Key),
     /// Inclusive seek: iteration begins at this key if it exists.
     At(Key),
+    /// Exclusive cursor of a backward scan: iteration begins at the last key less than this and
+    /// goes down. An [`StorageEffect::IterRange`] cannot run backwards and finds nothing.
+    Before(Key),
 }
 
 impl IterStart {
     pub fn key(&self) -> &Key {
         match self {
-            IterStart::After(key) | IterStart::At(key) => key,
+            IterStart::After(key) | IterStart::At(key) | IterStart::Before(key) => key,
         }
     }
 }
@@ -1091,8 +1101,14 @@ pub struct ShardMembership {
     pub members: Vec<NodeId>,
     pub publishers: Vec<NodeId>,
     pub retained: BTreeSet<NodeId>,
-    pub verified: BTreeSet<irokle::TopicId>,
+    pub limits: std::sync::Arc<ShardLimits>,
 }
+
+/// Where the history of the former holders of each shard topic ends, as they reported it.
+pub type ShardLimits = std::collections::BTreeMap<
+    irokle::TopicId,
+    std::collections::BTreeMap<NodeId, crate::structs::placement::transition::DrainLimit>,
+>;
 
 /// Shard topic work the network side of this node carries out.
 #[derive(Debug, Clone, PartialEq)]
@@ -1125,6 +1141,8 @@ pub enum ShardNetEffect {
     EvictionPending(PlacementRef),
     /// The topic's fingerprint and clock.
     TopicFacts(irokle::TopicId),
+    /// Where this node's own history in the topic ends.
+    OwnPosition(irokle::TopicId),
     /// The hash binding a topic's genesis and the operations at a frontier.
     FrontierRoot {
         topic: irokle::TopicId,

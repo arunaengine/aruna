@@ -26,6 +26,7 @@ use aruna_core::structs::storage::backend_import::WriteIntent;
 use aruna_core::structs::storage::routing::RoutingSnapshot;
 use aruna_ops_identity::auth::request_authorization::BucketAccess;
 use aruna_runner::driver::{drive, node_routing};
+use aruna_runner::testing::{RowChanges, child_changes};
 
 async fn row_value(
     context: &aruna_runner::driver::DriverContext,
@@ -1651,8 +1652,13 @@ mod moving {
         let effects = refused.next(empty_blob());
         past_intent(&mut refused, effects).unwrap();
         let turn = refused.next(blob_event(BlobEvent::Error(BlobError::PathTaken)));
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Delete(_)))));
-        assert_eq!(refused.next(IoResult::Done), Ok(Next::Call(IoCall::Sync)));
+        let Ok(Next::Call(drop)) = turn else {
+            panic!("expected the dropped intents, got {turn:?}");
+        };
+        // An intent another move stored at the path meanwhile stays.
+        let newer = child_changes(drop, |_| Some(Value::from(vec![1])));
+        assert_eq!(newer, RowChanges::default());
+        assert_eq!(refused.next(settled()), Ok(Next::Call(IoCall::Sync)));
         let turn = refused.next(IoResult::Done);
         assert!(refused.written_intent.is_empty());
         assert_eq!(turn, Err(MigrateVersionError::Blob(BlobError::PathTaken)));
@@ -2080,11 +2086,16 @@ mod moving {
             version: None,
             etag: None,
         }));
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Delete(_)))));
-        operation.next(IoResult::Done).unwrap();
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        operation.next(settled()).unwrap();
         let turn = operation.next(IoResult::Done);
         assert!(operation.written_intent.is_empty());
         assert_eq!(turn, Err(MigrateVersionError::Blob(refused())));
+    }
+
+    /// The answer of a child that settled rows.
+    fn settled() -> IoResult {
+        IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())))
     }
 
     /// Drives a rename to its publication rows.
@@ -2222,8 +2233,8 @@ mod moving {
                 continue;
             }
             // Another file at the new name keeps it; the intents go before the move fails.
-            assert!(matches!(effects, Ok(Next::Call(IoCall::Delete(_)))));
-            operation.next(IoResult::Done).unwrap();
+            assert!(matches!(effects, Ok(Next::Call(IoCall::Child(_)))));
+            operation.next(settled()).unwrap();
             let error = MigrateVersionError::Blob(BlobError::PathTaken);
             assert_eq!(operation.next(IoResult::Done), Err(error));
         }

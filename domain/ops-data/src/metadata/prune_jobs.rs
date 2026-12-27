@@ -4,12 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::calls::{IoError, IoResult, Next};
 use aruna_core::errors::ConversionError;
 use aruna_core::keyspaces::PRUNE_JOB_KEYSPACE;
 use aruna_core::metadata::GraphPruneRecord;
 use aruna_core::operation::Operation;
-use aruna_core::rows::{PrefixPages, SettledRow};
+use aruna_core::rows::{PrefixPages, SettleRowsOperation, SettledRow};
 use aruna_core::storage_entries::{graph_prune_entry, graph_prune_key};
 use aruna_core::types::{Key, KeySpace, Value};
 
@@ -28,8 +28,8 @@ pub struct DuePrune {
 #[derive(Debug, PartialEq)]
 enum Step {
     Scan,
-    Write,
-    Delete,
+    /// Waits for the child that repairs the rows still stored as the scan read them.
+    Repair,
 }
 
 /// Reads every prune job, keeps the preferred job of each graph under its canonical key and
@@ -40,16 +40,14 @@ pub struct DuePruneOperation {
     now_ms: u64,
     limit: usize,
     pages: PrefixPages,
-    rows: Vec<(Vec<u8>, GraphPruneRecord)>,
-    malformed: Vec<Vec<u8>>,
-    deletes: Vec<(KeySpace, Key)>,
+    rows: Vec<(Vec<u8>, GraphPruneRecord, Value)>,
+    /// The rows to delete or move to their canonical key.
+    repairs: Vec<SettledRow>,
     step: Step,
     due: Option<DuePrune>,
 }
 
 type DueTurn = Result<Next<DuePrune>, IoError>;
-/// The repair writes and the due jobs of one prune step.
-type PrunePlan = (Vec<(KeySpace, Key, Value)>, DuePrune);
 
 impl DuePruneOperation {
     pub fn new(now_ms: u64, limit: usize) -> Self {
@@ -58,8 +56,7 @@ impl DuePruneOperation {
             limit,
             pages: PrefixPages::new(PRUNE_JOB_KEYSPACE, Key::from(Vec::new()), PRUNE_PAGE),
             rows: Vec::new(),
-            malformed: Vec::new(),
-            deletes: Vec::new(),
+            repairs: Vec::new(),
             step: Step::Scan,
             due: None,
         }
@@ -68,52 +65,49 @@ impl DuePruneOperation {
     fn scanned(&mut self, result: IoResult) -> DueTurn {
         for (key, value) in self.pages.take(result)? {
             match postcard::from_bytes::<GraphPruneRecord>(&value) {
-                Ok(job) => self.rows.push((key.to_vec(), job)),
-                Err(_) => self.malformed.push(key.to_vec()),
+                Ok(job) => self.rows.push((key.to_vec(), job, value)),
+                Err(_) => self.repairs.push(repair(&key, value, None)),
             }
         }
         if !self.pages.done() {
             return Ok(Next::Call(self.pages.call()));
         }
-        let (writes, due) = self.plan()?;
+        let due = self.plan()?;
+        if self.repairs.is_empty() {
+            return Ok(Next::Done(due));
+        }
         self.due = Some(due);
-        self.step = Step::Write;
-        Ok(Next::Call(IoCall::Write(writes)))
+        self.step = Step::Repair;
+        let repairs = SettleRowsOperation::new(std::mem::take(&mut self.repairs));
+        Ok(Next::Call(repairs.into_call()))
     }
 
-    /// The repair writes and the due jobs; the deletes wait for the writes.
-    fn plan(&mut self) -> Result<PrunePlan, IoError> {
+    /// Collects the repairs and answers the due jobs.
+    fn plan(&mut self) -> Result<DuePrune, IoError> {
         let rows = std::mem::take(&mut self.rows);
         let mut preferred: BTreeMap<&str, usize> = BTreeMap::new();
-        for (index, (_, job)) in rows.iter().enumerate() {
+        for (index, (_, job, _)) in rows.iter().enumerate() {
             let current = preferred.entry(job.graph_iri.as_str()).or_insert(index);
             if preferred_job(job, &rows[*current].1) {
                 *current = index;
             }
         }
         let kept: BTreeSet<usize> = preferred.into_values().collect();
-        let mut deletes: Vec<Vec<u8>> = std::mem::take(&mut self.malformed);
-        let mut writes = Vec::new();
         let mut jobs = Vec::new();
-        for (index, (key, job)) in rows.iter().enumerate() {
-            let canonical = graph_prune_key(job).to_vec();
+        for (index, (key, job, seen)) in rows.into_iter().enumerate() {
+            let canonical = graph_prune_key(&job).to_vec();
             if !kept.contains(&index) {
-                deletes.push(key.clone());
+                self.repairs.push(repair(&key, seen, None));
                 continue;
             }
-            if *key != canonical {
-                let entry = graph_prune_entry(job).map_err(|e| IoError::Codec(e.to_string()))?;
-                writes.push(entry);
-                deletes.push(key.clone());
+            if key != canonical {
+                let entry = graph_prune_entry(&job).map_err(|e| IoError::Codec(e.to_string()))?;
+                self.repairs.push(repair(&key, seen, Some(entry)));
             }
-            jobs.push((canonical, job.clone()));
+            jobs.push((canonical, job));
         }
         jobs.sort_by(|left, right| left.0.cmp(&right.0));
-        self.deletes = deletes
-            .into_iter()
-            .map(|key| (PRUNE_JOB_KEYSPACE, Key::from(key)))
-            .collect();
-        Ok((writes, self.due_jobs(jobs)))
+        Ok(self.due_jobs(jobs))
     }
 
     fn due_jobs(&self, jobs: Vec<(Vec<u8>, GraphPruneRecord)>) -> DuePrune {
@@ -157,15 +151,8 @@ impl Operation for DuePruneOperation {
     fn next(&mut self, result: IoResult) -> DueTurn {
         match self.step {
             Step::Scan => self.scanned(result),
-            Step::Write => {
-                result.done()?;
-                self.step = Step::Delete;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            Step::Delete => {
-                result.done()?;
+            Step::Repair => {
+                result.child::<(), IoError>()??;
                 let unfinished = IoError::Unfinished;
                 Ok(Next::Done(self.due.take().ok_or(unfinished)?))
             }
@@ -197,9 +184,21 @@ pub fn settled_prune(
     })
 }
 
+/// The removal of a scanned row, or its move to the entry `write`.
+fn repair(key: &[u8], seen: Value, write: Option<(KeySpace, Key, Value)>) -> SettledRow {
+    SettledRow {
+        space: PRUNE_JOB_KEYSPACE,
+        key: Key::from(key.to_vec()),
+        seen,
+        write,
+    }
+}
+
 #[cfg(test)]
 mod call_tests {
     use super::*;
+    use aruna_core::calls::{ChildOutcome, IoCall};
+    use aruna_runner::testing::{RowChanges, child_changes};
 
     const NOW_MS: u64 = 1_000_000;
 
@@ -229,19 +228,30 @@ mod call_tests {
 
     /// Scans `rows` as one page and returns the repair writes, deletes and the outcome.
     fn scan(rows: Vec<(Key, Value)>, limit: usize) -> Scanned {
-        let mut operation = DuePruneOperation::new(NOW_MS, limit);
-        operation.first().unwrap();
-        let page = IoResult::Page { rows, next: None };
-        let Ok(Next::Call(IoCall::Write(writes))) = operation.next(page) else {
-            panic!("expected the repair writes");
+        let stored: BTreeMap<_, _> = rows.iter().cloned().collect();
+        let scanned = || {
+            let mut operation = DuePruneOperation::new(NOW_MS, limit);
+            operation.first().unwrap();
+            let rows = rows.clone();
+            let turn = operation.next(IoResult::Page { rows, next: None });
+            (operation, turn.unwrap())
         };
-        let Ok(Next::Call(IoCall::Delete(deletes))) = operation.next(IoResult::Done) else {
-            panic!("expected the deletes");
+        let (mut operation, repair) = match scanned() {
+            (_, Next::Done(due)) => return (Vec::new(), Vec::new(), due),
+            (operation, Next::Call(repair)) => (operation, repair),
+            (_, other) => panic!("expected the repairs, got {other:?}"),
         };
-        let Ok(Next::Done(due)) = operation.next(IoResult::Done) else {
+        let changes = child_changes(repair, |key| stored.get(key).cloned());
+        // A row written again since the scan keeps its newer job.
+        if let (_, Next::Call(repair)) = scanned() {
+            let newer = child_changes(repair, |_| Some(Value::from(vec![9])));
+            assert_eq!(newer, RowChanges::default());
+        }
+        let repaired = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())));
+        let Ok(Next::Done(due)) = operation.next(repaired) else {
             panic!("expected the due jobs");
         };
-        (writes, deletes, due)
+        (changes.writes, changes.deletes, due)
     }
 
     #[test]

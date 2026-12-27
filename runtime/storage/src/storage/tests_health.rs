@@ -118,36 +118,23 @@ async fn stuck_read_reported() {
     assert!(matches!(fault, Some(StorageFault::WorkerStuck(_))));
 }
 
-/// Real flush failures; removing the table folder of an open database needs a Unix file system.
-#[cfg(unix)]
+/// A database refuses writes after a commit or sync that failed, while its reads go on.
 mod refused {
-    use aruna_clock::testing::poll_until;
     use aruna_core::errors::StorageError;
     use aruna_core::events::{Event, StorageEvent};
-    use fjall::{KeyspaceCreateOptions, PersistMode};
+    use commonstorage::{DatabaseKind, Error, ErrorKind, Failure};
 
-    use super::super::worker::FjallStorage;
+    use super::super::tests::{every_kind, open_kind};
     use super::*;
 
-    /// A hang cap for the wait on the flush thread, never a speed bound.
-    const WAIT_CAP: Duration = Duration::from_secs(60);
-
-    /// Storage whose flush failed, so fjall refuses writes while nothing has written since.
-    async fn poisoned() -> (tempfile::TempDir, StorageHandle) {
+    /// Storage whose next commit or sync fails, while nothing has written since.
+    async fn failing(kind: DatabaseKind) -> (tempfile::TempDir, StorageHandle) {
         let dir = tempdir().unwrap();
-        let handle = FjallStorage::open_test(dir.path().to_str().unwrap()).unwrap();
+        let handle = open_kind(kind, dir.path());
         handle.send_storage_effect(write(b"kept")).await;
+        let error = Error::new(ErrorKind::Io, "no disk");
         let database = handle.database().unwrap();
-        let keyspace = database
-            .keyspace(SPACE, KeyspaceCreateOptions::default)
-            .unwrap();
-        std::fs::remove_dir_all(dir.path().join("keyspaces")).unwrap();
-        keyspace.rotate_memtable().unwrap();
-        poll_until(WAIT_CAP, async || {
-            database.persist(PersistMode::Buffer).err()
-        })
-        .await
-        .expect("a failed flush poisons the database");
+        database.fail_next(Failure::BeforeChange, error);
         assert_eq!(handle.fault(), None, "nothing has touched the disk yet");
         (dir, handle)
     }
@@ -168,46 +155,75 @@ mod refused {
         );
     }
 
-    #[tokio::test]
-    async fn failed_write_latches() {
-        let (_dir, handle) = poisoned().await;
-        let event = handle.send_storage_effect(write(b"lost")).await;
-        assert!(matches!(
-            event,
-            Event::Storage(StorageEvent::Error {
-                error: StorageError::WriteError(_)
-            })
-        ));
-        assert_eq!(handle.fault(), Some(StorageFault::WritesRefused));
-        read_kept(&handle).await;
-    }
-
-    #[tokio::test]
-    async fn failed_commit_latches() {
-        let (_dir, handle) = poisoned().await;
+    /// The error of a commit that wrote `key` in a transaction of its own.
+    async fn commit_error(handle: &StorageHandle, key: &[u8]) -> StorageError {
         let txn_id = handle.begin_write().await;
-        let mut staged = write(b"lost");
+        let mut staged = write(key);
         if let StorageEffect::Write { txn_id: txn, .. } = &mut staged {
             *txn = Some(txn_id);
         }
         handle.send_storage_effect(staged).await;
         let commit = StorageEffect::CommitTransaction { txn_id };
-        assert!(matches!(
-            handle.send_storage_effect(commit).await,
-            Event::Storage(StorageEvent::Error { .. })
-        ));
-        assert_eq!(handle.fault(), Some(StorageFault::WritesRefused));
+        match handle.send_storage_effect(commit).await {
+            Event::Storage(StorageEvent::Error { error }) => error,
+            other => panic!("the commit fails: {other:?}"),
+        }
     }
 
-    // The write that met the full disk names it, and later ones only find a closed database.
-    #[test]
-    fn full_disk_named() {
-        let metrics = StorageMetrics::default();
-        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
-        metrics.refuse_writes(&fjall::Error::Io(full));
-        metrics.refuse_writes(&fjall::Error::Poisoned);
-        let fault = metrics.fault_at(std::time::Instant::now());
-        assert_eq!(fault, Some(StorageFault::DiskFull));
+    #[tokio::test]
+    async fn failed_write_latches() {
+        every_kind(async |kind| {
+            let (_dir, handle) = failing(kind).await;
+            let event = handle.send_storage_effect(write(b"lost")).await;
+            assert!(matches!(
+                event,
+                Event::Storage(StorageEvent::Error {
+                    error: StorageError::WriteError(_)
+                })
+            ));
+            assert_eq!(handle.fault(), Some(StorageFault::WritesRefused));
+            read_kept(&handle).await;
+        })
+        .await;
+    }
+
+    // The failed commit may still have happened, but the refused one after it did not.
+    #[tokio::test]
+    async fn failed_commit_latches() {
+        every_kind(async |kind| {
+            let (_dir, handle) = failing(kind).await;
+            let failed = commit_error(&handle, b"lost").await;
+            assert_eq!(failed, StorageError::CommitFailed);
+            assert_eq!(handle.fault(), Some(StorageFault::WritesRefused));
+            let refused = commit_error(&handle, b"refused").await;
+            assert!(matches!(refused, StorageError::RolledBack(_)));
+        })
+        .await;
+    }
+
+    // A database that goes on by itself needs only space until its next stored write. One that
+    // refuses writes from then on also needs a restart, and later writes still name the disk.
+    #[tokio::test]
+    async fn full_disk_named() {
+        every_kind(async |kind| {
+            let (_dir, handle) = failing(kind).await;
+            let full = || Error::new(ErrorKind::OutOfSpace, "no space");
+            let database = handle.database().unwrap();
+            let call = || handle.watch_request(handle.send_storage_effect(write(b"full")));
+            database.fail_next(Failure::Unapplied, full());
+            assert_eq!(call().await.1, Some(StorageFault::SpaceNeeded));
+            assert_eq!(handle.fault(), None);
+            assert_eq!(call().await.1, None);
+            database.fail_next(Failure::BeforeChange, full());
+            assert_eq!(call().await.1, Some(StorageFault::DiskFull));
+            // A transaction without a write still ends well and does not hide the full disk.
+            let txn_id = handle.begin_write().await;
+            let commit = StorageEffect::CommitTransaction { txn_id };
+            handle.send_storage_effect(commit).await;
+            assert_eq!(call().await.1, Some(StorageFault::DiskFull));
+            assert_eq!(handle.fault(), Some(StorageFault::DiskFull));
+        })
+        .await;
     }
 
     // A request learns that one of its own calls got no answer, and only then.
@@ -226,7 +242,42 @@ mod refused {
     // An idle node writes nothing, so the write check of `/readyz` finds the fault.
     #[tokio::test]
     async fn write_check_latches() {
-        let (_dir, handle) = poisoned().await;
+        every_kind(async |kind| {
+            let (_dir, handle) = failing(kind).await;
+            assert!(!handle.accepts_writes().await);
+            assert_eq!(handle.fault(), Some(StorageFault::WritesRefused));
+            read_kept(&handle).await;
+        })
+        .await;
+    }
+
+    // A row no database takes fails its own commit only.
+    #[tokio::test]
+    async fn invalid_commit_ends() {
+        every_kind(async |kind| {
+            let dir = tempdir().unwrap();
+            let handle = open_kind(kind, dir.path());
+            let invalid = commit_error(&handle, &[b'k'; 65_536]).await;
+            assert!(matches!(invalid, StorageError::RolledBack(_)));
+            assert_eq!(handle.pending_transactions(), 0);
+            assert!(handle.accepts_writes().await);
+            assert_eq!(handle.fault(), None);
+        })
+        .await;
+    }
+
+    /// A real flush failure; removing the table folder of an open database needs a Unix file
+    /// system.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_flush_latches() {
+        let dir = tempdir().unwrap();
+        let handle = open_kind(DatabaseKind::Fjall, dir.path());
+        handle.send_storage_effect(write(b"kept")).await;
+        let database = handle.database().unwrap();
+        let keyspace = database.existing_keyspace(SPACE).unwrap().unwrap();
+        std::fs::remove_dir_all(dir.path().join("keyspaces")).unwrap();
+        keyspace.flush().unwrap_err();
         assert!(!handle.accepts_writes().await);
         assert_eq!(handle.fault(), Some(StorageFault::WritesRefused));
         read_kept(&handle).await;

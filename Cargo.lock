@@ -634,11 +634,11 @@ dependencies = [
  "bytes",
  "byteview",
  "chrono",
+ "commonstorage",
  "craqle",
  "dirs 7.0.0",
  "dotenvy",
  "ed25519-dalek",
- "fjall",
  "flate2",
  "futures-util",
  "getrandom 0.4.4",
@@ -1262,6 +1262,7 @@ dependencies = [
  "base64 0.23.1",
  "byteview",
  "chrono",
+ "commonstorage",
  "dotenvy",
  "ed25519-dalek",
  "flate2",
@@ -1374,11 +1375,11 @@ dependencies = [
  "byteview",
  "chrono",
  "clap",
+ "commonstorage",
  "craqle",
  "csv",
  "dotenvy",
  "ed25519-dalek",
- "fjall",
  "flate2",
  "futures-util",
  "hex",
@@ -1399,6 +1400,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "ulid 3.0.0",
+ "zstd 0.14.6",
 ]
 
 [[package]]
@@ -1663,9 +1665,10 @@ dependencies = [
  "aruna-storage",
  "async-trait",
  "blake3",
+ "bytes",
  "byteview",
+ "commonstorage",
  "crossfire",
- "fjall",
  "futures",
  "governor",
  "iroh",
@@ -1761,8 +1764,8 @@ version = "3.0.0-alpha.238"
 dependencies = [
  "aruna-core",
  "chrono",
+ "commonstorage",
  "craqle",
- "fjall",
  "futures-util",
  "iroh",
  "irokle",
@@ -1786,8 +1789,8 @@ dependencies = [
  "aruna-clock",
  "aruna-core",
  "axum",
+ "commonstorage",
  "ed25519-dalek",
- "fjall",
  "futures",
  "governor",
  "ipnet",
@@ -1904,8 +1907,8 @@ dependencies = [
  "async-trait",
  "blake3",
  "byteview",
+ "commonstorage",
  "crossfire",
- "fjall",
  "getrandom 0.4.4",
  "hex",
  "lru 0.19.2",
@@ -3504,6 +3507,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonstorage"
+version = "0.1.0"
+source = "git+https://github.com/arunaengine/commonstorage?rev=5a6b66406dfa4e3926ef43f42edf46dc8fa3007c#5a6b66406dfa4e3926ef43f42edf46dc8fa3007c"
+dependencies = [
+ "blake3",
+ "byteview",
+ "fjall",
+ "lsm-tree",
+ "rusqlite",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.24",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "compare"
 version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3809,11 +3828,11 @@ checksum = "30b9f04a4970cc59c15c401fb35321a8d06f73fb0ff856dacdd515265dcda337"
 [[package]]
 name = "craqle"
 version = "0.3.2"
-source = "git+https://github.com/arunaengine/craqle?rev=ad2cb3fee05fcba00508a8dab6c9a0e027d0c7de#ad2cb3fee05fcba00508a8dab6c9a0e027d0c7de"
+source = "git+https://github.com/arunaengine/craqle?rev=86797447ef80d3ff2dd97576e73cfe931c4a8624#86797447ef80d3ff2dd97576e73cfe931c4a8624"
 dependencies = [
  "blake3",
  "chrono",
- "fjall",
+ "commonstorage",
  "globset",
  "irokle",
  "oxjsonld",
@@ -6081,6 +6100,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hashlink"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
+dependencies = [
+ "hashbrown 0.17.2",
+]
+
+[[package]]
 name = "heapless"
 version = "0.7.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6980,12 +7008,12 @@ dependencies = [
 [[package]]
 name = "irokle"
 version = "0.3.2"
-source = "git+https://github.com/arunaengine/irokle.git?rev=f40f2467e970a30f341604d4abb8b0bebaf919f5#f40f2467e970a30f341604d4abb8b0bebaf919f5"
+source = "git+https://github.com/arunaengine/irokle.git?rev=8f3259b05c4f2bd621aa1a815076065e4ab399ba#8f3259b05c4f2bd621aa1a815076065e4ab399ba"
 dependencies = [
  "blake3",
  "bytes",
+ "commonstorage",
  "ed25519-dalek",
- "fjall",
  "fs4 1.1.1",
  "getrandom 0.4.4",
  "iroh",
@@ -7001,7 +7029,7 @@ dependencies = [
 [[package]]
 name = "irokle-derive"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/irokle.git?rev=f40f2467e970a30f341604d4abb8b0bebaf919f5#f40f2467e970a30f341604d4abb8b0bebaf919f5"
+source = "git+https://github.com/arunaengine/irokle.git?rev=8f3259b05c4f2bd621aa1a815076065e4ab399ba#8f3259b05c4f2bd621aa1a815076065e4ab399ba"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9977,9 +10005,9 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.107"
+version = "1.0.112"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
 dependencies = [
  "unicode-ident",
 ]
@@ -11005,6 +11033,7 @@ dependencies = [
  "bitflags",
  "fallible-iterator",
  "fallible-streaming-iterator",
+ "hashlink",
  "libsqlite3-sys",
  "smallvec",
 ]

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use crate::topology::open_store;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
@@ -23,7 +24,6 @@ use aruna_ops_data::metadata::list_documents::ListDocumentsOperation;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::send_metadata_effect;
 use aruna_storage::storage::persistence::FjallPersistPolicy;
-use aruna_storage::storage::worker::FjallStorage;
 use aruna_test_harness::metadata::process_materialization_batch;
 use aruna_test_harness::projection::replay_event_log;
 use tempfile::TempDir;
@@ -169,7 +169,7 @@ fn build_context(
     storage_path: &Path,
     metadata_path: &Path,
 ) -> Result<(Arc<DriverContext>, Actor, RealmConfigDocument), Box<dyn std::error::Error>> {
-    let storage_handle = FjallStorage::open_with_policy(
+    let storage_handle = open_store(
         storage_path.to_str().ok_or("invalid storage path")?,
         FjallPersistPolicy::SyncAll,
     )?;
@@ -178,7 +178,7 @@ fn build_context(
         metadata_path,
         actor.node_id,
         None,
-        None,
+        storage_handle.clone(),
         aruna_rdf_graph::GraphOptions::default()
             .with_search_storage(aruna_rdf_graph::MetadataSearchStorage::Disk)
             .with_sync_all(true),

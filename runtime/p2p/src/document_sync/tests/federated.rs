@@ -2,7 +2,6 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::node_to_peer;
 use super::*;
 use crate::error::NetError;
 use aruna_core::auth::{bearer_token_hash, user_cutoff_expiry, user_cutoff_hash};
@@ -79,15 +78,20 @@ fn document_target(event: &AdminDocumentEvent) -> DocumentTarget {
 async fn receive(
     storage: &StorageHandle,
     realm_id: RealmId,
-    event: AdminDocumentEvent,
+    mut event: AdminDocumentEvent,
 ) -> AdminEventValidation {
     let target = document_target(&event);
+    if let AdminDocumentTarget::Group { .. } = event.target {
+        // Who changes the group here has seen all of it.
+        let state = read_reducer_state(storage, &event.target).await;
+        let state = state.expect("the group state reads");
+        event.observed = state.map(|state| state.clock).unwrap_or_default();
+    }
     let placement = admin_test_placement();
     let topic_id = target.sync_topic_id(realm_id, &placement);
     let outcome = validate_admin_event(
         storage,
         topic_id,
-        ::irokle::actor_id_for(topic_id, node_to_peer(&event.origin_node_id)),
         &target,
         &event,
         realm_id,
@@ -266,7 +270,7 @@ async fn admits_federated_membership() {
         .contains(&foreign)
     );
 
-    let own = realm.revocation(&realm.foreign, 3, foreign);
+    let own = realm.revocation(&realm.foreign, 1, foreign);
     let own_hash = match &own.op {
         AdminDocumentOperation::ConfigTokenRevoked { token_hash, .. } => token_hash.clone(),
         _ => unreachable!(),
@@ -277,7 +281,7 @@ async fn admits_federated_membership() {
     );
     let cutoff = realm.config(
         &realm.owner,
-        5,
+        1,
         AdminDocumentOperation::ConfigTokenRevoked {
             token_hash: user_cutoff_hash(&foreign),
             expires_at: user_cutoff_expiry(unix_timestamp_secs() + REVOCATION_GRACE_SECS),
@@ -302,7 +306,10 @@ async fn keeps_foreigners_out() {
     let (realm_id, foreign) = (realm.realm_id, realm.foreign.user_id);
     let rejected = |outcome: AdminEventValidation| {
         assert!(
-            matches!(outcome, AdminEventValidation::Rejected(_)),
+            matches!(
+                outcome,
+                AdminEventValidation::Rejected(_) | AdminEventValidation::Invalid(_)
+            ),
             "{outcome:?}"
         );
     };
@@ -414,7 +421,10 @@ async fn linked_logins_replicate() {
     let (first, other) = (realm.owner.user_id, second.user_id);
     let rejected = |outcome: AdminEventValidation| {
         assert!(
-            matches!(outcome, AdminEventValidation::Rejected(_)),
+            matches!(
+                outcome,
+                AdminEventValidation::Rejected(_) | AdminEventValidation::Invalid(_)
+            ),
             "{outcome:?}"
         );
     };

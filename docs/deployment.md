@@ -105,11 +105,37 @@ a large RO-Crate dataset temporarily uses roughly twice the size of the crate. K
 (`systemd-timesyncd` or `chrony`) on every node, because Aruna rejects metadata events whose clock
 skew exceeds `MAX_CLOCK_SKEW_SECS` (default 300 seconds).
 
-Before going live, adjust two Fjall database settings in your environment file. Set
+A node keeps its state in one embedded database, chosen with `ARUNA_DATABASE`. The default `fjall`
+is what all nodes ran on so far. Support for `sqlite` is experimental: it works best on NVMe disks
+and has not yet run in production, so try it on a test node first. It is a choice for a new node: a
+node whose folder holds the other database does not start, writes nothing, and names the folder and
+what to do.
+
+The database also holds the document sync rows and the metadata graphs. Earlier releases kept both
+in databases of their own: the sync rows in `<DATABASE_DIR>/document-sync` or where
+`DOCUMENT_SYNC_STORAGE_PATH` named it, the graphs in `store` below `CRAQLE_STORAGE_PATH`. A node that
+finds such a database does not serve: it stays up, `/healthz` answers 503, and the log names the
+folder. If its own database holds rows of an earlier release too, it ends with status 81 before that,
+and the log tells why. Only data of the releases 3.0.0-alpha.159, 3.0.0-alpha.231 and
+3.0.0-alpha.232 can be brought to this release, with `aruna-doctor migrate`. For any other, start the
+release that wrote the data. The command cannot recognize the data of every other build. If it asks
+for the release, a wrong name can lose data.
+Without a sync database, remove `DOCUMENT_SYNC_STORAGE_PATH`; the node refuses to start while it is
+set. `CRAQLE_STORAGE_PATH` still names the folder of the full text index.
+
+The settings that start with `ARUNA_FJALL_` keep their names and apply to both databases:
+
+| Setting | With `fjall` | With `sqlite` |
+| :--- | :--- | :--- |
+| `ARUNA_FJALL_PERSIST_MODE` | when a write counts as stored | the same |
+| `ARUNA_FJALL_CACHE_MIB` | block cache of the database, for all its rows | cache for writes; reads use the file cache of the system, so a larger value helps little |
+| `ARUNA_FJALL_SLOW_CALL_MS` | when a database call is reported as slow | the same |
+
+Before going live, adjust two database settings in your environment file. Set
 `ARUNA_FJALL_PERSIST_MODE=sync_all`: by default Aruna uses `buffer` for higher write throughput,
-which can drop the last few writes on a sudden power loss. On machines with 16 to 32+ GiB RAM, also
-consider raising `ARUNA_FJALL_CACHE_MIB` from its `256` MiB default to `2048` or `4096` to reduce
-disk reads on busy nodes.
+which can drop the last few writes on a sudden power loss. On machines with 16 to 32+ GiB RAM and
+the database `fjall`, also consider raising `ARUNA_FJALL_CACHE_MIB` from its `768` MiB default to
+`2048` or `4096` to reduce disk reads on busy nodes.
 
 SSD storage for the database is recommended, not required. A database call that takes 50 ms or
 longer counts as slow, and the node sums slow calls up in one warning at most once a minute:
@@ -294,6 +320,7 @@ keys are present.
 DATABASE_DIR=/data
 CONTENT_DIR=/blobs
 SPOOL_PATH=/data/spool
+ARUNA_DATABASE=fjall
 ARUNA_FJALL_PERSIST_MODE=sync_all
 ARUNA_FJALL_CACHE_MIB=2048
 
@@ -639,9 +666,8 @@ upstream revision after release `0.101.0`, whose `relay-urls` command fails for 
 
 | Host path | Container path / variable | Contents | In `aruna-doctor backup` |
 | :--- | :--- | :--- | :--- |
-| `/srv/aruna/data` | `/data` (`DATABASE_DIR`) | Main Fjall DB, node and realm keys, users, groups, buckets, object metadata, tokens, sync state | Yes (`main/`) |
-| `/srv/aruna/data/craqle` | `CRAQLE_STORAGE_PATH` | RO-Crate RDF graph (`craqle/store`) and Tantivy search index | Yes (`craqle/store`; index rebuilds) |
-| `/srv/aruna/data/document-sync` | `DOCUMENT_SYNC_STORAGE_PATH` | Replicated realm, group, and user documents | Yes (`document-sync/`) |
+| `/srv/aruna/data` | `/data` (`DATABASE_DIR`) | The database: node and realm keys, users, groups, buckets, object metadata, tokens, replicated realm, group, and user documents, document sync rows, RO-Crate RDF graphs | Yes (`main/`) |
+| `/srv/aruna/data/craqle` | `CRAQLE_STORAGE_PATH` | Tantivy search index | No (it is built again) |
 | `/srv/aruna/data/git` | `<DATABASE_DIR>/git` | Bare Git repositories for native Git and ARC datasets | Yes (`git`) |
 | `/srv/aruna/blobs` | `/blobs` (`CONTENT_DIR`, default `<DATABASE_DIR>/blobstore`) | Stored file bytes for local filesystem backend | No (in `aruna-doctor bundle`) |
 | `/srv/aruna/data/vfs-stage` | `ARUNA_VFS_STAGE_DIR` | Open writes and retained checkpoints for SMB/NFS mounts | No |
@@ -667,7 +693,7 @@ backup that you will restore on another host. If you run your own identity provi
 well (see [Identity provider (OIDC) setup](#identity-provider-oidc-setup)).
 
 While the node is running, `aruna-doctor backup` connects to `<DATABASE_DIR>/backup.sock` (Unix
-only), writes one atomic snapshot of all Fjall stores and then the Git repos one after another,
+only), writes one atomic snapshot of the node database and then the Git repos one after another,
 verifies the BLAKE3 checksum, and refuses to overwrite an existing destination file. Of two pushes
 that arrive meanwhile, the backup can hold only the later one; a bundle holds one instant of all:
 
@@ -720,135 +746,18 @@ The same order applies to `CONTENT_DIR`, as in the script above. After a restore
 every bucket, and `GET /api/v1/data/buckets/{bucket}/storage/check` lists versions whose object is
 missing. Objects written after the database backup stay in S3 without a file version that uses them.
 
-### Inspecting the database
+### Looking into the database
 
-The node keeps its state in [Fjall](https://github.com/fjall-rs/fjall), an embedded key-value store
-in `DATABASE_DIR`. `aruna-doctor` reads it, also with SQL. These commands open the
-database read-only, so stop the node first, or run them on a backup restored into a new folder:
-
-```bash
-cd /srv/aruna
-docker compose stop aruna
-docker compose run --rm --no-deps aruna /run/aruna-doctor sql /data "SELECT * FROM queues"
-docker compose run --rm --no-deps aruna /run/aruna-doctor explore keyspaces /data
-docker compose run --rm --no-deps aruna /run/aruna-doctor explore entries /data <keyspace>
-docker compose start aruna
-```
-
-`sql` answers [SQL queries](#querying-the-database-with-sql). `explore keyspaces` lists the
-keyspaces, and `explore entries` prints the rows of one keyspace as JSON, with the secrets they
-hold. Only the private keys of the node and of the realm and the ticket of a join show as `[hidden]`;
-`node-state --database-path /data --show-secrets` prints them, so keep that output private.
-`explore locations /data --backends-path /etc/aruna/backends.toml` lists stored files whose
-backend is no longer configured. `report --database-path /data` prints a node report, and
-`reclaim status /data` shows the pending deletes of each backend.
-
-### Querying the database with SQL
-
-`aruna-doctor sql` runs [SQLite](https://www.sqlite.org/lang_select.html) queries over the database
-of a stopped node or of a restored backup. It refuses every statement that writes, and it refuses a
-database that a running node uses. Opening a database after a crash finishes the recovery, as a start
-of the node does; to keep the files exactly as they are, copy the folder first and query the copy. A
-database of another [storage layout](#storage-layout-number) needs the `aruna-doctor` of the release
-that wrote it.
-
-```bash
-docker compose run --rm --no-deps aruna /run/aruna-doctor sql /data "<query>"
-```
-
-Which queues hold work:
-
-```text
-SELECT * FROM queues WHERE waiting > 0 LIMIT 3
-
-queue                   | waiting
-------------------------+--------
-blob_pending_cleanups   | 1
-blob_reclaim_candidates | 1
-blob_replication_jobs   | 1
-(3 rows)
-```
-
-Which jobs did not succeed, and why:
-
-```text
-SELECT kind, state, attempts, created_at, error FROM jobs
-WHERE state <> 'succeeded' ORDER BY created_at DESC LIMIT 20
-
-kind      | state  | attempts | created_at               | error
-----------+--------+----------+--------------------------+------
-execution | queued | 0        | 2026-09-21T15:38:20.000Z |
-(1 row)
-```
-
-How many objects and bytes each bucket holds:
-
-```text
-SELECT bucket, COUNT(*) AS objects, SUM(size) AS bytes FROM objects
-GROUP BY bucket ORDER BY bytes DESC
-
-bucket        | objects | bytes
---------------+---------+------
-upgrade-check | 1       | 1024
-(1 row)
-```
-
-Without a query the command lists the views and the tables that hold rows, and then reads one query
-per line. `.columns <table>` names the columns of a table and `.help` lists the other commands.
-`--format json` and `--format csv` print every cell whole; the text table cuts long ones.
-
-Every keyspace is one table. The tables behind common questions have plain columns: users, groups,
-buckets, objects, versions, stored copies, open uploads, metadata documents, jobs, the realm
-configuration, node information and the work queues. Three views join them:
-
-| View | Rows |
-| --- | --- |
-| `objects` | The current objects with size, hash and backend. |
-| `object_versions` | Every version, also delete markers, with the path of its stored copy. |
-| `queues` | Each work queue and how many rows wait in it. |
-
-Every table also has these columns. `SELECT *` leaves out most of them; name them to read them.
-
-| Column | Content |
-| --- | --- |
-| `key`, `key_hex` | The key in readable form, and its bytes. |
-| `value`, `value_type` | The decoded row as JSON and its type. Read a field with `value ->> '$.name'`. |
-| `status`, `problem` | `decoded`, `empty`, `not decoded` (no decoder in this release) or `unreadable`, with the reason. |
-| `value_bytes`, `value_hex` | The size of the stored value, and its bytes where the table holds no secret. |
-
-Keys, tokens, passwords and sealed secrets never appear. A hidden field reads `[hidden]`, and
-`value_hex` stays empty in every table that may hold a secret; `SELECT * FROM tables` gives the
-reason for each. Names, email addresses, object keys and the text of metadata documents do appear.
-
-These filters with `=` read only the matching part of a large table: `bucket`, also together with
-`object_key`, in `s3_buckets`, `blob_heads`, `blob_versions` and the two object views; the id in
-`users`, `groups` and `jobs`; `key_hex` in every table, and `key` in most. Other filters can read the
-whole table, row by row, without holding it in memory.
-
-The text of metadata documents is in a second database in the folder `craqle/store`. Query it with
-`sql /data/craqle/store`; its tables are `terms`, `quads` and `graphs`.
-
-`aruna-doctor sql-export` writes the same tables to a file:
-
-```bash
-docker compose run --rm --no-deps -v /srv/aruna/backups:/backups aruna \
-  /run/aruna-doctor sql-export /data /backups/node.sql
-docker compose run --rm --no-deps -v /srv/aruna/backups:/backups aruna \
-  /run/aruna-doctor sql-export /data /backups/objects.sqlite --table objects --table users
-```
-
-A name that ends in `.sql` gives a script that both SQLite (`sqlite3 node.db < node.sql`) and
-PostgreSQL (`psql -f node.sql`) read. A name that ends in `.db`, `.sqlite` or `.sqlite3` gives an
-SQLite database. `--table` limits the export and can be repeated; a view brings the tables it reads.
-The command replaces an existing file only with `--overwrite`. The file is a copy to look at: a node
-cannot start from it.
+`aruna-doctor sql` answers questions in SQL about the database of a stopped node or of a restored
+backup, in the same way for Fjall and SQLite. [Look into the database of a node](database.md) shows
+how, with questions from practice, and describes the exports.
 
 ### Quiesced node bundles (offline)
 
 Before a hardware move or a planned rebuild, stop the node and write one bundle file that holds
-the whole node: the main store (with the node identity and the keys derived from it),
-`craqle/store`, `document-sync`, the Git repositories, every file below `CONTENT_DIR`, `.env`, and
-`backends.toml` when the node has one. The file ends with entry counts and a BLAKE3 checksum.
+the whole node: the database (with the node identity and the keys derived from it), the Git
+repositories, every file below `CONTENT_DIR`, `.env`, and `backends.toml`
+when the node has one. The file ends with entry counts and a BLAKE3 checksum.
 Close SMB and NFS writes and publish retained stages before you stop the node, as described for
 live backups above. A stopped node cannot publish them, and the bundle command refuses them.
 
@@ -861,12 +770,12 @@ docker compose run --rm --no-deps -v /srv/aruna/backups:/backups aruna \
 docker compose up -d
 ```
 
-The bundle command opens the node's stores itself and holds them until the file is written. A
-running node already holds them, so the command refuses to run while the node is up, and the node
+The bundle command opens the node's database itself and holds it until the file is written. A
+running node already holds it, so the command refuses to run while the node is up, and the node
 cannot start while a bundle is written. Leave out `--backends-file` when the node has no
-`backends.toml`; `--content-dir` defaults to `<DATABASE_DIR>/blobstore`, `--sync-path` to
-`<DATABASE_DIR>/document-sync`, and `--craqle-path` to `<DATABASE_DIR>/craqle`. Pass those flags
-whenever `CONTENT_DIR`, `DOCUMENT_SYNC_STORAGE_PATH`, or `CRAQLE_STORAGE_PATH` point elsewhere.
+`backends.toml`; `--content-dir` defaults to `<DATABASE_DIR>/blobstore`, and `--craqle-path`, where
+the command looks for a database of an earlier release, to `<DATABASE_DIR>/craqle`. Pass those flags
+whenever `CONTENT_DIR` or `CRAQLE_STORAGE_PATH` point elsewhere.
 The command writes into an owner-only temporary file, checks the whole file, and only then
 publishes it under its name. It never replaces an existing file.
 
@@ -882,19 +791,72 @@ The bundle covers one node at one instant. It does not cover:
 - TLS certificates and keys, `PORTAL_LEGAL` files, `SPOOL_PATH`, `ARUNA_VFS_STAGE_DIR`, and
   `ARUNA_COMPUTE_STATE_ROOT`.
 - Changes the rest of the realm made after the bundle was written. The restored node catches up
-  through document sync once it runs again.
+  through document sync once it runs again. [Keep users away](#restoring-from-backup) until then.
 
 Stored blob locations name the blob folder they were written to. Restore the blobs to the same
-`CONTENT_DIR` path the node used before, move `document-sync/` and `craqle/` back to any
-configured `DOCUMENT_SYNC_STORAGE_PATH` and `CRAQLE_STORAGE_PATH`, and keep those paths in the
-restored `.env`.
+`CONTENT_DIR` path the node used before, and keep that path in the restored `.env`. The full text
+index is not part of a bundle; the node builds it again.
+
+### Moving a node to another database
+
+A node keeps its state in one of two embedded databases, which `ARUNA_DATABASE` names: `fjall` (the
+default) or `sqlite` (experimental). The setting does not convert stored data. `aruna-doctor
+copy-database` copies a stopped node into a new folder on the database you choose, and leaves the
+old folder as it is. It refuses a node of an earlier release.
+Use it to change the database of a node. For backups, use `backup` or `bundle`.
+
+Both folders exist at the same time, so check the free space first. The new folder needs room for
+every row, the Git repositories, open SMB and NFS writes, and the full text index. The command
+prints the size of the old database when it starts. Fjall compresses its rows and SQLite does not, so
+a SQLite copy can be much larger than that. A full disk ends the copy and leaves no new folder.
+
+```bash
+cd /srv/aruna
+docker compose stop aruna
+docker run --rm -v /srv/aruna:/srv/aruna ghcr.io/arunaengine/aruna:<pinned-tag> \
+  /run/aruna-doctor copy-database --from /srv/aruna/data --to /srv/aruna/data-sqlite \
+  --database sqlite
+mv /srv/aruna/data /srv/aruna/data-old
+mv /srv/aruna/data-sqlite /srv/aruna/data
+# Set ARUNA_DATABASE=sqlite in the node's .env file, then:
+docker compose up -d
+```
+
+The command opens the old database only for reads and holds it until it ends, so it refuses to run
+while the node is up, and the node cannot start meanwhile. It reads every copied row and file
+back, compares counts and checksums with the source, and only then creates the new folder. A copy
+that fails leaves no new folder. A copy that is killed leaves a folder `.restore-*` beside the
+target. The command prints its path when it starts. Delete that folder and run the command again.
+
+At its end the command prints the rows and the checksum of each keyspace and the next steps:
+
+- Give the new folder the path of the old one, as above. Stored blob locations name the folder they
+  were written to.
+- The command names the entries of the old folder that it did not copy. Move `blobstore/` into the
+  new folder when `CONTENT_DIR` is not set. `spool/` and other temporary folders are created again.
+- If `CRAQLE_STORAGE_PATH` is set, name that folder with `--craqle-path`. The copy holds it in
+  `craqle/`. Move it to a new folder and change the setting, or remove the setting.
+- Other folders outside the old one that settings name, such as `ARUNA_VFS_STAGE_DIR`, are not
+  copied. Keep them and their settings as they are.
+
+> [!CAUTION]
+> Once the node has started on the copy, never start the old folder again as this node. Both would
+> continue the same signed operation log and use the same sequence numbers for different
+> operations.
+
+To go back before the node has started on the copy, undo the two renames, move `blobstore/` back if
+you moved it, and set `ARUNA_DATABASE` to its old value. After the node has started on the copy,
+stop it and copy the new folder with `--database fjall` in the same way, so that nothing written
+since is lost. Delete the old folder when you no longer need it. It holds the node's keys.
+
+`aruna-doctor restore` and `aruna-doctor import` create a Fjall database whichever database wrote
+the file. Add `--database sqlite` for a node with `ARUNA_DATABASE=sqlite`.
 
 ### Restoring from backup
 
 1. Restore `/srv/aruna/blobs` (or verify external S3 backends are reachable). For a bundle, move
-   `blobstore/` of the restored directory to the old `CONTENT_DIR` (and `document-sync/` or
-   `craqle/` to `DOCUMENT_SYNC_STORAGE_PATH` or `CRAQLE_STORAGE_PATH` if overridden) after step 2,
-   and put `config/.env` and `config/backends.toml` back to their host files in `/srv/aruna/config`.
+   `blobstore/` of the restored directory to the old `CONTENT_DIR` after step 2, and put
+   `config/.env` and `config/backends.toml` back to their host files in `/srv/aruna/config`.
 2. Restore the database archive (`.bak`) or bundle (`.bundle`) into a new, non-existent folder using
    the same pinned image tag or digest that created it:
 
@@ -906,15 +868,28 @@ restored `.env`.
    ```
 
    The restore raises the heartbeat floor to a value from the wall clock, so peers accept the
-   restored node's heartbeats again; that value is safe when the host clock is about right.
+   restored node's heartbeats again; that value is safe when the host clock is about right. If you
+   restore a node again, its clock must be ahead of that of the earlier restore, or peers ignore its
+   heartbeats and announcements.
+
+   A backup or bundle of an earlier release that kept three databases is refused. Restore it with
+   that release. Data of the releases 3.0.0-alpha.159, 3.0.0-alpha.231 and 3.0.0-alpha.232 can then
+   be brought here with `aruna-doctor migrate`.
 
 3. Move `/srv/aruna/data-restored` into `/srv/aruna/data` (keeping the old directory aside until
-   verified) and start the node with `docker compose up -d`.
-4. On boot, Aruna runs a backing-file check across every bucket. Call
+   verified). Keep users away from the node, for example with a closed firewall for its public
+   ports, and start it with `docker compose up -d`. It must reach the other nodes. Until it has
+   caught up with them it answers with the rights, accounts, tokens, and datasets of the backup, so
+   what was closed or revoked since then can be read again. `/readyz` does not wait for this. Check
+   that the latest changes of the other nodes show here.
+4. Repeat what only this node knew, then let users in again. Files that were deleted and S3 keys
+   that were revoked on this node after the backup are back, so delete and revoke them again. New
+   files, and all changes that had not reached another node, are lost.
+5. On boot, Aruna runs a backing-file check across every bucket. Call
    `GET /api/v1/data/buckets/{bucket}/storage/check` once it has finished. Page by page (`next`, then
    `after`), it lists the current versions that you may read and whose object is missing. It does not
    look at older versions, and `progress.failed` counts those that it could not check.
-5. A restored node launches and resubmits no compute: it keeps its start fence, advertises compute
+6. A restored node launches and resubmits no compute: it keeps its start fence, advertises compute
    as draining and logs a warning at each start. An executor may have run a job after the backup,
    so its submitters first cancel each job that must not run again with
    `POST /api/v1/compute/jobs/{job_id}/cancel` and confirm it; the fence stays while that is open.
@@ -951,9 +926,10 @@ configuration and before any background work starts. If the number is missing or
 release expects, the node does not start. It exits with code 81 and a message like this one:
 
 ```text
-The database at /data holds storage layout 2, and this release expects layout 3. This build has
-no upgrade path before the beta: start the release that wrote the data, or start a new node on an
-empty folder.
+The database at /data holds storage layout 2, and this release expects layout 3. Only data of the
+releases 3.0.0-alpha.159, 3.0.0-alpha.231 and 3.0.0-alpha.232 can be brought here, with
+`aruna-doctor migrate`. For any other, start the release that wrote the data, or start a new node on
+an empty folder.
 ```
 
 For data of a release from before layout numbers the message says that the database has no
@@ -1304,7 +1280,8 @@ the fault:
 
 | Body | Meaning |
 | --- | --- |
-| `storage refuses writes after a failed flush or sync; restart the node` | The database could not write, for example on a full disk, and refuses every later write. |
+| `storage refuses writes after a failed flush or sync; restart the node` | The database could not write and refuses every later write. |
+| `storage refuses writes since the disk is full; free some space, then restart the node` | The same, because the disk was full. |
 | `storage worker stuck in one call for <n> s; restart the node` | One database call has not returned for 10 minutes, for example because the disk hangs or because a failed flush blocks every write behind it. |
 | `storage worker dead` | The storage thread ended; the node can neither read nor write. |
 
@@ -1371,7 +1348,8 @@ dashboard in
 | `ArunaRecoveryStalled` | Remote recovery is not converged and made no progress for 10 minutes. | Peer reachability, `startup.recovery.degraded` events; do not restart only because peers are down |
 | `ArunaRecoveryStopped` | The recovery driver stopped on an error or panic and runs again only after a restart. | The `startup.recovery.degraded` event; restart once its cause is fixed |
 | `ArunaOutboxCapped` | A durable queue reached its depth scan ceiling, so its depth is a lower bound. | Peer reachability, `pipeline.drain.summary` events; panel "Document Sync Outbox Depth Capped". Never delete the outbox |
-| `ArunaOutboxOld` | A durable queue holds records older than 15 minutes. | Peer reachability, `pipeline.drain.summary` events; panel "Document Sync Outbox Oldest Age" |
+| `ArunaOutboxOld` | A durable queue holds records older than 15 minutes. | Peer reachability, `pipeline.drain.summary` events; panel "Document Sync Outbox Oldest Age". In the queue `admin_waiting_events` a change of rights, of a group or of a user waits for an event it names; `aruna-doctor report` lists it. If the node it names is lost for good, make the change again on another node; the node that made it would name the same event again |
+| `ArunaDeliveryOld` | Another node has not confirmed events of this node for 15 minutes, so documents have fewer copies than wanted. | That every node of the realm runs and is reachable; `aruna_queue_depth{queue="document_sync_delivery"}` counts the pairs of a node and a topic that wait |
 | `ArunaQueueProbeDown` | The queue depth probe fails, so the backlog alerts are blind. | Storage worker, ops listener; panel "Document Sync Outbox Probe" |
 | `ArunaQueueProbeStale` | The queue probe reports success but has not refreshed for 10 minutes. | Queue lag sampler in the log; restart the node if it stopped |
 | `ArunaDeadLettersGrowing` | The number of materialization jobs parked after repeated failures rose in the last 2 hours and in the 2 hours before, for an hour. One stuck job does not fire it. | Materialization errors in the log |
@@ -1392,8 +1370,7 @@ dashboard in
 first scrape is caught by `ArunaNodeDown` instead. Every 10 seconds the node asks the file system
 that holds `DATABASE_DIR` and the one that holds `CONTENT_DIR` for their space, network mounts and
 links included. A path whose space cannot be read has no series, so `ArunaFreeSpaceLow` stays
-silent for it. `CRAQLE_STORAGE_PATH`, `DOCUMENT_SYNC_STORAGE_PATH` and `SPOOL_PATH` may lie on other
-volumes, and `CONTENT_DIR` is reported even when blobs live in another backend; watch those volumes
+silent for it. `CRAQLE_STORAGE_PATH` and `SPOOL_PATH` may lie on other volumes, and `CONTENT_DIR` is reported even when blobs live in another backend; watch those volumes
 with a host exporter.
 
 One fault can raise several alerts. Stuck storage fails the `storage` and `sync` readiness checks

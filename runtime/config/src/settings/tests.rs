@@ -65,7 +65,7 @@ fn empty_folders_default() {
     ];
     let settings = parse(&folders.map(|name| (name, ""))).unwrap();
     let root = std::path::Path::new("/tmp/aruna-settings");
-    assert_eq!(settings.sync_storage_path, root.join("document-sync"));
+    assert_eq!(settings.old_sync_path, None);
     assert_eq!(settings.metadata_storage_path, "/tmp/aruna-settings/craqle");
     assert_eq!(settings.spool_path, root.join("spool"));
     assert_eq!(settings.blob_root, "/tmp/aruna-settings/blobstore");
@@ -255,10 +255,30 @@ fn persist_policy_validation() {
     assert_eq!(invalid_key(error), "ARUNA_FJALL_PERSIST_MODE");
 }
 
+// Fjall unless set, and only a database that keeps its rows over a restart.
+#[test]
+fn database_name_validation() {
+    assert_eq!(parse(&[]).unwrap().database, DatabaseKind::Fjall);
+    for (name, kind) in [
+        ("fjall", DatabaseKind::Fjall),
+        ("sqlite", DatabaseKind::Sqlite),
+    ] {
+        let parsed = parse(&[("ARUNA_DATABASE", name)]).unwrap();
+        assert_eq!(parsed.database, kind);
+    }
+    for name in ["memory", "postgres", ""] {
+        let error = parse(&[("ARUNA_DATABASE", name)]).unwrap_err();
+        let shown = error.to_string();
+        assert!(shown.ends_with("expected one of: fjall, sqlite"), "{shown}");
+        assert_eq!(invalid_key(error), "ARUNA_DATABASE");
+    }
+}
+
 // A credential in the wrong variable stays out of the error.
 #[test]
 fn bad_value_hidden() {
     for key in [
+        "ARUNA_DATABASE",
         "ARUNA_FJALL_PERSIST_MODE",
         "ARUNA_FJALL_CACHE_MIB",
         "ARUNA_NODE_LABELS",

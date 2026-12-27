@@ -15,6 +15,7 @@ use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage
 use aruna_core::structs::storage::usage::BucketCounters;
 use aruna_ops_identity::groups::backends::backend_key;
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::{RowChanges, child_changes};
 use aruna_storage::storage::memory::MemoryStorage;
 use std::collections::HashMap;
 use std::time::SystemTime;
@@ -184,6 +185,29 @@ fn tombstone_ends_release() {
     let forget = IoCall::child(ForgetDeletedOperation::new(file(), claim));
     assert_eq!(release.next(answer), Ok(Next::Call(forget)));
     assert_eq!(release.step, ReleaseStep::Tail);
+}
+
+// A claim another release completed since it was read keeps its tombstone.
+#[test]
+fn late_tombstone_stays() {
+    let file = ReleaseFile {
+        location: old(),
+        import_id: IMPORT,
+        version_id: VERSION,
+        version: "v1".to_string(),
+        purged: false,
+        has_blob: true,
+    };
+    let mut release = ReleaseRenamedOperation::new(file);
+    release.first().unwrap();
+    let turn = release.next(IoResult::Values(vec![None]));
+    let Ok(Next::Call(claim)) = turn else {
+        panic!("expected the claim");
+    };
+    let completed = child_changes(claim, |_| Some(Value::from(TOMBSTONE.to_vec())));
+    assert_eq!(completed, RowChanges::default());
+    let changed = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(false)));
+    assert_eq!(release.next(changed), Ok(Next::Done(false)));
 }
 
 #[test]
@@ -957,4 +981,66 @@ async fn counted(context: &DriverContext) -> Option<(u64, u64)> {
     let row = read_value(context, IMPORT_COUNT_KEYSPACE, count_key(IMPORT)).await;
     let counts = BucketCounters::from_bytes(&row.unwrap()?).unwrap();
     Some((counts.objects, counts.logical_bytes))
+}
+
+// A storage that refused the delete kept the file, so its path is free for an import again.
+#[test]
+fn refused_delete_clears() {
+    let mut release = ReleaseClaimedOperation::new(file(), file().claim().unwrap());
+    let refused = Event::blob(BlobEvent::Error(BlobError::CleanupUnsupported));
+    let Ok(Next::Call(clear)) = release.deleted(refused) else {
+        panic!("expected the held claim delete");
+    };
+    let changes = child_changes(clear, |_| Some(Value::from(DELETING.to_vec())));
+    assert_eq!(changes.deletes.len(), 2);
+    let cleared = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(true)));
+    let ended = release.next(cleared);
+    assert!(matches!(ended, Ok(Next::Done(Released::Kept))));
+}
+
+// Without a version and an ETag nothing proves the bytes, so the file is kept before any mark.
+#[test]
+fn unproved_file_unmarked() {
+    let mut unversioned = file();
+    unversioned.version.clear();
+    let claim = unversioned.claim().unwrap();
+    let mut release = ReleaseClaimedOperation::new(unversioned, claim);
+    release.step = ClaimedStep::RetireSynced;
+    let ended = release.next(IoResult::Done);
+    assert!(matches!(ended, Ok(Next::Done(Released::Kept))));
+}
+
+// The last step removes a claim only as it left it, for a kept file and for a forgotten one.
+#[test]
+fn changed_claim_stays() {
+    let mut release = ReleaseRenamedOperation::new(file());
+    release.first().unwrap();
+    release.next(IoResult::Values(vec![None])).unwrap();
+    release
+        .next(IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(true))))
+        .unwrap();
+    release.next(IoResult::Done).unwrap();
+    let Ok(Next::Call(clear)) =
+        release.next(IoResult::Child(ChildOutcome::new(Ok::<_, MigrationError>(
+            Released::Kept,
+        ))))
+    else {
+        panic!("expected the held claim delete");
+    };
+    assert_eq!(
+        child_changes(clear, |_| Some(Value::from(DELETING.to_vec()))),
+        RowChanges::default()
+    );
+
+    let mut unversioned = file();
+    unversioned.version.clear();
+    let claim = unversioned.claim().unwrap();
+    let mut forget = ForgetDeletedOperation::new(unversioned, claim);
+    let Ok(Next::Call(clear)) = forget.after_row() else {
+        panic!("expected the held tombstone delete");
+    };
+    assert_eq!(
+        child_changes(clear, |_| Some(Value::from(PENDING.to_vec()))),
+        RowChanges::default()
+    );
 }

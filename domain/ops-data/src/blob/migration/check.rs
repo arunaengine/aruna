@@ -13,13 +13,13 @@ use aruna_core::keyspaces::{
     PENDING_LOCATION_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
 };
 use aruna_core::operation::Operation;
-use aruna_core::rows::read_row;
+use aruna_core::rows::{HeldChange, read_row};
 use aruna_core::structs::storage::blob::{
     BackendLocation, BackendRef, BlobVersion, BlobVersionState, VersionKey,
 };
 use aruna_core::structs::storage::broken::{BrokenReason, BrokenVersion};
 use aruna_core::structs::storage::group_backend::GroupStorage;
-use aruna_core::types::Key;
+use aruna_core::types::{Key, Value};
 use thiserror::Error;
 
 use aruna_ops_identity::groups::backends::backend_key;
@@ -67,12 +67,15 @@ impl From<IoError> for CheckVersionError {
 type Step = Result<Next<CheckOutcome>, CheckVersionError>;
 
 /// Checks one version's copy: its location row, its group storage and one existence probe.
-/// A broken version is recorded with the version record it saw; any other answer clears it.
+/// A broken version is recorded with the version record it saw; any other answer clears it. A
+/// version that changed meanwhile is skipped.
 #[derive(Debug, PartialEq)]
 pub struct CheckVersionOperation {
     version_key: VersionKey,
     now_ms: u64,
     state: CheckState,
+    /// The version row as it was read.
+    seen: Option<Value>,
     version: Option<BlobVersion>,
     location: Option<BackendLocation>,
     outcome: Option<CheckOutcome>,
@@ -86,6 +89,7 @@ impl CheckVersionOperation {
             version_key,
             now_ms,
             state: CheckState::ReadVersion,
+            seen: None,
             version: None,
             location: None,
             outcome: None,
@@ -102,7 +106,10 @@ impl CheckVersionOperation {
     /// Writes or clears the broken row, then ends with `outcome`.
     fn record(&mut self, outcome: CheckOutcome) -> Step {
         let key = Key::from(self.version_key.to_bytes()?);
-        let call = match (outcome, self.version.clone()) {
+        let mut change = HeldChange::default();
+        let seen = (BLOB_VERSIONS_KEYSPACE, key.clone(), self.seen.clone());
+        change.held.push(seen);
+        match (outcome, self.version.clone()) {
             (CheckOutcome::Broken(reason), Some(version)) => {
                 let row = BrokenVersion {
                     reason,
@@ -110,13 +117,13 @@ impl CheckVersionOperation {
                     found_at_ms: self.now_ms,
                 };
                 let value = row.to_bytes()?.into();
-                IoCall::Write(vec![(BROKEN_VERSION_KEYSPACE, key, value)])
+                change.writes.push((BROKEN_VERSION_KEYSPACE, key, value));
             }
-            _ => IoCall::Delete(vec![(BROKEN_VERSION_KEYSPACE, key)]),
-        };
+            _ => change.deletes.push((BROKEN_VERSION_KEYSPACE, key)),
+        }
         self.outcome = Some(outcome);
         self.state = CheckState::Record;
-        Ok(Next::Call(call))
+        Ok(Next::Call(change.into_call()))
     }
 
     fn handle_version(&mut self, value: Option<&[u8]>) -> Step {
@@ -192,7 +199,11 @@ impl Operation for CheckVersionOperation {
 
     fn next(&mut self, result: IoResult) -> Step {
         match self.state {
-            CheckState::ReadVersion => self.handle_version(result.value()?.as_deref()),
+            CheckState::ReadVersion => {
+                self.seen = result.value()?;
+                let seen = self.seen.clone();
+                self.handle_version(seen.as_deref())
+            }
             CheckState::ReadLocation => self.handle_location(result.value()?.as_deref()),
             CheckState::ReadStorage => self.handle_storage(result.value()?.as_deref()),
             CheckState::Stat => match result.blob()? {
@@ -208,9 +219,12 @@ impl Operation for CheckVersionOperation {
                 .into()),
             },
             CheckState::Record => {
-                result.done()?;
+                let recorded = result.child::<bool, IoError>()??;
                 let outcome = self.outcome.take().ok_or(IoError::Unfinished)?;
-                Ok(Next::Done(outcome))
+                Ok(Next::Done(match recorded {
+                    true => outcome,
+                    false => CheckOutcome::Skipped,
+                }))
             }
         }
     }
@@ -219,11 +233,14 @@ impl Operation for CheckVersionOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aruna_core::row_plan::PlanOperation;
     use aruna_core::structs::checksum::HASH_BLAKE3;
     use aruna_core::structs::storage::blob::ArchiveKey;
     use aruna_core::structs::storage::cleanup::CleanupStrategy;
     use aruna_core::structs::storage::format::{EncodingClass, StoredFormat};
     use aruna_core::structs::storage::group_backend::GroupBackendKind;
+    use aruna_runner::driver::{DriverContext, drive};
+    use aruna_runner::testing::assert_serial;
     use std::collections::HashMap;
     use std::time::SystemTime;
     use ulid::Ulid;
@@ -293,14 +310,15 @@ mod tests {
         (operation, turn)
     }
 
-    /// Answers the broken row write or delete and returns the outcome and the effect.
+    /// Answers the change of the broken row and returns the outcome and whether it was written.
     fn recorded(mut operation: CheckVersionOperation, turn: Step) -> (CheckOutcome, bool) {
-        let written = match turn {
-            Ok(Next::Call(IoCall::Write(_))) => true,
-            Ok(Next::Call(IoCall::Delete(_))) => false,
-            other => panic!("expected the broken row call, got {other:?}"),
+        let Ok(Next::Call(IoCall::Child(mut change))) = turn else {
+            panic!("expected the broken row change, got {turn:?}");
         };
-        match operation.next(IoResult::Done) {
+        let written = format!("{change:?}").contains("writes: [(");
+        assert_eq!(change.start().len(), 1, "the version is read again first");
+        let recorded = aruna_core::calls::ChildOutcome::new(Ok::<_, IoError>(true));
+        match operation.next(IoResult::Child(recorded)) {
             Ok(Next::Done(outcome)) => (outcome, written),
             other => panic!("expected the outcome, got {other:?}"),
         }
@@ -439,5 +457,41 @@ mod tests {
             outcome,
             (CheckOutcome::Broken(BrokenReason::MissingRecord), true)
         );
+    }
+
+    // A version that goes while its copy is checked leaves no broken row behind.
+    #[tokio::test]
+    async fn deleted_version_unrecorded() {
+        let key = VersionKey::new("b", "k", Ulid::from_bytes([2; 16]));
+        let backend = BackendRef::Group(Ulid::from_bytes([5; 16]));
+        let (stored, row) = (version(backend.clone()), Key::from(key.to_bytes().unwrap()));
+        let place = stored.location_key().unwrap().to_bytes().into();
+        let rows = [
+            (
+                BLOB_VERSIONS_KEYSPACE,
+                row.clone(),
+                stored.to_bytes().unwrap().into(),
+            ),
+            (
+                BLOB_LOCATIONS_KEYSPACE,
+                place,
+                location(backend).to_bytes().unwrap().into(),
+            ),
+        ];
+        let check = async |context: DriverContext| {
+            let check = CheckVersionOperation::new(key.clone(), 9);
+            drive(check, &context).await.unwrap();
+        };
+        let delete = async |context: DriverContext| {
+            let change = HeldChange {
+                deletes: vec![
+                    (BLOB_VERSIONS_KEYSPACE, row.clone()),
+                    (BROKEN_VERSION_KEYSPACE, row.clone()),
+                ],
+                ..HeldChange::default()
+            };
+            drive(PlanOperation::new(change), &context).await.unwrap();
+        };
+        assert_serial(&rows, check, delete).await;
     }
 }

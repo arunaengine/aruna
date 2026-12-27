@@ -4,19 +4,43 @@
 
 use super::*;
 use aruna_blob::blob::BlobHandler;
-use aruna_core::events::{Event, StorageEvent};
-use aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
+use aruna_clock::testing::poll_until;
+use aruna_core::admin_documents::{
+    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+};
+use aruna_core::document::{
+    DocumentChange, DocumentChangeKind, DocumentEffect, DocumentEvent, DocumentNetEvent,
+    DocumentSyncPublish, DocumentSyncRevision,
+};
+use aruna_core::document_apply::cursor::AppliedCursor;
+use aruna_core::document_apply::topic_cursor_key;
+use aruna_core::document_apply::waiting::{WaitingEvent, waiting_key};
+use aruna_core::effects::{Effect, NetEffect};
+use aruna_core::events::{Event, NetEvent, StorageEvent};
+use aruna_core::keyspaces::{
+    ADMIN_WAITING_KEYSPACE, APPLIED_OPS_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE,
+    S3_BUCKET_KEYSPACE,
+};
+use aruna_core::metadata::GraphLifecycleRecord;
+use aruna_core::reducer::AdminDocumentState;
 use aruna_core::replication_protocol::{
     LocationSummaryRequest, VersionReplicationManifest, VersionReplicationMessage,
 };
-use aruna_core::structs::identity::auth::AuthContext;
-use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::storage_entries::{reducer_state_entry, reducer_state_key};
+use aruna_core::structs::identity::auth::{Actor, AuthContext};
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
+use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::blob::{Backend, BackendConfig, BucketInfo};
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::replication::ReplicationItemKind;
+use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
 use aruna_core::user::id::UserId;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
+use aruna_runner::testing::{read_value, write_entries};
 use aruna_storage::storage::worker::FjallStorage;
+use byteview::ByteView;
+use commonstorage::KeyspaceOptions;
+use irokle::Storage as _;
 use std::collections::HashMap;
 use tempfile::tempdir;
 use tokio::io::AsyncWriteExt;
@@ -70,7 +94,6 @@ async fn reemit_lands_once() {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             discovery_method: DiscoveryMethod::None,
             relay_method: RelayMethod::None,
-            sync_storage_path: Some(dir.path().join("document-sync")),
             ..NetConfig::default()
         },
         storage.clone(),
@@ -215,7 +238,6 @@ async fn fixture_context(dir: &tempfile::TempDir) -> (aruna_p2p::NetHandle, Arc<
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             discovery_method: DiscoveryMethod::None,
             relay_method: RelayMethod::None,
-            sync_storage_path: Some(dir.path().join("document-sync")),
             ..NetConfig::default()
         },
         storage.clone(),
@@ -226,7 +248,7 @@ async fn fixture_context(dir: &tempfile::TempDir) -> (aruna_p2p::NetHandle, Arc<
         dir.path().join("metadata"),
         net.node_id(),
         Some(net.document_sync_node()),
-        Some(net.document_sync_database()),
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .unwrap();
@@ -284,6 +306,227 @@ async fn fixtures_stop_cleanly() {
         net.shutdown().await;
         drop(context);
     }
+}
+
+/// One deleted graph as the event that tells it, for a shard topic of its own.
+fn deleted_graph(realm_id: RealmId, node_id: NodeId, index: u64) -> DocumentSyncPublish {
+    let event_id = Ulid::from_parts(1_800_000_000_000 + index, 1);
+    let graph_iri = format!("urn:aruna:backlog:{index}");
+    let record = GraphLifecycleRecord::deleted(
+        graph_iri.clone(),
+        realm_id,
+        Ulid::from_parts(99, 1),
+        Ulid::from_parts(99, 2),
+        1,
+    );
+    DocumentSyncPublish::Upsert {
+        event_id,
+        target: DocumentTarget::MetadataGraphLifecycle { graph_iri },
+        bytes: postcard::to_allocvec(&record).unwrap(),
+        change: DocumentChange {
+            base: None,
+            current: DocumentSyncRevision {
+                generation: 1,
+                event_id,
+                actor: node_id,
+                updated_at_ms: 1,
+            },
+            kind: DocumentChangeKind::Upsert,
+            placement: PlacementRef {
+                strategy_id: Ulid::from_parts(99, 7),
+                shard: 11,
+            },
+        },
+        allow_genesis: false,
+    }
+}
+
+// One trigger applies a whole backlog, however many batches of a topic it takes.
+#[tokio::test]
+async fn backlog_applies_fully() {
+    const DOCUMENTS: usize = 2_100;
+    let dir = tempdir().unwrap();
+    let (net, context) = fixture_context(&dir).await;
+    let (realm_id, node_id) = (*net.realm_id(), net.node_id());
+    let documents: Vec<_> = (0..DOCUMENTS as u64)
+        .map(|index| deleted_graph(realm_id, node_id, index))
+        .collect();
+    let DocumentSyncPublish::Upsert { target, change, .. } = &documents[0] else {
+        panic!("a deleted graph is an upsert");
+    };
+    let topic = target.sync_topic_id(realm_id, &change.placement);
+    net.ensure_sync_topics(&[topic], Vec::new()).await.unwrap();
+    // Documents of a shard wait until its holders are known.
+    let (holders, none) = (vec![node_id], Default::default());
+    net.reconcile_shard_membership(
+        &[topic],
+        holders.clone(),
+        holders,
+        &none,
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    let publish = DocumentEffect::PublishDocuments {
+        documents,
+        peers: Vec::new(),
+        expected: Vec::new(),
+        rows: Vec::new(),
+    };
+    let publish = Effect::Net(NetEffect::DocumentSync(publish));
+    let published = net.send_effect(publish).await;
+    assert!(
+        matches!(
+            published,
+            Event::Net(NetEvent::DocumentSync(
+                DocumentNetEvent::DocumentsPublished { .. }
+            ))
+        ),
+        "unexpected publish answer: {published:?}"
+    );
+    let database = context.storage_handle.database().expect("local database");
+    let cursors = database
+        .keyspace(APPLIED_OPS_KEYSPACE, KeyspaceOptions::default())
+        .unwrap();
+    let key = topic_cursor_key(topic);
+    // The own events count as applied; without the mark they stand as if a peer had sent them.
+    let marks = "sync/document-sync-published";
+    let marks = database.keyspace(marks, KeyspaceOptions::default());
+    marks.unwrap().remove(topic.as_bytes()).unwrap();
+    let storage = net.document_sync_node().storage().clone();
+    let genesis = storage.topic_state(&topic).unwrap().unwrap().genesis;
+    let end = AppliedCursor::marked(
+        genesis,
+        storage.actor_clock(&topic).unwrap(),
+        |actor, seq| storage.actor_index(&topic, actor, seq),
+    );
+    let end = ByteView::from(postcard::to_allocvec(&end.unwrap()).unwrap());
+
+    let fixture = initialize_incoming_fixture(context.clone()).expect("net handle installs");
+    let handler = fixture.handler.upgrade().expect("handler stays");
+    handler.handle_fetched_topics(vec![topic]).await;
+    let applied = poll_until(Duration::from_secs(60), async || {
+        (cursors.get(&key).unwrap().as_ref() == Some(&end)).then_some(())
+    });
+    assert!(applied.await.is_some(), "the backlog did not apply fully");
+    drop(handler);
+    assert!(fixture.stop(Duration::from_secs(30)).await);
+    net.shutdown().await;
+}
+
+/// The creation of a group by the server with the key `secret`, as an event that waits although
+/// nothing it names is missing.
+fn waiting_group(realm_id: RealmId, secret: &iroh::SecretKey, number: u64) -> WaitingEvent {
+    let group_id = Ulid::from_parts(number, 1);
+    let actor = Actor {
+        node_id: secret.public(),
+        user_id: UserId::local(Ulid::from_parts(1, 1), realm_id),
+        realm_id,
+    };
+    let event = AdminDocumentEvent {
+        event_id: Ulid::from_parts(number, 2),
+        target: AdminDocumentTarget::Group { group_id },
+        origin_node_id: actor.node_id,
+        origin_seq: 1,
+        observed: Default::default(),
+        known_clocks: Some(Default::default()),
+        op: AdminDocumentOperation::GroupCreated {
+            realm_id,
+            display_name: "Waiting".to_string(),
+            owner: actor.user_id,
+        },
+        actor,
+    };
+    let placement = PlacementRef {
+        strategy_id: Ulid::from_parts(99, 7),
+        shard: number as u32,
+    };
+    let target = DocumentTarget::GroupAuthorization { group_id };
+    WaitingEvent {
+        identity: SyncQuarantineIdentity {
+            topic: target.sync_topic_id(realm_id, &placement),
+            actor: irokle::ActorId::from_bytes([9; 32]),
+            actor_seq: 1,
+            position: 0,
+        },
+        event: DocumentEvent::AdminOperation {
+            origin_signature: secret.sign(&event.signing_bytes(&placement).unwrap()),
+            target,
+            event: Box::new(event),
+            placement,
+        },
+        since_ms: 1,
+    }
+}
+
+// The first of two waiting groups has a state that cannot be read. It is tried over and over, while
+// the other one applies, and it applies itself once the state is whole, long before the maintenance.
+#[tokio::test]
+async fn failed_release_retries() {
+    let dir = tempdir().unwrap();
+    let (net, context) = fixture_context(&dir).await;
+    let realm_id = *net.realm_id();
+    let secret = iroh::SecretKey::from_bytes(&[31; 32]);
+    let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+    config.ensure_node(secret.public(), RealmNodeKind::Server);
+    let author = Actor {
+        node_id: secret.public(),
+        user_id: UserId::nil(realm_id),
+        realm_id,
+    };
+    let config_target = DocumentTarget::RealmConfig { realm_id };
+    let mut rows = vec![(
+        config_target.storage_keyspace(),
+        config_target.storage_key(),
+        config.to_bytes(&author).unwrap().into(),
+    )];
+    let mut groups = [1, 2].map(|number| waiting_group(realm_id, &secret, number));
+    groups.sort_by_key(|group| group.identity.topic);
+    let [broken, other] = groups.map(|group| {
+        let DocumentEvent::AdminOperation { event, .. } = &group.event else {
+            panic!("a group is created by an admin event");
+        };
+        let waiting = group.to_bytes().unwrap().into();
+        rows.push((ADMIN_WAITING_KEYSPACE, waiting_key(event), waiting));
+        event.target.clone()
+    });
+    let unreadable = ByteView::from(vec![0xff]);
+    rows.push((
+        DOCUMENT_STATE_KEYSPACE,
+        reducer_state_key(&broken),
+        unreadable,
+    ));
+    write_entries(&context.storage_handle, rows).await;
+    let is_here = async |group: &AdminDocumentTarget| {
+        let AdminDocumentTarget::Group { group_id } = *group else {
+            panic!("only groups wait here");
+        };
+        let key = DocumentTarget::Group { group_id }.storage_key().to_vec();
+        let row = read_value(&context.storage_handle, GROUP_KEYSPACE, key).await;
+        row.is_some()
+    };
+
+    let fixture = initialize_incoming_fixture(context.clone()).expect("net handle installs");
+    let handler = fixture.handler.upgrade().expect("handler stays");
+    let coalescer = &handler.document_sync_reconcile;
+    coalescer.queue().search();
+    let topic = irokle::TopicId::from_bytes([7; 32]);
+    coalescer.trigger(context.clone(), vec![topic]);
+    let failing = poll_until(Duration::from_secs(30), async || {
+        (coalescer.lag_snapshot().0 == 1 && is_here(&other).await).then_some(())
+    });
+    assert!(failing.await.is_some(), "the other group did not apply");
+    assert!(!is_here(&broken).await);
+
+    let whole = reducer_state_entry(&AdminDocumentState::new(broken.clone())).unwrap();
+    write_entries(&context.storage_handle, vec![whole]).await;
+    let applied = poll_until(SYNC_MAINTENANCE_INTERVAL / 2, async || {
+        is_here(&broken).await.then_some(())
+    });
+    assert!(applied.await.is_some(), "nobody tried the group again");
+    drop(handler);
+    assert!(fixture.stop(Duration::from_secs(30)).await);
+    net.shutdown().await;
 }
 
 /// Two joined nodes with net_b's realm config in storage, so net_a can be
@@ -600,4 +843,21 @@ async fn cancel_drops_handler() {
     drop(outbound);
     boundary.net_a.shutdown().await;
     boundary.net_b.shutdown().await;
+}
+
+// A stop does not wait for the next try of a topic, which can be half a minute away.
+#[tokio::test(start_paused = true)]
+async fn stop_wakes_retry() {
+    let shutdown = Shutdown::new();
+    let worker = Arc::new(DocumentReconcileCoalescer::new(shutdown.clone()));
+    let topic = irokle::TopicId::from_bytes([1; 32]);
+    for _ in 0..8 {
+        (worker.queue()).finished(vec![topic], PassEnd::Broken, Instant::now());
+    }
+    let (storage, _receivers) = aruna_storage::storage::handle::StorageHandle::new();
+    worker.trigger(Arc::new(DriverContext::storage_only(storage)), vec![topic]);
+    let budget = Duration::from_secs(8);
+    tokio::time::sleep(budget).await;
+    assert_eq!(shutdown.tracked_children(), 1);
+    assert!(shutdown.drain(budget).await);
 }

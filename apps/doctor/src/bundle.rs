@@ -5,11 +5,13 @@
 
 use crate::backup::publish_file;
 use crate::error::CliError;
+use crate::repair::node_layout::open_stopped;
 use crate::repair::node_state;
 use crate::storage::unix_now;
-use aruna_storage::snapshot::{GIT_KEYSPACE, PREFIXES, skips_git};
-use aruna_storage::snapshot::{SnapshotError, SnapshotStats, SnapshotWriter};
-use fjall::OptimisticTxDatabase;
+use aruna_core::keyspaces::RETIRED_KEYSPACES;
+use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, skips_git};
+use commonstorage::backup::{BackupError, BackupStats, BackupWriter};
+use commonstorage::{Database, DatabaseKind, ErrorKind, OpenOptions};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::BufWriter;
@@ -26,12 +28,15 @@ const BACKENDS_FILE: &str = "backends.toml";
 /// The configuration files a bundle may carry; `.env` is required.
 pub(crate) const CONFIG_FILES: [&[u8]; 2] = [ENV_FILE.as_bytes(), BACKENDS_FILE.as_bytes()];
 
+/// What a refusal of older data names, as only these releases can be brought to the rows of this one.
+pub(crate) const NO_UPGRADE: &str = "only data of the releases 3.0.0-alpha.159, 3.0.0-alpha.231 and \
+     3.0.0-alpha.232 can be brought here, with `aruna-doctor migrate`; for any other, use the \
+     release that wrote the data";
+
 /// The files of one stopped node that a bundle covers.
 pub struct BundleSources {
     pub database_dir: PathBuf,
-    /// The document sync store (`DOCUMENT_SYNC_STORAGE_PATH`).
-    pub sync_path: PathBuf,
-    /// The Craqle metadata store root (`CRAQLE_STORAGE_PATH`).
+    /// The metadata folder (`CRAQLE_STORAGE_PATH`), where an earlier release kept a database.
     pub craqle_path: PathBuf,
     /// The local blob folder (`CONTENT_DIR`).
     pub content_dir: PathBuf,
@@ -50,14 +55,14 @@ pub async fn bundle(sources: BundleSources, target_path: String) -> Result<(), C
     Ok(())
 }
 
-/// Writes the bundle of a stopped node to the new file `target`. Its stores stay open, and so
-/// locked, until the file is published; a running node holds them and fails the bundle.
+/// Writes the bundle of a stopped node to the new file `target`. Its database stays open, and so
+/// locked, until the file is published; a running node holds it and fails the bundle.
 pub fn write_bundle(
     sources: &BundleSources,
     target: &Path,
-) -> Result<(u64, SnapshotStats), SnapshotError> {
-    let stores = open_stores(sources)?;
-    let node = node_id(&stores[0])?;
+) -> Result<(u64, BackupStats), BackupError> {
+    let main = open_node(&sources.database_dir, &sources.craqle_path)?;
+    let node = node_id(&main)?;
     if !sources.content_dir.is_dir() {
         let missing = format!(
             "content folder {} is missing",
@@ -65,17 +70,20 @@ pub fn write_bundle(
         );
         return Err(std::io::Error::new(std::io::ErrorKind::NotFound, missing).into());
     }
-    check_target_path(sources, target)?;
+    let roots: [&Path; 3] = [
+        &sources.database_dir,
+        &sources.craqle_path,
+        &sources.content_dir,
+    ];
+    check_target_path(&roots, target)?;
     publish_file(target, |file| {
         let output_meta = file.metadata()?;
-        let mut writer = SnapshotWriter::new(BufWriter::new(file), unix_now()?)?;
+        let mut writer = BackupWriter::new(BufWriter::new(file), unix_now()?)?;
         writer.exclude_output(&output_meta);
         writer.begin_keyspace(MANIFEST_KEYSPACE)?;
         writer.entry(NODE_KEY, &node)?;
         writer.end_keyspace()?;
-        for (store, prefix) in stores.iter().zip(PREFIXES) {
-            writer.database(store.inner(), prefix)?;
-        }
+        writer.database(&main, MAIN_PREFIX)?;
         writer.begin_keyspace(GIT_KEYSPACE)?;
         let git = sources.database_dir.join("git");
         match std::fs::symlink_metadata(&git) {
@@ -112,19 +120,14 @@ pub fn write_bundle(
     })
 }
 
-/// Rejects destinations inside any captured tree before `publish_file` creates a temp file.
-fn check_target_path(sources: &BundleSources, target: &Path) -> Result<(), SnapshotError> {
+/// Rejects destinations inside any captured tree of `roots` before anything is created there.
+pub(crate) fn check_target_path(roots: &[&Path], target: &Path) -> Result<(), BackupError> {
     let parent = match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
     let resolved_parent = std::fs::canonicalize(parent)?;
-    for root in [
-        &sources.database_dir,
-        &sources.sync_path,
-        &sources.craqle_path,
-        &sources.content_dir,
-    ] {
+    for root in roots {
         let Ok(resolved_root) = std::fs::canonicalize(root) else {
             continue;
         };
@@ -132,7 +135,7 @@ fn check_target_path(sources: &BundleSources, target: &Path) -> Result<(), Snaps
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
-                    "bundle target {} lies inside captured source {}",
+                    "target {} lies inside captured source {}",
                     target.display(),
                     root.display()
                 ),
@@ -143,45 +146,56 @@ fn check_target_path(sources: &BundleSources, target: &Path) -> Result<(), Snaps
     Ok(())
 }
 
-/// Opens the node, document sync and metadata stores in `PREFIXES` order. Fjall locks a store
-/// while it is open, so this fails on a running node and keeps the node from starting.
-fn open_stores(sources: &BundleSources) -> Result<[OptimisticTxDatabase; 3], SnapshotError> {
-    let open = |path: &Path| {
-        if !path.join("version").is_file() {
-            let missing = format!("node store {} is missing or uninitialized", path.display());
-            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, missing).into());
+/// Opens the database of a stopped node only for reads. It is locked while it is open, so this
+/// fails on a running node and keeps the node from starting.
+pub(crate) fn open_node(database_dir: &Path, craqle_path: &Path) -> Result<Database, BackupError> {
+    refuse_old_stores(database_dir, craqle_path)?;
+    let main = open_stopped(database_dir, OpenOptions::new().read_only(true))?;
+    if main.keyspace_names()?.is_empty() {
+        return Err(BackupError::InvalidStructure("node store has no keyspaces"));
+    }
+    refuse_retired(&main)?;
+    Ok(main)
+}
+
+/// Refuses a node with a database of an earlier release beside its own, whose rows a command on
+/// the node database would miss.
+pub(crate) fn refuse_old_stores(
+    database_dir: &Path,
+    craqle_path: &Path,
+) -> Result<(), commonstorage::Error> {
+    for folder in [
+        database_dir.join("document-sync"),
+        craqle_path.join("store"),
+    ] {
+        if DatabaseKind::detect(&folder)?.is_some() {
+            let message = format!(
+                "{} holds a database of an earlier release, which this command does not read: \
+                 {NO_UPGRADE}",
+                folder.display()
+            );
+            return Err(commonstorage::Error::new(ErrorKind::Unsupported, message));
         }
-        let store = match OptimisticTxDatabase::builder(path).open() {
-            Err(fjall::Error::Locked) => {
-                return Err(SnapshotError::Io(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    format!(
-                        "node store {} is in use; stop the node first",
-                        path.display()
-                    ),
-                )));
-            }
-            opened => opened?,
-        };
-        if store.inner().list_keyspace_names().is_empty() {
-            return Err(SnapshotError::InvalidStructure(
-                "node store has no keyspaces",
-            ));
+    }
+    Ok(())
+}
+
+/// Refuses a node database with rows of an earlier release that no code reads any more.
+pub(crate) fn refuse_retired(main: &Database) -> Result<(), commonstorage::Error> {
+    for name in RETIRED_KEYSPACES {
+        let rows = main.existing_keyspace(name)?;
+        if !rows.map_or(Ok(true), |rows| rows.is_empty())? {
+            let message = format!("the rows in {name} are of an earlier release: {NO_UPGRADE}");
+            return Err(commonstorage::Error::new(ErrorKind::Unsupported, message));
         }
-        Ok(store)
-    };
-    let metadata = sources.craqle_path.join("store");
-    Ok([
-        open(&sources.database_dir)?,
-        open(&sources.sync_path)?,
-        open(&metadata)?,
-    ])
+    }
+    Ok(())
 }
 
 /// The node id of the identity record in the node store `main`.
-fn node_id(main: &OptimisticTxDatabase) -> Result<[u8; 32], SnapshotError> {
+pub(crate) fn node_id(main: &Database) -> Result<[u8; 32], BackupError> {
     let state = node_state(main).map_err(std::io::Error::other)?;
-    let state = state.ok_or(SnapshotError::InvalidStructure(
+    let state = state.ok_or(BackupError::InvalidStructure(
         "the node store holds no node identity",
     ))?;
     Ok(*iroh::SecretKey::from_bytes(&state.net_secret_key)
@@ -205,23 +219,19 @@ pub(crate) fn check_bundle(
     kinds: &BTreeSet<&str>,
     node: Option<&[u8]>,
     target: &Path,
-    main: &OptimisticTxDatabase,
-) -> Result<(), SnapshotError> {
-    let required = PREFIXES
-        .into_iter()
-        .chain([GIT_KEYSPACE, CONTENT_KEYSPACE, CONFIG_KEYSPACE]);
+    main: &Database,
+) -> Result<(), BackupError> {
+    let required = [MAIN_PREFIX, GIT_KEYSPACE, CONTENT_KEYSPACE, CONFIG_KEYSPACE];
     if required.into_iter().any(|kind| !kinds.contains(kind)) {
-        return Err(SnapshotError::InvalidStructure(
-            "the bundle misses a section",
-        ));
+        return Err(BackupError::InvalidStructure("the bundle misses a section"));
     }
     if !config_root(target).join(ENV_FILE).is_file() {
-        return Err(SnapshotError::InvalidStructure(
+        return Err(BackupError::InvalidStructure(
             "the bundle misses its .env file",
         ));
     }
     if node != Some(&node_id(main)?[..]) {
-        return Err(SnapshotError::InvalidStructure(
+        return Err(BackupError::InvalidStructure(
             "the bundle manifest names another node than its identity record",
         ));
     }
@@ -230,4 +240,4 @@ pub(crate) fn check_bundle(
 
 #[cfg(test)]
 #[path = "bundle_tests.rs"]
-mod tests;
+pub(crate) mod tests;

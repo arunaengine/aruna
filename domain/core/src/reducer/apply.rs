@@ -29,6 +29,9 @@ impl AdminDocumentState {
         if self.applied_event_ids.contains(&event.event_id) {
             return Ok(AdminApplyStatus::Duplicate);
         }
+        if self.redefines_administrator(event) {
+            return Err(AdminDocumentError::AdministratorRole);
+        }
         let all_paths_stale = !matches!(
             &event.op,
             AdminDocumentOperation::PlacementBindingAppended { .. }
@@ -44,6 +47,7 @@ impl AdminDocumentState {
                 | AdminDocumentOperation::TransitionBucketForced { .. }
                 | AdminDocumentOperation::TransitionStallReported { .. }
                 | AdminDocumentOperation::TransitionDrainReported { .. }
+                | AdminDocumentOperation::TransitionDrainCounted { .. }
         ) && operation_paths(&event.op)
             .iter()
             .all(|path| self.event_path_stale(event, path));

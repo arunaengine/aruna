@@ -16,8 +16,11 @@ use crate::effects::{
     StorageEffect, abort_effects,
 };
 use crate::errors::StorageError;
-use crate::events::{BlobEvent, Event, GroupEvent, NetEvent, StagingSourceEvent, StorageEvent};
+use crate::events::{
+    BlobEvent, Event, GroupEvent, GroupResult, NetEvent, StagingSourceEvent, StorageEvent,
+};
 use crate::keyspaces::USAGE_STATS_KEYSPACE;
+use crate::metadata::{MetadataEffect, MetadataEvent};
 use crate::operation::{
     AfterConflict, HoldScope, Operation, SubOperation, TransactionMode, boxed_retry,
     boxed_suboperation,
@@ -123,6 +126,25 @@ impl IoCall {
         Self::Effect(Box::new(Effect::Task(effect)))
     }
 
+    /// Reads pages that do not depend on each other as one set: at most `limit` rows of each
+    /// `(space, prefix)` after the key. Answered by [`IoResult::pages`].
+    pub fn pages(asked: impl IntoIterator<Item = (KeySpace, Key, Option<Key>, usize)>) -> Self {
+        let members = asked.into_iter().map(|(key_space, prefix, after, limit)| {
+            Effect::Storage(StorageEffect::Iter {
+                key_space,
+                prefix: Some(prefix),
+                start: after.map(IterStart::After),
+                limit,
+                txn_id: None,
+            })
+        });
+        Self::Group(EffectGroup {
+            members: members.collect(),
+            limit: 1,
+            form: GroupForm::Set,
+        })
+    }
+
     /// Runs `operation` as a child; its result comes back as [`IoResult::Child`].
     pub fn child<O>(operation: O) -> Self
     where
@@ -188,6 +210,41 @@ impl IoCall {
 pub struct ChildOutcome {
     value: Box<dyn ChildValue>,
     failed: bool,
+    /// What the child did to rows, for the guard of its caller.
+    access: ChildAccess,
+}
+
+/// The rows a child touched, itself or through its own children.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChildAccess {
+    pub(crate) reads: bool,
+    /// Whether it changed rows outside of a transaction, without declaring how they are protected.
+    pub(crate) changes: bool,
+}
+
+impl ChildAccess {
+    /// What the children that `result` answers for did.
+    fn of(result: &IoResult) -> Self {
+        let of_member = |member: &GroupResult| match member {
+            GroupResult::Done(event) => match &**event {
+                Event::Child(outcome) => outcome.access,
+                _ => Self::default(),
+            },
+            _ => Self::default(),
+        };
+        match result {
+            IoResult::Child(outcome) => outcome.access,
+            IoResult::Group(GroupEvent::Member { result, .. }) => of_member(result),
+            IoResult::Group(GroupEvent::Finished { results }) => {
+                let members = results.iter().map(of_member);
+                members.fold(Self::default(), |all, one| Self {
+                    reads: all.reads || one.reads,
+                    changes: all.changes || one.changes,
+                })
+            }
+            _ => Self::default(),
+        }
+    }
 }
 
 trait ChildValue: Any + Send + Sync + Debug {
@@ -228,7 +285,12 @@ impl ChildOutcome {
         Self {
             value: Box::new(Held(Mutex::new(result))),
             failed,
+            access: ChildAccess::default(),
         }
+    }
+
+    pub(crate) fn note_access(&mut self, access: ChildAccess) {
+        self.access = access;
     }
 
     /// Whether the child ended with its error, readable without knowing its types.
@@ -334,6 +396,19 @@ impl IoResult {
             },
             other => Err(other.other("IoResult::Page")),
         }
+    }
+
+    /// The pages of an [`IoCall::pages`] call, in the order they were asked for.
+    pub fn pages(self) -> Result<Vec<crate::types::PageRows>, IoError> {
+        let results = match self {
+            Self::Group(GroupEvent::Finished { results }) => results,
+            other => return Err(other.other("the pages of a set")),
+        };
+        let page = |result| match result {
+            GroupResult::Done(event) => Self::Event(event).page(),
+            GroupResult::Unfinished | GroupResult::Refused => Err(IoError::Unfinished),
+        };
+        results.into_iter().map(page).collect()
     }
 
     /// The event that answered an effect or a child.
@@ -470,6 +545,10 @@ pub struct CallRun<P: Operation> {
     operation: P,
     mode: TransactionMode,
     txn_id: Option<TxnId>,
+    /// Whether the run or a child of it read rows; without a transaction no change may follow.
+    read: bool,
+    /// Whether it changed rows although nothing protects them.
+    changed: bool,
     conflicted: bool,
     state: State<P::Output, P::Error>,
 }
@@ -578,6 +657,8 @@ impl<P: Operation> CallRun<P> {
             mode: operation.transaction(),
             operation,
             txn_id: None,
+            read: false,
+            changed: false,
             conflicted: false,
             state: State::Created,
         }
@@ -620,7 +701,68 @@ impl<P: Operation> CallRun<P> {
         self.txn_id.filter(|_| in_mode(call, self.mode))
     }
 
+    /// The refusal of a call that changes rows after this run read some without a transaction:
+    /// what it read may have changed since. A release build only warns.
+    fn unprotected(&mut self, call: &mut IoCall) -> Option<IoError> {
+        let RowAccess { reads, changes } = RowAccess::of(call);
+        self.touched(reads, changes)
+    }
+
+    /// Notes that rows were read or changed, and refuses a change after a read.
+    fn touched(&mut self, reads: bool, changes: bool) -> Option<IoError> {
+        let changes = changes && self.mode == TransactionMode::None;
+        let late = self.read && changes;
+        self.read |= reads;
+        self.changed |= changes;
+        match late {
+            true => Self::late_change(),
+            false => None,
+        }
+    }
+
+    /// The refusal of changes among the calls after the outcome of a run that read rows: its
+    /// transaction protects them no more.
+    fn late_calls(&self, calls: &mut [IoCall]) -> Option<IoError> {
+        let changes = calls.iter_mut().any(|call| RowAccess::of(call).changes);
+        match self.read && changes && self.mode != TransactionMode::Separate {
+            true => Self::late_change(),
+            false => None,
+        }
+    }
+
+    fn late_change() -> Option<IoError> {
+        let expected = "a transaction or `TransactionMode::Separate` around reads and changes";
+        let error = unexpected(expected, type_name::<P>());
+        if cfg!(debug_assertions) {
+            return Some(error);
+        }
+        warn!(%error, "An operation changes rows on stale reads");
+        None
+    }
+
+    /// The refusal of staged graph changes the run could not take over: their transaction has to
+    /// be the one of a `Write` run that has none yet.
+    fn misplaced_stage(&self, call: &IoCall) -> Option<IoError> {
+        let misplaced = match call {
+            IoCall::Effect(effect) => {
+                let begins = self.mode == TransactionMode::Write && self.txn_id.is_none();
+                let alone = !matches!(self.state, State::Waiting(Wait::Window));
+                stages_graphs(effect) && !(begins && alone)
+            }
+            IoCall::Group(group) => group.members.iter().any(stages_graphs),
+            _ => false,
+        };
+        let expected = "staged graph changes ahead of all storage calls of a write transaction";
+        misplaced.then(|| unexpected(expected, "MetadataEffect::StageGraphs"))
+    }
+
     fn request(&mut self, mut call: IoCall) -> Effects {
+        if let Some(error) = self.misplaced_stage(&call) {
+            return self.fail_io(error);
+        }
+        if let Some(error) = self.unprotected(&mut call) {
+            return self.fail_io(error);
+        }
         if self.txn_id.is_some()
             && let Some(got) = forbidden_in_txn(&call, self.mode)
         {
@@ -642,12 +784,25 @@ impl<P: Operation> CallRun<P> {
     /// Hands a window member to the operation; a call it returns joins the window.
     fn member(&mut self, event: GroupEvent) -> Effects {
         self.state = State::Waiting(Wait::Window);
-        match self.operation.next(IoResult::Group(event)) {
+        let result = IoResult::Group(event);
+        let access = ChildAccess::of(&result);
+        if let Some(error) = self.touched(access.reads, access.changes) {
+            return self.fail_io(error);
+        }
+        let mut turn = self.operation.next(result);
+        if let Ok(Next::Call(call)) = &mut turn
+            && let Some(error) = self
+                .misplaced_stage(call)
+                .or_else(|| self.unprotected(call))
+        {
+            return self.fail_io(error);
+        }
+        match turn {
             Ok(Next::Wait) => smallvec![],
             // A window group returned from a member adds all its members to the open window.
             Ok(Next::Call(IoCall::Group(EffectGroup {
                 members,
-                form: GroupForm::Window,
+                form: GroupForm::Window | GroupForm::Tasks,
                 ..
             }))) => {
                 if self.txn_id.is_some()
@@ -681,7 +836,10 @@ impl<P: Operation> CallRun<P> {
         }
     }
 
-    fn finish(&mut self, output: P::Output, calls: Vec<IoCall>) -> Effects {
+    fn finish(&mut self, output: P::Output, mut calls: Vec<IoCall>) -> Effects {
+        if let Some(error) = self.late_calls(&mut calls) {
+            return self.fail_io(error);
+        }
         match self.txn_id {
             Some(txn_id) => {
                 self.state = State::Committing(output, calls);
@@ -876,6 +1034,14 @@ impl<P: Operation> CallRun<P> {
         self.operation.hold_scope()
     }
 
+    /// What the run did to rows so far, for the guard of its caller.
+    pub(crate) fn access(&self) -> ChildAccess {
+        ChildAccess {
+            reads: self.read,
+            changes: self.changed,
+        }
+    }
+
     pub fn is_conflict(error: &P::Error) -> bool {
         P::is_conflict(error)
     }
@@ -888,8 +1054,15 @@ impl<P: Operation> CallRun<P> {
 impl<P: Operation> CallRun<P> {
     /// Hands the answer to the operation, or fails when the event does not answer the call.
     fn deliver(&mut self, wait: Wait, event: Event) -> Effects {
+        if let Event::Metadata(MetadataEvent::GraphsStaged { txn_id, .. }) = &event {
+            self.txn_id = Some(*txn_id);
+        }
         match answer(wait, event) {
             Ok(result) => {
+                let access = ChildAccess::of(&result);
+                if let Some(error) = self.touched(access.reads, access.changes) {
+                    return self.fail_io(error);
+                }
                 let turn = self.operation.next(result);
                 self.advance(turn)
             }
@@ -964,6 +1137,64 @@ fn empty_result(call: &IoCall) -> Option<IoResult> {
     }
 }
 
+/// Whether a call reads or changes rows outside a transaction it names itself. The members of a
+/// group run at the same time, so none of them follows another.
+#[derive(Clone, Copy, Debug, Default)]
+struct RowAccess {
+    reads: bool,
+    changes: bool,
+}
+
+impl RowAccess {
+    fn of(call: &mut IoCall) -> Self {
+        let (reads, changes) = match call {
+            IoCall::Read(_) | IoCall::Page { .. } => (true, false),
+            IoCall::Write(_)
+            | IoCall::Delete(_)
+            | IoCall::AddUsage { .. }
+            | IoCall::AddCounters { .. } => (false, true),
+            IoCall::Effect(effect) => return Self::of_effect(effect),
+            IoCall::Group(group) => {
+                let members = group.members.iter_mut().map(Self::of_effect);
+                return members.fold(Self::default(), |all, one| Self {
+                    reads: all.reads || one.reads,
+                    changes: all.changes || one.changes,
+                });
+            }
+            IoCall::Sync | IoCall::Child(_) | IoCall::Delay(_) => (false, false),
+        };
+        Self { reads, changes }
+    }
+
+    fn of_effect(effect: &mut Effect) -> Self {
+        let Effect::Storage(storage) = effect else {
+            return Self::default();
+        };
+        let reads = reads_rows(storage);
+        let alone = storage.txn_slot().is_some_and(|slot| slot.is_none());
+        Self {
+            reads: alone && reads,
+            changes: alone && !reads,
+        }
+    }
+}
+
+fn stages_graphs(effect: &Effect) -> bool {
+    matches!(effect, Effect::Metadata(MetadataEffect::StageGraphs { .. }))
+}
+
+fn reads_rows(storage: &StorageEffect) -> bool {
+    matches!(
+        storage,
+        StorageEffect::Read { .. }
+            | StorageEffect::BatchRead { .. }
+            | StorageEffect::Iter { .. }
+            | StorageEffect::IterRange { .. }
+            | StorageEffect::Last { .. }
+            | StorageEffect::VaultRead { .. }
+    )
+}
+
 /// Slow external effects refused while a storage transaction is open; blob and staging-source
 /// calls only in a write transaction, as snapshot reads stream both.
 fn forbidden_effect(effect: &Effect, mode: TransactionMode) -> Option<&'static str> {
@@ -1003,7 +1234,7 @@ fn forbidden_in_txn(call: &IoCall, mode: TransactionMode) -> Option<&'static str
 /// effect that takes a transaction id and names none; a snapshot takes only reads.
 fn in_mode(call: &mut IoCall, mode: TransactionMode) -> bool {
     let snapshot = match mode {
-        TransactionMode::None => return false,
+        TransactionMode::None | TransactionMode::Separate => return false,
         TransactionMode::Write => false,
         TransactionMode::ReadSnapshot | TransactionMode::UsageRebuild => true,
     };
@@ -1015,15 +1246,7 @@ fn in_mode(call: &mut IoCall, mode: TransactionMode) -> bool {
         | IoCall::AddCounters { .. } => !snapshot,
         IoCall::Effect(effect) => match effect.as_mut() {
             Effect::Storage(storage) => {
-                let reads = matches!(
-                    storage,
-                    StorageEffect::Read { .. }
-                        | StorageEffect::BatchRead { .. }
-                        | StorageEffect::Iter { .. }
-                        | StorageEffect::IterRange { .. }
-                        | StorageEffect::Last { .. }
-                        | StorageEffect::VaultRead { .. }
-                );
+                let reads = reads_rows(storage);
                 (reads || !snapshot) && storage.txn_slot().is_some_and(|slot| slot.is_none())
             }
             _ => false,
@@ -1071,8 +1294,8 @@ fn call_effect(call: IoCall, txn_id: Option<TxnId>) -> Result<(Wait, Effect), Io
         IoCall::Child(child) => return Ok((Wait::Child, Effect::SubOperation(child))),
         IoCall::Group(group) => {
             let wait = match group.form {
-                GroupForm::All { .. } => Wait::Group,
-                GroupForm::Window => Wait::Window,
+                GroupForm::All { .. } | GroupForm::Set => Wait::Group,
+                GroupForm::Window | GroupForm::Tasks => Wait::Window,
             };
             return Ok((wait, Effect::Group(group)));
         }

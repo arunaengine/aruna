@@ -9,6 +9,7 @@ use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::AUTH_KEYSPACE;
 use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::reducer::overlay::settle_administrators;
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::storage_entries::{
     conflict_write_entries, reducer_state_entry, stale_conflict_deletes,
@@ -242,7 +243,7 @@ impl RoleWrite {
     fn new(input: AssignRolesInput) -> Self {
         Self {
             input,
-            write: WriteStage::default(),
+            write: WriteStage::with_clocks(),
             written: None,
         }
     }
@@ -308,6 +309,7 @@ impl RoleWrite {
                 role.assigned_users.remove(&self.input.user_id);
             }
         }
+        settle_administrators(&mut auth_doc.roles, &reducer_state);
         let narrowed = aruna_core::admin_documents::roles_narrowed(&roles_before, &auth_doc.roles);
 
         let key = (*auth_doc.realm_id.as_bytes()).into();
@@ -327,7 +329,7 @@ impl RoleWrite {
                 self.input.actor.node_id,
                 document_target.clone(),
                 Vec::new(),
-                DocumentOutboxEvent::admin(event.clone()),
+                DocumentOutboxEvent::known_admin(event.clone(), &self.write.known_clocks),
                 // No realm config in reach here; the stage-2 topic flip resolves
                 // the real ref for this target.
                 aruna_core::structs::placement::record::PlacementRef::NIL,

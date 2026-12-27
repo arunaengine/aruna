@@ -99,10 +99,10 @@ async fn watch_origins_converge() {
 #[tokio::test]
 async fn admits_authentic_policy() {
     let realm_id = RealmId::from_bytes([21u8; 32]);
-    let (dir, storage) = test_storage();
+    let (_dir, storage) = test_storage();
     let (config, auth) = policy_realm_view(realm_id);
     write_realm_view(&storage, &config, &auth).await;
-    let service = policy_service(realm_id, storage.clone(), dir.path()).await;
+    let service = policy_service(realm_id, storage.clone()).await;
 
     let policy = policy_fixture(Ulid::from_bytes([8u8; 16]));
     let document = signed_policy_document(realm_id, &policy, 1);
@@ -131,10 +131,10 @@ async fn rejects_forged_publication() {
     // A self-authoring ordinary node and a relay that substitutes itself as
     // origin both lack realm-admin publication authority.
     let realm_id = RealmId::from_bytes([22u8; 32]);
-    let (dir, storage) = test_storage();
+    let (_dir, storage) = test_storage();
     let (config, auth) = policy_realm_view(realm_id);
     write_realm_view(&storage, &config, &auth).await;
-    let service = policy_service(realm_id, storage.clone(), dir.path()).await;
+    let service = policy_service(realm_id, storage.clone()).await;
 
     let policy = policy_fixture(Ulid::from_bytes([9u8; 16]));
     let placement = config
@@ -184,7 +184,7 @@ async fn defers_unknown_authority() {
     // Without the replicated authorization document the publication cannot
     // be verified yet, so it waits instead of being accepted or dropped.
     let realm_id = RealmId::from_bytes([23u8; 32]);
-    let (dir, storage) = test_storage();
+    let (_dir, storage) = test_storage();
     let (config, _) = policy_realm_view(realm_id);
     let actor = aruna_core::structs::identity::auth::Actor {
         node_id: node(1),
@@ -202,7 +202,7 @@ async fn defers_unknown_authority() {
     )
     .await
     .expect("config is stored");
-    let service = policy_service(realm_id, storage.clone(), dir.path()).await;
+    let service = policy_service(realm_id, storage.clone()).await;
 
     let policy = policy_fixture(Ulid::from_bytes([10u8; 16]));
     let document = signed_policy_document(realm_id, &policy, 1);
@@ -275,12 +275,10 @@ async fn forged_upsert_skipped() {
     use aruna_core::structs::execution::notification_watch::{WatchEventKind, WatchEventMask};
 
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([55u8; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(55).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -414,12 +412,10 @@ async fn forged_watch_skipped() {
     use aruna_core::structs::execution::notification_watch::{WatchEventKind, WatchEventMask};
 
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([56u8; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(56).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -571,11 +567,9 @@ async fn forged_usage_skipped() {
     use aruna_core::structs::storage::usage::UsageCounters;
 
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(53).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         RealmId::from_bytes([53u8; 32]),
@@ -808,12 +802,10 @@ async fn foreign_actor_rejected() {
     // A setting whose revision actor is not its publisher, an invalid one, other bytes under a
     // known target and any delete are quarantined; the valid setting applies and replays skip.
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([72u8; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(72).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,

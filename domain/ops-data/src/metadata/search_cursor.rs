@@ -146,15 +146,14 @@ impl SignedCursor<SearchCursorPayload> {
     }
 
     pub fn resume_positions(&self) -> HashMap<NodeId, u32> {
-        self.payload
-            .resume
-            .iter()
-            .filter_map(|(bytes, position)| {
-                NodeId::from_bytes(bytes)
-                    .ok()
-                    .map(|node_id| (node_id, *position))
-            })
-            .collect()
+        let mut positions = HashMap::new();
+        for (bytes, position) in &self.payload.resume {
+            if let Ok(node_id) = NodeId::from_bytes(bytes) {
+                let entry = positions.entry(node_id).or_insert(0u32);
+                *entry = entry.saturating_add(*position);
+            }
+        }
+        positions
     }
 }
 
@@ -358,6 +357,33 @@ pub fn paginate(
     page_size: usize,
     max_depth: usize,
 ) -> SearchPage {
+    // Behind the last hit of a part that was cut may be others, so no page goes past the first one.
+    let known = (node_results.iter().filter(|part| part.saturated))
+        .filter_map(|part| {
+            part.hits
+                .iter()
+                .max_by(|left, right| compare_hits(left, right))
+        })
+        .min_by(|left, right| compare_hits(left, right))
+        .cloned();
+    // One node may answer more than one shard round; combine its hits so its resume is unique.
+    let node_results =
+        node_results
+            .into_iter()
+            .fold(Vec::<NodeSearchResult>::new(), |mut combined, part| {
+                match combined
+                    .iter_mut()
+                    .find(|node| node.node_id == part.node_id)
+                {
+                    Some(node) => {
+                        node.hits.extend(part.hits);
+                        node.saturated |= part.saturated;
+                    }
+                    None => combined.push(part),
+                }
+                combined
+            });
+
     let merged = merge_search_hits(
         node_results
             .iter()
@@ -373,7 +399,12 @@ pub fn paginate(
         None => merged,
     };
 
-    let page_len = remaining.len().min(page_size);
+    let is_known = |hit: &&MetadataSearchHit| {
+        (known.as_ref()).is_none_or(|known| compare_hits(hit, known) != Ordering::Greater)
+    };
+    let page_len = (remaining.iter().take(page_size))
+        .take_while(is_known)
+        .count();
     let page: Vec<MetadataSearchHit> = remaining.drain(..page_len).collect();
     let leftover = !remaining.is_empty();
     let saturated = node_results.iter().any(|node| node.saturated);
@@ -437,19 +468,15 @@ pub fn paginate(
     }
 }
 
-/// Per-node fetch depth: resume position plus one page, defaulting unknown nodes to
-/// the deepest known resume so a newly seen node is not asked too shallow.
+/// How many hits each node is asked for: one page behind the deepest position of any node, since a
+/// shard may be answered by another node than on the last page.
 pub fn resume_fetch_limit(
     resume: &HashMap<NodeId, u32>,
-    node_id: NodeId,
     page_size: usize,
     max_depth: usize,
 ) -> usize {
-    let base = match resume.get(&node_id) {
-        Some(position) => *position as usize,
-        None => resume.values().copied().max().unwrap_or(0) as usize,
-    };
-    base.saturating_add(page_size).min(max_depth)
+    let deepest = resume.values().copied().max().unwrap_or(0) as usize;
+    deepest.saturating_add(page_size).min(max_depth)
 }
 
 fn hit_after_watermark(hit: &MetadataSearchHit, watermark: &SearchWatermark) -> bool {

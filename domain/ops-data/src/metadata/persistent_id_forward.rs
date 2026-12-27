@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
@@ -11,7 +11,7 @@ use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::structs::persistent_id::PersistentIdMapping;
+use aruna_core::structs::persistent_id::{PersistentIdMapping, PersistentIdStatus};
 use aruna_core::structs::placement::binding_directory::BindingError;
 use aruna_core::structs::placement::record::{
     DocumentClass, FIRST_GRANTABLE_HANDLE, PlacementScope,
@@ -26,7 +26,7 @@ use super::{MappingReadOperation, PidChange, PidChangeOperation};
 use crate::metadata::api::MetadataApiError;
 use crate::metadata::api::readable::RecordReadableOperation;
 use crate::metadata::create_document::resolve_metadata_id;
-use crate::metadata::forward::replay::DeletedHereOperation;
+use crate::metadata::forward::replay::{UnprojectedDocument, UnprojectedOperation};
 use crate::metadata::forward::write::{MetadataWriteError, read_error, write_error};
 use crate::metadata::id_mapping::PersistentIdError;
 use crate::metadata::pid_transition::PidTransition;
@@ -510,6 +510,8 @@ enum LocalStage {
     Checked,
     /// A stored status waits for the registry row that says whether it is public now.
     Visibility(Box<PersistentIdMapping>),
+    /// A status without a registry row waits for whether the document is hidden or comes yet.
+    Unprojected(Box<PersistentIdMapping>),
     /// A private status waits for the caller's READ on the document.
     Reader(Box<PersistentIdMapping>),
     /// A private status waits for the caller's WRITE on the PID administration path.
@@ -562,6 +564,31 @@ impl Operation for LocalPidOperation {
                 let record = record.map_err(|error| {
                     MetadataApiError::Internal(format!("metadata registry read failed: {error:?}"))
                 })?;
+                if record.is_none() && !mapping.is_retired() {
+                    self.stage = LocalStage::Unprojected(mapping);
+                    let unprojected = UnprojectedOperation::new(self.document_id);
+                    return Ok(Next::Call(IoCall::child(unprojected)));
+                }
+                self.judged(mapping, record)
+            }
+            LocalStage::Unprojected(mut mapping) => {
+                let unprojected = result.child::<UnprojectedDocument, IoError>()??;
+                let record = match unprojected {
+                    UnprojectedDocument::Landed(record) => Some(*record),
+                    // Active promises that the landing answers, which waits for the projection.
+                    UnprojectedDocument::Pending if mapping.is_active() => {
+                        mapping.status = PersistentIdStatus::Requested;
+                        (mapping.minted_at_ms, mapping.minted_by) = (None, None);
+                        None
+                    }
+                    UnprojectedDocument::Pending
+                    | UnprojectedDocument::Deleted
+                    | UnprojectedDocument::Unknown => None,
+                    // Who could read it when the id was minted says nothing about today.
+                    UnprojectedDocument::Hidden => {
+                        return Ok(Next::Done(PersistentIdOutcome::Status(None)));
+                    }
+                };
                 self.judged(mapping, record)
             }
             LocalStage::Reader(mapping) => {
@@ -699,7 +726,7 @@ pub struct LocalResolveOperation {
 enum ResolveStage {
     Mapping,
     Record(PersistentIdMapping),
-    Deleted(PersistentIdMapping),
+    Unprojected(PersistentIdMapping),
     Readable,
 }
 
@@ -730,18 +757,31 @@ impl Operation for LocalResolveOperation {
                     // An active mapping without a registry row is a permanent 410 only once
                     // this node has evidence the document was created here and is gone.
                     None => {
-                        self.stage = ResolveStage::Deleted(mapping);
-                        let deleted = DeletedHereOperation::new(self.document_id);
-                        Ok(Next::Call(IoCall::child(deleted)))
+                        self.stage = ResolveStage::Unprojected(mapping);
+                        let unprojected = UnprojectedOperation::new(self.document_id);
+                        Ok(Next::Call(IoCall::child(unprojected)))
                     }
                 }
             }
-            ResolveStage::Deleted(mapping) => {
-                match result.child::<bool, aruna_core::calls::IoError>()? {
-                    Ok(true) => Ok(Next::Done(PersistentIdResolution::Gone {
-                        pid: mapping.pid,
-                    })),
-                    _ => Err(MetadataApiError::ServiceUnavailable),
+            ResolveStage::Unprojected(mapping) => {
+                match result.child::<UnprojectedDocument, IoError>()? {
+                    Ok(UnprojectedDocument::Deleted) => {
+                        Ok(Next::Done(PersistentIdResolution::Gone {
+                            pid: mapping.pid,
+                        }))
+                    }
+                    // A create commits its identifier as active before its document is readable.
+                    // A hidden document is not gone for good, so its identifier is not either.
+                    Ok(UnprojectedDocument::Pending | UnprojectedDocument::Hidden) => {
+                        Ok(Next::Done(PersistentIdResolution::Missing))
+                    }
+                    Ok(UnprojectedDocument::Landed(record)) => {
+                        let readable = RecordReadableOperation::new(self.realm_id, None, *record);
+                        Ok(Next::Call(IoCall::child(readable)))
+                    }
+                    Ok(UnprojectedDocument::Unknown) | Err(_) => {
+                        Err(MetadataApiError::ServiceUnavailable)
+                    }
                 }
             }
             ResolveStage::Readable => match result.child::<(), MetadataApiError>()? {
@@ -1188,11 +1228,80 @@ mod tests {
             local.next(row(Some(record(true)))),
             shown_status(mapping(true))
         );
-        // Without a registry row the visibility frozen with the intent decides.
-        let mut kept = status_read(None, mapping(true));
-        assert_eq!(kept.next(row(None)), shown_status(mapping(true)));
-        let mut hidden = status_read(None, mapping(false));
-        assert_eq!(hidden.next(row(None)), Err(MetadataApiError::NotFound));
+        // Without a registry row the visibility frozen with the intent decides, unless the document
+        // is hidden, which looks unminted whatever it was.
+        let unread = |public, known| {
+            let mut local = status_read(None, mapping(public));
+            assert_eq!(local.next(row(None)), Ok(Next::Call(unprojected())));
+            local.next(child(Ok::<_, IoError>(known)))
+        };
+        let pending = UnprojectedDocument::Pending;
+        assert_eq!(unread(true, pending.clone()), shown_status(mapping(true)));
+        assert_eq!(unread(false, pending), Err(MetadataApiError::NotFound));
+        let unminted = Ok(Next::Done(PersistentIdOutcome::Status(None)));
+        assert_eq!(unread(true, UnprojectedDocument::Hidden), unminted);
+    }
+
+    /// Asks what the projection of a document without a registry row does.
+    fn unprojected() -> IoCall {
+        IoCall::child(UnprojectedOperation::new(document()))
+    }
+
+    fn activated() -> PersistentIdMapping {
+        let mut mapping = mapping(true);
+        assert!(mapping.activate(caller(1).user_id, mapping.revision));
+        mapping
+    }
+
+    // An identifier that is active before its document is readable shows as requested, since
+    // active promises that its landing answers.
+    #[test]
+    fn unprojected_status_requested() {
+        for (known, shown) in [
+            (UnprojectedDocument::Pending, mapping(true)),
+            (UnprojectedDocument::Unknown, activated()),
+            (
+                UnprojectedDocument::Landed(Box::new(record(true))),
+                activated(),
+            ),
+        ] {
+            let mut local = status_read(None, activated());
+            assert_eq!(local.next(row(None)), Ok(Next::Call(unprojected())));
+            assert_eq!(
+                local.next(child(Ok::<_, IoError>(known))),
+                shown_status(shown)
+            );
+        }
+    }
+
+    // Only a deleted document is gone for good; one still to be projected looks unminted.
+    #[test]
+    fn unprojected_landing_missing() {
+        let pid = activated().pid;
+        let landing = |known| {
+            let mut resolve = LocalResolveOperation::new(realm(), document(), pid.clone());
+            resolve.first().unwrap();
+            resolve
+                .next(child(Ok::<_, PersistentIdError>(Some(activated()))))
+                .unwrap();
+            assert_eq!(resolve.next(row(None)), Ok(Next::Call(unprojected())));
+            resolve.next(child(Ok::<_, IoError>(known)))
+        };
+        for known in [UnprojectedDocument::Pending, UnprojectedDocument::Hidden] {
+            let missing = PersistentIdResolution::Missing;
+            assert_eq!(landing(known), Ok(Next::Done(missing)));
+        }
+        let gone = PersistentIdResolution::Gone { pid: pid.clone() };
+        assert_eq!(landing(UnprojectedDocument::Deleted), Ok(Next::Done(gone)));
+        assert_eq!(
+            landing(UnprojectedDocument::Unknown),
+            Err(MetadataApiError::ServiceUnavailable)
+        );
+        let readable = RecordReadableOperation::new(realm(), None, record(true));
+        assert_eq!(
+            landing(UnprojectedDocument::Landed(Box::new(record(true)))),
+            Ok(Next::Call(IoCall::child(readable)))
+        );
     }
 
     #[test]

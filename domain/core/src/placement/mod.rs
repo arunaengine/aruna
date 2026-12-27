@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+pub mod cover;
 #[cfg(test)]
 mod distribution;
 pub mod fence;
@@ -10,21 +11,24 @@ pub mod resolver;
 pub mod selector;
 pub mod transition;
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
 use crate::document::DocumentTarget;
 use crate::id::NodeId;
 use crate::structs::identity::realm::RealmConfigDocument;
 use crate::structs::placement::record::{
-    DocumentClass, PlacementOverride, PlacementRef, PlacementStrategy, shard_for_subject,
+    PlacementOverride, PlacementRef, PlacementStrategy, shard_for_subject,
 };
 use crate::structs::placement::transition::CandidatePlacementMap;
-use crate::types::GroupId;
 use ulid::Ulid;
 
 use crate::placement::selector::{ROLE_SHARD, rank_weighted};
 
 use resolver::{
-    PlacementResolutionContext, PlacementView, build_view, resolve_holders, strategy_for_target,
-    subject_bytes, view_from_map,
+    PlacementResolutionContext, ResolvedNode, build_view, ranked_holders, resolve_holders,
+    strategy_for_target, subject_bytes, view_from_map,
 };
 
 /// Canonical rendezvous subject for a shard's holder resolution:
@@ -66,38 +70,6 @@ pub fn target_placement_ref(
         },
         None => PlacementRef::NIL,
     }
-}
-
-/// Bucket the document's registry row rides: resolved from the registry class,
-/// not the document's precedence chain, so every node carries the row while the
-/// document's replica-capped bucket reaches only its holders.
-pub fn registry_placement(
-    config: &RealmConfigDocument,
-    record: &crate::structs::storage::metadata_registry::MetadataRegistryRecord,
-) -> PlacementRef {
-    registry_placement_for(config, record.group_id, record.document_id)
-}
-
-pub fn registry_placement_for(
-    config: &RealmConfigDocument,
-    group_id: GroupId,
-    document_id: Ulid,
-) -> PlacementRef {
-    let Some(strategy) = registry_strategy(config) else {
-        return PlacementRef::NIL;
-    };
-    let target = DocumentTarget::MetadataRegistry {
-        group_id,
-        document_id,
-    };
-    PlacementRef {
-        strategy_id: strategy.strategy_id,
-        shard: shard_for_subject(&subject_bytes(&target), strategy.shard_count),
-    }
-}
-
-pub fn registry_strategy(config: &RealmConfigDocument) -> Option<&PlacementStrategy> {
-    resolver::strategy_for_class(config, DocumentClass::MetadataRegistry)
 }
 
 /// Placement plan for a document `target`: its shard's rank-ordered holder set,
@@ -264,7 +236,7 @@ fn selection_epoch(
 /// config (bootstrap, before any map) or one frozen candidate map whose
 /// selector and shard overrides never see later config edits.
 pub(crate) struct FrozenSelection<'a> {
-    view: PlacementView,
+    nodes: Cow<'a, [ResolvedNode]>,
     strategy: PlacementStrategy,
     map: Option<&'a CandidatePlacementMap>,
     config: &'a RealmConfigDocument,
@@ -277,7 +249,7 @@ impl FrozenSelection<'_> {
             Some(map) => map.shard_override(&subject),
             None => shard_override(self.config, placement),
         };
-        resolve_holders(&self.view, &self.strategy, &subject, override_)
+        ranked_holders(&self.nodes, &self.strategy, &subject, override_)
     }
 
     fn bound_replicas(&mut self, limit: u32) {
@@ -303,7 +275,7 @@ pub(crate) fn frozen_selection<'a>(
 ) -> Result<FrozenSelection<'a>, PlacementResolveError> {
     match epoch {
         None => Ok(FrozenSelection {
-            view: build_view(config),
+            nodes: Cow::Owned(config.candidate_nodes()),
             strategy: strategy.clone(),
             map: None,
             config,
@@ -327,7 +299,7 @@ pub(crate) fn map_selection<'a>(
 ) -> Option<FrozenSelection<'a>> {
     let selector = map.selector(&strategy.strategy_id)?;
     Some(FrozenSelection {
-        view: view_from_map(map),
+        nodes: Cow::Borrowed(&map.nodes),
         strategy: PlacementStrategy {
             strategy_id: strategy.strategy_id,
             name: strategy.name.clone(),
@@ -482,6 +454,14 @@ fn push_unique(nodes: &mut Vec<NodeId>, node_id: NodeId) {
     if !nodes.contains(&node_id) {
         nodes.push(node_id);
     }
+}
+
+/// Whether a transition of `config` still names the bucket of `placement`, whatever its state.
+pub fn bucket_moves(config: &RealmConfigDocument, placement: &PlacementRef) -> bool {
+    config.placement_transitions.iter().any(|transition| {
+        transition.plan.strategy_id == placement.strategy_id
+            && transition.plan.covers(placement.shard)
+    })
 }
 
 /// The earliest future instant a completed bucket's retention can end (its
@@ -640,6 +620,10 @@ pub fn is_draining_holder(
     if *placement == PlacementRef::NIL {
         return false;
     }
+    // Once a shard has an activation, its moves tell how long a former holder stays.
+    if (config.activation(&placement.strategy_id, placement.shard)).is_some() {
+        return false;
+    }
     if !config
         .placement_entry(node_id)
         .is_some_and(|entry| entry.draining)
@@ -694,7 +678,11 @@ pub fn first_draining_change(
                     strategy_id: strategy.strategy_id,
                     shard,
                 };
-                if is_draining_holder(pre, &placement, node_id)
+                // With a candidate map, nobody held a shard before its first activation.
+                let held = pre.candidate_maps.is_empty()
+                    || pre.activation(&strategy.strategy_id, shard).is_some();
+                if held
+                    && is_draining_holder(pre, &placement, node_id)
                     && !is_draining_holder(post, &placement, node_id)
                 {
                     return Some((node_id, placement));
@@ -724,6 +712,53 @@ pub fn draining_former_holders(
         .collect()
 }
 
+/// The holders of every bucket of `strategy` that resolves, in bucket order.
+pub fn strategy_holders(
+    config: &RealmConfigDocument,
+    strategy: &PlacementStrategy,
+) -> Vec<(PlacementRef, Vec<NodeId>)> {
+    let mut selections = Selections::new(config, strategy);
+    (0..strategy.shard_count)
+        .filter_map(|shard| {
+            let placement = PlacementRef {
+                strategy_id: strategy.strategy_id,
+                shard,
+            };
+            Some((placement, selections.holders(&placement)?))
+        })
+        .collect()
+}
+
+/// The selections of one strategy. Its buckets usually share an activated epoch, so each is built
+/// once rather than once per bucket.
+struct Selections<'a> {
+    config: &'a RealmConfigDocument,
+    strategy: &'a PlacementStrategy,
+    built: BTreeMap<Option<u64>, FrozenSelection<'a>>,
+}
+
+impl<'a> Selections<'a> {
+    fn new(config: &'a RealmConfigDocument, strategy: &'a PlacementStrategy) -> Self {
+        Self {
+            config,
+            strategy,
+            built: BTreeMap::new(),
+        }
+    }
+
+    /// The holders of a bucket of the strategy, `None` when it does not resolve.
+    fn holders(&mut self, placement: &PlacementRef) -> Option<Vec<NodeId>> {
+        let epoch = selection_epoch(self.config, placement).ok()?;
+        let selection = match self.built.entry(epoch) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                entry.insert(frozen_selection(self.config, self.strategy, epoch).ok()?)
+            }
+        };
+        Some(selection.resolve(placement))
+    }
+}
+
 /// Buckets of `strategy` that `node_id` is a holder of. Empty when the node is
 /// not sync-eligible, is unknown to the config, or is filtered out everywhere.
 pub fn held_buckets(
@@ -731,33 +766,10 @@ pub fn held_buckets(
     strategy: &PlacementStrategy,
     node_id: NodeId,
 ) -> Vec<u32> {
-    // Buckets of one strategy usually share an activated epoch, so the frozen
-    // selections are built once each rather than once per bucket.
-    let mut selections: std::collections::BTreeMap<Option<u64>, FrozenSelection<'_>> =
-        std::collections::BTreeMap::new();
-    let mut held = Vec::new();
-    for shard in 0..strategy.shard_count {
-        let placement = PlacementRef {
-            strategy_id: strategy.strategy_id,
-            shard,
-        };
-        let Ok(epoch) = selection_epoch(config, &placement) else {
-            continue;
-        };
-        let selection = match selections.entry(epoch) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let Ok(selection) = frozen_selection(config, strategy, epoch) else {
-                    continue;
-                };
-                entry.insert(selection)
-            }
-        };
-        if selection.resolve(&placement).contains(&node_id) {
-            held.push(shard);
-        }
-    }
-    held
+    (strategy_holders(config, strategy).into_iter())
+        .filter(|(_, holders)| holders.contains(&node_id))
+        .map(|(placement, _)| placement.shard)
+        .collect()
 }
 
 /// Bucket the create-receiving node picks for `subject`: the best-ranked of the
@@ -769,28 +781,30 @@ pub fn choose_origin_bucket(
     origin: NodeId,
     subject: &[u8],
 ) -> Option<PlacementRef> {
-    let held = held_buckets(config, strategy, origin);
-    // Buckets this node leads keep the create local: the leading holder is
-    // also the persistent-id authority, so no forward is needed.
-    let led: Vec<u32> = held
-        .iter()
-        .copied()
-        .filter(|shard| {
-            let placement = PlacementRef {
-                strategy_id: strategy.strategy_id,
-                shard: *shard,
-            };
-            resolve_shard_holders(config, &placement).first() == Some(&origin)
-        })
+    let shards: Vec<_> = (0..strategy.shard_count)
+        .map(|shard| (shard.to_be_bytes(), 1))
         .collect();
-    let pool = if led.is_empty() { &held } else { &led };
-    let candidates: Vec<([u8; 4], u64)> =
-        pool.iter().map(|shard| (shard.to_be_bytes(), 1)).collect();
-    let best = *rank_weighted(ROLE_SHARD, subject, &candidates).first()?;
-    Some(PlacementRef {
-        strategy_id: strategy.strategy_id,
-        shard: pool[best],
-    })
+    let mut held = None;
+    let mut selections = Selections::new(config, strategy);
+    // In ranked order, so only as many shards are resolved as it takes to find a fitting one.
+    for index in rank_weighted(ROLE_SHARD, subject, &shards) {
+        let placement = PlacementRef {
+            strategy_id: strategy.strategy_id,
+            shard: u32::from_be_bytes(shards[index].0),
+        };
+        let Some(holders) = selections.holders(&placement) else {
+            continue;
+        };
+        // A bucket this node leads keeps the create local: the leading holder is also the
+        // persistent-id authority, so no forward is needed.
+        if holders.first() == Some(&origin) {
+            return Some(placement);
+        }
+        if held.is_none() && holders.contains(&origin) {
+            held = Some(placement);
+        }
+    }
+    held
 }
 
 #[cfg(test)]

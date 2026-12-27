@@ -214,6 +214,9 @@ fn issued_above_conflicts() {
     document.federation = Some(stored);
     let signed = operation.signed_settings(&document, &state).unwrap();
     assert_eq!(signed.descriptor.payload.issued_at, 501);
+    // The candidate at 500 also has the later event.
+    apply_reducer_federation(&mut document, &state);
+    assert_eq!(document.federation, Some(settings_at(500)));
 }
 
 /// Runs the write to its batch without I/O and returns the written realm config and admin ops.
@@ -642,9 +645,9 @@ async fn unlisted_provider_untouched() {
     assert_eq!(stored(&ctx, &actor).await, Some(before));
 }
 
-// Two saved settings that conflict wait for a person, so a provider change writes none of them.
+// Two settings saved at the same moment do not hold up the removal of a provider they list.
 #[tokio::test]
-async fn conflicting_settings_wait() {
+async fn conflicting_settings_signed() {
     use crate::realm::set_provider::{ProviderChange, SetProviderOperation};
 
     let ctx = memory_context();
@@ -653,7 +656,7 @@ async fn conflicting_settings_wait() {
         ("main", "https://main.example.org"),
         ("extra", "https://extra.example.org"),
     ];
-    let before = seed_federation(&ctx, &actor, &providers, &["main", "extra"]).await;
+    seed_federation(&ctx, &actor, &providers, &["main", "extra"]).await;
     let target = AdminDocumentTarget::RealmConfig {
         realm_id: actor.realm_id,
     };
@@ -668,7 +671,8 @@ async fn conflicting_settings_wait() {
     drive(SetProviderOperation::new(remove), &ctx)
         .await
         .expect("provider removal stores");
-    assert_eq!(stored(&ctx, &actor).await, Some(before));
+    let after = stored(&ctx, &actor).await.expect("federation stays stored");
+    assert_eq!(after.login_providers, ["main"]);
 }
 
 #[tokio::test]

@@ -3,18 +3,21 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{
-    MATERIALIZATION_PAGE_SIZE, MaterializationTurn, MetadataMaterializationError, decode_status,
-    event_read, job_superseded, logged_event, merges, sidecar_read, status_read,
+    MATERIALIZATION_BATCH_BYTES, MATERIALIZATION_PAGE_SIZE, MaterializationTurn,
+    MetadataMaterializationError, decode_status, job_superseded, logged_event, merges,
+    sidecar_read, status_read,
 };
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::StorageError;
 use aruna_core::keyspaces::{
     DOCUMENT_JOB_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
 };
 use aruna_core::metadata::{MetadataEventRecord, MetadataMaterializationRecord};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::values;
-use aruna_core::storage_entries::{document_job_key, materialization_job_key};
+use aruna_core::rows::HeldChange;
+use aruna_core::storage_entries::{
+    document_job_key, logged_event_reads, logged_event_value, materialization_job_key,
+};
 use aruna_core::types::{Key, Value};
 use byteview::ByteView;
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -65,7 +68,7 @@ impl Operation for JobsExistOperation {
                 };
                 let key = key.to_vec();
                 let Some((due_at_ms, document_id, event_id)) = job_key_parts(&key) else {
-                    return self.remove(vec![global_row(key)]);
+                    return self.remove(Vec::new(), vec![global_row(key)]);
                 };
                 self.stage = ExistStage::Sidecar(key, due_at_ms);
                 Ok(Next::Call(IoCall::Read(vec![sidecar_read(
@@ -75,15 +78,19 @@ impl Operation for JobsExistOperation {
             }
             ExistStage::Sidecar(key, due_at_ms) => {
                 let value = result.value()?;
+                let sidecar = job_key_target(&key).map(|(document_id, event_id)| {
+                    let (space, key) = sidecar_read(document_id, event_id);
+                    (space, key, value.clone())
+                });
+                let held = sidecar.into_iter().collect();
                 let job = value
                     .map(|value| postcard::from_bytes::<MetadataMaterializationRecord>(&value));
                 match job {
                     Some(Ok(job)) if job.due_at_ms == due_at_ms => {
-                        let reads = vec![
-                            event_read(job.document_id, job.event_id),
-                            status_read(job.document_id),
-                        ];
+                        let status = [status_read(job.document_id)];
+                        let event = logged_event_reads(job.document_id, job.event_id);
                         self.stage = ExistStage::Live(key, job);
+                        let reads = status.into_iter().chain(event).collect();
                         Ok(Next::Call(IoCall::Read(reads)))
                     }
                     Some(Err(error)) => {
@@ -92,16 +99,23 @@ impl Operation for JobsExistOperation {
                             sidecar_read(document_id, event_id)
                         });
                         let deletes = sidecar.into_iter().chain([global_row(key)]).collect();
-                        self.remove(deletes)
+                        self.remove(held, deletes)
                     }
-                    _ => self.remove(vec![global_row(key)]),
+                    _ => self.remove(held, vec![global_row(key)]),
                 }
             }
             ExistStage::Live(key, job) => {
-                let [event, status] = values::<2>(result)?;
+                let mut values = result.values()?.into_iter();
+                let status = values.next().flatten();
+                let event = logged_event_value(job.event_id, &mut values);
+                // The scan of the queue passes over such a document as well.
+                let Ok(status) = decode_status(status) else {
+                    return self.advance();
+                };
                 let live = match logged_event(job.document_id, job.event_id, event) {
-                    Ok(event) => !(decode_status(status)?)
-                        .is_some_and(|status| job_superseded(&status, &job, merges(&event))),
+                    Ok(event) => {
+                        !status.is_some_and(|status| job_superseded(&status, &job, merges(&event)))
+                    }
                     Err(MetadataMaterializationError::CreateEventMissing { .. }) => false,
                     Err(error) => return Err(error),
                 };
@@ -122,10 +136,11 @@ impl Operation for JobsExistOperation {
                 pruned(result)?;
                 self.advance()
             }
-            ExistStage::Removed => {
-                result.done()?;
-                self.advance()
-            }
+            // A job row written again meanwhile is a live job.
+            ExistStage::Removed => match result.child::<bool, IoError>()?? {
+                true => self.advance(),
+                false => Ok(Next::Done(true)),
+            },
         }
     }
 }
@@ -155,12 +170,19 @@ impl JobsExistOperation {
         }
     }
 
+    /// Deletes stale rows only while the job row read for them, `held`, is unchanged.
     pub(super) fn remove(
         &mut self,
+        held: Vec<(&'static str, Key, Option<Value>)>,
         deletes: Vec<(&'static str, ByteView)>,
     ) -> MaterializationTurn<bool> {
         self.stage = ExistStage::Removed;
-        Ok(Next::Call(IoCall::Delete(deletes)))
+        let change = HeldChange {
+            held,
+            deletes,
+            ..HeldChange::default()
+        };
+        Ok(Next::Call(change.into_call()))
     }
 }
 
@@ -176,7 +198,11 @@ impl Default for JobsExistOperation {
 pub(super) struct DueJobsOperation {
     pub(super) now_ms: u64,
     pub(super) limit: usize,
+    /// Documents that others work on or that cannot go on now.
+    pub(super) skipped: BTreeSet<Ulid>,
     pub(super) jobs: ScannedJobs,
+    /// The bytes of the events the jobs materialize.
+    pub(super) bytes: usize,
     pub(super) candidates: VecDeque<DueCandidate>,
     pub(super) stale: Vec<StaleJob>,
     pub(super) next_due_ms: Option<u64>,
@@ -222,13 +248,20 @@ impl DueJobsOperation {
         Self {
             now_ms,
             limit,
+            skipped: BTreeSet::new(),
             jobs: Vec::new(),
+            bytes: 0,
             candidates: VecDeque::new(),
             stale: Vec::new(),
             next_due_ms: None,
             next: None,
             stage: ScanStage::Page,
         }
+    }
+
+    pub(super) fn skipping(mut self, documents: BTreeSet<Ulid>) -> Self {
+        self.skipped = documents;
+        self
     }
 
     pub(super) fn page(&mut self, after: Option<Key>) -> MaterializationTurn<DueJobs> {
@@ -257,7 +290,9 @@ impl DueJobsOperation {
                 self.next_due_ms = Some(due_at_ms);
                 break;
             }
-            (self.candidates).push_back((key, due_at_ms, document_id, event_id));
+            if !self.skipped.contains(&document_id) {
+                (self.candidates).push_back((key, due_at_ms, document_id, event_id));
+            }
         }
         self.resolve()
     }
@@ -306,7 +341,8 @@ impl DueJobsOperation {
         let statuses = documents
             .iter()
             .map(|document_id| status_read(*document_id));
-        let events = (due.iter()).map(|(_, job)| event_read(job.document_id, job.event_id));
+        let events =
+            (due.iter()).flat_map(|(_, job)| logged_event_reads(job.document_id, job.event_id));
         let reads = statuses.chain(events).collect();
         self.stage = ScanStage::Live(due);
         Ok(Next::Call(IoCall::Read(reads)))
@@ -323,12 +359,20 @@ impl DueJobsOperation {
         let mut values = values.into_iter();
         let mut statuses = HashMap::new();
         for (document_id, value) in documents.into_iter().zip(values.by_ref()) {
-            if let Some(status) = decode_status(value)? {
-                statuses.insert(document_id, status);
+            match decode_status(value) {
+                Ok(status) => statuses.extend(status.map(|status| (document_id, status))),
+                Err(error) => {
+                    warn!(%document_id, %error, "Passing over a document with an unreadable status");
+                    self.skipped.insert(document_id);
+                }
             }
         }
         let mut live = Vec::with_capacity(due.len());
-        for ((key, job), event) in due.into_iter().zip(values) {
+        for (key, job) in due {
+            let event = logged_event_value(job.event_id, &mut values);
+            if self.skipped.contains(&job.document_id) {
+                continue;
+            }
             let merge = (event.as_ref())
                 .and_then(|event| postcard::from_bytes::<MetadataEventRecord>(event).ok())
                 .is_some_and(|event| merges(&event));
@@ -341,13 +385,14 @@ impl DueJobsOperation {
                     drop_sidecar: true,
                 });
             } else {
-                live.push(job);
+                live.push((job, event.map_or(0, |event| event.len())));
             }
         }
-        for job in live {
+        for (job, bytes) in live {
             self.jobs
                 .push((materialization_job_key(&job).to_vec(), job));
-            if self.jobs.len() >= self.limit {
+            self.bytes = self.bytes.saturating_add(bytes);
+            if self.jobs.len() >= self.limit || self.bytes >= MATERIALIZATION_BATCH_BYTES {
                 return self.prune(true);
             }
         }

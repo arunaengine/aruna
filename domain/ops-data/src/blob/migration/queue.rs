@@ -1090,6 +1090,11 @@ impl Operation for ReclaimUploadsOperation {
     type Output = u64;
     type Error = MigrationError;
 
+    /// The envelope of an upload is stored once, so the key read is the key it has.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Turn<u64> {
         match self.source {
             Some(_) => Ok(Next::Call(self.pages.call())),

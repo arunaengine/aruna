@@ -24,6 +24,7 @@ pub struct MetadataRegistryRecord {
     /// re-derived: re-choosing under a changed config would fork the document across two sync topics.
     /// Holders stay derived from `(placement, config)`, so a rebalance moves buckets, not documents.
     pub placement: PlacementRef,
+    #[serde(deserialize_with = "crate::id::stored_nodes")]
     pub holder_node_ids: Vec<NodeId>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,

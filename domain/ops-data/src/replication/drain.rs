@@ -16,6 +16,7 @@ use aruna_core::keyspaces::{
     REPLICATION_OBLIGATION_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode, boxed_suboperation};
+use aruna_core::row_plan::{PlanOperation, PlanRows, PlanStop, Planned, RowPlan};
 use aruna_core::rows::{SettleRowsOperation, SettledRow, outside_answer, outside_call, read_row};
 use aruna_core::structs::execution::notification_watch::{
     WatchEvent, WatchEventDetail, WatchEventKind, schedule_watch_drain, watch_event_entry,
@@ -809,11 +810,7 @@ enum ScanStep {
     Cursor,
     Page,
     Dropped,
-    Canonical(Box<RepairRow>),
-    /// The repaired row is written; the old key goes next.
-    Written(Box<RepairRow>),
-    /// The old key is gone; the job goes on under its canonical key.
-    Moved(Box<(Vec<u8>, BlobJobRecord)>),
+    Repaired(Vec<u8>),
     Refreshed(Box<(Vec<u8>, BlobJobRecord)>),
 }
 
@@ -853,23 +850,17 @@ impl Operation for ScanJobsOperation {
                 result.done()?;
                 self.next_row()
             }
-            ScanStep::Canonical(row) => self.canonical_read(*row, result.value()?),
-            ScanStep::Written(row) => {
-                result.done()?;
-                let RepairRow {
-                    key,
-                    job,
-                    canonical,
-                } = *row;
-                self.canonical_changed = true;
-                self.jobs.retain(|(existing, _)| *existing != canonical);
-                let delete = Self::delete_call(key);
-                self.call(ScanStep::Moved(Box::new((canonical, job))), delete)
-            }
-            ScanStep::Moved(moved) => {
-                result.done()?;
-                let (key, job) = *moved;
-                self.continue_with(key, job)
+            ScanStep::Repaired(canonical) => {
+                let repaired =
+                    result.child::<Option<(BlobJobRecord, bool)>, BlobQueueError>()??;
+                let Some((job, moved)) = repaired else {
+                    return self.next_row();
+                };
+                if moved {
+                    self.canonical_changed = true;
+                    self.jobs.retain(|(existing, _)| *existing != canonical);
+                }
+                self.continue_with(canonical, job)
             }
             ScanStep::Refreshed(row) => {
                 let (key, job) = *row;
@@ -906,11 +897,6 @@ impl ScanJobsOperation {
         Ok(Next::Call(call))
     }
 
-    fn delete_call(key: Vec<u8>) -> IoCall {
-        let row = (REPLICATION_JOB_KEYSPACE, ByteView::from(key));
-        IoCall::Delete(vec![row])
-    }
-
     fn scan(
         &mut self,
         has_more_due: bool,
@@ -944,13 +930,10 @@ impl ScanJobsOperation {
             if canonical != key {
                 self.repaired = true;
                 warn!(key = ?key, "Repairing blob replication job stored under non-canonical key");
-                let read = read_row(REPLICATION_JOB_KEYSPACE, canonical.clone());
-                let row = RepairRow {
-                    key,
-                    job,
-                    canonical,
-                };
-                return self.call(ScanStep::Canonical(Box::new(row)), read);
+                let plan = RepairJobPlan { key, seen: value };
+                let repair = move || PlanOperation::new(plan.clone());
+                let repair = IoCall::retry_with(repair, &canonical);
+                return self.call(ScanStep::Repaired(canonical), repair);
             }
             if self.canonical_changed {
                 let read = read_row(REPLICATION_JOB_KEYSPACE, canonical);
@@ -1006,18 +989,6 @@ impl ScanJobsOperation {
             None => self.next_row(),
         }
     }
-
-    fn canonical_read(&mut self, row: RepairRow, value: Option<Value>) -> Turn<BlobJobScan> {
-        let existing = (value.as_deref())
-            .map(BlobJobRecord::from_bytes)
-            .transpose()?;
-        if let Some(existing) = existing.filter(|existing| blob_job_preferred(existing, &row.job)) {
-            let delete = Self::delete_call(row.key);
-            return self.call(ScanStep::Moved(Box::new((row.canonical, existing))), delete);
-        }
-        let write = blob_job_entry(&row.job)?;
-        self.call(ScanStep::Written(Box::new(row)), IoCall::Write(vec![write]))
-    }
 }
 
 /// Runs one replication job and keeps its relationship's status.
@@ -1055,6 +1026,11 @@ enum JobStep {
 impl Operation for ProcessJobOperation {
     type Output = JobResult;
     type Error = BlobQueueError;
+
+    /// Only a new watch event is written here.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
@@ -1583,12 +1559,46 @@ enum AfterStore {
     Failure(Option<ReplicationFailure>, String),
 }
 
-/// A job found under a key that is not its own, while its canonical row is looked at.
-#[derive(Debug, PartialEq)]
-struct RepairRow {
+/// Moves a job found under a key that is not its own to its canonical key, unless the job there
+/// is preferred. Answers the job kept there and whether it moved, or `None` when the row changed
+/// since it was read.
+#[derive(Clone, Debug, PartialEq)]
+struct RepairJobPlan {
     key: Vec<u8>,
-    job: BlobJobRecord,
-    canonical: Vec<u8>,
+    seen: Value,
+}
+
+impl RowPlan for RepairJobPlan {
+    type Output = Option<(BlobJobRecord, bool)>;
+    type Error = BlobQueueError;
+
+    fn plan(&self, rows: &mut PlanRows) -> Result<Planned<Self::Output>, PlanStop<BlobQueueError>> {
+        let failed = |error: ConversionError| PlanStop::Failed(error.into());
+        let job = BlobJobRecord::from_bytes(&self.seen).map_err(failed)?;
+        let entry = blob_job_entry(&job).map_err(failed)?;
+        rows.want(REPLICATION_JOB_KEYSPACE, self.key.clone());
+        let existing = rows.read(REPLICATION_JOB_KEYSPACE, entry.1.clone())?;
+        if rows
+            .read(REPLICATION_JOB_KEYSPACE, self.key.clone())?
+            .as_ref()
+            != Some(&self.seen)
+        {
+            return Ok(Planned::output(None));
+        }
+        let existing = (existing.as_deref()).map(BlobJobRecord::from_bytes);
+        let existing = existing.transpose().map_err(failed)?;
+        let deletes = vec![(REPLICATION_JOB_KEYSPACE, Key::from(self.key.clone()))];
+        Ok(
+            match existing.filter(|existing| blob_job_preferred(existing, &job)) {
+                Some(kept) => Planned::changes(Some((kept, false)), deletes, Vec::new()),
+                None => Planned::changes(Some((job, true)), deletes, vec![entry]),
+            },
+        )
+    }
+
+    fn conflict_retries() -> u32 {
+        3
+    }
 }
 
 /// What one round found before any single job runs.

@@ -12,7 +12,7 @@ use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, AUTOMATION_INTENTS_KEYSPACE, NOTIFICATION_OUTBOX_KEYSPACE, USER_KEYSPACE,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::CallIntent;
 use aruna_core::structs::execution::notification::{
     NotificationClass, NotificationKind, NotificationRecord, new_outbox_record,
@@ -97,6 +97,11 @@ impl NotifyStageOp {
 impl Operation for NotifyStageOp {
     type Output = StageOutcome;
     type Error = AutomationError;
+
+    /// The begun intent makes this run the only writer; a rerun would end as unknown.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

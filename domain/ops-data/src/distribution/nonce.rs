@@ -5,7 +5,7 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::DELEGATION_NONCE_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{PrefixPages, read_row, values};
 use thiserror::Error;
 
@@ -120,6 +120,11 @@ impl PruneNoncesOperation {
 impl Operation for PruneNoncesOperation {
     type Output = ();
     type Error = NonceError;
+
+    /// A nonce row is stored once under its expiry.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, NonceError> {
         Ok(Next::Call(self.pages.call()))

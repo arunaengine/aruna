@@ -131,6 +131,24 @@ impl AdminDocumentState {
                     true.to_string(),
                 );
             }
+            AdminDocumentOperation::TransitionDrainCounted {
+                transition_id,
+                bucket,
+                reported_by,
+                limit,
+            } => {
+                if *reported_by != event.origin_node_id {
+                    return Err(AdminDocumentError::TransitionOriginMismatch);
+                }
+                if limit.len() > crate::structs::placement::transition::MAX_FRONTIER_BYTES {
+                    return Err(AdminDocumentError::TransitionReportOversized);
+                }
+                self.apply_transition_report(
+                    event,
+                    transition_drain_path(transition_id, *bucket, reported_by),
+                    hex::encode(limit),
+                );
+            }
             AdminDocumentOperation::HandleRangeGranted { range } => {
                 if !range.is_well_formed() {
                     return Err(AdminDocumentError::InvalidHandleRange);

@@ -6,7 +6,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::WATCH_INTEREST_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::notification_watch::{
     INTEREST_BYTES_CAP, INTEREST_ENTRY_CAP, WATCH_DIRTY_PREFIX, WatchEventKind, WatchEventMask,
     WatchInterestDigest, WatchInterestEntry, dirty_marker_write, interest_node_key,
@@ -121,6 +121,15 @@ impl Operation for InterestOperation {
     type Output = bool;
     type Error = InterestError;
 
+    /// A digest published meanwhile must not become the empty one `ensure` creates; a mark only
+    /// asks for another publish.
+    fn transaction(&self) -> TransactionMode {
+        match self.step {
+            InterestStep::Ensure(..) => TransactionMode::Write,
+            _ => TransactionMode::Separate,
+        }
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }
@@ -191,6 +200,8 @@ impl Operation for InterestOperation {
 mod call_tests {
     use super::*;
     use crate::tests::locations::node_id;
+    use aruna_runner::driver::{DriverContext, drive_retry};
+    use aruna_runner::testing::{assert_serial, write_entries};
 
     const REALM: RealmId = RealmId([3; 32]);
 
@@ -260,5 +271,23 @@ mod call_tests {
             mark.next(IoResult::Woke),
             Err(InterestError::Io(_))
         ));
+    }
+
+    // The empty digest of a start never replaces one that was published meanwhile.
+    #[tokio::test]
+    async fn published_digest_stays() {
+        let digest = (
+            WATCH_INTEREST_KEYSPACE,
+            Key::from(interest_node_key(REALM, node_id(1))),
+            Value::from(vec![1]),
+        );
+        let ensure = async |context: DriverContext| {
+            let ensure = || InterestOperation::ensure(REALM, node_id(1));
+            drive_retry(ensure, &context, b"digest").await.unwrap();
+        };
+        let publish = async |context: DriverContext| {
+            write_entries(&context.storage_handle, vec![digest.clone()]).await;
+        };
+        assert_serial(&[], ensure, publish).await;
     }
 }

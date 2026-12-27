@@ -55,7 +55,7 @@ pub mod workflow;
 
 pub use access::{
     admin_checks, admin_documents, audit, auth, config_authority, join_request, permission_path,
-    request_policy,
+    request_policy, state_event,
 };
 pub use catalog::{
     archive_path, crate_ids, crate_merge, entity_patch, git, git_state, profile_shapes,
@@ -68,7 +68,7 @@ pub use network::{
 pub use realm::{federation, handoff, link, onboarding, transfer};
 pub use storage::{
     blob_paths, blob_records, bucket_read, cursor, key_index, live_version, ordered, persistence,
-    row_plan, rows, staging_checkpoint, storage_entries, storage_read,
+    row_plan, rows, shard_records, staging_checkpoint, storage_entries, storage_read,
 };
 pub use sync::{
     deferred_topics, device_wipe, document, document_apply, heartbeat, notification_routing,

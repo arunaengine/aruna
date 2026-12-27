@@ -15,7 +15,7 @@ use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE, NODE_STATE_KEYSPACE, S3_BUCKET_KEYSPACE,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::replication_protocol::VersionReplicationRequest;
 use aruna_core::rows::read_row;
 use aruna_core::structs::identity::auth::AuthContext;
@@ -168,6 +168,11 @@ impl From<IoError> for ReplicateScopeError {
 impl Operation for ReplicateScopeOperation {
     type Output = ReplicateScopeResult;
     type Error = ReplicateScopeError;
+
+    /// The place belongs to the job that runs, which it names.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

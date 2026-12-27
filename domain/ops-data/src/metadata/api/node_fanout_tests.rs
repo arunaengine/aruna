@@ -22,17 +22,26 @@ struct Numbers;
 impl NodeCalls for Numbers {
     type Part = u8;
 
-    fn local(&self, _node: NodeId) -> Effect {
+    fn local(&self, _ask: &NodeAsk) -> Effect {
         Effect::Metadata(MetadataEffect::FlushGraph)
     }
 
-    fn remote(&self, _node: NodeId, _timeout: Duration) -> Effect {
+    fn remote(&self, _ask: &NodeAsk, _timeout: Duration) -> Effect {
         Effect::Metadata(MetadataEffect::CacheGeneration)
     }
 
-    fn read(&self, _node: NodeId, _local: bool, event: Event) -> Result<u8, MetadataReadError> {
+    fn read(
+        &self,
+        _node: NodeId,
+        _local: bool,
+        event: Event,
+    ) -> Result<NodePart<u8>, MetadataReadError> {
         match event {
-            Event::Child(outcome) => outcome.take().ok_or(MetadataReadError::Unavailable)?,
+            Event::Child(outcome) => {
+                let number = outcome.take::<u8, MetadataReadError>();
+                let number = number.ok_or(MetadataReadError::Unavailable)??;
+                Ok((number, ShardSet::default()))
+            }
             _ => Err(MetadataReadError::Unavailable),
         }
     }
@@ -272,7 +281,7 @@ fn asked(fanout: &mut NodeFanoutOperation<Numbers>) -> Vec<NodeId> {
         panic!("expected the node group");
     };
     assert_eq!(nodes.len(), members);
-    nodes.clone()
+    nodes.iter().map(|ask| ask.node).collect()
 }
 
 #[test]
@@ -304,4 +313,170 @@ fn names_capped_nodes() {
     let mut next = capped(first, true);
     let second = asked(&mut next);
     assert!(second.contains(&left_out));
+}
+
+fn realm_config(nodes: u8) -> RealmConfigDocument {
+    let mut config = RealmConfigDocument::default_for_realm(realm(), Vec::new());
+    config.seed_default_placement();
+    for seed in 1..=nodes {
+        config.ensure_node(
+            node(seed),
+            aruna_core::structs::identity::realm::RealmNodeKind::Server,
+        );
+    }
+    config
+}
+
+/// A fanout over every document shard of `nodes` nodes, up to its first requests.
+fn sharded(nodes: u8, partial: bool) -> NodeFanoutOperation<Numbers> {
+    labeled(MetadataFanoutOperation::List, nodes, partial)
+}
+
+fn labeled(
+    label: MetadataFanoutOperation,
+    nodes: u8,
+    partial: bool,
+) -> NodeFanoutOperation<Numbers> {
+    let scope = MetadataFanoutScope::new(None, None, partial).over_shards(None);
+    let mut fanout = NodeFanoutOperation::new((realm(), node(1)), scope, label, Numbers);
+    fanout.stamp(1_000);
+    fanout.first().unwrap();
+    let config = Ok::<_, GetConfigError>(realm_config(nodes));
+    fanout
+        .next(IoResult::Child(ChildOutcome::new(config)))
+        .unwrap();
+    fanout
+}
+
+fn asks(fanout: &NodeFanoutOperation<Numbers>) -> Vec<NodeAsk> {
+    match &fanout.stage {
+        FanoutStage::Nodes(asks) => asks.clone(),
+        other => panic!("expected asked nodes, got {other:?}"),
+    }
+}
+
+fn holder_facts(avoided: Vec<NodeId>) -> IoResult {
+    let facts = aruna_core::heartbeat::HolderFacts {
+        local: node(1),
+        realm_id: realm(),
+        held: Vec::new(),
+        avoided,
+    };
+    let answer = NetEvent::Heartbeat(HeartbeatEvent::Holders(Box::new(facts)));
+    IoResult::Event(Box::new(Event::Net(answer)))
+}
+
+// Three nodes with three copies: this node holds everything and asks nobody else.
+#[test]
+fn full_holder_alone() {
+    let mut fanout = sharded(3, true);
+    group(fanout.next(holder_facts(Vec::new())));
+    let asks = asks(&fanout);
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0].node, node(1));
+}
+
+// A short read leaves a silent node soon while others hold its shards, whereas a query may take
+// long, and the last holders get all the time that is left.
+#[test]
+fn short_reads_hurry() {
+    let wait = |label, nodes| {
+        let mut fanout = labeled(label, nodes, true);
+        let asked = group(fanout.next(holder_facts(Vec::new())));
+        match asked.form {
+            GroupForm::All { deadline } => deadline,
+            other => panic!("expected a round for all, got {other:?}"),
+        }
+    };
+    let (list, query) = (
+        MetadataFanoutOperation::List,
+        MetadataFanoutOperation::Query,
+    );
+    assert_eq!(wait(list, 6), Some(QUICK_ROUND));
+    assert_eq!(wait(query, 6), Some(DISTRIBUTED_QUERY_DEADLINE / 2));
+    let scope = MetadataFanoutScope::new(None, None, true).over_shards(None);
+    let mut alone = NodeFanoutOperation::new((realm(), node(1)), scope, list, Numbers);
+    alone.stamp(1_000);
+    alone.first().unwrap();
+    let config = Ok::<_, GetConfigError>(realm_config(1));
+    let asked = group(alone.next(IoResult::Child(ChildOutcome::new(config))));
+    let deadline = Some(DISTRIBUTED_QUERY_DEADLINE);
+    assert!(matches!(asked.form, GroupForm::All { deadline: left } if left == deadline));
+}
+
+// A node that fails or refuses shards is replaced by other holders of exactly those shards, and
+// the answer is complete again.
+#[test]
+fn asks_other_holders() {
+    let mut fanout = sharded(6, false);
+    group(fanout.next(holder_facts(Vec::new())));
+    let first = asks(&fanout);
+    assert!(first.len() > 1 && first.len() < 6);
+    let failed = first[1].clone();
+    let results = (first.iter())
+        .map(|ask| match *ask == failed {
+            true => GroupResult::Unfinished,
+            false => answer(Ok(1)),
+        })
+        .collect();
+    group(fanout.next(finished(results)));
+    let second = asks(&fanout);
+    assert!(second.iter().all(|ask| ask.node != failed.node));
+    let mut open = ShardSet::default();
+    for ask in &second {
+        open.merge(ask.shards.clone().unwrap());
+    }
+    assert_eq!(Some(open), failed.shards);
+    let results = second.iter().map(|_| answer(Ok(1))).collect();
+    // The silent node is remembered as avoided once the answer is out.
+    let Ok(Next::Then {
+        output: (parts, stats),
+        calls,
+    }) = fanout.next(finished(results))
+    else {
+        panic!("expected the parts and the avoided node");
+    };
+    assert_eq!(parts.len(), first.len() - 1 + second.len());
+    assert_eq!((stats.nodes_failed, calls.len()), (0, 1));
+    assert!(stats.failed_partitions.is_empty());
+}
+
+// Without any holder left the shards are missing: a strict answer fails, a partial one says so.
+#[test]
+fn missing_shards_reported() {
+    let run = |partial: bool| {
+        let mut fanout = sharded(6, partial);
+        let mut turn = fanout.next(holder_facts(Vec::new()));
+        loop {
+            match turn {
+                Ok(Next::Call(IoCall::Group(_))) => {
+                    let results = (asks(&fanout).iter())
+                        .map(|ask| match ask.node == node(1) {
+                            true => answer(Ok(1)),
+                            false => answer(Err(MetadataReadError::Unavailable)),
+                        })
+                        .collect();
+                    turn = fanout.next(finished(results));
+                }
+                done => return done,
+            }
+        }
+    };
+    assert_eq!(run(false), Err(MetadataApiError::ServiceUnavailable));
+    let Ok(Next::Done((parts, stats))) = run(true) else {
+        panic!("expected the partial answer");
+    };
+    assert_eq!(parts, vec![(node(1), 1)]);
+    assert!(stats.nodes_failed > 0 && !stats.failed_partitions.is_empty());
+}
+
+#[test]
+fn shard_denial_fails() {
+    for error in [MetadataReadError::Forbidden, MetadataReadError::Refused] {
+        let mut fanout = sharded(6, true);
+        group(fanout.next(holder_facts(Vec::new())));
+        let results = (asks(&fanout).iter()).map(|_| answer(Err(error))).collect();
+        let failed = fanout.next(finished(results));
+        assert_eq!(failed, Err(map_read_error(error)));
+    }
 }

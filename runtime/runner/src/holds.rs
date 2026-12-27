@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::id::NodeId;
 use aruna_core::operation::HoldScope;
 use std::future::Future;
 
@@ -29,7 +30,7 @@ pub(super) async fn take_hold(
         HoldScope::GitRepository(document_id) => {
             Some(context.blob_handle.as_ref()?.git()?.lock(document_id).await)
         }
-        scope => Some(local_hold(scope).lock_owned().await),
+        scope => Some(local_hold(context.node_id(), scope).lock_owned().await),
     }
 }
 
@@ -51,15 +52,25 @@ pub(super) async fn holding<F: Future>(scope: Option<HoldScope>, effects: F) -> 
     }
 }
 
-/// The lock of a scope no backend owns. A lock only the table still references guards nothing,
-/// so a new scope first drops those, which keeps per-install scopes from piling up.
-pub(super) fn local_hold(scope: HoldScope) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-    type Holds = std::collections::HashMap<HoldScope, std::sync::Arc<tokio::sync::Mutex<()>>>;
+/// Whether the runs of this task hold no scope.
+pub(super) fn holds_nothing() -> bool {
+    HELD.try_with(Vec::is_empty).unwrap_or(true)
+}
+
+/// The lock of a scope no backend owns, for each node of the process. A lock only the table still
+/// references guards nothing, so a new scope first drops those, which keeps them from piling up.
+pub(super) fn local_hold(
+    node: Option<NodeId>,
+    scope: HoldScope,
+) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    type Lock = std::sync::Arc<tokio::sync::Mutex<()>>;
+    type Holds = std::collections::HashMap<(Option<NodeId>, HoldScope), Lock>;
     static HOLDS: std::sync::LazyLock<std::sync::Mutex<Holds>> =
         std::sync::LazyLock::new(Default::default);
     let mut holds = HOLDS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let scope = (node, scope);
     if !holds.contains_key(&scope) {
         holds.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
     }

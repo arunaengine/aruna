@@ -7,13 +7,15 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use byteview::ByteView;
+use irokle::{EventEnvelope, PayloadBatch};
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
-use crate::admin_documents::AdminDocumentEvent;
+use crate::admin_documents::{AdminDocumentEvent, KnownClocks};
 use crate::document_apply::ApplyError;
 use crate::effects::Effect;
 use crate::errors::ConversionError;
+use crate::federation::Signed;
 use crate::id::{NodeId, TopicId};
 use crate::keyspaces::{
     APPLIED_SYNC_KEYSPACE, AUTH_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE, EMAIL_SETTINGS_KEYSPACE,
@@ -25,7 +27,8 @@ use crate::keyspaces::{
 };
 use crate::metadata::{GraphLifecycleRecord, MetadataEventRecord};
 use crate::repository::link::link_key;
-use crate::storage_entries::{document_lifecycle_key, event_log_key, graph_lifecycle_key};
+use crate::state_event::StateEvent;
+use crate::storage_entries::{document_event_key, document_lifecycle_key, graph_lifecycle_key};
 use crate::structs::execution::notification_watch::{interest_node_key, watch_subscription_key};
 use crate::structs::execution::setting::setting_key;
 use crate::structs::identity::realm::RealmId;
@@ -260,7 +263,7 @@ impl DocumentTarget {
             Self::MetadataCreateEvent {
                 document_id,
                 event_id,
-            } => event_log_key(*document_id, *event_id),
+            } => document_event_key(*document_id, *event_id),
             Self::GitRecord {
                 document_id,
                 event_id,
@@ -464,8 +467,10 @@ pub enum ShardTransportMessage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentOutboxRecord {
     pub outbox_id: Ulid,
+    #[serde(deserialize_with = "crate::id::stored_node")]
     pub node_id: NodeId,
     pub target: DocumentTarget,
+    #[serde(deserialize_with = "crate::id::stored_nodes")]
     pub peers: Vec<NodeId>,
     pub event: DocumentOutboxEvent,
     /// Placement reference this record rides under: for `Upsert`/`Delete` the
@@ -510,15 +515,28 @@ pub enum DocumentOutboxEvent {
     Delete {
         change: DocumentChange,
     },
+    /// A whole admin document signed with the realm key. Any holder of its shard publishes it.
+    AdminState {
+        state: Box<Signed<StateEvent>>,
+    },
 }
 
 impl DocumentOutboxEvent {
     /// Admin record originated by this node; the publisher signs the envelope.
     pub fn admin(event: AdminDocumentEvent) -> Self {
+        // Without the clocks other nodes refuse the change, which nobody would see here.
+        debug_assert_eq!(event.known_clocks.is_some(), event.target.names_clocks());
         Self::AdminOperation {
             event: Box::new(event),
             origin_signature: None,
         }
+    }
+
+    /// Admin record originated by this node for a change other documents decide about, with what
+    /// its author knew of them.
+    pub fn known_admin(mut event: AdminDocumentEvent, known_clocks: &KnownClocks) -> Self {
+        event.known_clocks = Some(known_clocks.clone());
+        Self::admin(event)
     }
 
     /// Admin record accepted from another origin, kept exactly as signed.
@@ -533,7 +551,7 @@ impl DocumentOutboxEvent {
 impl DocumentOutboxEvent {
     pub fn kind(&self) -> &'static [u8] {
         match self {
-            Self::Upsert { .. } => b"upsert",
+            Self::Upsert { .. } | Self::AdminState { .. } => b"upsert",
             Self::Delete { .. } => b"delete",
             Self::AdminOperation { .. } => b"admin-operation",
         }
@@ -582,6 +600,7 @@ pub struct DocumentEvictedDocument {
 pub struct DocumentSyncRevision {
     pub generation: u64,
     pub event_id: Ulid,
+    #[serde(deserialize_with = "crate::id::stored_node")]
     pub actor: NodeId,
     pub updated_at_ms: u64,
 }
@@ -640,6 +659,12 @@ pub enum DocumentSyncPublish {
         change: DocumentChange,
         allow_genesis: bool,
     },
+    AdminState {
+        target: DocumentTarget,
+        state: Box<Signed<StateEvent>>,
+        placement: PlacementRef,
+        allow_genesis: bool,
+    },
 }
 
 impl DocumentSyncPublish {
@@ -647,7 +672,8 @@ impl DocumentSyncPublish {
         match self {
             Self::Upsert { target, .. }
             | Self::Delete { target, .. }
-            | Self::AdminOperation { target, .. } => target,
+            | Self::AdminOperation { target, .. }
+            | Self::AdminState { target, .. } => target,
         }
     }
 
@@ -655,6 +681,7 @@ impl DocumentSyncPublish {
         match self {
             Self::Upsert { event_id, .. } | Self::Delete { event_id, .. } => *event_id,
             Self::AdminOperation { event, .. } => event.event_id,
+            Self::AdminState { state, .. } => state.payload.event_id,
         }
     }
 
@@ -662,7 +689,8 @@ impl DocumentSyncPublish {
         match self {
             Self::Upsert { allow_genesis, .. }
             | Self::Delete { allow_genesis, .. }
-            | Self::AdminOperation { allow_genesis, .. } => *allow_genesis,
+            | Self::AdminOperation { allow_genesis, .. }
+            | Self::AdminState { allow_genesis, .. } => *allow_genesis,
         }
     }
 }
@@ -678,6 +706,8 @@ pub struct ReconcileBatch {
     /// Ops whose payload never decoded into an event.
     pub rejections: Vec<crate::structs::sync_quarantine::SyncRejection>,
     pub events: Vec<BatchEvent>,
+    /// Whether the topic holds more events behind this batch.
+    pub more: bool,
 }
 
 /// One step of an overflow replay over a topic's stored events.
@@ -696,12 +726,15 @@ pub enum OverflowPage {
     },
 }
 
-/// One event of a [`ReconcileBatch`] with its publishing actor and that actor's sequence.
+/// One document event of a [`ReconcileBatch`] with its publishing actor, that actor's sequence and
+/// its position.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchEvent {
     pub event: DocumentEvent,
     pub actor: irokle::ActorId,
     pub actor_seq: u64,
+    /// The place of the document in the signed event of that sequence.
+    pub position: u32,
     /// Whether the topic's shard publisher policy admits this actor at this sequence.
     pub publisher_allowed: bool,
 }
@@ -715,11 +748,30 @@ pub struct DocumentReconcileResult {
     /// next pass. A stored follow-up never carries it.
     #[serde(skip)]
     pub failed: Option<ApplyError>,
+    /// The topics that failed, which only a later try can apply.
+    #[serde(skip)]
+    pub failed_topics: BTreeSet<irokle::TopicId>,
+    /// Topics with more events than the pass took, for the caller's next pass. A topic that waits
+    /// for something else is not among them.
+    #[serde(skip)]
+    pub left: Vec<irokle::TopicId>,
 }
 
 impl DocumentReconcileResult {
     pub fn applied(&self) -> usize {
         self.targets.len()
+    }
+
+    /// Adds what a `later` pass did. What that one left is what is left now.
+    pub fn append(&mut self, later: Self) {
+        self.targets.extend(later.targets);
+        self.metadata_create_events
+            .extend(later.metadata_create_events);
+        self.metadata_graph_tombstones
+            .extend(later.metadata_graph_tombstones);
+        self.failed = self.failed.take().or(later.failed);
+        self.failed_topics.extend(later.failed_topics);
+        self.left = later.left;
     }
 
     /// The result of a pass without a failed event, for a caller that runs no follow-ups.
@@ -776,8 +828,81 @@ impl AppliedSync {
     }
 }
 
+/// The signed event of a document topic: document events that were published together, in their
+/// order. The op id and the position of a document event in it name that document event for good.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, irokle::Event)]
 #[irokle(type_id = "aruna.document.v3")]
+pub struct DocumentBatch(PayloadBatch);
+
+impl DocumentBatch {
+    /// Document events one signed event may carry. A reader refuses a larger one as a whole, so
+    /// what one event leaves behind stays bounded.
+    pub const LIMIT: usize = 1_024;
+
+    /// The signed event that carries the encoded document events `payloads`.
+    pub fn envelope(payloads: Vec<bytes::Bytes>) -> irokle::Result<EventEnvelope> {
+        if payloads.len() > Self::LIMIT {
+            return Err(irokle::Error::OpTooLarge);
+        }
+        // A document that is larger goes alone. Irokle refuses it only if no sync frame holds it.
+        let limit = match payloads.len() {
+            1 => usize::MAX,
+            _ => irokle::MAX_EVENT_BYTES,
+        };
+        let batches = PayloadBatch::pack(payloads, limit)?;
+        let mut batches = batches.into_iter();
+        match (batches.next(), batches.next()) {
+            (Some(batch), None) => EventEnvelope::encode_event(&Self(batch)),
+            (None, _) => Err(irokle::Error::Storage("an event needs a document".into())),
+            _ => Err(irokle::Error::OpTooLarge),
+        }
+    }
+
+    /// The signed event of `event` alone.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn single(event: &DocumentEvent) -> EventEnvelope {
+        let payload = event.to_payload().expect("a document event encodes");
+        Self::envelope(vec![payload]).expect("a document event fits a signed event")
+    }
+
+    /// Reads a signed event. One of another form fails as a whole and names no document.
+    pub fn read(envelope: &EventEnvelope) -> Result<Self, String> {
+        let batch: Self = (envelope.decode_event()).map_err(|error| error.to_string())?;
+        // Decoding stops at the end of the batch, so bytes behind it show another form.
+        let read = batch.0.encoded_len().map_err(|error| error.to_string())?;
+        let count = batch.0.payloads().len();
+        if count == 0 || read != envelope.payload.len() {
+            return Err("the event is not a batch of document events".to_string());
+        }
+        if count > Self::LIMIT {
+            return Err(format!("the event carries {count} documents"));
+        }
+        Ok(batch)
+    }
+
+    /// The encoded document events, each at its position from zero.
+    pub fn payloads(&self) -> &[bytes::Bytes] {
+        self.0.payloads()
+    }
+
+    /// The document event at `position`, `None` where there is none or it cannot be read.
+    pub fn event(&self, position: u32) -> Option<DocumentEvent> {
+        let payload = self.payloads().get(usize::try_from(position).ok()?)?;
+        DocumentEvent::from_payload(payload).ok()
+    }
+
+    /// The document events that can be read, with their positions.
+    pub fn events(&self) -> impl Iterator<Item = (u32, DocumentEvent)> + '_ {
+        (0..)
+            .zip(self.payloads())
+            .filter_map(|(position, payload)| {
+                let event = DocumentEvent::from_payload(payload).ok()?;
+                Some((position, event))
+            })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DocumentEvent {
     Upsert {
         event_id: Ulid,
@@ -798,21 +923,37 @@ pub enum DocumentEvent {
         target: DocumentTarget,
         change: DocumentChange,
     },
+    /// A whole admin document signed with the realm key, for nodes that have none of it.
+    AdminState {
+        target: DocumentTarget,
+        state: Box<Signed<StateEvent>>,
+        placement: PlacementRef,
+    },
 }
 
 impl DocumentEvent {
+    /// The event as one payload of a [`DocumentBatch`].
+    pub fn to_payload(&self) -> Result<bytes::Bytes, ConversionError> {
+        Ok(bytes::Bytes::from(postcard::to_allocvec(self)?))
+    }
+
+    pub fn from_payload(payload: &[u8]) -> Result<Self, ConversionError> {
+        Ok(postcard::from_bytes(payload)?)
+    }
+
     pub fn target(&self) -> &DocumentTarget {
-        match self {
-            Self::Upsert { target, .. }
-            | Self::Delete { target, .. }
-            | Self::AdminOperation { target, .. } => target,
-        }
+        let (Self::Upsert { target, .. }
+        | Self::Delete { target, .. }
+        | Self::AdminOperation { target, .. }
+        | Self::AdminState { target, .. }) = self;
+        target
     }
 
     pub fn event_id(&self) -> Ulid {
         match self {
             Self::Upsert { event_id, .. } | Self::Delete { event_id, .. } => *event_id,
             Self::AdminOperation { event, .. } => event.event_id,
+            Self::AdminState { state, .. } => state.payload.event_id,
         }
     }
 
@@ -822,7 +963,9 @@ impl DocumentEvent {
     pub fn placement(&self) -> PlacementRef {
         match self {
             Self::Upsert { change, .. } | Self::Delete { change, .. } => change.placement,
-            Self::AdminOperation { placement, .. } => *placement,
+            Self::AdminOperation { placement, .. } | Self::AdminState { placement, .. } => {
+                *placement
+            }
         }
     }
 }
@@ -830,17 +973,25 @@ impl DocumentEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocumentEffect {
     /// `expected` names, by document position, the lineage root a topic must still have for
-    /// its event to append; a document on a moved topic retries.
+    /// its event to append; a document on a moved topic retries. `rows` name in the same way the
+    /// outbox row that goes with the commit of the event.
     PublishDocuments {
         documents: Vec<DocumentSyncPublish>,
         peers: Vec<NodeId>,
         expected: Vec<Option<[u8; 32]>>,
+        rows: Vec<Option<SettledRow>>,
     },
     SyncDocument {
         topic: irokle::TopicId,
         peers: Vec<NodeId>,
     },
     SyncDocuments {
+        topics: Vec<irokle::TopicId>,
+        peers: Vec<NodeId>,
+    },
+    /// Brings `peers` what this node published to `topics` and pulls nothing. The answer names the
+    /// topics whose own events still wait for a reconcile here, normally none.
+    DeliverDocuments {
         topics: Vec<irokle::TopicId>,
         peers: Vec<NodeId>,
     },
@@ -861,19 +1012,30 @@ pub enum DocumentEffect {
     NoteGitRecord { document_id: Ulid },
 }
 
+/// The outbox row an event was read from. The commit that appends the event deletes it, but only
+/// while it still holds the content of `digest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettledRow {
+    pub key: Key,
+    pub digest: [u8; 32],
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocumentNetEvent {
     /// `lineages` hold, by document position, the lineage root each event was found or
-    /// appended on; `None` where it is unknown.
+    /// appended on; `None` where it is unknown. `settled` are the positions whose outbox row went
+    /// with the commit of the event.
     DocumentsPublished {
         targets: Vec<DocumentTarget>,
         lineages: Vec<Option<[u8; 32]>>,
+        settled: Vec<usize>,
     },
     DocumentsPartiallyPublished {
         published_indices: Vec<usize>,
         retry_indices: Vec<usize>,
         error: String,
         lineages: Vec<Option<[u8; 32]>>,
+        settled: Vec<usize>,
     },
     DocumentsReconciled {
         applied: usize,

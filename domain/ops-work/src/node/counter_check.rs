@@ -9,7 +9,7 @@ use std::mem;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::{S3_BUCKET_KEYSPACE, USAGE_STATS_KEYSPACE};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::storage::usage::{
     USAGE_COMPLETE_KEY, USAGE_REBUILD_KEY, global_shard_keys, usage_bucket_key,
 };
@@ -77,6 +77,11 @@ impl Default for CounterCheckOperation {
 impl Operation for CounterCheckOperation {
     type Output = bool;
     type Error = CounterCheckError;
+
+    /// Runs alone when the node starts, before it serves writes.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<bool>, CounterCheckError> {
         let reads = (probe_keys().into_iter())

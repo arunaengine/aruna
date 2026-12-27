@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::identity::node_layout::{
     LAYOUT_ROW, UnreadableLayout, decode_layout, encode_layout,
 };
@@ -33,6 +33,12 @@ pub enum LayoutError {
     /// Data a newer build wrote, which this build must not read.
     #[error("the database holds layout {stored}, newer than layout {expected} of this build")]
     NeedsNewer { stored: u32, expected: u32 },
+    /// Rows of an earlier build with the same number, in a keyspace no code reads any more.
+    #[error("the database holds documents in an older form, with rows in {keyspace}")]
+    OldForm { keyspace: &'static str },
+    /// A node that the doctor migrated while a step of the whole realm is still open.
+    #[error("the database was migrated, but the rights of its realm are not decided yet")]
+    OpenMigration,
     /// Rows without a node identity or a number: no node database, so no new node starts there.
     #[error("the database holds rows but neither a node identity nor a layout number")]
     NoIdentity,
@@ -50,6 +56,7 @@ pub struct CheckLayoutOperation {
     expected: u32,
     marks: bool,
     holds_rows: bool,
+    retired: Option<&'static str>,
     state: State,
 }
 
@@ -63,6 +70,11 @@ enum State {
 impl Operation for CheckLayoutOperation {
     type Output = LayoutStart;
     type Error = LayoutError;
+
+    /// Runs alone when the node starts and syncs the number before an identity is written.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<LayoutStart>, LayoutError> {
         self.state = State::Read;
@@ -93,6 +105,8 @@ impl Operation for CheckLayoutOperation {
             error,
             LayoutError::NeedsMigrate { .. }
                 | LayoutError::NeedsNewer { .. }
+                | LayoutError::OldForm { .. }
+                | LayoutError::OpenMigration
                 | LayoutError::NoIdentity
         )
     }
@@ -105,6 +119,7 @@ impl CheckLayoutOperation {
             expected,
             marks: true,
             holds_rows: false,
+            retired: None,
             state: State::Read,
         }
     }
@@ -116,6 +131,7 @@ impl CheckLayoutOperation {
             expected,
             marks: false,
             holds_rows: false,
+            retired: None,
             state: State::Read,
         }
     }
@@ -124,6 +140,13 @@ impl CheckLayoutOperation {
     /// store with rows but neither the layout nor the identity row is then refused.
     pub fn with_rows(mut self, holds_rows: bool) -> Self {
         self.holds_rows = holds_rows;
+        self
+    }
+
+    /// Names the retired keyspace the store holds rows in, if any, which the caller reads before
+    /// it. Such a store is refused.
+    pub fn with_retired(mut self, retired: Option<&'static str>) -> Self {
+        self.retired = retired;
         self
     }
 
@@ -138,7 +161,10 @@ impl CheckLayoutOperation {
             Some(bytes) => {
                 let stored = decode_layout(&bytes)?;
                 match stored.cmp(&expected) {
-                    Ordering::Equal => Ok(Next::Done(LayoutStart::Current)),
+                    Ordering::Equal => match self.retired {
+                        Some(keyspace) => Err(LayoutError::OldForm { keyspace }),
+                        None => Ok(Next::Done(LayoutStart::Current)),
+                    },
                     Ordering::Less => Err(LayoutError::NeedsMigrate {
                         stored: Some(stored),
                         expected,
@@ -212,6 +238,15 @@ mod tests {
             checked(number(3), None),
             Ok(Next::Done(LayoutStart::Current))
         );
+    }
+
+    #[test]
+    fn older_form_refused() {
+        let mut operation = CheckLayoutOperation::new(3).with_retired(Some("old_rows"));
+        operation.first().unwrap();
+        let refused = operation.next(IoResult::Values(vec![number(3), stored_state()]));
+        let keyspace = "old_rows";
+        assert_eq!(refused, Err(LayoutError::OldForm { keyspace }));
     }
 
     #[test]

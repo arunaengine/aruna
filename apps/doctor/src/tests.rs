@@ -7,6 +7,7 @@ pub(crate) mod fixtures {
     use aruna_blob::blob::{BlobHandle, BlobHandler};
     use aruna_config::settings::read_settings;
     use aruna_config::{Config, resolve_config};
+    use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, SYNC_SPACE_PREFIX};
     use aruna_core::stream::BackendStream;
     use aruna_core::structs::identity::auth::Actor;
     use aruna_core::structs::identity::node_layout::LAYOUT_NUMBER;
@@ -27,8 +28,14 @@ pub(crate) mod fixtures {
     use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
     use aruna_runner::driver::{DriverContext, drive, node_routing};
     use aruna_scheduler::TaskHandle;
+    use aruna_storage::snapshot::{MAIN_PREFIX, METADATA_PREFIX, SYNC_PREFIX};
     use aruna_storage::storage::handle::StorageHandle;
     use aruna_storage::storage::worker::FjallStorage;
+    use commonstorage::backup::{BackupReader, BackupRecord, RowWriter};
+    use commonstorage::{
+        Database, DatabaseKind, Durability, ErrorKind, KeyspaceOptions, OpenOptions,
+    };
+    use std::io::{BufReader, Read};
     use std::path::Path;
     use std::sync::{Arc, OnceLock};
     use std::time::SystemTime;
@@ -41,9 +48,125 @@ pub(crate) mod fixtures {
     pub(crate) const OBJECT_KEY: &str = "hello.txt";
     pub(crate) const OBJECT_DATA: &[u8] = b"tiny snapshot object";
 
+    /// A stopped node that the last release with three databases wrote with Craqle 1654f49, whose
+    /// rows are of format 1.0. One graph has a replaced topic, another one only a policy.
+    const OLD_GRAPHS: &[u8] = include_bytes!("../tests/fixtures/old_graphs.backup");
+
+    /// Realms of three stopped nodes after `aruna-doctor migrate` of a7e94a903a. The first, with waiting
+    /// creates and refused changes, and the second, with revoked S3 keys and encrypted buckets, come
+    /// from release 3.0.0-alpha.159, the third from 3.0.0-alpha.232. Their keys open nothing else.
+    const OLD_REALMS: [&[u8]; 3] = [
+        include_bytes!("../tests/fixtures/old_realm.backup.zst"),
+        include_bytes!("../tests/fixtures/second_realm.backup.zst"),
+        include_bytes!("../tests/fixtures/later_realm.backup.zst"),
+    ];
+
     pub(crate) fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    /// The database that `ARUNA_DATABASE` names, or the default one.
+    pub(crate) fn named_kind() -> DatabaseKind {
+        let name = std::env::var("ARUNA_DATABASE");
+        name.map_or(DatabaseKind::default(), |name| name.parse().unwrap())
+    }
+
+    /// Opens the database `folder` holds, or creates the default one.
+    pub(crate) fn open_database(folder: impl AsRef<Path>) -> Database {
+        let kind = DatabaseKind::detect(&folder)
+            .unwrap()
+            .unwrap_or_else(named_kind);
+        Database::open(kind, folder, OpenOptions::new()).unwrap()
+    }
+
+    /// The document sync rows in the node database `main`, created if they are not there.
+    pub(crate) fn open_sync(main: &Database) -> irokle::DatabaseStorage {
+        let pressure = irokle::storage::StoragePressure::default();
+        let (prefix, durability) = (SYNC_SPACE_PREFIX, Durability::SyncAll);
+        irokle::DatabaseStorage::open_shared(main.clone(), prefix, durability, pressure).unwrap()
+    }
+
+    /// The metadata graphs in the node database `main`, with their search files below `craqle`.
+    pub(crate) fn open_graphs(main: &Database, craqle: &Path) -> craqle::CraqleNode {
+        let shared = craqle::SharedStore {
+            database: main.clone(),
+            prefix: GRAPH_SPACE_PREFIX,
+            search_folder: &craqle.join("search"),
+        };
+        craqle::CraqleNode::open_shared(shared, craqle::CraqleOptions::new()).unwrap()
+    }
+
+    /// Writes the node of [`OLD_GRAPHS`] below `root` as it was, with three databases of `kind`.
+    pub(crate) fn write_old_node(root: &Path, kind: DatabaseKind) {
+        write_stores(root, kind, OLD_GRAPHS, "");
+    }
+
+    /// Writes node `number` of [`OLD_REALMS`] below `root` as it was, with three databases of
+    /// `kind`: 1 to 3 are the nodes of the first realm, 4 to 6 those of the second, 7 to 9 the third.
+    pub(crate) fn write_realm_node(root: &Path, kind: DatabaseKind, number: u8) {
+        let (realm, number) = ((number - 1) / 3, (number - 1) % 3 + 1);
+        let backup = zstd::Decoder::new(OLD_REALMS[usize::from(realm)]).unwrap();
+        write_stores(
+            root,
+            kind,
+            BufReader::new(backup),
+            &format!("node-{number}/"),
+        );
+    }
+
+    /// Writes the keyspaces of `backup` whose names begin with `node` into the three databases.
+    fn write_stores(root: &Path, kind: DatabaseKind, backup: impl Read, node: &str) {
+        let parts = [
+            (MAIN_PREFIX, ""),
+            (SYNC_PREFIX, "document-sync"),
+            (METADATA_PREFIX, "craqle/store"),
+        ];
+        let stores = parts.map(|(prefix, folder)| {
+            let folder = root.join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            (
+                prefix,
+                Database::open(kind, folder, OpenOptions::new()).unwrap(),
+            )
+        });
+        let (mut reader, mut rows) = (BackupReader::new(backup).unwrap(), None);
+        while let Some(record) = reader.next_record().unwrap() {
+            match record {
+                BackupRecord::Keyspace(name) => {
+                    let name = name.strip_prefix(node);
+                    rows = stores.iter().find_map(|(prefix, database)| {
+                        let name = name?.strip_prefix(prefix)?;
+                        let keyspace = database.keyspace(name, KeyspaceOptions::default());
+                        Some(RowWriter::new(database, keyspace.unwrap()))
+                    });
+                }
+                BackupRecord::Entry { key, value } => {
+                    if let Some(rows) = &mut rows {
+                        rows.insert(key, value).unwrap();
+                    }
+                }
+                BackupRecord::EndKeyspace => {
+                    if let Some(rows) = rows.take() {
+                        rows.finish().unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    /// The durable databases this build has an adapter for.
+    pub(crate) fn built_kinds() -> Vec<DatabaseKind> {
+        let is_built = |kind: &DatabaseKind| {
+            let folder = tempfile::tempdir().unwrap();
+            let opened = Database::open(*kind, folder.path(), OpenOptions::new());
+            !opened.is_err_and(|error| error.kind() == ErrorKind::Unsupported)
+        };
+        DatabaseKind::DURABLE
+            .iter()
+            .copied()
+            .filter(is_built)
+            .collect()
     }
 
     /// The node settings of a test node on the store `database` and the blob folder `blobs`.
@@ -51,6 +174,7 @@ pub(crate) mod fixtures {
         let path = |path: &Path| path.to_str().expect("a UTF-8 test path").to_string();
         vec![
             ("DATABASE_DIR", path(database)),
+            ("ARUNA_DATABASE", named_kind().label().to_string()),
             ("CRAQLE_STORAGE_PATH", path(&database.join("craqle"))),
             (
                 "DOCUMENT_SYNC_STORAGE_PATH",
@@ -95,7 +219,6 @@ pub(crate) mod fixtures {
                 peer_nodes: Vec::new(),
                 discovery_method: DiscoveryMethod::None,
                 relay_method: RelayMethod::None,
-                sync_storage_path: Some(config.sync_storage_path.clone()),
                 ..Default::default()
             },
             storage_handle.clone(),
@@ -163,10 +286,12 @@ pub(crate) mod fixtures {
     /// its layout number first, then its identity through the node's configuration step.
     pub(crate) async fn first_start() -> (Config, StorageHandle) {
         let settings = read_settings().unwrap();
-        let storage = FjallStorage::open_with_cache(
+        let storage = FjallStorage::open_database(
+            settings.database,
             &settings.storage_path,
             settings.fjall_persist_policy,
             settings.fjall_cache_bytes,
+            settings.fjall_slow_call,
         )
         .unwrap();
         let context = DriverContext::storage_only(storage.clone());
@@ -301,5 +426,38 @@ pub(crate) mod fixtures {
             access_key: credentials.0,
             secret: credentials.1.expose().to_string(),
         }
+    }
+}
+
+/// The nodes were killed at different moments, so they hold different numbers of rows.
+#[test]
+fn reads_old_realm() {
+    use crate::repair::node_layout::read_layout;
+    use aruna_core::keyspaces::{EVENT_LOG_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
+    use commonstorage::KeyspaceOptions;
+
+    for (number, expected) in [
+        (1, [76, 90, 17183]),
+        (2, [76, 82, 17151]),
+        (3, [79, 95, 17108]),
+        (4, [88, 132, 18848]),
+        (5, [85, 375, 20098]),
+        (6, [60, 0, 18297]),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        fixtures::write_realm_node(root.path(), fixtures::named_kind(), number);
+        let count = |folder: &str, keyspace: &str| {
+            let database = fixtures::open_database(root.path().join(folder));
+            let rows = database.keyspace(keyspace, KeyspaceOptions::default());
+            rows.unwrap().iter().count()
+        };
+        let counts = [
+            count("", EVENT_LOG_KEYSPACE),
+            count("", SYNC_OUTBOX_KEYSPACE),
+            count("document-sync", "records"),
+        ];
+        assert_eq!(counts, expected, "node {number}");
+        assert_ne!(count("craqle/store", "graphs"), 0);
+        assert_eq!(read_layout(root.path().to_str().unwrap()).unwrap(), Some(3));
     }
 }

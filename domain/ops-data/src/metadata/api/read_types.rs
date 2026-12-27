@@ -2,6 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+pub use aruna_core::metadata::api::{MetadataReferenceEntry, MetadataReferencesExecution};
+
 use super::hidden_token;
 use super::{AuthContext, MetadataFanoutStats, MetadataQueryResults, NodeId, Permission, Ulid};
 
@@ -83,9 +85,11 @@ pub struct MetadataQueryExecution {
     pub fanout_stats: MetadataFanoutStats,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct MetadataReferencesRequest {
     pub auth: Option<AuthContext>,
+    /// The caller's token, which other nodes check themselves.
+    pub bearer_token: Option<String>,
     pub iri: String,
     pub predicate: Option<String>,
     pub limit: Option<usize>,
@@ -94,20 +98,18 @@ pub struct MetadataReferencesRequest {
     pub after: Option<Ulid>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct MetadataReferenceEntry {
-    pub document_id: String,
-    pub group_id: String,
-    pub document_path: String,
-    pub graph_iri: String,
-    pub predicate: Option<String>,
-    pub subject_iris: Vec<String>,
-    pub title: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct MetadataReferencesExecution {
-    pub references: Vec<MetadataReferenceEntry>,
-    /// The last document read when more may follow; `None` on the last page.
-    pub next_after: Option<Ulid>,
+/// Shows whether a bearer is forwarded, never its value.
+impl std::fmt::Debug for MetadataReferencesRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MetadataReferencesRequest")
+            .field("auth", &self.auth)
+            .field("bearer_token", &hidden_token(&self.bearer_token))
+            .field("iri", &self.iri)
+            .field("predicate", &self.predicate)
+            .field("limit", &self.limit)
+            .field("resolve", &self.resolve)
+            .field("after", &self.after)
+            .finish()
+    }
 }

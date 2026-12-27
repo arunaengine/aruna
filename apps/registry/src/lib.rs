@@ -82,7 +82,7 @@ impl RegistryState {
         self.writes.check().map_err(|_| RegistryError::RateLimited)
     }
 
-    /// Runs store work on the blocking pool, so Fjall locks and commits never hold a
+    /// Runs store work on the blocking pool, so database locks and commits never hold a
     /// request worker.
     pub(crate) async fn with_store<T, F>(self: &Arc<Self>, work: F) -> Result<T, StoreError>
     where

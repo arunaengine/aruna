@@ -380,7 +380,8 @@ async fn management_targets(state: &Arc<ServerState>) -> Vec<String> {
         Ok(targets) => (cached.urls, cached.named) = targets,
         Err(error) => debug!(error = %error, "Management relay reuses cached management urls"),
     }
-    cached.refreshed_at = Some(Instant::now());
+    // An empty set is asked again at once, as a node that just joined learns the others only then.
+    cached.refreshed_at = (!cached.urls.is_empty()).then(Instant::now);
     cached.urls.clone()
 }
 

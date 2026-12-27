@@ -10,7 +10,7 @@ use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{NODE_STATS_KEYSPACE, USAGE_STATS_KEYSPACE};
-use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::rows::PrefixPages;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::usage::{
@@ -121,6 +121,16 @@ enum PublishStep {
 impl Operation for PublishUsageOperation {
     type Output = PublishedUsage;
     type Error = UsagePublishError;
+
+    /// An older reading of the counters never replaces the snapshot of a newer one.
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::UsagePublish)
+    }
+
+    /// Only a publish writes the snapshots, and it holds them from its first read on.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
@@ -495,6 +505,11 @@ impl Operation for RetrySignalOperation {
     type Output = ();
     type Error = IoError;
 
+    /// Only markers that ask for another publish are written here.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, IoError> {
         if self.markers.is_empty() {
             return self.schedule();
@@ -734,6 +749,7 @@ mod tests {
     #[test]
     fn publishes_dirty_group() {
         let mut operation = publish(false, false);
+        assert_eq!(operation.hold_scope(), Some(HoldScope::UsagePublish));
         operation.first().unwrap();
         let read = IoCall::child(UsageReadOperation::new(false, vec![GROUP]));
         assert_eq!(

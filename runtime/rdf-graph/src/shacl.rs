@@ -7,11 +7,12 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use commonstorage::DatabaseKind;
 use craqle::{
-    AllowAllAuthorizer, CompiledRoCratePolicy, CraqleError, CraqleErrorKind,
-    CraqleFjallPersistMode, CraqleNode, CraqleOptions, CrateViolation, EncodedTerm, GraphId,
-    MaterializedQuadChange, PrepareRoCrateOptions, PreparedRoCrateDocument, RoCratePolicyOptions,
-    RoCrateVersion, SearchStorage, ShaclCompileOptions, ShaclError,
+    AllowAllAuthorizer, CompiledRoCratePolicy, CraqleError, CraqleErrorKind, CraqleNode,
+    CraqleOptions, CraqlePersistMode, CrateViolation, EncodedTerm, GraphId, MaterializedQuadChange,
+    PrepareRoCrateOptions, PreparedRoCrateDocument, RoCratePolicyOptions, RoCrateVersion,
+    SearchStorage, ShaclCompileOptions, ShaclError,
 };
 use oxrdf::{NamedNode, NamedOrBlankNode, Term};
 use oxttl::TurtleParser;
@@ -51,6 +52,7 @@ struct CachedProfile {
 
 pub struct ProfileShaclEngine {
     path: PathBuf,
+    database: DatabaseKind,
     /// The validation store, created by the first check. Creating it syncs about 200 files,
     /// which takes seconds on a slow disk and would hold up every start.
     node: Mutex<Option<Arc<CraqleNode>>>,
@@ -58,14 +60,15 @@ pub struct ProfileShaclEngine {
 }
 
 impl ProfileShaclEngine {
-    /// Prepares the validation store. Its contents are derived from registered
+    /// Prepares the validation store on `database`. Its contents are derived from registered
     /// Profiles, so a previous directory is discarded instead of recovered.
-    pub fn open(path: &Path) -> std::io::Result<Self> {
+    pub fn open(path: &Path, database: DatabaseKind) -> std::io::Result<Self> {
         if path.exists() {
             std::fs::remove_dir_all(path)?;
         }
         Ok(Self {
             path: path.to_path_buf(),
+            database,
             node: Mutex::new(None),
             cached: Mutex::new(VecDeque::new()),
         })
@@ -79,7 +82,8 @@ impl ProfileShaclEngine {
         }
         let options = CraqleOptions::new()
             .with_search_storage(SearchStorage::Memory)
-            .with_graph_store_persist_mode(CraqleFjallPersistMode::Buffer);
+            .with_database(self.database)
+            .with_graph_store_persist_mode(CraqlePersistMode::Buffer);
         let node = CraqleNode::open_with_options(&self.path, options).map_err(|error| {
             ProfileShaclError::Unavailable {
                 message: error.to_string(),

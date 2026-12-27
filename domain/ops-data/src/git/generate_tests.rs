@@ -2,7 +2,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::git::GitChange;
+use aruna_core::effects::Effect;
+use aruna_core::git::{GitCall, GitChange};
+use aruna_core::metadata::{MaterializationState, MetadataMergedRevision, MetadataRawRevision};
 
 use super::super::testing::{
     asks_child, asks_store, auth, child, dataset, finished, node, projection, ran, realm, record,
@@ -13,18 +15,34 @@ fn event_id() -> Ulid {
     Ulid::from(5)
 }
 
-/// A generation stepped to the store call that makes the snapshot.
-fn generating(refs: &[(&str, &str)]) -> GenerateOperation {
+fn asked_findings(shown: Option<MetadataRawView>) -> IoResult {
+    child(Ok::<_, RawReadError>(shown))
+}
+
+/// A generation with its answer to the last read before the store makes the snapshot, while
+/// `shown` is what the document shows.
+fn linked_run(
+    refs: &[(&str, &str)],
+    shown: Option<MetadataRawView>,
+) -> (GenerateOperation, GenerateTurn) {
     let source = (event_id(), "{}".to_string());
     let ids = Some((node(1), realm()));
     let mut run = generate(ids, &dataset(), &projection(refs), source, Some([1; 32]));
-    assert!(asks_child(&run.first()));
-    let event = child(Ok::<Option<MetadataEventRecord>, GitError>(None));
-    assert!(asks_child(&run.next(event)));
+    let reads = logged_event_reads(dataset().document_id, event_id()).to_vec();
+    assert_eq!(run.first(), Ok(Next::Call(IoCall::Read(reads))));
+    assert!(asks_child(&run.next(IoResult::Values(vec![None, None]))));
     let message = child(Ok::<_, GitError>(Some("Edit".to_string())));
     assert!(asks_child(&run.next(message)));
+    assert!(asks_child(&run.next(asked_findings(shown))));
     let links = child(Ok::<_, GitError>(Vec::<LinkedObject>::new()));
-    assert!(asks_store(&run.next(links)));
+    let turn = run.next(links);
+    (run, turn)
+}
+
+/// A generation stepped to the store call that makes the snapshot.
+fn generating(refs: &[(&str, &str)]) -> GenerateOperation {
+    let (run, turn) = linked_run(refs, None);
+    assert!(asks_store(&turn));
     run
 }
 
@@ -58,6 +76,44 @@ fn subject_tries_files() {
         read.next(ran(GitEvent::File(None))),
         Ok(Next::Done(_))
     ));
+}
+
+// The message says that this very text does not fit its Profile. When the document shows another
+// text by now, the findings of that one are left out.
+#[test]
+fn misfit_in_message() {
+    let note = "Edit\n\nThis version does not fit the Profile of the dataset: 2 findings.";
+    for (digest, findings, expected) in [(1, 2, note), (1, 0, "Edit"), (7, 2, "Edit")] {
+        let shown = MetadataRawView {
+            revision: MetadataRawRevision {
+                jsonld: "{}".to_string(),
+                winning_event_id: event_id(),
+                context_digest: [3; 32],
+                dataset_digest: Some([digest; 32]),
+                merged: (findings > 0).then(|| MetadataMergedRevision {
+                    jsonld: "{}".to_string(),
+                    findings,
+                }),
+            },
+            projection_state: MaterializationState::Materialized,
+            projected_event_id: None,
+        };
+        let (_, turn) = linked_run(&[], Some(shown));
+        let Ok(Next::Call(IoCall::Effect(effect))) = turn else {
+            panic!("expected the store call, got {turn:?}");
+        };
+        let Effect::Git(call) = *effect else {
+            panic!("expected a Git call");
+        };
+        let GitCall::Run {
+            effect: GitEffect::Generate { snapshot, .. },
+            ..
+        } = *call
+        else {
+            panic!("expected the snapshot");
+        };
+        assert_eq!(snapshot.message.as_deref(), Some(expected));
+    }
 }
 
 // A conversion failure becomes the document's status and is no error.
@@ -142,14 +198,14 @@ fn stages_use_stamps() {
     let ids = Some((node(1), realm()));
     let mut run = generate(ids, &dataset(), &projection(&[]), source, None);
     run.first().unwrap();
-    let event = child(Ok::<Option<MetadataEventRecord>, GitError>(None));
-    run.next(event).unwrap();
+    run.next(IoResult::Values(vec![None, None])).unwrap();
     run.stamp(10);
     let none = child(Ok::<Option<String>, GitError>(None));
     assert!(asks_child(&run.next(none)));
     run.stamp(25);
     let written = child(Ok::<_, GitError>("Edit".to_string()));
     assert!(asks_child(&run.next(written)));
+    assert!(asks_child(&run.next(asked_findings(None))));
     let reports = run.abort();
     assert_eq!(reports.len(), 1);
     let IoCall::Effect(effect) = &reports[0] else {

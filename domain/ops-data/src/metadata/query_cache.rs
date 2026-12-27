@@ -18,13 +18,13 @@ fn push_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-/// Incremental digest over the graph IRIs a query is allowed to evaluate.
+/// Incremental digest over the graph IRIs or the rights a query is allowed to evaluate with.
 #[derive(Default)]
 pub(super) struct ScopeDigest(blake3::Hasher);
 
 impl ScopeDigest {
-    pub(super) fn push(&mut self, graph_iri: &str) {
-        push_bytes(&mut self.0, graph_iri.as_bytes());
+    pub(super) fn push(&mut self, part: &[u8]) {
+        push_bytes(&mut self.0, part);
     }
 
     pub(super) fn finish(self) -> [u8; 32] {
@@ -39,7 +39,7 @@ pub(super) fn graphs_digest(graph_iris: &[String]) -> [u8; 32] {
     graphs.dedup();
     let mut digest = ScopeDigest::default();
     for graph in graphs {
-        digest.push(graph);
+        digest.push(graph.as_bytes());
     }
     digest.finish()
 }
@@ -72,7 +72,7 @@ impl QueryCacheKey {
 pub(super) enum LocalScopeKind {
     /// Caller-supplied graph filter: exactly the named graphs are evaluated.
     Eager,
-    /// No graph filter: the digest covers the resolved visible graph set.
+    /// No graph filter: the digest covers the rights that decide per graph.
     Lazy,
 }
 
@@ -86,8 +86,8 @@ impl LocalScopeKind {
 }
 
 /// Key for a locally evaluated query: an entry is shared only between callers
-/// whose authorization resolved to the identical graph set, so a hit can never
-/// expose a graph the caller could not have evaluated itself.
+/// whose authorization resolved to the identical graph set or the identical
+/// rights, so a hit can never expose a graph the caller could not have evaluated itself.
 pub(super) fn local_key(kind: LocalScopeKind, scope: &[u8; 32], sparql: &str) -> QueryCacheKey {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&[kind.tag()]);

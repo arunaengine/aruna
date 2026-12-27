@@ -10,3 +10,4 @@ pub mod config_authority;
 pub mod join_request;
 pub mod permission_path;
 pub mod request_policy;
+pub mod state_event;

@@ -41,6 +41,7 @@ use aruna_ops_data::device::inspect_draft::InspectDraftOperation;
 use aruna_ops_data::device::publish_queue::{
     DrainOutcome, PUBLISH_PAGE_SIZE, PublishEntry, PublishState, publish_entry,
 };
+use aruna_ops_data::metadata::api::find_record::FindRecordOperation;
 use aruna_ops_data::metadata::create_document::{
     CreateDocumentConfig, CreateDocumentOperation, mint_forward_document, mint_local_document,
 };
@@ -69,8 +70,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use ulid::Ulid;
 
 use crate::convergence::wait_for_convergence;
-use crate::topology::mesh;
-use crate::topology::{TestNode, spawn_replica, write};
+use crate::topology::{TestNode, limit_dials, settle_replicas, spawn_replicas, write};
 use aruna_ops_identity::forward::token::ForwardRevokeOperation;
 
 // Every wait below polls to a condition; the ceiling only bounds a genuine hang.
@@ -658,6 +658,7 @@ async fn forwarded_create_idempotent() -> Result<(), Box<dyn std::error::Error>>
         .iter()
         .find(|node| node.net.node_id() == holders[0])
         .expect("rank-0 holder is a node");
+    limit_dials(nodes.iter().map(|node| &node.net), holders[0]).await;
     rank0.net.shutdown().await;
 
     let second = drive_forwarded_create(&realm, user_node, group_id, document_id).await?;
@@ -808,16 +809,13 @@ async fn nonholder_resolves_document() -> Result<(), Box<dyn std::error::Error>>
         .find(|node| !holders.contains(&node.net.node_id()))
         .expect("replica 3 of 5 nodes leaves a non-holder");
 
-    let found = poll_until(CONVERGENCE_TIMEOUT, move || async move {
-        registry_record(outsider, document_id).await.transpose()
-    })
-    .await;
-    let record = found.ok_or("the registry row never reached a non-holder")??;
+    wait_holder_records(&nodes, &holders, document_id).await?;
+    assert!(registry_record(outsider, document_id).await?.is_none());
+    let find = FindRecordOperation::new(document_id);
+    let record = drive(find, outsider.context.as_ref()).await?;
+    let record = record.ok_or("a non-holder finds the document at its holders")?;
     assert_eq!(record.document_id, document_id);
     assert_eq!(record.placement, created.placement);
-    // The point of the row: the non-holder can route to the holders.
-    assert_eq!(resolve_shard_holders(&config, &record.placement), holders);
-    wait_holder_records(&nodes, &holders, document_id).await?;
 
     // Plant a delete for the document's bucket into the non-holder's outbox.
     let forged = new_identified_record(
@@ -1168,18 +1166,12 @@ async fn build_realm(
     servers: usize,
     users: usize,
 ) -> Result<(Vec<TestNode>, RealmConfigDocument), Box<dyn std::error::Error>> {
-    let mut nodes = Vec::with_capacity(servers + users);
-    for index in 0..(servers + users) {
-        let mut node = spawn_replica(realm.realm_id, true, true).await?;
-        if index >= servers {
-            node.kind = RealmNodeKind::User {
-                owner: realm.user_id,
-            };
-        }
-        nodes.push(node);
+    let mut nodes = spawn_replicas(realm.realm_id, servers + users, true, true).await?;
+    for node in &mut nodes[servers..] {
+        node.kind = RealmNodeKind::User {
+            owner: realm.user_id,
+        };
     }
-
-    mesh(nodes.iter().map(|node| &node.net)).await;
 
     let config = install_realm_config(realm, &nodes).await?;
     Ok((nodes, config))
@@ -1235,27 +1227,7 @@ async fn install_realm_config(
         node.net.refresh_document_peers(&config).await?;
     }
 
-    for _ in 0..5 {
-        for node in nodes {
-            aruna_runner::driver::drive(
-                aruna_ops_identity::shard::restore::RestoreTopicsOperation::new(
-                    node.net.node_id(),
-                    realm_id,
-                ),
-                &node.context,
-            )
-            .await
-            .expect("shard topics restore");
-        }
-        let mut retry = false;
-        for node in nodes {
-            retry |= aruna_runner::driver::drive(aruna_ops_identity::placement::process_placements::ReconcilePlacementsOperation::new(realm_id, node.net.node_id(), true), &node.context).await.unwrap_or_else(|_| aruna_ops_identity::placement::process_placements::PlacementReconcileOutcome::storage_failure())
-            .retry_scheduled;
-        }
-        if !retry {
-            break;
-        }
-    }
+    settle_replicas(nodes, realm_id).await;
 
     Ok(config)
 }

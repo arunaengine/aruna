@@ -4,7 +4,7 @@
 
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
-use crate::repair::node_layout::{open_database, refuse_newer, stored_layout};
+use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
 use aruna_core::keyspaces::{
     BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE,
 };
@@ -13,7 +13,7 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::cleanup::{ReclaimCandidate, ReclaimCandidateKey};
 use chrono::{DateTime, Utc};
-use fjall::{KeyspaceCreateOptions, Readable};
+use commonstorage::{Durability, KeyspaceOptions, OpenOptions, Readable};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -78,15 +78,15 @@ fn parse_backend(backend: &str) -> Result<BackendRef, ExplorerError> {
 
 fn seed_output(database_path: &str, backend: &str) -> Result<SeedOutput, ExplorerError> {
     let wanted = parse_backend(backend)?;
-    let db = open_database(database_path)?;
+    let db = open_stopped(database_path, OpenOptions::new())?;
     refuse_newer(stored_layout(&db)?)?;
-    let locations = db.keyspace(BLOB_LOCATIONS_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let candidates = db.keyspace(BLOB_RECLAIM_KEYSPACE, KeyspaceCreateOptions::default)?;
+    let locations = db.keyspace(BLOB_LOCATIONS_KEYSPACE, KeyspaceOptions::default())?;
+    let candidates = db.keyspace(BLOB_RECLAIM_KEYSPACE, KeyspaceOptions::default())?;
 
     let enqueued_at = SystemTime::now();
     let mut scanned = 0;
     let mut queued = Vec::new();
-    for entry in db.read_tx().iter(&locations) {
+    for entry in db.snapshot().iter(&locations) {
         let (key, value) = entry.into_inner()?;
         let location = BackendLocation::from_bytes(value.as_ref())
             .map_err(|error| ExplorerError::Decode(error.to_string()))?;
@@ -104,13 +104,11 @@ fn seed_output(database_path: &str, backend: &str) -> Result<SeedOutput, Explore
     let value = ReclaimCandidate { enqueued_at }
         .to_bytes()
         .map_err(|error| ExplorerError::Decode(error.to_string()))?;
-    let mut txn = db.write_tx()?;
+    let mut batch = db.batch().durability(Durability::SyncAll);
     for key in &queued {
-        txn.insert(candidates.clone(), key.clone(), value.clone());
+        batch.insert(&candidates, key.clone(), value.clone());
     }
-    txn.commit()?.map_err(|_| {
-        ExplorerError::Decode("reclaim seeding conflicted with a running node".to_string())
-    })?;
+    batch.commit()?;
 
     Ok(SeedOutput {
         database_path: database_path.to_string(),
@@ -123,11 +121,11 @@ fn seed_output(database_path: &str, backend: &str) -> Result<SeedOutput, Explore
 /// Queue depth and stuck physical deletes per backend. A backend whose
 /// `oldest_enqueued_at` never advances is the reclaim-blocked signal.
 fn status_output(database_path: &str) -> Result<ReclaimStatusOutput, ExplorerError> {
-    let db = open_database(database_path)?;
+    let db = open_stopped(database_path, OpenOptions::new())?;
     let mut backends: BTreeMap<String, BackendReclaim> = BTreeMap::new();
 
-    let candidates = db.keyspace(BLOB_RECLAIM_KEYSPACE, KeyspaceCreateOptions::default)?;
-    for entry in db.read_tx().iter(&candidates) {
+    let candidates = db.keyspace(BLOB_RECLAIM_KEYSPACE, KeyspaceOptions::default())?;
+    for entry in db.snapshot().iter(&candidates) {
         let (key, value) = entry.into_inner()?;
         let Ok(key) = ReclaimCandidateKey::from_bytes(key.as_ref()) else {
             continue;
@@ -139,8 +137,8 @@ fn status_output(database_path: &str) -> Result<ReclaimStatusOutput, ExplorerErr
         }
     }
 
-    let cleanups = db.keyspace(BLOB_CLEANUP_KEYSPACE, KeyspaceCreateOptions::default)?;
-    for entry in db.read_tx().iter(&cleanups) {
+    let cleanups = db.keyspace(BLOB_CLEANUP_KEYSPACE, KeyspaceOptions::default())?;
+    for entry in db.snapshot().iter(&cleanups) {
         let (key, value) = entry.into_inner()?;
         let Ok(work) = BlobCleanupWork::from_bytes(value.as_ref()) else {
             continue;
@@ -182,6 +180,7 @@ fn status_output(database_path: &str) -> Result<ReclaimStatusOutput, ExplorerErr
 mod tests {
     use super::{seed_output, status_output};
     use crate::explorer::ExplorerError;
+    use crate::tests::fixtures::open_database;
     use aruna_core::keyspaces::{
         BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE, NODE_STATE_KEYSPACE,
     };
@@ -192,9 +191,8 @@ mod tests {
     };
     use aruna_core::structs::storage::format::EncodingClass;
     use aruna_core::structs::storage::format::StoredFormat;
-    use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, Readable};
+    use commonstorage::{KeyspaceOptions, Readable};
     use std::collections::HashMap;
-    use std::path::Path;
     use std::time::SystemTime;
     use tempfile::tempdir;
     use ulid::Ulid;
@@ -223,13 +221,11 @@ mod tests {
         let temp = tempdir().unwrap();
         let path = temp.path().join("db");
         {
-            let db = OptimisticTxDatabase::builder(Path::new(&path))
-                .open()
-                .unwrap();
+            let db = open_database(&path);
             let locations = db
-                .keyspace(BLOB_LOCATIONS_KEYSPACE, KeyspaceCreateOptions::default)
+                .keyspace(BLOB_LOCATIONS_KEYSPACE, KeyspaceOptions::default())
                 .unwrap();
-            let mut txn = db.write_tx().unwrap();
+            let mut txn = db.transaction().unwrap();
             for (seed, backend, staging) in [
                 (1u8, BackendRef::node_default(), false),
                 (2u8, BackendRef::Node("cold".to_string()), false),
@@ -246,7 +242,7 @@ mod tests {
                     location(backend, staging).to_bytes().unwrap(),
                 );
             }
-            let _ = txn.commit().unwrap();
+            txn.commit().unwrap();
         }
 
         let output = seed_output(path.to_str().unwrap(), "n:default").unwrap();
@@ -260,13 +256,11 @@ mod tests {
         assert_eq!(row.queued_cleanups, 0);
         assert!(row.oldest_enqueued_at.is_some());
 
-        let db = OptimisticTxDatabase::builder(Path::new(&path))
-            .open()
-            .unwrap();
+        let db = open_database(&path);
         let candidates = db
-            .keyspace(BLOB_RECLAIM_KEYSPACE, KeyspaceCreateOptions::default)
+            .keyspace(BLOB_RECLAIM_KEYSPACE, KeyspaceOptions::default())
             .unwrap();
-        assert_eq!(db.read_tx().iter(&candidates).count(), 1);
+        assert_eq!(db.snapshot().iter(&candidates).count(), 1);
     }
 
     // A planned release and an unfinished upload wait at their storage like every other cleanup.
@@ -301,14 +295,13 @@ mod tests {
             },
         ];
         {
-            let db = OptimisticTxDatabase::builder(&path).open().unwrap();
-            let rows = db.keyspace(BLOB_CLEANUP_KEYSPACE, KeyspaceCreateOptions::default);
+            let db = open_database(&path);
+            let rows = db.keyspace(BLOB_CLEANUP_KEYSPACE, KeyspaceOptions::default());
             let rows = rows.unwrap();
-            let mut txn = db.write_tx().unwrap();
             for (seed, work) in work.iter().enumerate() {
-                txn.insert(rows.clone(), [seed as u8; 16], work.to_bytes().unwrap());
+                rows.insert([seed as u8; 16], work.to_bytes().unwrap())
+                    .unwrap();
             }
-            let _ = txn.commit().unwrap();
         }
         let status = status_output(path.to_str().unwrap()).unwrap();
         assert_eq!(status.backends["node:default"].queued_cleanups, 2);
@@ -321,16 +314,14 @@ mod tests {
         let temp = tempdir().unwrap();
         let path = temp.path().join("db");
         {
-            let db = OptimisticTxDatabase::builder(Path::new(&path))
-                .open()
-                .unwrap();
+            let db = open_database(&path);
             let state = db
-                .keyspace(NODE_STATE_KEYSPACE, KeyspaceCreateOptions::default)
+                .keyspace(NODE_STATE_KEYSPACE, KeyspaceOptions::default())
                 .unwrap();
-            let mut txn = db.write_tx().unwrap();
+            let mut txn = db.transaction().unwrap();
             let newer = encode_layout(LAYOUT_NUMBER + 1).to_vec();
             txn.insert(state.clone(), LAYOUT_ROW, newer);
-            let _ = txn.commit().unwrap();
+            txn.commit().unwrap();
         }
 
         let error = seed_output(path.to_str().unwrap(), "n:default").unwrap_err();

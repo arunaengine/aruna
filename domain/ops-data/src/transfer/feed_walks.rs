@@ -19,7 +19,7 @@ use aruna_core::keyspaces::{
     RANGE_INDEX_KEYSPACE, SEARCH_FEED_KEYSPACE, SEARCH_INDEX_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::read_row;
+use aruna_core::rows::{HeldChange, SettleRowsOperation, SettledRow, read_row};
 use aruna_core::structs::execution::table::search_terms;
 use aruna_core::structs::storage::blob::{BlobVersion, VersionKey};
 use aruna_core::structs::storage::distribution::accounting::{
@@ -418,6 +418,8 @@ struct Batch {
     set_id: Ulid,
     range_id: Ulid,
     generation: u64,
+    /// The stored state of the index, which marking it for a rebuild rests on.
+    stored: Option<Value>,
     changes: Vec<KeyChange>,
     rows: Vec<(Key, Value)>,
 }
@@ -463,15 +465,19 @@ impl Operation for FeedWalk {
                         cursor: None,
                     };
                     let key = state_key(batch.set_id, batch.range_id);
-                    let write = put_row(SEARCH_INDEX_KEYSPACE, key, state.to_bytes()?);
+                    let write = put_state(key, batch.stored.clone(), state.to_bytes()?);
                     self.call(FeedState::MarkBuilding, write)
                 }
                 other => Err(wrong_index(other)),
             },
-            FeedState::MarkBuilding => {
-                result.done()?;
-                self.settle_batch()
-            }
+            FeedState::MarkBuilding => match result.child::<bool, IoError>()?? {
+                true => self.settle_batch(),
+                // The range changed meanwhile, so its rows wait for the next pass.
+                false => {
+                    self.batch = None;
+                    self.next_batch()
+                }
+            },
             FeedState::Describe => {
                 let describe = self.describe.as_mut().ok_or(FeedError::NotFinished)?;
                 match describe.step(result)? {
@@ -573,6 +579,7 @@ impl FeedWalk {
     /// Applies the next batch whose range has an index; rows of ranges without one settle.
     fn next_batch(&mut self) -> WalkNext {
         while let Some(((set_id, range_id), (changes, rows), state)) = self.pending.pop_front() {
+            let stored = state.clone();
             let Ok(state) = state
                 .map(|value| IndexState::from_bytes(&value))
                 .transpose()
@@ -604,6 +611,7 @@ impl FeedWalk {
                 set_id,
                 range_id,
                 generation,
+                stored,
                 changes,
                 rows,
             });
@@ -768,14 +776,13 @@ impl Operation for OpenWalk {
                         generation: 1,
                         cursor: None,
                     };
-                    let write = put_row(SEARCH_INDEX_KEYSPACE, key, state.to_bytes()?);
+                    let write = put_state(key, None, state.to_bytes()?);
                     self.call(OpenState::Write, write)
                 }
                 other => Err(wrong_index(other)),
             },
             OpenState::Write => {
-                result.done()?;
-                self.opened += 1;
+                self.opened += usize::from(result.child::<bool, IoError>()??);
                 self.next_key()
             }
         }
@@ -829,8 +836,8 @@ impl OpenWalk {
 }
 
 /// Drops the indexes of ranges without a live account or whose set keeps no search index, and
-/// builds the first building index of the page; the walk stays at that range until its index is
-/// ready. Outputs the count of changed ranges and the walk's next cursor.
+/// builds the page's first building index, staying there until it is ready. A state row changed
+/// meanwhile stays. Outputs the count of changed ranges and the walk's next cursor.
 #[derive(Debug, PartialEq)]
 struct StateWalk {
     limits: FeedLimits,
@@ -938,14 +945,15 @@ impl Operation for StateWalk {
             }
             StateStep::PruneGone => match index_event(result)? {
                 IndexEvent::Pruned => {
-                    let key = self.current()?.key.clone();
-                    let delete = (SEARCH_INDEX_KEYSPACE, key.into());
-                    self.call(StateStep::DeleteGone, IoCall::Delete(vec![delete]))
+                    let current = self.current()?;
+                    let (key, seen) = (current.key.clone(), current.state.clone());
+                    let settle = SettleRowsOperation::delete(SEARCH_INDEX_KEYSPACE, key, seen);
+                    self.call(StateStep::DeleteGone, settle.into_call())
                 }
                 other => Err(wrong_index(other)),
             },
             StateStep::DeleteGone => {
-                result.done()?;
+                result.child::<(), IoError>()??;
                 self.changed += 1;
                 self.next_range()
             }
@@ -987,7 +995,7 @@ impl Operation for StateWalk {
                 other => Err(wrong_index(other)),
             },
             StateStep::BuildState => {
-                result.done()?;
+                result.child::<(), IoError>()??;
                 if self.build.as_ref().ok_or(FeedError::NotFinished)?.done {
                     return self.prune_keep(StateStep::BuildPrune);
                 }
@@ -1021,7 +1029,7 @@ impl Operation for StateWalk {
                 other => Err(wrong_index(other)),
             },
             StateStep::MarkBuilding => {
-                result.done()?;
+                result.child::<(), IoError>()??;
                 self.changed += 1;
                 self.next_range()
             }
@@ -1239,9 +1247,16 @@ impl StateWalk {
     }
 
     fn write_state(&mut self, next: StateStep, state: IndexState) -> StateNext {
-        let key = self.current()?.key.clone();
-        let write = put_row(SEARCH_INDEX_KEYSPACE, key, state.to_bytes()?);
-        self.call(next, write)
+        let current = self.current()?;
+        let key = Key::from(current.key.clone());
+        let state = Value::from(state.to_bytes()?);
+        let settle = SettleRowsOperation::new(vec![SettledRow {
+            space: SEARCH_INDEX_KEYSPACE,
+            key: key.clone(),
+            seen: current.state.clone(),
+            write: Some((SEARCH_INDEX_KEYSPACE, key, state)),
+        }]);
+        self.call(next, settle.into_call())
     }
 
     fn prune_keep(&mut self, next: StateStep) -> StateNext {
@@ -1423,8 +1438,15 @@ fn batch_read(key_space: &'static str, keys: impl IntoIterator<Item = Vec<u8>>) 
     IoCall::Read(reads)
 }
 
-fn put_row(key_space: &'static str, key: Vec<u8>, value: Vec<u8>) -> IoCall {
-    IoCall::Write(vec![(key_space, key.into(), value.into())])
+/// Writes an index state while the stored one is still `seen`; answers whether it did.
+fn put_state(key: Vec<u8>, seen: Option<Value>, value: Vec<u8>) -> IoCall {
+    let key = Key::from(key);
+    let change = HeldChange {
+        held: vec![(SEARCH_INDEX_KEYSPACE, key.clone(), seen)],
+        writes: vec![(SEARCH_INDEX_KEYSPACE, key, value.into())],
+        ..HeldChange::default()
+    };
+    change.into_call()
 }
 
 fn record_read(set_id: Ulid) -> IoCall {
@@ -1499,6 +1521,7 @@ mod tests {
     use aruna_core::calls::ChildOutcome;
     use aruna_core::errors::StorageError;
     use aruna_core::structs::storage::distribution::accounting::RangeCounters;
+    use aruna_runner::testing::{RowChanges, child_changes};
 
     fn rows(values: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Key, Value)> {
         (values.into_iter())
@@ -1566,6 +1589,24 @@ mod tests {
         assert_eq!(moved, Ok(Next::Done(0)));
     }
 
+    // A state that changed after it was read is not marked for a rebuild, and its rows wait.
+    #[test]
+    fn changed_state_waits() {
+        let (set_id, range_id) = (Ulid::from_bytes([3; 16]), Ulid::from_bytes([4; 16]));
+        let ready = IndexState::Ready { generation: 2 }.to_bytes().unwrap();
+        let mut walk = FeedWalk::new(Vec::new());
+        let batch = (Vec::new(), rows(vec![(vec![1], vec![2])]));
+        (walk.pending).push_back(((set_id, range_id), batch, Some(ready.into())));
+        walk.next_batch().unwrap();
+        let Ok(Next::Call(mark)) = walk.next(indexed(IndexEvent::Exists(false))) else {
+            panic!("expected the mark");
+        };
+        let newer = IndexState::Ready { generation: 3 }.to_bytes().unwrap();
+        let changes = child_changes(mark, |_| Some(newer.clone().into()));
+        assert_eq!(changes, RowChanges::default());
+        assert_eq!(walk.next(child(Ok::<_, IoError>(false))), Ok(Next::Done(0)));
+    }
+
     // A lost settle commit leaves the rows for the next pass; another failure fails the walk.
     #[test]
     fn settle_conflict_ignored() {
@@ -1607,16 +1648,13 @@ mod tests {
             walk.next(read(vec![record_value(true)])),
             Ok(Next::Call(prune))
         );
-        let write = put_row(
-            SEARCH_INDEX_KEYSPACE,
-            key.clone(),
-            building.to_bytes().unwrap(),
-        );
+        let write = put_state(key.clone(), None, building.to_bytes().unwrap());
         assert_eq!(
             walk.next(indexed(IndexEvent::Pruned)),
             Ok(Next::Call(write))
         );
-        assert_eq!(walk.next(IoResult::Done), Ok(Next::Done(1)));
+        let written = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(true)));
+        assert_eq!(walk.next(written), Ok(Next::Done(1)));
 
         let mut walk = OpenWalk::new(page());
         walk.first().unwrap();
@@ -1635,7 +1673,7 @@ mod tests {
         let ready = IndexState::Ready { generation: 2 }.to_bytes().unwrap();
         let mut walk = StateWalk::new(
             FeedLimits::default(),
-            rows(vec![(key.clone(), ready)]),
+            rows(vec![(key.clone(), ready.clone())]),
             Some(vec![7]),
             Some(vec![0]),
         );
@@ -1647,16 +1685,18 @@ mod tests {
             keep: None,
         });
         assert_eq!(walk.next(read(vec![None])), Ok(Next::Call(prune)));
-        let delete = (SEARCH_INDEX_KEYSPACE, key.into());
+        // A row that a new account opened again meanwhile stays.
+        let settle = SettleRowsOperation::delete(SEARCH_INDEX_KEYSPACE, key, ready);
         assert_eq!(
             walk.next(indexed(IndexEvent::Pruned)),
-            Ok(Next::Call(IoCall::Delete(vec![delete])))
+            Ok(Next::Call(settle.into_call()))
         );
         let end = StateEnd {
             changed: 1,
             cursor: Some(vec![7]),
         };
-        assert_eq!(walk.next(IoResult::Done), Ok(Next::Done(end)));
+        let settled = child(Ok::<_, IoError>(()));
+        assert_eq!(walk.next(settled), Ok(Next::Done(end)));
     }
 
     // A building range writes its cursor and keeps the walk at the row before it.
@@ -1697,16 +1737,30 @@ mod tests {
             generation: 2,
             cursor: Some(vec![9]),
         };
-        let write = put_row(SEARCH_INDEX_KEYSPACE, key, state.to_bytes().unwrap());
+        let settle = settled_state(key, &building, &state);
         assert_eq!(
             walk.next(indexed(IndexEvent::Applied)),
-            Ok(Next::Call(write))
+            Ok(Next::Call(settle))
         );
         let end = StateEnd {
             changed: 1,
             cursor: Some(vec![0]),
         };
-        assert_eq!(walk.next(IoResult::Done), Ok(Next::Done(end)));
+        let settled = child(Ok::<_, IoError>(()));
+        assert_eq!(walk.next(settled), Ok(Next::Done(end)));
+    }
+
+    /// Writes `state` over the row at `key` while it still holds `seen`.
+    fn settled_state(key: Vec<u8>, seen: &IndexState, state: &IndexState) -> IoCall {
+        let key = Key::from(key);
+        let state = Value::from(state.to_bytes().unwrap());
+        let settle = SettleRowsOperation::new(vec![SettledRow {
+            space: SEARCH_INDEX_KEYSPACE,
+            key: key.clone(),
+            seen: seen.to_bytes().unwrap().into(),
+            write: Some((SEARCH_INDEX_KEYSPACE, key, state)),
+        }]);
+        settle.into_call()
     }
 
     // A damaged state or inventory row is skipped with a log warning and stays in storage.
@@ -1753,7 +1807,7 @@ mod tests {
         });
         assert_eq!(walk.next(damaged), Ok(Next::Call(apply)));
         let ready = IndexState::Ready { generation: 2 };
-        let write = put_row(SEARCH_INDEX_KEYSPACE, good_key, ready.to_bytes().unwrap());
+        let write = settled_state(good_key, &building, &ready);
         assert_eq!(
             walk.next(indexed(IndexEvent::Applied)),
             Ok(Next::Call(write))
@@ -1808,7 +1862,7 @@ mod tests {
         });
         assert_eq!(walk.next(empty), Ok(Next::Call(apply)));
         let ready = IndexState::Ready { generation: 3 };
-        let write = put_row(SEARCH_INDEX_KEYSPACE, key, ready.to_bytes().unwrap());
+        let write = settled_state(key, &building, &ready);
         assert_eq!(
             walk.next(indexed(IndexEvent::Applied)),
             Ok(Next::Call(write))
@@ -1861,16 +1915,16 @@ mod tests {
             generation: 3,
             cursor: None,
         };
-        let write = put_row(
-            SEARCH_INDEX_KEYSPACE,
+        let write = put_state(
             state_key(set_id, range_id),
+            Some(building.clone().into()),
             restarted.to_bytes().unwrap(),
         );
         assert_eq!(
             walk.next(indexed(IndexEvent::Exists(false))),
             Ok(Next::Call(write))
         );
-        assert!(is_child(walk.next(IoResult::Done)));
+        assert!(is_child(walk.next(child(Ok::<_, IoError>(true)))));
 
         let mut walk = FeedWalk::new(rows(vec![(key_z, value)]));
         walk.first().unwrap();

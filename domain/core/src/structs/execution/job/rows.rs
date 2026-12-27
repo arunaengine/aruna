@@ -2,12 +2,12 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::identity::JobState;
+use super::identity::{JobExecutionClass, JobState};
 use super::key_wait::job_wait_key;
 use super::local::{
     ActiveJobKind, GLOBAL_DEDUP_PREFIX, JobRecord, attempt_control_key, due_index_key,
-    encode_dedup_value, job_active_key, job_prune_key, job_record_key, lease_index_key,
-    owner_index_key, rocrate_plan_key, run_crate_key,
+    encode_dedup_value, external_due_key, job_active_key, job_prune_key, job_record_key,
+    lease_index_key, owner_index_key, rocrate_plan_key, run_crate_key,
 };
 use crate::errors::ConversionError;
 use crate::keyspaces::{
@@ -63,7 +63,8 @@ impl ClaimGuard {
     }
 }
 
-/// Schedule-index key by state: queued -> due/, claimed/running -> lease/, settled -> prune/.
+/// Schedule-index key by state: queued -> due/ or due-external/, claimed/running -> lease/,
+/// settled -> prune/.
 /// A job awaiting a key has none: only an unlock wakes it.
 pub fn job_schedule_key(record: &JobRecord) -> Option<Key> {
     // A locally exhausted job earns no further sweep: it is scheduled for pruning.
@@ -76,7 +77,10 @@ pub fn job_schedule_key(record: &JobRecord) -> Option<Key> {
     }
     Some(match record.state {
         JobState::AwaitingKey => return None,
-        JobState::Queued => due_index_key(record.due_at_ms, record.job_id),
+        JobState::Queued => match record.execution_class {
+            JobExecutionClass::InProcess => due_index_key(record.due_at_ms, record.job_id),
+            JobExecutionClass::ExternalAttempt => external_due_key(record.due_at_ms, record.job_id),
+        },
         JobState::Claimed
         | JobState::Preparing
         | JobState::Ready
@@ -238,6 +242,13 @@ pub fn index_deltas(
         && Some(&old_schedule) != new_schedule.as_ref()
     {
         deletes.push((SCHEDULE_INDEX_KEYSPACE, old_schedule));
+        // An external attempt queued before it had a queue of its own waits in the other one.
+        if old.state == JobState::Queued
+            && old.execution_class == JobExecutionClass::ExternalAttempt
+        {
+            let shared = due_index_key(old.due_at_ms, old.job_id);
+            deletes.push((SCHEDULE_INDEX_KEYSPACE, shared));
+        }
     }
     if let Some(new_schedule) = new_schedule {
         writes.push((SCHEDULE_INDEX_KEYSPACE, new_schedule, empty_value()));

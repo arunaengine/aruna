@@ -3,196 +3,153 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::entity_patch::DCTERMS_CONFORMS_IRI;
-use std::collections::HashSet;
+use std::sync::Arc;
 
-use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
-use aruna_core::effects::{Effect, EffectGroup, GroupForm};
-use aruna_core::events::{Event, GroupEvent, GroupResult};
-use aruna_core::metadata::{MetadataEffect, MetadataError, MetadataEvent};
-use aruna_core::operation::{Operation, boxed_suboperation};
-use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::effects::Effect;
+use aruna_core::metadata::api::DocumentCounts;
+use aruna_core::metadata::graph_scope::{GraphScope, RecordCheck};
+use aruna_core::metadata::record_counts::RecordCounts;
+use aruna_core::metadata::{MetadataEffect, MetadataError, MetadataEvent, MetadataQueryResults};
+use aruna_core::operation::Operation;
+use aruna_core::placement::cover::ShardSet;
 use aruna_core::types::GroupId;
-use serde_json::Value;
 
 use super::api::MetadataApiError;
-use super::api::list::{GroupRecordsOperation, RecordSummaryOperation};
-use crate::metadata::deletion_guard::metadata_call;
-use crate::metadata::profile::rules::{
-    PROFILE_TYPE_IRI, collect_conforms_terms, jsonld_contains_iri,
-};
+use crate::metadata::profile::rules::PROFILE_TYPE_IRI;
+use crate::metadata::record_counts::RecordCountsOperation;
+use crate::metadata::registry_cache::cache_answer;
+use crate::metadata::visible_scope::RECHECK_TRIES;
 use aruna_core::metadata::CRATE_PROFILE_IRI;
 
-const SUMMARY_FANOUT_LIMIT: usize = 8;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct GroupDocumentCounts {
-    pub dataset_count: u64,
-    pub profile_count: u64,
-    pub process_run_count: u64,
-}
+type CountTurn = Result<Next<Option<DocumentCounts>>, MetadataApiError>;
 
 #[derive(Debug, PartialEq)]
 enum PurposeStage {
-    Probe,
-    Records,
-    Summaries(Vec<String>),
+    Documents,
+    Profiles,
+    Runs,
 }
 
-/// Exact lifecycle-live metadata-document counts for one group, classified solely from each
-/// document's root RO-Crate entity via bounded root-summary reads; full paths never load.
-/// `None` without a metadata subsystem.
+/// Counts of one group's live documents here, those of the given shards only, by the purpose their
+/// root entity tells. Indexes of the graph store find profiles and process runs; all others, also
+/// those without a graph yet, count as datasets. `None` without a metadata subsystem.
 #[derive(Debug, PartialEq)]
 pub struct GroupPurposeOperation {
-    realm_id: RealmId,
     group_id: GroupId,
+    shards: Option<ShardSet>,
+    counts: DocumentCounts,
+    tries: u32,
     stage: PurposeStage,
 }
 
 impl GroupPurposeOperation {
-    pub fn new(realm_id: RealmId, group_id: GroupId) -> Self {
+    pub fn new(group_id: GroupId, shards: Option<ShardSet>) -> Self {
         Self {
-            realm_id,
             group_id,
-            stage: PurposeStage::Probe,
+            shards,
+            counts: DocumentCounts::default(),
+            tries: 0,
+            stage: PurposeStage::Documents,
         }
     }
 
-    fn summaries(
-        &mut self,
-        records: Vec<MetadataRegistryRecord>,
-    ) -> Next<Option<GroupDocumentCounts>> {
-        let records: Vec<_> = (records.into_iter())
-            .filter(|record| record.realm_id == self.realm_id && record.group_id == self.group_id)
-            .collect();
-        if records.is_empty() {
-            return Next::Done(Some(GroupDocumentCounts::default()));
-        }
-        let graphs = records
-            .iter()
-            .map(|record| record.graph_iri.clone())
-            .collect();
-        let members = (records.into_iter())
-            .map(|record| {
-                Effect::SubOperation(boxed_suboperation(
-                    RecordSummaryOperation::new(record),
-                    |result| Event::Child(ChildOutcome::new(result)),
-                ))
-            })
-            .collect();
-        self.stage = PurposeStage::Summaries(graphs);
-        Next::Call(IoCall::Group(EffectGroup {
-            members,
-            limit: SUMMARY_FANOUT_LIMIT,
-            form: GroupForm::All { deadline: None },
-        }))
+    fn count_profiles(&mut self) -> CountTurn {
+        self.stage = PurposeStage::Profiles;
+        self.count(format!("?g a <{PROFILE_TYPE_IRI}>"))
     }
 
-    fn counted(
-        graphs: Vec<String>,
-        result: IoResult,
-    ) -> Result<GroupDocumentCounts, MetadataApiError> {
-        let IoResult::Group(GroupEvent::Finished { results }) = result else {
-            return Err(MetadataApiError::ServiceUnavailable);
+    fn count_runs(&mut self) -> CountTurn {
+        self.stage = PurposeStage::Runs;
+        // A profile may conform to the process run crate as well, and stays a profile.
+        self.count(format!(
+            "?g <{DCTERMS_CONFORMS_IRI}> <{CRATE_PROFILE_IRI}> \
+             FILTER NOT EXISTS {{ ?g a <{PROFILE_TYPE_IRI}> }}"
+        ))
+    }
+
+    /// Counts the documents of the group whose root entity matches `pattern`.
+    fn count(&self, pattern: String) -> CountTurn {
+        let (group_id, shards) = (self.group_id, self.shards.clone());
+        let check = RecordCheck::new(move |record| {
+            record.group_id == group_id
+                && (shards.as_ref()).is_none_or(|shards| shards.contains(&record.placement))
+        });
+        let count = MetadataEffect::QueryScope {
+            scope: GraphScope::Checked(check),
+            sparql: format!(
+                "SELECT (COUNT(DISTINCT ?g) AS ?documents) WHERE {{ GRAPH ?g {{ {pattern} }} }}"
+            ),
         };
-        let mut counts = GroupDocumentCounts::default();
-        for (graph_iri, member) in graphs.iter().zip(results) {
-            let GroupResult::Done(event) = member else {
-                return Err(MetadataApiError::ServiceUnavailable);
-            };
-            let Event::Child(outcome) = *event else {
-                return Err(MetadataApiError::ServiceUnavailable);
-            };
-            let summary = outcome.take::<String, MetadataApiError>();
-            let summary = summary.ok_or(MetadataApiError::ServiceUnavailable)??;
-            match classify_root_summary(&summary, graph_iri)? {
-                DocumentPurpose::Profile => counts.profile_count += 1,
-                DocumentPurpose::ProcessRun => counts.process_run_count += 1,
-                DocumentPurpose::Dataset => counts.dataset_count += 1,
+        Ok(Next::Call(IoCall::from(Effect::Metadata(count))))
+    }
+
+    /// The answer to a count, or `None` when the count runs again since a document changed.
+    fn counted(&mut self, result: IoResult) -> Result<Option<u64>, MetadataApiError> {
+        let unavailable = |_| MetadataApiError::ServiceUnavailable;
+        match cache_answer(result).map_err(unavailable)? {
+            MetadataEvent::QueryResult {
+                results: MetadataQueryResults::Solutions(rows),
+            } => {
+                let count = rows.first().and_then(|row| row.get("documents"));
+                let digits = count.map(|count| count.trim_start_matches('"'));
+                let digits = digits.and_then(|count| count.split('"').next());
+                let count = digits.and_then(|digits| digits.parse().ok());
+                count.map(Some).ok_or(MetadataApiError::ServiceUnavailable)
             }
+            MetadataEvent::ScopeMoved if self.tries < RECHECK_TRIES => {
+                self.tries += 1;
+                Ok(None)
+            }
+            _ => Err(MetadataApiError::ServiceUnavailable),
         }
-        Ok(counts)
     }
 }
 
 impl Operation for GroupPurposeOperation {
-    type Output = Option<GroupDocumentCounts>;
+    type Output = Option<DocumentCounts>;
     type Error = MetadataApiError;
 
-    fn first(&mut self) -> Result<Next<Option<GroupDocumentCounts>>, MetadataApiError> {
-        // The cache probe tells a node without a metadata subsystem apart.
-        let probe = MetadataEffect::CachedGroup {
-            group_id: self.group_id,
-        };
-        Ok(Next::Call(metadata_call(probe)))
+    fn first(&mut self) -> CountTurn {
+        let counts = RecordCountsOperation::new(Some(self.group_id));
+        Ok(Next::Call(IoCall::child(counts)))
     }
 
-    fn next(
-        &mut self,
-        result: IoResult,
-    ) -> Result<Next<Option<GroupDocumentCounts>>, MetadataApiError> {
-        match std::mem::replace(&mut self.stage, PurposeStage::Records) {
-            PurposeStage::Probe => {
-                if let Event::Metadata(MetadataEvent::Error {
-                    error: MetadataError::HandleMissing,
-                    ..
-                }) = result.event()?
-                {
-                    return Ok(Next::Done(None));
+    fn next(&mut self, result: IoResult) -> CountTurn {
+        match self.stage {
+            PurposeStage::Documents => {
+                let counts = match result.child::<Arc<RecordCounts>, MetadataError>()? {
+                    Ok(counts) => counts.of_group(self.group_id, self.shards.as_ref()),
+                    Err(MetadataError::HandleMissing) => return Ok(Next::Done(None)),
+                    Err(MetadataError::LocalUnavailable(_)) => {
+                        return Err(MetadataApiError::ServiceUnavailable);
+                    }
+                    Err(error) => return Err(MetadataApiError::Internal(error.to_string())),
+                };
+                self.counts.documents = counts.total();
+                match self.counts.documents {
+                    0 => Ok(Next::Done(Some(DocumentCounts::default()))),
+                    _ => self.count_profiles(),
                 }
-                self.stage = PurposeStage::Records;
-                let records = GroupRecordsOperation::new(self.group_id);
-                Ok(Next::Call(IoCall::child(records)))
             }
-            PurposeStage::Records => {
-                let records = result.child::<Vec<MetadataRegistryRecord>, MetadataApiError>()??;
-                Ok(self.summaries(records))
-            }
-            PurposeStage::Summaries(graphs) => Ok(Next::Done(Some(Self::counted(graphs, result)?))),
+            PurposeStage::Profiles => match self.counted(result)? {
+                Some(profiles) => {
+                    self.counts.profiles = profiles;
+                    self.count_runs()
+                }
+                None => self.count_profiles(),
+            },
+            PurposeStage::Runs => match self.counted(result)? {
+                Some(runs) => {
+                    self.counts.process_runs = runs;
+                    let others = runs + self.counts.profiles;
+                    self.counts.datasets = self.counts.documents.saturating_sub(others);
+                    Ok(Next::Done(Some(self.counts)))
+                }
+                None => self.count_runs(),
+            },
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DocumentPurpose {
-    Profile,
-    ProcessRun,
-    Dataset,
-}
-
-pub fn classify_root_summary(
-    summary: &str,
-    graph_iri: &str,
-) -> Result<DocumentPurpose, MetadataApiError> {
-    let document: Value = serde_json::from_str(summary)
-        .map_err(|error| MetadataApiError::Internal(error.to_string()))?;
-    let graph = document
-        .get("@graph")
-        .and_then(Value::as_array)
-        .ok_or_else(|| MetadataApiError::Internal("RO-Crate summary has no @graph".to_string()))?;
-    let root = graph
-        .iter()
-        .find(|entity| entity.get("@id").and_then(Value::as_str) == Some(graph_iri))
-        .ok_or_else(|| {
-            MetadataApiError::Internal("RO-Crate summary has no root entity".to_string())
-        })?;
-
-    if jsonld_contains_iri(root.get("@type"), PROFILE_TYPE_IRI) {
-        return Ok(DocumentPurpose::Profile);
-    }
-
-    let mut conforms_to_keys =
-        HashSet::from(["conformsTo".to_string(), DCTERMS_CONFORMS_IRI.to_string()]);
-    collect_conforms_terms(document.get("@context"), &mut conforms_to_keys);
-    if root.as_object().is_some_and(|root| {
-        root.iter().any(|(key, value)| {
-            conforms_to_keys.contains(key) && jsonld_contains_iri(Some(value), CRATE_PROFILE_IRI)
-        })
-    }) {
-        return Ok(DocumentPurpose::ProcessRun);
-    }
-
-    Ok(DocumentPurpose::Dataset)
 }
 
 #[cfg(test)]
@@ -203,12 +160,13 @@ mod tests {
     use aruna_core::events::Event;
     use aruna_core::keyspaces::GROUP_KEYSPACE;
     use aruna_core::metadata::{
-        ApplyRoCrateRequest, GraphLifecycleRecord, MetadataEffect, MetadataEvent,
-        MetadataGraphPolicy, MetadataRequestDurability,
+        ApplyRoCrateRequest, MetadataEffect, MetadataEvent, MetadataGraphPolicy,
+        MetadataRequestDurability,
     };
-    use aruna_core::storage_entries::{graph_lifecycle_entry, registry_write_entries};
+    use aruna_core::storage_entries::registry_write_entries;
     use aruna_core::structs::identity::auth::Actor;
     use aruna_core::structs::identity::group::Group;
+    use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::placement::record::PlacementRef;
     use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
     use aruna_core::types::GroupId;
@@ -219,6 +177,8 @@ mod tests {
     use ulid::Ulid;
 
     use super::*;
+    use serde_json::Value;
+
     use crate::metadata::realm_counts::{RealmDocumentsOperation, RealmGroupsOperation};
     use aruna_runner::driver::{DriverContext, drive};
 
@@ -226,42 +186,9 @@ mod tests {
 
     async fn count_group_purpose(
         context: &DriverContext,
-        realm_id: RealmId,
         group_id: GroupId,
-    ) -> Result<Option<GroupDocumentCounts>, MetadataApiError> {
-        drive(GroupPurposeOperation::new(realm_id, group_id), context).await
-    }
-
-    #[test]
-    fn missing_subsystem_empty() {
-        let mut count = GroupPurposeOperation::new(RealmId::from_bytes(REALM_SEED), Ulid::nil());
-        assert!(matches!(count.first(), Ok(Next::Call(IoCall::Effect(_)))));
-        let missing = IoResult::Event(Box::new(Event::Metadata(MetadataEvent::Error {
-            graph_iri: None,
-            error: MetadataError::HandleMissing,
-        })));
-        assert_eq!(count.next(missing), Ok(Next::Done(None)));
-    }
-
-    #[test]
-    fn empty_group_zero() {
-        let mut count = GroupPurposeOperation::new(RealmId::from_bytes(REALM_SEED), Ulid::nil());
-        count.first().unwrap();
-        let cached = IoResult::Event(Box::new(Event::Metadata(MetadataEvent::CachedGroup {
-            records: None,
-        })));
-        assert!(matches!(
-            count.next(cached),
-            Ok(Next::Call(IoCall::Child(_)))
-        ));
-        let none = IoResult::Child(ChildOutcome::new(Ok::<
-            Vec<MetadataRegistryRecord>,
-            MetadataApiError,
-        >(Vec::new())));
-        assert_eq!(
-            count.next(none),
-            Ok(Next::Done(Some(GroupDocumentCounts::default())))
-        );
+    ) -> Result<Option<DocumentCounts>, MetadataApiError> {
+        drive(GroupPurposeOperation::new(group_id, None), context).await
     }
 
     struct Fixture {
@@ -281,7 +208,7 @@ mod tests {
             metadata_dir.path(),
             node_id,
             None,
-            None,
+            storage.clone(),
             aruna_rdf_graph::GraphOptions::default(),
         )
         .expect("metadata handle opens");
@@ -428,69 +355,10 @@ mod tests {
         }
 
         assert_eq!(
-            drive(
-                RealmDocumentsOperation::new(fixture.realm_id),
-                &fixture.context
-            )
-            .await
-            .expect("count succeeds"),
+            drive(RealmDocumentsOperation::new(None), &fixture.context)
+                .await
+                .expect("count succeeds"),
             Some(3)
-        );
-    }
-
-    #[tokio::test]
-    async fn skips_foreign_realm() {
-        let fixture = setup_fixture();
-        let group_id = Ulid::generate();
-        write_record(&fixture, &registry_record(fixture.realm_id, group_id, true)).await;
-        write_record(
-            &fixture,
-            &registry_record(RealmId::from_bytes([9u8; 32]), group_id, true),
-        )
-        .await;
-
-        assert_eq!(
-            drive(
-                RealmDocumentsOperation::new(fixture.realm_id),
-                &fixture.context
-            )
-            .await
-            .expect("count succeeds"),
-            Some(1)
-        );
-    }
-
-    #[tokio::test]
-    async fn deleted_not_counted() {
-        // A graph lifecycle tombstone hides its document from the count even
-        // while the registry row is still present.
-        let fixture = setup_fixture();
-        let group_id = Ulid::generate();
-        let kept = registry_record(fixture.realm_id, group_id, true);
-        let deleted = registry_record(fixture.realm_id, group_id, true);
-        write_record(&fixture, &kept).await;
-        write_record(&fixture, &deleted).await;
-        let tombstone = GraphLifecycleRecord::deleted(
-            deleted.graph_iri.clone(),
-            fixture.realm_id,
-            group_id,
-            deleted.document_id,
-            2,
-        );
-        write_entries(
-            &fixture.storage,
-            vec![graph_lifecycle_entry(&tombstone).expect("lifecycle entry")],
-        )
-        .await;
-
-        assert_eq!(
-            drive(
-                RealmDocumentsOperation::new(fixture.realm_id),
-                &fixture.context
-            )
-            .await
-            .expect("count succeeds"),
-            Some(1)
         );
     }
 
@@ -583,13 +451,14 @@ mod tests {
         write_rocrate(&fixture, &dataset, serde_json::json!("Dataset"), None).await;
 
         assert_eq!(
-            count_group_purpose(&fixture.context, fixture.realm_id, group_id)
+            count_group_purpose(&fixture.context, group_id)
                 .await
                 .expect("purpose count succeeds"),
-            Some(GroupDocumentCounts {
-                dataset_count: 1,
-                profile_count: 1,
-                process_run_count: 1,
+            Some(DocumentCounts {
+                documents: 3,
+                datasets: 1,
+                profiles: 1,
+                process_runs: 1,
             })
         );
     }
@@ -611,16 +480,13 @@ mod tests {
         };
 
         assert_eq!(
-            drive(
-                RealmDocumentsOperation::new(RealmId::from_bytes(REALM_SEED)),
-                &context
-            )
-            .await
-            .expect("count succeeds"),
+            drive(RealmDocumentsOperation::new(None), &context)
+                .await
+                .expect("count succeeds"),
             None
         );
         assert_eq!(
-            count_group_purpose(&context, RealmId::from_bytes(REALM_SEED), Ulid::generate(),)
+            count_group_purpose(&context, Ulid::generate())
                 .await
                 .expect("unconfigured purpose count succeeds"),
             None

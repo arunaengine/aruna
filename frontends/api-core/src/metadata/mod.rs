@@ -25,8 +25,11 @@ use aruna_core::structured_id::{MetaResourceId, StructuredId};
 use aruna_ops_data::git::linked::unreadable_file;
 use aruna_ops_data::metadata::api::MetadataApiError;
 use aruna_ops_data::metadata::api::fanout_types::{MetadataFanoutStats, forwarded_bearer};
+use aruna_ops_data::metadata::api::find_record::FindRecordOperation;
 use aruna_ops_data::metadata::api::list::ListVisibleOperation;
-use aruna_ops_data::metadata::api::list_types::{ListVisibleRequest, MetadataListOrder};
+use aruna_ops_data::metadata::api::list_types::{
+    ListVisibleRequest, MetadataListOrder, encode_cursor, parse_cursor,
+};
 use aruna_ops_data::metadata::api::read_types::{
     ApiQueryMode, MetadataReferenceEntry, MetadataReferencesExecution,
 };
@@ -109,7 +112,12 @@ impl From<UpdateDocumentError> for ServerError {
             UpdateDocumentError::RevisionConflict { .. } | UpdateDocumentError::GraphChanged => {
                 ServerError::PreconditionFailed(error.to_string())
             }
-            UpdateDocumentError::GraphPending { .. } | UpdateDocumentError::PlacementFenced => {
+            // Nothing is stored yet, so a client can send the same change again.
+            UpdateDocumentError::GraphPending { .. } => {
+                let busy = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+                ServerError::Refused(busy, "dataset_busy", error.to_string())
+            }
+            UpdateDocumentError::PlacementFenced => {
                 ServerError::ServiceUnavailableReason(error.to_string())
             }
             UpdateDocumentError::StorageError(StorageError::TransactionConflict) => {
@@ -281,23 +289,28 @@ pub fn parse_document_id(document_id: &str) -> ServerResult<Ulid> {
 
 pub async fn run_document_list(
     state: &ServerState,
-    auth: Option<AuthContext>,
+    (auth, bearer_token): (Option<AuthContext>, Option<ValidatedBearer>),
     query: ListMetadataQuery,
     group_id: Option<Ulid>,
 ) -> ServerResult<ListMetadataResponse> {
     let include = parse_include_flags(query.include.as_deref())?;
     let order = parse_metadata_order(query.order.as_deref())?;
     let ctx = state.get_ctx();
+    let after = (query.cursor.as_deref())
+        .map(|cursor| parse_cursor(order, cursor).ok_or(ServerError::BadRequest))
+        .transpose()?;
     let request = ListVisibleRequest {
         group_id,
         path_prefix: query.path_prefix,
         include_summary: include.summary,
         limit: query.limit,
+        after,
         offset: query.offset,
         order,
         auth,
+        bearer_token: bearer_token_string(bearer_token),
     };
-    let list = ListVisibleOperation::new(state.get_realm_id(), request);
+    let list = ListVisibleOperation::new((state.get_realm_id(), ctx.node_id()), request);
     let result = drive(list, ctx.as_ref()).await.map_err(ServerError::from)?;
 
     let mut documents = Vec::with_capacity(result.documents.len());
@@ -317,6 +330,8 @@ pub async fn run_document_list(
         offset: result.offset,
         total_returned: result.total_returned,
         total_estimate: result.total_estimate,
+        next_cursor: result.next.map(|place| encode_cursor(order, place)),
+        complete: result.complete,
     })
 }
 
@@ -422,14 +437,16 @@ pub async fn local_write_record(
     Ok(Some(record))
 }
 
+/// The record of a document from this node or a holder; no answer of any holder is unavailable.
 pub async fn load_document_record(
     state: &ServerState,
     document_id: Ulid,
 ) -> ServerResult<MetadataRegistryRecord> {
     let ctx = state.get_ctx();
-    match drive(DocumentRecordOperation::new(document_id), ctx.as_ref()).await {
+    match drive(FindRecordOperation::new(document_id), ctx.as_ref()).await {
         Ok(Some(record)) => Ok(record),
         Ok(None) => Err(ServerError::NotFound),
+        Err(ReadError::Storage(StorageError::Timeout)) => Err(ServerError::ServiceUnavailable),
         Err(ReadError::Storage(error)) => Err(ServerError::InternalError(error.into())),
         Err(ReadError::Conversion(error)) => Err(ServerError::InternalError(error.into())),
     }

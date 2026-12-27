@@ -7,10 +7,11 @@ use crate::metadata::api::MetadataApiError;
 use crate::tests::calls::{actor, caller_of, child, node, runs_child};
 use aruna_core::bucket_read::GetBucketError;
 use aruna_core::metadata::api::{ExportMetadataResult, MetadataRawView};
-use aruna_core::metadata::protocol::MetadataPathCandidate;
+use aruna_core::metadata::protocol::{encode_message, shard_answer};
 use aruna_core::metadata::{
     MaterializationState, MetadataError, MetadataQueryResults, MetadataRawRevision,
 };
+use aruna_core::placement::cover::metadata_shards;
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::structs::placement::record::{METADATA_HANDLE, PlacementRef};
@@ -300,8 +301,9 @@ fn query_needs_holder() {
     let ask = PathAsk::Query {
         document_id: ulid::Ulid::from_bytes([5u8; 16]),
         sparql: "ASK {}".to_string(),
+        digest: digest(1),
     };
-    let mut query = PathReadOperation::new((node(2), local()), None, digest(1), ask);
+    let mut query = PathReadOperation::new((node(2), local()), None, ask);
     assert!(runs_child(query.first()));
     assert_eq!(
         query.next(child(config(1))),
@@ -311,26 +313,72 @@ fn query_needs_holder() {
     );
 }
 
+/// A realm of six nodes, of which this one holds only some of the shards.
+fn six_nodes() -> RealmConfigDocument {
+    let mut config = RealmConfigDocument::default_for_realm(RealmId([1u8; 32]), Vec::new());
+    config.seed_default_placement();
+    for seed in 1..=6 {
+        config.ensure_node(node(seed), RealmNodeKind::Server);
+    }
+    config
+}
+
+fn shard_read(peer: u8, request: &MetadataTransportMessage) -> ShardReadOperation {
+    let shards = metadata_shards(&six_nodes(), None);
+    let request = encode_message(request).unwrap();
+    ShardReadOperation::new(node(peer), local(), shards, request)
+}
+
+fn rejected(turn: Result<Next<MetadataTransportMessage>, IoError>) -> bool {
+    matches!(turn, Ok(Next::Done(MetadataTransportMessage::Reject(_))))
+}
+
+// A node answers for the shards it holds and names every other one, so the sender asks on.
 #[test]
-fn lookup_rechecks_config() {
-    // A path lookup only stands while the config still matches after the read.
-    let ask = PathAsk::Lookup {
+fn names_unheld_shards() {
+    let config = six_nodes();
+    let asked = metadata_shards(&config, None);
+    let path = MetadataTransportMessage::ForwardPathLookup {
+        auth_token: None,
         group_id: ulid::Ulid::from_bytes([5u8; 16]),
-        path: "a/b".to_string(),
+        document_path: "a/b".to_string(),
     };
-    let mut lookup = PathReadOperation::new((node(2), local()), None, digest(1), ask);
-    assert!(runs_child(lookup.first()));
-    let caller: Result<Option<AuthContext>, MetadataReadError> = Ok(None);
-    assert!(runs_child(lookup.next(child(caller))));
-    assert!(runs_child(lookup.next(child(config(1)))));
-    let found: Result<Vec<MetadataPathCandidate>, MetadataApiError> = Ok(Vec::new());
-    assert!(runs_child(lookup.next(child(found))));
-    assert_eq!(
-        lookup.next(child(config(2))),
-        Ok(Next::Done(MetadataTransportMessage::ForwardedPathLookup {
-            result: Err(MetadataReadError::Unavailable)
-        }))
-    );
+    let mut read = shard_read(2, &path);
+    assert!(runs_child(read.first()));
+    assert!(runs_child(
+        read.next(child(Ok::<_, GetConfigError>(config.clone())))
+    ));
+    let found = MetadataTransportMessage::ForwardedPathLookup {
+        result: Ok(Vec::new()),
+    };
+    let answer = read.next(child(Ok::<_, IoError>(found.clone())));
+    let Ok(Next::Done(reply)) = answer else {
+        panic!("expected the answer, got {answer:?}");
+    };
+    let (answer, refused) = shard_answer(reply).unwrap();
+    assert_eq!(answer, found);
+    let (served, unheld) = asked.split_served(&config, node(1));
+    assert!(!served.is_empty() && !unheld.is_empty());
+    assert_eq!(refused, unheld);
+}
+
+// Only reads that go by shard are run, and only for a node of this realm.
+#[test]
+fn refuses_other_reads() {
+    let config = || child(Ok::<_, GetConfigError>(six_nodes()));
+    let nested = MetadataTransportMessage::ReadShards {
+        shards: Default::default(),
+        request: Vec::new(),
+    };
+    for request in [MetadataTransportMessage::PromotionCheck, nested] {
+        let mut read = shard_read(2, &request);
+        read.first().unwrap();
+        assert!(rejected(read.next(config())));
+    }
+    let count = MetadataTransportMessage::CountDocuments { group_id: None };
+    let mut stranger = shard_read(9, &count);
+    stranger.first().unwrap();
+    assert!(rejected(stranger.next(config())));
 }
 
 fn relationship(source_bucket: &str) -> aruna_core::structs::sync_relationship::SyncRelationship {
@@ -663,9 +711,9 @@ fn refused_document_told() {
     let ask = PathAsk::Query {
         document_id: profile_id(),
         sparql: "ASK {}".to_string(),
+        digest: holders.digest().unwrap(),
     };
-    let digest = holders.digest().unwrap();
-    let mut query = PathReadOperation::new((node(2), local()), None, digest, ask);
+    let mut query = PathReadOperation::new((node(2), local()), None, ask);
     query.first().unwrap();
     assert!(runs_child(
         query.next(child(Ok::<_, GetConfigError>(holders)))
@@ -687,11 +735,20 @@ fn served_write(
     checks: Vec<IoResult>,
     outcome: IoResult,
 ) -> MetadataTransportMessage {
+    served_by(local(), request, checks, outcome)
+}
+
+fn served_by(
+    local: ServeNode,
+    request: MetadataTransportMessage,
+    checks: Vec<IoResult>,
+    outcome: IoResult,
+) -> MetadataTransportMessage {
     use super::writes::WriteServeOperation;
     use aruna_ops_identity::forward::authorize::ForwardAuthError;
     let holders = holding(&[1, 3]);
     let digest = holders.digest().unwrap();
-    let mut write = WriteServeOperation::new((node(3), local()), digest, request);
+    let mut write = WriteServeOperation::new((node(3), local), digest, request);
     write.first().unwrap();
     let caller: Result<AuthContext, ForwardAuthError> = Ok(caller_of(RealmId([1u8; 32])));
     let start = [child(Ok::<_, GetConfigError>(holders)), child(caller)];
@@ -719,6 +776,47 @@ fn unpublished() -> MetadataError {
         pointer: "/@graph/1".to_string(),
         entity_id: Some("./".to_string()),
     }])
+}
+
+// Each holder deletes itself, and each checks the caller's rights on its own record first, also one
+// that is not the first holder.
+#[test]
+fn delete_rights_checked() {
+    use crate::metadata::delete_document::DeleteDocumentError;
+    use crate::metadata::forward::replay::HeldRecordError;
+    use crate::metadata::persistent_id::forward::pid_authority_node;
+    use aruna_core::metadata::protocol::WriteAuthError;
+    use aruna_ops_identity::auth::error::AuthorizeError;
+    let first = pid_authority_node(&holding(&[1, 3]), RealmId([1u8; 32]), profile_id());
+    assert_eq!(first, Some(node(1)));
+    let second = || ServeNode {
+        local: Some((node(3), RealmId([1u8; 32]))),
+        ..local()
+    };
+    let request = || MetadataTransportMessage::ForwardDeleteDocument {
+        auth_token: None,
+        config_digest: digest(1),
+        document_id: profile_id(),
+    };
+    let held = || child(Ok::<_, HeldRecordError>(held_record()));
+    let denied = child(Err::<(), _>(AuthorizeError::PermissionDenied));
+    let refused = served_by(second(), request(), vec![held()], denied);
+    assert!(
+        matches!(
+            refused,
+            MetadataTransportMessage::ForwardedWriteDenied {
+                error: WriteAuthError::Forbidden
+            }
+        ),
+        "{refused:?}"
+    );
+    let allowed = vec![held(), child(Ok::<(), AuthorizeError>(()))];
+    let fenced = child(Err::<(), _>(DeleteDocumentError::PlacementFenced));
+    let reply = served_by(second(), request(), allowed, fenced);
+    assert!(
+        matches!(&reply, MetadataTransportMessage::Reject(reason) if reason.contains("delete")),
+        "{reply:?}"
+    );
 }
 
 // A finished batch in a forwarded update is refused before the document is read.
@@ -995,6 +1093,105 @@ fn busy_holder_refuses() {
             Ok(Next::Done(MetadataTransportMessage::ForwardedCreateBusy))
         );
     }
+}
+
+// A node that has left a shard may still have an entry of then. Asked for other shards, it leaves
+// that document out of what its reverse indexes answer.
+#[tokio::test]
+async fn left_entry_withheld() {
+    use crate::metadata::secondary_ids::tests::mapping;
+    use crate::tests::metadata::record_bytes;
+    use aruna_core::keyspaces::{DATA_LINK_KEYSPACE, ID_MAPPING_KEYSPACE, REALM_CONFIG_KEYSPACE};
+    use aruna_core::metadata::api::{LinkNodeRequest, LinkQuery};
+    use aruna_core::storage_entries::registry_write_entries;
+    use aruna_core::structs::persistent_id::{persistent_id_key, secondary_index_entries};
+    use aruna_core::structs::secondary_id::{
+        IdentifierOrigin, SecondaryIdKind, SecondaryIdentifier,
+    };
+    use aruna_core::structs::storage::data::link::{LinkPosting, LinkScope, posting_key};
+    use aruna_runner::driver::drive;
+    use aruna_runner::testing::{memory_context, seed_open_access, write_entries};
+    use ulid::Ulid;
+
+    let realm_id = RealmId([1; 32]);
+    let shard = |shard| PlacementRef {
+        strategy_id: Ulid::from_parts(9, 9),
+        shard,
+    };
+    let context = memory_context();
+    let row = record_bytes(Ulid::from_parts(3, 3), 5);
+    let mut record: MetadataRegistryRecord = postcard::from_bytes(&row).unwrap();
+    (record.public, record.placement) = (true, shard(4));
+    let scope = (realm_id, record.group_id, node(1));
+    seed_open_access(&context, scope, "/denied", None, Vec::new()).await;
+    let mut config = RealmConfigDocument::new(realm_id, Vec::new(), 1);
+    config.ensure_node(node(1), RealmNodeKind::Server);
+    config.ensure_node(node(2), RealmNodeKind::Server);
+    let config = config.to_bytes(&actor(node(1))).unwrap();
+
+    let (kind, value) = (SecondaryIdKind::Doi, "10.1/x".to_string());
+    let mut named = mapping(record.document_id);
+    let doi = SecondaryIdentifier::new(kind, &value, None, IdentifierOrigin::Published);
+    named.secondary_identifiers.insert(doi.unwrap());
+    let set_id = Ulid::from_parts(8, 8);
+    let link = LinkScope::Set { realm_id, set_id }.link("a/");
+    let posting = LinkPosting {
+        cursor: record.last_event_id,
+        ..LinkPosting::default()
+    };
+    let mut rows = registry_write_entries(&record).unwrap();
+    rows.extend(secondary_index_entries(&named));
+    let key = persistent_id_key(record.document_id).into();
+    rows.push((ID_MAPPING_KEYSPACE, key, named.to_bytes().unwrap().into()));
+    let key = posting_key(&link.key(), record.document_id).into();
+    rows.push((DATA_LINK_KEYSPACE, key, posting.to_bytes().unwrap().into()));
+    let key = realm_id.as_bytes().to_vec().into();
+    rows.push((REALM_CONFIG_KEYSPACE, key, config.into()));
+    write_entries(&context.storage_handle, rows).await;
+
+    let auth_token = None;
+    let requests = [
+        MetadataTransportMessage::LookupIdentifier {
+            auth_token: auth_token.clone(),
+            kind,
+            value,
+            endpoint: None,
+        },
+        MetadataTransportMessage::DataLinks {
+            auth_token: auth_token.clone(),
+            request: Box::new(LinkNodeRequest {
+                queries: vec![LinkQuery::Exact(link)],
+                parts_only: false,
+                after: None,
+                limit: 5,
+                confirm: None,
+            }),
+        },
+        MetadataTransportMessage::SetPreview {
+            auth_token,
+            set_id,
+            limit: 5,
+        },
+    ];
+    let mut counts = Vec::new();
+    for request in requests {
+        for asked in [4, 5] {
+            let reply = ReadReply::of(&request).expect("a read");
+            let read = CallerReadOperation::new(node(2), local(), request.clone(), reply);
+            let read = read.within([shard(asked)].into_iter().collect());
+            counts.push(match drive(read, &context).await.unwrap() {
+                MetadataTransportMessage::IdentifierMatches { result } => result.unwrap().len(),
+                MetadataTransportMessage::DataLinkResults { result } => {
+                    result.unwrap().documents.len()
+                }
+                MetadataTransportMessage::SetPreviewResults { result } => {
+                    result.unwrap().page.documents.len()
+                }
+                other => panic!("unexpected answer {other:?}"),
+            });
+        }
+    }
+    assert_eq!(counts, [1, 0, 1, 0, 1, 0], "its own shard and another one");
 }
 
 #[test]

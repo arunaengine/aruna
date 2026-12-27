@@ -202,8 +202,8 @@ fn seeds_missing_role() {
     let target = AdminDocumentTarget::Group { group_id };
     let mut operation = MemberAddition::new(input);
 
-    let turn =
-        operation.emit_auth_write(Some(auth_doc.to_bytes(&actor).unwrap().into()), None, None);
+    let document = Some(auth_doc.to_bytes(&actor).unwrap().into());
+    let turn = operation.emit_auth_write([document, None, None], &Default::default());
     let outbox_records: Vec<DocumentOutboxRecord> = match turn {
         Ok(Next::Call(IoCall::Write(writes))) => writes
             .iter()
@@ -234,7 +234,7 @@ fn seeds_missing_role() {
     ));
     assert_eq!(events[1].target, target);
     assert_eq!(events[1].origin_seq, 2);
-    assert_eq!(events[1].observed.sequence_for(&actor.node_id), 1);
+    assert_eq!(events[1].observed.sequence_for(actor.node_id), 1);
     assert!(matches!(
         &events[1].op,
         AdminDocumentOperation::GroupAssignmentAdded {
@@ -294,11 +294,13 @@ fn writes_reducer_conflicts() {
     let mut operation = MemberAddition::new(input);
     assert_eq!(operation.transaction(), TransactionMode::Write);
 
-    assert!(matches!(operation.first(), Ok(Next::Call(IoCall::Read(reads))) if reads.len() == 3));
+    assert!(matches!(operation.first(), Ok(Next::Call(IoCall::Read(reads))) if reads.len() == 5));
     let turn = operation.next(IoResult::Values(vec![
         Some(auth_doc.to_bytes(&actor).unwrap().into()),
         Some(postcard::to_allocvec(&previous_state).unwrap().into()),
         Some(realm_config.to_bytes(&actor).unwrap().into()),
+        None,
+        None,
     ]));
     let (updated_auth_doc, reducer_state, outbox_records) = match turn {
         Ok(Next::Call(IoCall::Write(writes))) => {
@@ -417,11 +419,12 @@ fn conflict_skips_notification() {
         role_ids: HashSet::from([role_id]),
     };
     let mut operation = MemberAddition::new(input.clone());
-    let turn = operation.emit_auth_write(
+    let documents = [
         Some(auth_doc.to_bytes(&actor).unwrap().into()),
         Some(postcard::to_allocvec(&reducer_state).unwrap().into()),
         None,
-    );
+    ];
+    let turn = operation.emit_auth_write(documents, &Default::default());
     assert!(matches!(turn, Ok(Next::Call(IoCall::Write(_)))));
     let Ok(Next::Done((result, outbox, newly_added))) = operation.next(IoResult::Done) else {
         panic!("expected the written document");
@@ -461,7 +464,8 @@ fn deny_assignment_marks() {
         role_ids: HashSet::from([role_id]),
     });
     let doc = Some(auth_doc.to_bytes(&actor).unwrap().into());
-    operation.emit_auth_write(doc, None, None).unwrap();
+    let written = operation.emit_auth_write([doc, None, None], &Default::default());
+    written.unwrap();
 
     // The existing DENY role's assignment marks epochs due inside its transaction.
     assert!(matches!(

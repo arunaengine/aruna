@@ -276,7 +276,7 @@ impl Operation for LocalStatusOperation {
                 self.stage = LocalStage::Status;
                 Ok(Next::Call(match self.revalidate {
                     true => IoCall::child(RevalidateOperation::new(self.local_node, record)),
-                    false => IoCall::child(ValidationStatusOperation::new(record)),
+                    false => IoCall::child(ValidationStatusOperation::new(self.local_node, record)),
                 }))
             }
             LocalStage::Status => {

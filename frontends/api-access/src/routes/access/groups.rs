@@ -30,7 +30,7 @@ use aruna_ops_data::git::GitError;
 use aruna_ops_data::git::location::{check_default, group_default};
 use aruna_ops_data::metadata::api::MetadataApiError;
 use aruna_ops_data::metadata::api::fanout_types::forwarded_bearer;
-use aruna_ops_data::metadata::stats::GroupPurposeOperation;
+use aruna_ops_data::metadata::api::shard_count::CountDocumentsOperation;
 use aruna_ops_data::s3::bucket::list::{ListBucketsInput, ListBucketsOperation};
 use aruna_ops_data::s3::object::pages::ListRequest;
 use aruna_ops_identity::auth::request_authorization::AuthorizeEitherOperation;
@@ -1906,14 +1906,14 @@ pub async fn run_group_usage(
     let mut response = crate::routes::info::UsageResponse::for_group(local, realm.counters);
     response.realm.distinct_buckets =
         crate::routes::info::distinct_buckets(state, Some(group_id), response.realm.buckets).await;
-    let count = GroupPurposeOperation::new(state.get_realm_id(), group_id);
-    match aruna_runner::driver::drive(count, state.get_ctx().as_ref()).await {
-        Ok(Some(counts)) => {
-            response.dataset_count = Some(counts.dataset_count);
-            response.profile_count = Some(counts.profile_count);
-            response.process_run_count = Some(counts.process_run_count);
+    let ctx = state.get_ctx();
+    let count = CountDocumentsOperation::new((state.get_realm_id(), ctx.node_id()), Some(group_id));
+    match aruna_runner::driver::drive(count, ctx.as_ref()).await {
+        Ok(counts) => {
+            response.dataset_count = Some(counts.datasets);
+            response.profile_count = Some(counts.profiles);
+            response.process_run_count = Some(counts.process_runs);
         }
-        Ok(None) => {}
         Err(error) => {
             warn!(group_id = %group_id, error = %error, "metadata purpose counts unavailable for group usage response");
         }

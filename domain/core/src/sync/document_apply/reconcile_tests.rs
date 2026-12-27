@@ -39,6 +39,7 @@ fn batch() -> ReconcileBatch {
         cursor_value: value_of(2),
         rejections: Vec::new(),
         events: Vec::new(),
+        more: false,
     }
 }
 
@@ -130,6 +131,7 @@ fn rejection() -> SyncRejection {
         topic: config_topic(),
         actor: actor(),
         actor_seq: 1,
+        position: 0,
     };
     let event = DocumentEvent::Delete {
         event_id: ulid::Ulid::from_parts(1, 1),
@@ -155,10 +157,19 @@ fn holds_reconcile_scope() {
     assert_eq!(pass.hold_scope(), Some(HoldScope::DocumentReconcile));
 }
 
+// Whatever kept a ready event waiting, a pass over no topics releases it.
+#[test]
+fn empty_pass_releases() {
+    let mut pass = ReconcileTopicsOperation::new(realm(), Vec::new());
+    pass.first().unwrap();
+    assert_eq!(pass.next(child(work(&[]))), ready_search());
+}
+
 #[test]
 fn plans_requested_topics() {
     let topics = vec![config_topic(), other_topic(), config_topic()];
     let plan = PendingWorkPlan {
+        realm_id: realm(),
         topics: topics.clone(),
     };
     let mut pass = ReconcileTopicsOperation::new(realm(), topics);
@@ -168,6 +179,101 @@ fn plans_requested_topics() {
     let planned = plan.plan(&mut PlanRows::with_rows(known, 1)).unwrap();
     assert_eq!(planned.output, work(&[config_topic(), other_topic()]));
     assert!(planned.writes.is_empty() && planned.deletes.is_empty());
+}
+
+// The config and the realm roles come first, since other changes name their events.
+#[test]
+fn realm_topics_first() {
+    let rights = DocumentTarget::RealmAuthorization { realm_id: realm() };
+    let rights = rights.sync_topic_id(realm(), &PlacementRef::NIL);
+    let plan = PendingWorkPlan {
+        realm_id: realm(),
+        topics: vec![other_topic(), rights, config_topic()],
+    };
+    let known = [((APPLIED_OPS_KEYSPACE, deferred_topics_key()), None)];
+    let planned = plan.plan(&mut PlanRows::with_rows(known, 1)).unwrap();
+    let first = work(&[config_topic(), rights, other_topic()]);
+    assert_eq!(planned.output, first);
+}
+
+fn ready_search() -> Answer {
+    Ok(Next::Call(plan_call(FindReadyPlan {
+        realm_id: realm(),
+        after: None,
+    })))
+}
+
+// A pass that took in admin events releases the events that waited for them before it moves the
+// cursor, also when it refused one, and searches again until nothing more is ready.
+#[test]
+fn waiting_released_last() {
+    let mut pass = applying();
+    let took_in = |rejections| BatchOutcome {
+        took_in: true,
+        rejections,
+        ..BatchOutcome::default()
+    };
+    let refused = took_in(vec![rejection()]);
+    assert_eq!(pass.next(child(refused)), ready_search());
+    let events = vec![super::super::fixtures::batch_event(wrapped(run_event(2)))];
+    let ready = ReadyEvents {
+        topics: [(other_topic(), events.clone())].into(),
+        after: None,
+    };
+    let release = ApplyBatchOperation::new(other_topic(), realm(), events, Vec::new()).releasing();
+    let release = Ok(Next::Call(IoCall::child(release)));
+    assert_eq!(pass.next(child(ready)), release);
+    assert_eq!(pass.next(child(took_in(Vec::new()))), ready_search());
+    assert_eq!(
+        pass.next(child(ReadyEvents::default())),
+        creates_plan(vec![(config_topic(), cursor_row())], vec![rejection()])
+    );
+}
+
+// A pass that is asked to search releases waiting events without a new one of its own. A topic whose
+// release fails is told to the caller and holds back no other topic.
+#[test]
+fn failed_release_told() {
+    let mut pass = loading(&[config_topic()]).searching(true);
+    assert_eq!(pass.next(batch_answer(None)), ready_search());
+    let events = vec![super::super::fixtures::batch_event(wrapped(run_event(2)))];
+    let topics = [config_topic(), other_topic()].map(|topic| (topic, events.clone()));
+    let ready = ReadyEvents {
+        topics: topics.into(),
+        after: None,
+    };
+    let (failing, other) = {
+        let mut order = ready.topics.keys().copied();
+        (order.next().unwrap(), order.next().unwrap())
+    };
+    let release = |topic| {
+        let apply = ApplyBatchOperation::new(topic, realm(), events.clone(), Vec::new());
+        Ok(Next::Call(IoCall::child(apply.releasing())))
+    };
+    assert_eq!(pass.next(child(ready)), release(failing));
+    let unreadable = Err::<BatchOutcome, _>(ApplyError::Invalid("unreadable".to_string()));
+    let answer = IoResult::Child(ChildOutcome::new(unreadable));
+    assert_eq!(pass.next(answer), release(other));
+    assert_eq!(
+        pass.next(child(BatchOutcome::default())),
+        creates_plan(Vec::new(), Vec::new())
+    );
+    assert_eq!(pass.result.failed_topics, BTreeSet::from([failing]));
+}
+
+// A part of a pass moves cursors too, so what waits for its events is released before.
+#[test]
+fn part_releases_first() {
+    let mut pass = loading(&[config_topic(), other_topic()]);
+    pass.next(batch_answer(Some(batch()))).unwrap();
+    let outcome = BatchOutcome {
+        late_events: vec![late_event(); PASS_EVENT_LIMIT],
+        took_in: true,
+        ..BatchOutcome::default()
+    };
+    assert_eq!(pass.next(child(outcome)), ready_search());
+    pass.next(child(ReadyEvents::default())).unwrap();
+    assert_eq!(pass.stage, Stage::ApplyingPart);
 }
 
 #[test]
@@ -200,13 +306,12 @@ fn moves_cursors_together() {
     );
 }
 
-fn registry_event() -> ApplyEventPlan {
+fn late_event() -> ApplyEventPlan {
     let SyncRejection { identity, .. } = rejection();
     ApplyEventPlan {
         topic_id: config_topic(),
         actor_id: actor(),
         realm_id: realm(),
-        node: None,
         identity,
         event: wrapped(run_event(1)),
     }
@@ -216,13 +321,13 @@ fn registry_event() -> ApplyEventPlan {
 fn keeps_late_events() {
     let mut pass = applying();
     let outcome = BatchOutcome {
-        late_events: vec![registry_event()],
+        late_events: vec![late_event()],
         rejections: vec![rejection()],
         ..BatchOutcome::default()
     };
     let cursors = vec![(config_topic(), cursor_row())];
     let plan = CreateBatchPlan::new(Vec::new(), cursors, vec![rejection()]).unwrap();
-    let plan = plan.applying(vec![registry_event()]);
+    let plan = plan.applying(vec![late_event()]);
     assert_eq!(pass.next(child(outcome)), Ok(Next::Call(plan_call(plan))));
 }
 
@@ -232,7 +337,7 @@ fn full_pass_commits() {
     let mut pass = loading(&[config_topic(), other_topic()]);
     pass.next(batch_answer(Some(batch()))).unwrap();
     let outcome = BatchOutcome {
-        late_events: vec![registry_event(); PASS_EVENT_LIMIT],
+        late_events: vec![late_event(); PASS_EVENT_LIMIT],
         ..BatchOutcome::default()
     };
     pass.next(child(outcome)).unwrap();
@@ -242,6 +347,61 @@ fn full_pass_commits() {
         cursor_read(other_topic())
     );
     assert!(pass.late_events.is_empty() && pass.cursor_writes.is_empty());
+}
+
+/// Ends `pass` after its last commit answered `outcome` and returns the topics it left.
+fn topics_left(
+    pass: &mut ReconcileTopicsOperation,
+    outcome: CreateBatchOutcome,
+) -> Vec<irokle::TopicId> {
+    pass.next(child(outcome)).unwrap();
+    pass.next(child(())).unwrap();
+    let Ok(Next::Done(result)) = pass.next(child(())) else {
+        panic!("the pass should have ended");
+    };
+    result.left
+}
+
+// A bounded pass ends after its first full part. The topics it did not read come before the one
+// that holds more events, so that one cannot keep them waiting.
+#[test]
+fn bounded_pass_ends() {
+    let mut pass = loading(&[config_topic(), other_topic()]).bounded();
+    let unread = ReconcileBatch {
+        more: true,
+        ..batch()
+    };
+    pass.next(batch_answer(Some(unread))).unwrap();
+    let outcome = BatchOutcome {
+        late_events: vec![late_event(); PASS_EVENT_LIMIT],
+        ..BatchOutcome::default()
+    };
+    pass.next(child(outcome)).unwrap();
+    assert_eq!(pass.stage, Stage::ApplyingPart);
+    let last = pass.next(child(CreateBatchOutcome::default()));
+    assert_eq!(last, creates_plan(Vec::new(), Vec::new()));
+    let left = topics_left(&mut pass, CreateBatchOutcome::default());
+    assert_eq!(left, vec![other_topic(), config_topic()]);
+}
+
+// A topic that holds more events is left for the next pass, unless one of its events failed: then
+// a pass at once would find that event again.
+#[test]
+fn unread_events_left() {
+    for (failed, expected) in [(false, vec![config_topic()]), (true, Vec::new())] {
+        let mut pass = loading(&[config_topic()]);
+        let unread = ReconcileBatch {
+            more: true,
+            ..batch()
+        };
+        pass.next(batch_answer(Some(unread))).unwrap();
+        pass.next(child(BatchOutcome::default())).unwrap();
+        let outcome = CreateBatchOutcome {
+            failed_topics: failed.then(config_topic).into_iter().collect(),
+            ..CreateBatchOutcome::default()
+        };
+        assert_eq!(topics_left(&mut pass, outcome), expected);
+    }
 }
 
 // The pass ends with what the other topics brought and with the event that failed, so its caller
@@ -381,13 +541,37 @@ fn releases_satisfied_topics() {
 
 #[test]
 fn defers_crossing_topic() {
-    let mut pass = applying();
+    let mut pass = loading(&[config_topic()]);
+    let unread = ReconcileBatch {
+        more: true,
+        ..batch()
+    };
+    pass.next(batch_answer(Some(unread))).unwrap();
     let outcome = BatchOutcome {
         cross_topic: BTreeSet::from([dependency()]),
         ..BatchOutcome::default()
     };
     let deferred = DeferredTopics::from([(dependency(), BTreeSet::from([config_topic()]))]);
     assert_eq!(pass.next(child(outcome)), deferred_write(&deferred));
+    assert_eq!(
+        pass.next(IoResult::Done),
+        creates_plan(Vec::new(), Vec::new())
+    );
+    // The page behind the event that waits does not wait for another topic.
+    let left = topics_left(&mut pass, CreateBatchOutcome::default());
+    assert_eq!(left, vec![config_topic()]);
+}
+
+// Also an event that came beside a document that has to wait makes others ready.
+#[test]
+fn deferred_topic_releases() {
+    let mut pass = applying();
+    let outcome = BatchOutcome {
+        cross_topic: BTreeSet::from([dependency()]),
+        took_in: true,
+        ..BatchOutcome::default()
+    };
+    assert_eq!(pass.next(child(outcome)), ready_search());
 }
 
 #[test]

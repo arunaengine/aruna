@@ -1,5 +1,5 @@
-//! Serves the document query and the path reads a peer forwards, each under a realm config
-//! that must match the sender's.
+//! Serves the document query a peer forwards under a realm config that must match the sender's,
+//! and the path resolution a node outside the sync set asks for.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -18,14 +18,14 @@ use crate::metadata::api::MetadataApiError;
 use crate::metadata::api::document_query::replica_error;
 use crate::metadata::api::export::VisibleRecordOperation;
 use crate::metadata::api::export_types::GetVisibleRequest;
-use crate::metadata::api::path::{LocalPathOperation, LookupPathOperation};
+use crate::metadata::api::path::LookupPathOperation;
 use crate::metadata::api::path_types::{MetadataLookupRequest, MetadataLookupResult};
 use crate::metadata::forward::holders::holds_metadata_id;
 use crate::metadata::forward::write::read_error;
 use crate::metadata::local_query::LocalQueryOperation;
 use crate::metadata::read_peer::ReadPeerOperation;
 use aruna_core::metadata::protocol::{
-    MetadataPathCandidate, MetadataPathResolution, MetadataReadError, MetadataTransportMessage,
+    MetadataPathResolution, MetadataReadError, MetadataTransportMessage,
 };
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::realm::load_config::config_unavailable;
@@ -51,11 +51,8 @@ pub enum PathAsk {
     Query {
         document_id: Ulid,
         sparql: String,
-    },
-    /// The candidates for a path; the sender vouches for the caller.
-    Lookup {
-        group_id: GroupId,
-        path: String,
+        /// The realm config the sender placed the document by.
+        digest: [u8; 32],
     },
     Resolve {
         group_id: GroupId,
@@ -68,20 +65,16 @@ enum PathStage {
     Config,
     Caller,
     Record(Option<AuthContext>),
-    Gate(Option<AuthContext>),
     Read,
-    /// The config is read again after a path read, which only stands if it still matches.
-    Recheck(Box<MetadataTransportMessage>),
 }
 
-/// Answers a forwarded document query or path read; a document query checks the config and
-/// the holder first, a path read checks the caller first and the config around its read.
+/// Answers a forwarded document query, which checks the config and the holder first, or resolves
+/// a path for a node outside the sync set over all document shards.
 #[derive(Debug, PartialEq)]
 pub struct PathReadOperation {
     peer: NodeId,
     node: ServeNode,
     token: Option<AuthToken>,
-    digest: [u8; 32],
     ask: PathAsk,
     stage: PathStage,
 }
@@ -89,17 +82,11 @@ pub struct PathReadOperation {
 type PathTurn = Result<Next<MetadataTransportMessage>, IoError>;
 
 impl PathReadOperation {
-    pub fn new(
-        (peer, node): (NodeId, ServeNode),
-        token: Option<AuthToken>,
-        digest: [u8; 32],
-        ask: PathAsk,
-    ) -> Self {
+    pub fn new((peer, node): (NodeId, ServeNode), token: Option<AuthToken>, ask: PathAsk) -> Self {
         Self {
             peer,
             node,
             token,
-            digest,
             ask,
             stage: PathStage::Config,
         }
@@ -109,9 +96,6 @@ impl PathReadOperation {
         Ok(Next::Done(match self.ask {
             PathAsk::Query { .. } => {
                 MetadataTransportMessage::DocumentQueryResults { result: Err(error) }
-            }
-            PathAsk::Lookup { .. } => {
-                MetadataTransportMessage::ForwardedPathLookup { result: Err(error) }
             }
             PathAsk::Resolve { .. } => {
                 MetadataTransportMessage::ForwardedPathResolution { result: Err(error) }
@@ -125,26 +109,26 @@ impl PathReadOperation {
     }
 
     fn caller(&mut self, realm_id: RealmId) -> PathTurn {
-        let trusted = matches!(self.ask, PathAsk::Lookup { .. });
-        let check = ReadPeerOperation::new((self.peer, realm_id), self.token.take(), trusted);
+        let check = ReadPeerOperation::new((self.peer, realm_id), self.token.take(), false);
         self.call(PathStage::Caller, IoCall::child(check))
     }
 
     fn read(&mut self, (node, realm_id): (NodeId, RealmId), auth: Option<AuthContext>) -> PathTurn {
         let call = match &mut self.ask {
             PathAsk::Query { .. } => return self.refused(MetadataReadError::Unavailable),
-            PathAsk::Lookup { group_id, path } => {
-                let local =
-                    LocalPathOperation::new(realm_id, (*group_id, path.as_str()), auth, Some(node));
-                IoCall::child(local)
-            }
             PathAsk::Resolve { group_id, path } => {
                 let request = MetadataLookupRequest {
                     group_id: *group_id,
                     document_path: std::mem::take(path),
                     auth,
                 };
-                IoCall::child(LookupPathOperation::local(realm_id, request, Some(node)))
+                // The caller was checked here, so this node vouches for it to the holders.
+                IoCall::child(LookupPathOperation::new(
+                    realm_id,
+                    request,
+                    None,
+                    Some(node),
+                ))
             }
         };
         self.call(PathStage::Read, call)
@@ -155,10 +139,6 @@ impl PathReadOperation {
             PathAsk::Query { .. } => MetadataTransportMessage::DocumentQueryResults {
                 result: (result.child::<MetadataQueryResults, MetadataError>()?)
                     .map_err(replica_error),
-            },
-            PathAsk::Lookup { .. } => MetadataTransportMessage::ForwardedPathLookup {
-                result: (result.child::<Vec<MetadataPathCandidate>, MetadataApiError>()?)
-                    .map_err(read_error),
             },
             PathAsk::Resolve { .. } => MetadataTransportMessage::ForwardedPathResolution {
                 result: (result.child::<MetadataLookupResult, MetadataApiError>()?)
@@ -184,7 +164,7 @@ impl Operation for PathReadOperation {
         };
         match self.ask {
             PathAsk::Query { .. } => self.call(PathStage::Config, config_call(realm_id)),
-            PathAsk::Lookup { .. } | PathAsk::Resolve { .. } => self.caller(realm_id),
+            PathAsk::Resolve { .. } => self.caller(realm_id),
         }
     }
 
@@ -196,12 +176,17 @@ impl Operation for PathReadOperation {
         match std::mem::replace(&mut self.stage, PathStage::Read) {
             PathStage::Config => {
                 let config = read_config(result)?;
-                let PathAsk::Query { document_id, .. } = self.ask else {
+                let PathAsk::Query {
+                    document_id,
+                    digest,
+                    ..
+                } = self.ask
+                else {
                     return self.refused(MetadataReadError::Unavailable);
                 };
                 let held = (config.as_ref())
                     .is_some_and(|config| holds_metadata_id(config, realm_id, node, document_id));
-                if !digest_matches(config.as_ref(), &self.digest) || !held || !self.node.graph {
+                if !digest_matches(config.as_ref(), &digest) || !held || !self.node.graph {
                     return self.refused(MetadataReadError::Unavailable);
                 }
                 self.caller(realm_id)
@@ -217,7 +202,7 @@ impl Operation for PathReadOperation {
                         let record = VisibleRecordOperation::new(realm_id, request);
                         self.call(PathStage::Record(auth), IoCall::child(record))
                     }
-                    _ => self.call(PathStage::Gate(auth), config_call(realm_id)),
+                    PathAsk::Resolve { .. } => self.read((node, realm_id), auth),
                 },
             },
             PathStage::Record(auth) => {
@@ -234,25 +219,7 @@ impl Operation for PathReadOperation {
                     LocalQueryOperation::new((realm_id, auth), graphs, std::mem::take(sparql));
                 self.call(PathStage::Read, IoCall::child(query))
             }
-            PathStage::Gate(auth) => {
-                match digest_matches(read_config(result)?.as_ref(), &self.digest) {
-                    true => self.read((node, realm_id), auth),
-                    false => self.refused(MetadataReadError::Unavailable),
-                }
-            }
-            PathStage::Read => {
-                let reply = self.answer(result)?;
-                match self.ask {
-                    PathAsk::Query { .. } => Ok(Next::Done(reply)),
-                    _ => self.call(PathStage::Recheck(Box::new(reply)), config_call(realm_id)),
-                }
-            }
-            PathStage::Recheck(reply) => {
-                match digest_matches(read_config(result)?.as_ref(), &self.digest) {
-                    true => Ok(Next::Done(*reply)),
-                    false => self.refused(MetadataReadError::Unavailable),
-                }
-            }
+            PathStage::Read => Ok(Next::Done(self.answer(result)?)),
         }
     }
 }

@@ -70,6 +70,7 @@ pub struct PersistentIdFailure {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PersistentIdRevision {
     pub event_id: Ulid,
+    #[serde(deserialize_with = "crate::id::stored_node")]
     pub actor: NodeId,
     pub occurred_at_ms: u64,
 }
@@ -115,13 +116,13 @@ impl PersistentIdMapping {
         }
     }
 
-    /// The create-transaction intent. The identity is already fixed here; the
-    /// asynchronous job only activates this exact record.
+    /// The create-transaction intent. The identity is already fixed here; the create on the
+    /// document's authority or else the asynchronous job only activates this exact record.
     pub fn requested(
         document_id: Ulid,
         profile: bool,
         requested_by: UserId,
-        job_id: JobId,
+        job_id: impl Into<Option<JobId>>,
         public: bool,
         permission_path: String,
         revision: PersistentIdRevision,
@@ -134,7 +135,7 @@ impl PersistentIdMapping {
             status: PersistentIdStatus::Requested,
             requested_at_ms: Some(revision.occurred_at_ms),
             requested_by: Some(requested_by),
-            job_id: Some(job_id),
+            job_id: job_id.into(),
             public: Some(public),
             permission_path: Some(permission_path),
             minted_at_ms: None,

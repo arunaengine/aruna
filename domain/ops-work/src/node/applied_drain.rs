@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -11,7 +11,7 @@ use aruna_core::document::{AppliedStep, AppliedSync, applied_sync_entry, order_c
 use aruna_core::effects::Effect;
 use aruna_core::events::Event;
 use aruna_core::keyspaces::{APPLIED_ORDER_KEYSPACE, APPLIED_SYNC_KEYSPACE};
-use aruna_core::operation::{HoldScope, Operation};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::task::{NO_TASK_HANDLE, TaskEffect, TaskEvent, TaskKey};
 use aruna_core::types::Key;
 use tracing::{debug, warn};
@@ -39,7 +39,7 @@ pub struct AppliedDrainOperation {
     after: Option<Key>,
     failed: bool,
     /// The current row's documents whose order is still to check, once the check started.
-    ordering: Option<VecDeque<Ulid>>,
+    ordering: Option<Vec<Ulid>>,
     /// The current row's own order entries, deleted with it.
     entries: Vec<Key>,
     /// Rows that waited for an earlier batch, tried again once a later row settled this run.
@@ -53,11 +53,11 @@ type Turn = Result<Next<Option<Duration>>, IoError>;
 #[derive(Clone, Debug, PartialEq)]
 enum DrainStep {
     Page,
-    /// The first queued entry of the document the order check is at.
+    /// The first queued entry of each document the order check still asks about.
     Order,
-    /// Whether the batch that entry names is still queued.
-    Owner(Key),
-    /// The entry of a batch that is gone, deleted.
+    /// Whether the batches these entries name are still queued.
+    Owner(Vec<Key>),
+    /// The entries of batches that are gone, deleted.
     Stale,
     Run(AppliedStep),
     Progress,
@@ -67,6 +67,11 @@ enum DrainStep {
 impl Operation for AppliedDrainOperation {
     type Output = Option<Duration>;
     type Error = IoError;
+
+    /// The held scope owns queued rows, which are written once; follow-ups run in between.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     /// Every entry point runs this operation, so one hold keeps two runs off the same rows.
     fn hold_scope(&self) -> Option<HoldScope> {
@@ -92,7 +97,7 @@ impl Operation for AppliedDrainOperation {
                 self.next_row()
             }
             DrainStep::Order => self.ordered(result),
-            DrainStep::Owner(entry) => self.owned(entry, result),
+            DrainStep::Owner(entries) => self.owned(entries, result),
             DrainStep::Stale => {
                 result.done()?;
                 self.check_order()
@@ -201,13 +206,10 @@ impl AppliedDrainOperation {
             },
             AppliedStep::Mail => IoCall::child(RefreshMailOperation::applied(targets)),
             AppliedStep::Metadata if unordered => {
-                let mut documents = VecDeque::new();
-                for event in &applied.result.metadata_create_events {
-                    if !documents.contains(&event.record.document_id) {
-                        documents.push_back(event.record.document_id);
-                    }
-                }
-                self.ordering = Some(documents);
+                let events = applied.result.metadata_create_events.iter();
+                let documents: BTreeSet<Ulid> =
+                    events.map(|event| event.record.document_id).collect();
+                self.ordering = Some(documents.into_iter().collect());
                 return self.check_order();
             }
             AppliedStep::Metadata => {
@@ -219,50 +221,57 @@ impl AppliedDrainOperation {
         Ok(Next::Call(call))
     }
 
-    /// Reads the first queued entry of the next document to check, or runs the metadata
+    /// Reads the first queued entry of every document still to check, or runs the metadata
     /// follow-up once every document's first entry is this row's own.
     fn check_order(&mut self) -> Turn {
         let ordering = self.ordering.as_ref().ok_or(IoError::Unfinished)?;
-        let Some(document_id) = ordering.front().copied() else {
+        if ordering.is_empty() {
             return self.run(AppliedStep::Metadata);
+        }
+        let first = |document_id: &Ulid| {
+            let counter = order_counter_key(*document_id);
+            (APPLIED_ORDER_KEYSPACE, counter.clone(), Some(counter), 1)
         };
+        let read = IoCall::pages(ordering.iter().map(first));
         self.step = DrainStep::Order;
-        let counter = order_counter_key(document_id);
-        Ok(Next::Call(IoCall::Page {
-            space: APPLIED_ORDER_KEYSPACE,
-            prefix: counter.clone(),
-            after: Some(counter),
-            limit: 1,
-        }))
+        Ok(Next::Call(read))
     }
 
     /// A document without a queued entry, or whose first one is this row's, is in order; an
     /// earlier entry asks whether its batch is still queued.
     fn ordered(&mut self, result: IoResult) -> Turn {
-        let (rows, _) = result.page()?;
         let id = self.applied()?.id;
-        if let Some((entry, owner)) = rows.into_iter().next() {
-            if owner.as_ref() != id.to_bytes().as_slice() {
-                self.step = DrainStep::Owner(entry);
-                let row = (APPLIED_SYNC_KEYSPACE, Key::from(owner.to_vec()));
-                return Ok(Next::Call(IoCall::Read(vec![row])));
+        let documents = self.ordering.take().ok_or(IoError::Unfinished)?;
+        let (mut open, mut earlier) = (Vec::new(), Vec::new());
+        for (document_id, (rows, _)) in documents.into_iter().zip(result.pages()?) {
+            let Some((entry, owner)) = rows.into_iter().next() else {
+                continue;
+            };
+            if owner.as_ref() == id.to_bytes().as_slice() {
+                self.entries.push(entry);
+                continue;
             }
-            self.entries.push(entry);
+            open.push(document_id);
+            earlier.push((entry, (APPLIED_SYNC_KEYSPACE, Key::from(owner.to_vec()))));
         }
-        if let Some(ordering) = self.ordering.as_mut() {
-            ordering.pop_front();
+        self.ordering = Some(open);
+        if earlier.is_empty() {
+            return self.check_order();
         }
-        self.check_order()
+        let (entries, owners) = earlier.into_iter().unzip();
+        self.step = DrainStep::Owner(entries);
+        Ok(Next::Call(IoCall::Read(owners)))
     }
 
-    /// An earlier batch still queued keeps this row waiting for a later run; the entry of one
-    /// that is gone is deleted and the document checked again.
-    fn owned(&mut self, entry: Key, result: IoResult) -> Turn {
-        let owner = result.values()?.into_iter().next().flatten();
-        if owner.is_none() {
+    /// An earlier batch still queued keeps this row waiting for a later run; the entries of
+    /// batches that are gone are deleted and their documents checked again.
+    fn owned(&mut self, entries: Vec<Key>, result: IoResult) -> Turn {
+        let owners = result.values()?;
+        if owners.iter().all(Option::is_none) {
             self.step = DrainStep::Stale;
-            let row = (APPLIED_ORDER_KEYSPACE, entry);
-            return Ok(Next::Call(IoCall::Delete(vec![row])));
+            let rows = entries.into_iter();
+            let rows = rows.map(|entry| (APPLIED_ORDER_KEYSPACE, entry)).collect();
+            return Ok(Next::Call(IoCall::Delete(rows)));
         }
         debug!("A queued follow-up waits for an earlier batch of its document");
         if let (Some(key), Some(applied)) = (self.current.take(), self.applied.take()) {
@@ -308,6 +317,8 @@ impl Default for AppliedDrainOperation {
 /// node without a task handle runs no drain at all, so it has nothing to arm.
 #[derive(Debug, PartialEq)]
 pub struct SettleAppliedOperation {
+    /// Whether the drain's timer runs the follow-ups at once, beside the caller.
+    handing: bool,
     arming: bool,
 }
 
@@ -316,12 +327,21 @@ impl Operation for SettleAppliedOperation {
     type Error = IoError;
 
     fn first(&mut self) -> Result<Next<bool>, IoError> {
+        if self.handing {
+            return self.arm(Duration::ZERO);
+        }
         Ok(Next::Call(IoCall::child(AppliedDrainOperation::new())))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<bool>, IoError> {
         if self.arming {
             return match result.event()? {
+                Event::Task(TaskEvent::Error { message, .. })
+                    if self.handing && message == NO_TASK_HANDLE =>
+                {
+                    (self.handing, self.arming) = (false, false);
+                    self.first()
+                }
                 Event::Task(TaskEvent::Error { message, .. }) if message != NO_TASK_HANDLE => {
                     warn!(%message, "Failed to arm the applied sync drain for queued follow-ups");
                     Ok(Next::Done(false))
@@ -337,16 +357,32 @@ impl Operation for SettleAppliedOperation {
                 APPLIED_RETRY_AFTER
             }
         };
-        self.arming = true;
-        let key = TaskKey::DrainAppliedSync;
-        let arm = Effect::Task(TaskEffect::ShortenTimer { key, after });
-        Ok(Next::Call(IoCall::from(arm)))
+        self.arm(after)
     }
 }
 
 impl SettleAppliedOperation {
     pub fn new() -> Self {
-        Self { arming: false }
+        Self {
+            handing: false,
+            arming: false,
+        }
+    }
+
+    /// Lets the drain's timer run the follow-ups beside the caller, which goes on at once. A drain
+    /// that runs now runs again after it. Only a node without a task handle waits for them.
+    pub fn handing_over() -> Self {
+        Self {
+            handing: true,
+            arming: false,
+        }
+    }
+
+    fn arm(&mut self, after: Duration) -> Result<Next<bool>, IoError> {
+        self.arming = true;
+        let key = TaskKey::DrainAppliedSync;
+        let arm = Effect::Task(TaskEffect::ShortenTimer { key, after });
+        Ok(Next::Call(IoCall::from(arm)))
     }
 }
 
@@ -363,6 +399,7 @@ fn error_text<T, E: std::fmt::Display>(outcome: Result<T, E>) -> Option<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jobs::repository::test_support::first_rows;
     use aruna_core::calls::ChildOutcome;
     use aruna_core::document::{DocumentReconcileResult, DocumentTarget, order_entry_key};
     use aruna_core::id::NodeId;
@@ -553,6 +590,36 @@ mod tests {
         assert_eq!(finished.next(none), Ok(Next::Done(true)));
     }
 
+    // The follow-ups run at the drain's timer, not where the sync ran. A timer that did not take
+    // them fails the settle, and a node without timers runs them itself.
+    #[test]
+    fn settle_hands_over() {
+        let after = Duration::ZERO;
+        let refusal = |message: &str| {
+            let message = message.to_string();
+            task(TaskEvent::Error { key: None, message })
+        };
+        let armed = || {
+            let mut settle = SettleAppliedOperation::handing_over();
+            let key = TaskKey::DrainAppliedSync;
+            let arm = Effect::Task(TaskEffect::ShortenTimer { key, after });
+            assert_eq!(settle.first(), Ok(Next::Call(IoCall::from(arm))));
+            settle
+        };
+        assert_eq!(armed().next(refusal("full")), Ok(Next::Done(false)));
+        let taken = task(TaskEvent::TimerScheduled {
+            key: TaskKey::DrainAppliedSync,
+            after,
+        });
+        assert_eq!(armed().next(taken), Ok(Next::Done(true)));
+
+        let mut alone = armed();
+        let drain = Ok(Next::Call(IoCall::child(AppliedDrainOperation::new())));
+        assert_eq!(alone.next(refusal(NO_TASK_HANDLE)), drain);
+        let none = child::<Option<Duration>, IoError>(Ok(None));
+        assert_eq!(alone.next(none), Ok(Next::Done(true)));
+    }
+
     /// A queued batch of the one document `test_event` names, accepting `event`.
     fn batch(id: Ulid, event: Ulid) -> AppliedSync {
         let mut row = applied(Some(realm()), AppliedStep::Metadata);
@@ -581,21 +648,67 @@ mod tests {
     }
 
     fn first_entry(entry: (Key, Value)) -> IoResult {
-        IoResult::Page {
-            rows: vec![entry],
-            next: None,
-        }
+        first_rows(vec![vec![entry]])
     }
 
     fn order_read(batch: &AppliedSync) -> Turn {
         let document_id = batch.result.metadata_create_events[0].record.document_id;
-        let counter = order_counter_key(document_id);
-        Ok(Next::Call(IoCall::Page {
-            space: APPLIED_ORDER_KEYSPACE,
-            prefix: counter.clone(),
-            after: Some(counter),
-            limit: 1,
+        Ok(Next::Call(orders_read([document_id])))
+    }
+
+    fn orders_read(documents: impl IntoIterator<Item = Ulid>) -> IoCall {
+        IoCall::pages(documents.into_iter().map(|document_id| {
+            let counter = order_counter_key(document_id);
+            (APPLIED_ORDER_KEYSPACE, counter.clone(), Some(counter), 1)
         }))
+    }
+
+    // One read asks for the order of all documents of a batch. Only the documents whose earlier
+    // batch is gone are asked about again, and one that is still queued keeps the whole batch.
+    #[test]
+    fn documents_checked_together() {
+        let gone = batch(Ulid::from_parts(1_000, 1), Ulid::from_parts(9, 1));
+        let mut row = batch(Ulid::from_parts(2_000, 1), Ulid::from_parts(10, 1));
+        let mut second = row.result.metadata_create_events[0].clone();
+        second.record.document_id = Ulid::from_parts(77, 7);
+        row.result.metadata_create_events.push(second);
+        let events = row.result.metadata_create_events.iter();
+        let documents: BTreeSet<Ulid> = events.map(|event| event.record.document_id).collect();
+        let documents: Vec<Ulid> = documents.into_iter().collect();
+        let entry = |document: usize, sequence, owner: &AppliedSync| {
+            let key = order_entry_key(documents[document], sequence);
+            (key, Value::from(owner.id.to_bytes().to_vec()))
+        };
+        let checked = || {
+            let mut drain = AppliedDrainOperation::new();
+            drain.first().unwrap();
+            let read = drain.next(rows(&[&row]));
+            assert_eq!(read, Ok(Next::Call(orders_read(documents.clone()))));
+            let pages = vec![vec![entry(0, 4, &row)], vec![entry(1, 0, &gone)]];
+            let owner = Key::from(gone.id.to_bytes().to_vec());
+            let owners = IoCall::Read(vec![(APPLIED_SYNC_KEYSPACE, owner)]);
+            assert_eq!(drain.next(first_rows(pages)), Ok(Next::Call(owners)));
+            drain
+        };
+        let mut drain = checked();
+        let stale = (APPLIED_ORDER_KEYSPACE, entry(1, 0, &gone).0);
+        assert_eq!(
+            drain.next(IoResult::Values(vec![None])),
+            Ok(Next::Call(IoCall::Delete(vec![stale])))
+        );
+        let again = orders_read([documents[1]]);
+        assert_eq!(drain.next(IoResult::Done), Ok(Next::Call(again)));
+        let own = first_rows(vec![vec![entry(1, 3, &row)]]);
+        assert_eq!(drain.next(own), after_project(&row));
+        let settled = drain.next(child::<_, AfterSyncError>(Ok(MetadataTimings::default())));
+        let Ok(Next::Call(IoCall::Delete(deleted))) = settled else {
+            panic!("the settled batch goes, got {settled:?}");
+        };
+        assert_eq!(deleted.len(), 3);
+
+        let mut held = checked();
+        let queued = IoResult::Values(vec![Some(Value::from(vec![1]))]);
+        assert_eq!(held.next(queued), Ok(Next::Done(Some(APPLIED_RETRY_AFTER))));
     }
 
     fn after_project(batch: &AppliedSync) -> Turn {

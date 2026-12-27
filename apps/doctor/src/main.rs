@@ -8,8 +8,9 @@ use crate::backup::{backup, restore};
 use crate::bundle::{BundleSources, bundle};
 use crate::cli::{
     Cli, Commands, ExploreCommands, HeartbeatCommands, IrohCommands, MetadataCommands,
-    PortalCommands, ReclaimCommands, TopicCommands, TopicsCommands,
+    PortalCommands, RealmCommands, ReclaimCommands, TopicCommands, TopicsCommands,
 };
+use crate::copy::{CopyRequest, copy_database};
 use crate::error::{CliError, error_text};
 use crate::explorer::commands::{
     explore_entries, explore_keyspaces, print_node_state, print_topic_placements,
@@ -19,7 +20,14 @@ use crate::explorer::sql::{export_sql, run_sql};
 use crate::export::export_bucket;
 use crate::info::print_info;
 use crate::iroh_check::print_iroh_check;
+use crate::migrate::check::{CheckRequest, check_node};
+use crate::migrate::compare::{CompareRequest, compare_nodes};
+use crate::migrate::decide::{DecideRequest, decide_realm};
+use crate::migrate::export::{ExportRequest, export_states};
+use crate::migrate::take::{TakeRequest, take_decision};
+use crate::migrate::{MigrateRequest, migrate_node};
 use crate::portal::update_portal;
+use crate::raw_export::{RawExport, export_raw};
 use crate::reclaim::{print_status as reclaim_status, seed_backend};
 use crate::repair::cursor_repair::{CursorRepair, repair_cursor};
 use crate::repair::floor_repair::repair_floor;
@@ -33,12 +41,15 @@ use std::process::ExitCode;
 mod backup;
 mod bundle;
 mod cli;
+mod copy;
 mod error;
 mod explorer;
 mod export;
 mod info;
 mod iroh_check;
+mod migrate;
 mod portal;
+mod raw_export;
 mod reclaim;
 mod repair;
 mod report;
@@ -46,6 +57,9 @@ mod storage;
 #[cfg(test)]
 mod tests;
 mod tokens;
+
+/// Exit status of a comparison that found nothing but could not compare everything. Clap ends with 2.
+const NOT_COMPARED_EXIT: u8 = 3;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -55,7 +69,10 @@ async fn main() -> ExitCode {
             // The last words of a command line tool, so standard error and not tracing: the
             // operator reads the message and its causes instead of the Debug form.
             eprintln!("{}", error_text(&error));
-            ExitCode::FAILURE
+            match error {
+                CliError::NotCompared => ExitCode::from(NOT_COMPARED_EXIT),
+                _ => ExitCode::FAILURE,
+            }
         }
     }
 }
@@ -129,23 +146,18 @@ async fn run_command() -> Result<(), CliError> {
             TopicCommands::Purge {
                 database_path,
                 id,
-                sync_path,
                 apply,
-            } => purge_topic(database_path, sync_path, id, apply).await?,
+            } => purge_topic(database_path, id, apply).await?,
         },
         Commands::Metadata { command } => match command {
             MetadataCommands::RepairCursor {
                 database_path,
                 graph,
-                craqle_path,
-                sync_path,
                 apply,
             } => {
                 repair_cursor(CursorRepair {
                     database_path,
                     graph,
-                    craqle_path,
-                    sync_path,
                     apply,
                 })
                 .await?
@@ -164,7 +176,8 @@ async fn run_command() -> Result<(), CliError> {
         Commands::Import {
             snapshot_path,
             target_path,
-        } => import(snapshot_path, target_path).await?,
+            database,
+        } => import(snapshot_path, target_path, database).await?,
         Commands::Backup {
             database_dir,
             target_path,
@@ -175,15 +188,12 @@ async fn run_command() -> Result<(), CliError> {
             env_file,
             backends_file,
             content_dir,
-            sync_path,
             craqle_path,
         } => {
             let content_dir = content_dir.unwrap_or_else(|| format!("{database_dir}/blobstore"));
-            let sync_path = sync_path.unwrap_or_else(|| format!("{database_dir}/document-sync"));
             let craqle_path = craqle_path.unwrap_or_else(|| format!("{database_dir}/craqle"));
             let sources = BundleSources {
                 database_dir: database_dir.into(),
-                sync_path: sync_path.into(),
                 craqle_path: craqle_path.into(),
                 content_dir: content_dir.into(),
                 env_file: env_file.into(),
@@ -194,7 +204,102 @@ async fn run_command() -> Result<(), CliError> {
         Commands::Restore {
             backup_path,
             target_path,
-        } => restore(backup_path, target_path).await?,
+            database,
+        } => restore(backup_path, target_path, database).await?,
+        Commands::CopyDatabase {
+            from,
+            to,
+            database,
+            craqle_path,
+        } => {
+            copy_database(CopyRequest {
+                from,
+                to,
+                kind: database,
+                craqle_path,
+            })
+            .await?
+        }
+        Commands::Migrate {
+            from,
+            to,
+            craqle_path,
+            sync_path,
+            open_shards,
+            release,
+            dry_run,
+        } => {
+            let request = MigrateRequest {
+                from,
+                to,
+                craqle_path,
+                sync_path,
+                open_shards,
+                dry_run,
+            };
+            migrate_node(request, release).await?
+        }
+        Commands::Check {
+            database_path,
+            craqle_path,
+            sync_path,
+            output,
+            files_at,
+            hash_files,
+            release,
+        } => {
+            check_node(CheckRequest {
+                database_path,
+                craqle_path,
+                sync_path,
+                output,
+                files_at,
+                hash_files,
+                release,
+            })
+            .await?
+        }
+        Commands::Compare {
+            files,
+            shards,
+            confirm,
+        } => {
+            let request = CompareRequest {
+                files,
+                shards,
+                confirm,
+            };
+            compare_nodes(request).await?
+        }
+        Commands::Realm { command } => match command {
+            RealmCommands::Export {
+                database_path,
+                output,
+            } => {
+                export_states(ExportRequest {
+                    database_path,
+                    output,
+                })
+                .await?
+            }
+            RealmCommands::Decide {
+                database_path,
+                files,
+                output,
+                confirm,
+            } => {
+                decide_realm(DecideRequest {
+                    database_path,
+                    files,
+                    output,
+                    confirm,
+                })
+                .await?
+            }
+            RealmCommands::Take { database_path, cut } => {
+                take_decision(TakeRequest { database_path, cut }).await?
+            }
+        },
         Commands::Iroh { command } => match command {
             IrohCommands::Check {
                 info_url,
@@ -231,6 +336,20 @@ async fn run_command() -> Result<(), CliError> {
             bucket,
             target_path,
         } => export_bucket(database_path, bucket, target_path).await?,
+        Commands::ExportRaw {
+            database_path,
+            target_path,
+            format,
+            keyspaces,
+        } => {
+            export_raw(RawExport {
+                database_path,
+                target_path,
+                format,
+                keyspaces,
+            })
+            .await?
+        }
         Commands::Report { database_path } => print_report(database_path).await?,
     };
 

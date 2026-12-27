@@ -373,6 +373,11 @@ impl Operation for StoreCacheOperation {
     type Output = Vec<RunFile>;
     type Error = CatalogError;
 
+    /// The row belongs to one attempt, and only that attempt writes it.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<Vec<RunFile>>, CatalogError> {
         self.next_head()
     }

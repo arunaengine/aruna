@@ -11,6 +11,7 @@ use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use super::export_types::{ExportMetadataRequest, GetVisibleRequest, PAGE_DEFAULT, PAGE_MAX};
 use super::readable::RecordReadableOperation;
 use super::{MetadataApiError, RealmId, Ulid, map_event_error};
+use crate::metadata::deletion_guard::metadata_call;
 use crate::metadata::live_records::{LiveRecordOperation, LiveRecordsError};
 use crate::metadata::raw_events::RawReadError;
 use crate::metadata::raw_revision::rendered_revision;
@@ -19,6 +20,11 @@ use crate::metadata::revision_read::RawDisplayOperation;
 use crate::metadata::visible_scope::checked_call;
 use aruna_core::errors::StorageReadError;
 use aruna_core::metadata::api::{ExportMetadataResult, MetadataRawView, RoCrateExportView};
+use std::time::Duration;
+
+/// How often a read waits for the graph of a change that was just accepted, 0.3 s in all.
+const EXPORT_WAITS: u32 = 5;
+const FIRST_WAIT: Duration = Duration::from_millis(10);
 
 /// Exports one document in the asked view after the caller's read check: the full or summary
 /// RO-Crate, one page of it, or its raw revision. A document without a raw revision, such as one
@@ -29,8 +35,10 @@ pub struct ExportOperation {
     request: ExportMetadataRequest,
     stage: ExportStage,
     record: Option<MetadataRegistryRecord>,
-    jsonld: Option<String>,
+    /// The graph's answer, held until the record and its status are read again.
+    render: Option<MetadataEvent>,
     routed: bool,
+    waits: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,10 +48,12 @@ enum ExportStage {
     Readable,
     Materialized,
     Export,
-    /// A full export or a rendered raw view reads the record again, so a revision that landed
-    /// meanwhile is not labeled with the older cursor.
+    /// Every rendered view reads the record again, so a revision that landed meanwhile is not
+    /// labeled with the older cursor.
     Recheck,
     Rematerialized,
+    /// Sleeping before the whole read starts over, also its check of the caller's rights.
+    Wait,
 }
 
 type ExportTurn = Result<Next<ExportMetadataResult>, MetadataApiError>;
@@ -95,10 +105,10 @@ impl Operation for ExportOperation {
                     self.record()?,
                 ))))
             }
-            ExportStage::Materialized => {
-                materialized(result)?;
-                self.export()
-            }
+            ExportStage::Materialized => match materialized(result) {
+                Ok(()) => self.export(),
+                Err(error) => self.wait(error),
+            },
             ExportStage::Export => self.exported(result),
             ExportStage::Recheck => {
                 let current = live(result)?;
@@ -106,21 +116,20 @@ impl Operation for ExportOperation {
                 // An older change that closes the document leaves the id of the newest one.
                 if (current.last_event_id, current.public) != (record.last_event_id, record.public)
                 {
-                    return Err(MetadataApiError::ServiceUnavailable);
+                    return self.wait(MetadataApiError::ServiceUnavailable);
                 }
                 self.stage = ExportStage::Rematerialized;
                 Ok(Next::Call(IoCall::child(RecordMaterializedOperation::new(
                     &current,
                 ))))
             }
-            ExportStage::Rematerialized => {
-                materialized(result)?;
-                let record = self.record.take().ok_or(MetadataApiError::NotFound)?;
-                let jsonld = self.jsonld.take().unwrap_or_default();
-                if self.request.view == RoCrateExportView::Raw {
-                    return rendered(record, jsonld).map(Next::Done);
-                }
-                Ok(Next::Done(ExportMetadataResult::Full { jsonld, record }))
+            ExportStage::Rematerialized => match materialized(result) {
+                Ok(()) => self.finish(),
+                Err(error) => self.wait(error),
+            },
+            ExportStage::Wait => {
+                self.stage = ExportStage::Record;
+                self.first()
             }
         }
     }
@@ -133,8 +142,9 @@ impl ExportOperation {
             request,
             stage: ExportStage::Record,
             record: None,
-            jsonld: None,
+            render: None,
             routed: false,
+            waits: 0,
         }
     }
 
@@ -147,6 +157,17 @@ impl ExportOperation {
 
     fn record(&self) -> Result<&MetadataRegistryRecord, MetadataApiError> {
         self.record.as_ref().ok_or(MetadataApiError::NotFound)
+    }
+
+    fn wait(&mut self, error: MetadataApiError) -> ExportTurn {
+        if error != MetadataApiError::ServiceUnavailable || self.waits == EXPORT_WAITS {
+            return Err(error);
+        }
+        let wait = FIRST_WAIT * 2u32.pow(self.waits);
+        self.waits += 1;
+        self.render = None;
+        self.stage = ExportStage::Wait;
+        Ok(Next::Call(IoCall::Delay(wait)))
     }
 
     fn export(&mut self) -> ExportTurn {
@@ -184,37 +205,54 @@ impl ExportOperation {
     /// Accepts only the answer of the asked view for this record's graph.
     fn exported(&mut self, result: IoResult) -> ExportTurn {
         let event = exported(result)?;
-        let record = self.record.take().ok_or(MetadataApiError::NotFound)?;
-        match (self.request.view, event) {
+        let asked = &self.record()?.graph_iri;
+        let answers = match (self.request.view, &event) {
             (
                 RoCrateExportView::Full | RoCrateExportView::Raw,
-                MetadataEvent::RoCrateExportResult { graph_iri, jsonld },
-            ) if graph_iri == record.graph_iri => {
-                self.jsonld = Some(jsonld);
-                self.record = Some(record);
-                self.stage = ExportStage::Recheck;
-                Ok(Next::Call(IoCall::child(LiveRecordOperation::new(
-                    self.request.document_id,
-                ))))
+                MetadataEvent::RoCrateExportResult { graph_iri, .. },
+            )
+            | (RoCrateExportView::Summary, MetadataEvent::RoCrateSummaryResult { graph_iri, .. })
+            | (RoCrateExportView::Page, MetadataEvent::RoCratePageResult { graph_iri, .. }) => {
+                graph_iri == asked
             }
-            (
-                RoCrateExportView::Summary,
-                MetadataEvent::RoCrateSummaryResult { graph_iri, jsonld },
-            ) if graph_iri == record.graph_iri => {
-                Ok(Next::Done(ExportMetadataResult::Summary { jsonld, record }))
+            _ => false,
+        };
+        if !answers {
+            return Err(unexpected_export(&event));
+        }
+        self.render = Some(event);
+        self.stage = ExportStage::Recheck;
+        Ok(Next::Call(IoCall::child(LiveRecordOperation::new(
+            self.request.document_id,
+        ))))
+    }
+
+    /// The render of the revision the record still names. A summary is kept only now, since the
+    /// cache answers for exactly this revision.
+    fn finish(&mut self) -> ExportTurn {
+        let record = self.record.take().ok_or(MetadataApiError::NotFound)?;
+        let raw = self.request.view == RoCrateExportView::Raw;
+        match self.render.take().ok_or(MetadataApiError::NotFound)? {
+            MetadataEvent::RoCrateExportResult { jsonld, .. } if raw => {
+                rendered(record, jsonld).map(Next::Done)
             }
-            (RoCrateExportView::Page, MetadataEvent::RoCratePageResult { graph_iri, page })
-                if graph_iri == record.graph_iri =>
-            {
+            MetadataEvent::RoCrateExportResult { jsonld, .. } => {
+                Ok(Next::Done(ExportMetadataResult::Full { jsonld, record }))
+            }
+            MetadataEvent::RoCrateSummaryResult { jsonld, .. } => {
+                let keep = keep_summary(&record, &jsonld);
+                Ok(Next::Then {
+                    output: ExportMetadataResult::Summary { jsonld, record },
+                    calls: vec![keep],
+                })
+            }
+            MetadataEvent::RoCratePageResult { page, .. } => {
                 Ok(Next::Done(ExportMetadataResult::Page {
                     page: *page,
                     record,
                 }))
             }
-            (_, other) => Err(MetadataApiError::Internal(format!(
-                "unexpected metadata export event: {}",
-                other.label()
-            ))),
+            other => Err(unexpected_export(&other)),
         }
     }
 }
@@ -424,6 +462,22 @@ impl RawExportOperation {
     }
 }
 
+/// Keeps the summary of `record`'s revision in this node's cache.
+pub(super) fn keep_summary(record: &MetadataRegistryRecord, jsonld: &str) -> IoCall {
+    metadata_call(MetadataEffect::KeepSummary {
+        graph_iri: record.graph_iri.clone(),
+        cursor: record.last_event_id,
+        jsonld: jsonld.to_string(),
+    })
+}
+
+fn unexpected_export(event: &MetadataEvent) -> MetadataApiError {
+    MetadataApiError::Internal(format!(
+        "unexpected metadata export event: {}",
+        event.label()
+    ))
+}
+
 /// The summary of a graph at a document cursor. Run it only after the caller's read check
 /// accepted that document, since the cached summary carries no authorization data.
 #[derive(Debug, PartialEq)]
@@ -541,7 +595,9 @@ mod call_tests {
 
     use super::*;
     use aruna_core::calls::ChildOutcome;
-    use aruna_core::metadata::{MetadataRawRevision, raw_context_digest};
+    use aruna_core::metadata::{
+        MetadataError, MetadataRawRevision, MetadataRoCratePage, raw_context_digest,
+    };
 
     fn realm() -> RealmId {
         RealmId::from_bytes([1; 32])
@@ -589,9 +645,16 @@ mod call_tests {
         IoResult::Event(Box::new(Event::Metadata(event)))
     }
 
+    /// An export that has waited as often as it may.
+    fn patient(view: RoCrateExportView) -> ExportOperation {
+        let mut export = ExportOperation::new(realm(), request(view));
+        export.waits = EXPORT_WAITS;
+        export
+    }
+
     /// An export answered up to its graph export: found, readable and materialized.
     fn at_export(view: RoCrateExportView) -> (ExportOperation, ExportTurn) {
-        let mut export = ExportOperation::new(realm(), request(view));
+        let mut export = patient(view);
         assert!(matches!(export.first(), Ok(Next::Call(IoCall::Child(_)))));
         export
             .next(child(Ok::<_, LiveRecordsError>(Some(record(5)))))
@@ -603,7 +666,7 @@ mod call_tests {
 
     /// A raw export of a document without a raw revision, answered up to the materialized check.
     fn at_render() -> ExportOperation {
-        let mut export = ExportOperation::new(realm(), request(RoCrateExportView::Raw));
+        let mut export = patient(RoCrateExportView::Raw);
         assert!(matches!(export.first(), Ok(Next::Call(IoCall::Child(_)))));
         let unrevised = child(Ok::<Option<ExportMetadataResult>, MetadataApiError>(None));
         assert!(matches!(
@@ -748,37 +811,80 @@ mod call_tests {
             graph_iri: record(5).graph_iri,
             jsonld: "{}".to_string(),
         });
-        assert_eq!(
+        assert!(matches!(
             export.next(summary),
-            Ok(Next::Done(ExportMetadataResult::Summary {
-                jsonld: "{}".to_string(),
-                record: record(5),
-            }))
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        let same = child(Ok::<_, LiveRecordsError>(Some(record(5))));
+        export.next(same).unwrap();
+        // The summary is kept for its cursor once that revision still stands.
+        assert_eq!(
+            export.next(child(Ok::<_, StorageReadError>(true))),
+            Ok(Next::Then {
+                output: ExportMetadataResult::Summary {
+                    jsonld: "{}".to_string(),
+                    record: record(5),
+                },
+                calls: vec![keep_summary(&record(5), "{}")],
+            })
         );
     }
 
+    // A render of any view is refused when a revision landed or began to land meanwhile.
     #[test]
-    fn full_rechecks_cursor() {
-        // A revision that landed during the export is refused, and so is an older change that let
-        // fewer people in.
-        let mut closed = record(5);
-        closed.public = !closed.public;
-        for moved in [record(6), closed] {
-            let (mut export, turn) = at_export(RoCrateExportView::Full);
-            assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
-            let full = answer(MetadataEvent::RoCrateExportResult {
-                graph_iri: record(5).graph_iri,
-                jsonld: "{}".to_string(),
-            });
-            assert!(matches!(
-                export.next(full),
-                Ok(Next::Call(IoCall::Child(_)))
-            ));
-            let moved = child(Ok::<_, LiveRecordsError>(Some(moved)));
-            assert_eq!(
-                export.next(moved),
-                Err(MetadataApiError::ServiceUnavailable)
-            );
+    fn renders_recheck_cursor() {
+        let graph_iri = || record(5).graph_iri;
+        let jsonld = || "{}".to_string();
+        let page = MetadataRoCratePage {
+            jsonld: jsonld(),
+            total_data_entities: 0,
+            returned_data_entities: 0,
+            next_offset: None,
+            next_cursor: None,
+        };
+        let renders = [
+            (
+                RoCrateExportView::Full,
+                MetadataEvent::RoCrateExportResult {
+                    graph_iri: graph_iri(),
+                    jsonld: jsonld(),
+                },
+            ),
+            (
+                RoCrateExportView::Summary,
+                MetadataEvent::RoCrateSummaryResult {
+                    graph_iri: graph_iri(),
+                    jsonld: jsonld(),
+                },
+            ),
+            (
+                RoCrateExportView::Page,
+                MetadataEvent::RoCratePageResult {
+                    graph_iri: graph_iri(),
+                    page: Box::new(page),
+                },
+            ),
+        ];
+        for (view, render) in renders {
+            let rendered = || {
+                let (mut export, _) = at_export(view);
+                let recheck = export.next(answer(render.clone()));
+                assert!(matches!(recheck, Ok(Next::Call(IoCall::Child(_)))));
+                export
+            };
+            let unavailable = Err(MetadataApiError::ServiceUnavailable);
+            // An older change that lets fewer people in leaves the id of the newest one.
+            let mut closed = record(5);
+            closed.public = !closed.public;
+            for moved in [record(6), closed] {
+                let moved = child(Ok::<_, LiveRecordsError>(Some(moved)));
+                assert_eq!(rendered().next(moved), unavailable, "{view:?}");
+            }
+            let mut pending = rendered();
+            let same = child(Ok::<_, LiveRecordsError>(Some(record(5))));
+            pending.next(same).unwrap();
+            let status = child(Ok::<_, StorageReadError>(false));
+            assert_eq!(pending.next(status), unavailable, "{view:?}");
         }
     }
 
@@ -836,7 +942,7 @@ mod call_tests {
 
     #[test]
     fn unmaterialized_unavailable() {
-        let mut export = ExportOperation::new(realm(), request(RoCrateExportView::Summary));
+        let mut export = patient(RoCrateExportView::Summary);
         export.first().unwrap();
         export
             .next(child(Ok::<_, LiveRecordsError>(Some(record(5)))))
@@ -851,6 +957,51 @@ mod call_tests {
             error: MetadataError::GraphNotFound,
         });
         assert_eq!(exported(missing), Err(MetadataApiError::ServiceUnavailable));
+    }
+
+    // A reader who comes between a change and its graph gets the graph, not a refusal.
+    #[test]
+    fn waits_for_graph() {
+        let mut export = ExportOperation::new(realm(), request(RoCrateExportView::Full));
+        let mut turn = export.first();
+        for wait in 0..=EXPORT_WAITS {
+            // Each try reads the record and checks the rights anew.
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+            let found = child(Ok::<_, LiveRecordsError>(Some(record(5))));
+            export.next(found).unwrap();
+            export.next(child(Ok::<_, MetadataApiError>(()))).unwrap();
+            turn = export.next(child(Ok::<_, StorageReadError>(false)));
+            if wait < EXPORT_WAITS {
+                let pause = FIRST_WAIT * 2u32.pow(wait);
+                assert_eq!(turn, Ok(Next::Call(IoCall::Delay(pause))));
+                turn = export.next(IoResult::Woke);
+            }
+        }
+        assert_eq!(turn, Err(MetadataApiError::ServiceUnavailable));
+
+        // A revision that landed during the render is read once more, and then answers.
+        let mut export = ExportOperation::new(realm(), request(RoCrateExportView::Summary));
+        export.first().unwrap();
+        for cursor in [5, 6] {
+            let found = || child(Ok::<_, LiveRecordsError>(Some(record(cursor))));
+            export.next(found()).unwrap();
+            export.next(child(Ok::<_, MetadataApiError>(()))).unwrap();
+            let built = || child(Ok::<_, StorageReadError>(true));
+            export.next(built()).unwrap();
+            let summary = answer(MetadataEvent::RoCrateSummaryResult {
+                graph_iri: record(cursor).graph_iri,
+                jsonld: "{}".to_string(),
+            });
+            export.next(summary).unwrap();
+            let newest = child(Ok::<_, LiveRecordsError>(Some(record(6))));
+            let turn = export.next(newest);
+            if cursor == 5 {
+                assert_eq!(turn, Ok(Next::Call(IoCall::Delay(FIRST_WAIT))));
+                export.next(IoResult::Woke).unwrap();
+            } else {
+                assert!(matches!(export.next(built()), Ok(Next::Then { .. })));
+            }
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::metadata::AuthToken;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{outside_answer, outside_call};
 use aruna_core::structs::execution::harvest::RepositoryConnectorKind;
 use aruna_core::structs::execution::job::input::{
@@ -46,13 +46,13 @@ use crate::jobs::submit::local::SubmitLocalOperation;
 use aruna_core::errors::StorageReadError;
 use aruna_core::job_request::{SubmitJobError, SubmitJobResult};
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
+use aruna_ops_data::metadata::api::find_record::FindRecordOperation;
 use aruna_ops_data::metadata::create_document::{
     CreateDocumentConfig, CreateDocumentOperation, CreateDocumentResult,
 };
 use aruna_ops_data::metadata::forward::route_create::RouteCreateOperation;
 use aruna_ops_data::metadata::forward::routed::update::{DocumentUpdate, RouteUpdateOperation};
 use aruna_ops_data::metadata::forward::write::MetadataWriteError;
-use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
 use aruna_ops_data::metadata::update_document::UpdateDocumentError;
 use aruna_ops_data::s3::object::delete::DeleteObjectError;
 use aruna_ops_data::s3::object::delete::bulk::{
@@ -244,6 +244,11 @@ impl Operation for CreateDatasetOperation {
     type Output = ImportCheckpoint;
     type Error = ImportFailure;
 
+    /// Only a new watch event is written here.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }
@@ -423,7 +428,7 @@ impl Operation for UpdateDatasetOperation {
                     (result.child::<(String, Ulid), TransferError>()?).map_err(transfer_failure)?;
                 if Some(event_id) == self.base {
                     self.step = UpdateStep::Record;
-                    let record = DocumentRecordOperation::new(spec.document_id);
+                    let record = FindRecordOperation::new(spec.document_id);
                     return Ok(Next::Call(IoCall::child(record)));
                 }
                 // The update landed when the dataset holds exactly the crate this pull wrote.

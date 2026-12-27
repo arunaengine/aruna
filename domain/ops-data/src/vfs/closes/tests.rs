@@ -5,12 +5,13 @@
 
 use std::time::Duration;
 
-use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::effects::Effect;
 use aruna_core::events::{BlobEvent, Event};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::NFS_STATE_KEYSPACE;
 use aruna_core::operation::Operation;
+use aruna_core::rows::SettleRowsOperation;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::CurrentVersionPointer;
@@ -787,11 +788,11 @@ fn drain_drops_corrupt() {
         DrainClosesOperation::all(500, None, None, Some(serving()), NodeRouting::default());
     assert!(matches!(op.first(), Ok(Next::Call(IoCall::Page { .. }))));
     let turn = op.next(IoResult::Page { rows, next: None }).unwrap();
-    let Next::Call(IoCall::Delete(deletes)) = turn else {
-        panic!("expected Delete for corrupt close row");
-    };
-    assert_eq!(deletes, vec![(NFS_STATE_KEYSPACE, corrupt_key)]);
-    let Next::Done(outcome) = op.next(IoResult::Done).unwrap() else {
+    let seen = b"not-a-record".to_vec();
+    let settle = SettleRowsOperation::delete(NFS_STATE_KEYSPACE, corrupt_key, seen);
+    assert_eq!(turn, Next::Call(settle.into_call()));
+    let settled = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())));
+    let Next::Done(outcome) = op.next(settled).unwrap() else {
         panic!("expected Done after deleting corrupt row");
     };
     assert_eq!(outcome.next_after, Some(Duration::from_millis(2_000)));

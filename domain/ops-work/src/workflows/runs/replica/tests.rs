@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, NetEffect};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
@@ -11,13 +11,15 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::metadata::protocol::{MetadataReadError, MetadataTransportMessage, decode_message};
 use aruna_core::operation::Operation;
+use aruna_core::row_plan::{PlanOperation, PlanRows, Planned, RowPlan};
+use aruna_core::rows::{SettleRowsOperation, SettledRow};
 use aruna_core::structs::execution::workflow::{
     StoredWorkflowLanguage, ToolRecord, WorkflowRecord, WorkflowVersionRecord, tool_key,
     version_key,
 };
 use aruna_core::structs::execution::workflow_run::{
-    ChunkKind, LogHead, ReplicatedWorkflow, RunState, WorkflowRunRecord, encode_owed, encode_page,
-    head_key, page_key, run_key,
+    ChunkKind, LogHead, ReplicatedWorkflow, RunState, WorkflowRunRecord, decode_owed, encode_owed,
+    encode_page, head_key, page_key, run_key,
 };
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
@@ -25,13 +27,15 @@ use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::placement::transition::CandidatePlacementMap;
 use aruna_ops_identity::document_repository::GetConfigError;
 use aruna_runner::driver::drive;
+use aruna_runner::testing::read_value;
+use aruna_storage::storage::memory::MemoryStorage;
 use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage};
 use serde_json::json;
 use ulid::Ulid;
 
 use super::super::control::{Follow, FollowRunOperation};
 use super::super::log::{LineageLogOperation, LoadLogOperation};
-use super::super::run::FinalizeRunOperation;
+use super::super::run::{FinalizeRunOperation, OwePlan};
 use super::super::tests::runs;
 use super::write::WriteStep;
 use super::*;
@@ -1271,13 +1275,56 @@ fn finalize_owes_copy() {
             ),
             Some(missed) if missed.is_empty() => assert_eq!(owed.unwrap(), Next::Done(())),
             Some(_) => {
-                let value = ByteView::from(encode_owed(&away));
-                let row = (RUN_DELIVERY_KEYSPACE, run_key(record.run_id), value);
-                assert_eq!(owed.unwrap(), Next::Call(IoCall::Write(vec![row])));
-                assert_eq!(finalize.next(IoResult::Done).unwrap(), Next::Done(()));
+                assert!(matches!(owed, Ok(Next::Call(IoCall::Child(_)))), "{owed:?}");
+                let owed = IoResult::Child(ChildOutcome::new(Ok::<(), CatalogError>(())));
+                assert_eq!(finalize.next(owed).unwrap(), Next::Done(()));
             }
         }
     }
+}
+
+// A second finalize that misses another holder keeps the one the first missed.
+#[test]
+fn owed_holders_join() {
+    let run_id = Ulid::from_parts(4, 4);
+    let [first, second] = [7, 8].map(aruna_ops_identity::testing::node);
+    let row = |misses, peers| ByteView::from(encode_owed(misses, &peers));
+    let place = (RUN_DELIVERY_KEYSPACE, run_key(run_id));
+    for (stored, owed) in [
+        (None, row(1, BTreeSet::from([second]))),
+        (Some(row(1, [first].into())), row(2, [first, second].into())),
+    ] {
+        let mut rows = PlanRows::with_rows([(place.clone(), stored)], 1);
+        let planned = OwePlan(run_id, [second].into()).plan(&mut rows).unwrap();
+        let write = (place.0, place.1.clone(), owed);
+        assert_eq!(planned, Planned::changes((), Vec::new(), vec![write]));
+    }
+}
+
+// A finalize that misses the same holder again, while a resend sends it the copy of before, still
+// owes it the newer one.
+#[tokio::test]
+async fn repeated_miss_kept() {
+    let context = aruna_runner::testing::test_context(MemoryStorage::open());
+    let run_id = Ulid::from_parts(4, 4);
+    let away = BTreeSet::from([aruna_ops_identity::testing::node(7)]);
+    let missed = || PlanOperation::new(OwePlan(run_id, away.clone()));
+    let stored = async || {
+        let key = run_key(run_id).to_vec();
+        read_value(&context.storage_handle, RUN_DELIVERY_KEYSPACE, key).await
+    };
+    drive(missed(), &context).await.unwrap();
+    let seen = stored().await.unwrap();
+    drive(missed(), &context).await.unwrap();
+    let settle = SettleRowsOperation::new(vec![SettledRow {
+        space: RUN_DELIVERY_KEYSPACE,
+        key: run_key(run_id),
+        seen,
+        write: None,
+    }]);
+    drive(settle, &context).await.unwrap();
+    let left = stored().await.expect("the newer copy is still owed");
+    assert_eq!(decode_owed(&left).unwrap(), (2, away));
 }
 
 // The prune pass sends each owed copy again: a row keeps only the holders that still lack it and
@@ -1292,7 +1339,7 @@ fn resends_owed_copies() {
         aruna_core::structs::identity::realm::RealmId([5; 32]),
     );
     let runs: Vec<Ulid> = (1..=6).map(|run| Ulid::from_parts(run, 0)).collect();
-    let owed = |peers: Vec<NodeId>| ByteView::from(encode_owed(&peers.into_iter().collect()));
+    let owed = |peers: Vec<NodeId>| ByteView::from(encode_owed(2, &peers.into_iter().collect()));
     let lacking = [
         vec![away, took],
         vec![away],
@@ -1301,9 +1348,22 @@ fn resends_owed_copies() {
         vec![took],
         vec![took],
     ];
-    let rows = (runs.iter().zip(lacking))
+    let rows: Vec<_> = (runs.iter().zip(lacking))
         .map(|(run, peers)| (run_key(*run), owed(peers)))
         .collect();
+    let seen: std::collections::BTreeMap<_, _> = rows.iter().cloned().collect();
+    // Each row changes only while it is the one read; a newer copy writes its own.
+    let settle = |run: Ulid, left: Option<Vec<NodeId>>| {
+        let key = run_key(run);
+        let write = left.map(|peers| (RUN_DELIVERY_KEYSPACE, key.clone(), owed(peers)));
+        let settle = SettleRowsOperation::new(vec![SettledRow {
+            space: RUN_DELIVERY_KEYSPACE,
+            seen: seen[&key].clone(),
+            key,
+            write,
+        }]);
+        Next::Call(settle.into_call())
+    };
     let sent = |missed: Vec<NodeId>, unreached: Vec<NodeId>| {
         let report = SendReport {
             next_page: 0,
@@ -1314,11 +1374,9 @@ fn resends_owed_copies() {
     };
     let failed =
         |error: CatalogError| IoResult::Child(ChildOutcome::new(Err::<SendReport, _>(error)));
-    let kept = |run: Ulid, peers| {
-        let row = (RUN_DELIVERY_KEYSPACE, run_key(run), owed(peers));
-        Next::Call(IoCall::Write(vec![row]))
-    };
-    let gone = |run: Ulid| Next::Call(IoCall::Delete(vec![(RUN_DELIVERY_KEYSPACE, run_key(run))]));
+    let kept = |run: Ulid, peers| settle(run, Some(peers));
+    let gone = |run: Ulid| settle(run, None);
+    let settled = || IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())));
     let child =
         |next: Result<Next<()>, CatalogError>| matches!(next, Ok(Next::Call(IoCall::Child(_))));
     let mut resend = ResendOwedOperation::new(local);
@@ -1333,22 +1391,22 @@ fn resends_owed_copies() {
         kept(runs[0], vec![away])
     );
     // The second run owes only `away`, skipped in this pass; `refused` refuses the third run.
-    assert!(child(resend.next(IoResult::Done)));
+    assert!(child(resend.next(settled())));
     assert_eq!(
         resend.next(sent(vec![refused], Vec::new())).unwrap(),
         kept(runs[2], vec![refused])
     );
     // `refused` still gets the fourth run's copy and takes it.
-    assert!(child(resend.next(IoResult::Done)));
+    assert!(child(resend.next(settled())));
     assert_eq!(
         resend.next(sent(Vec::new(), Vec::new())).unwrap(),
         gone(runs[3])
     );
     // The fifth run was deleted meanwhile; the sixth has no resolved placement, so its row stays.
-    assert!(child(resend.next(IoResult::Done)));
+    assert!(child(resend.next(settled())));
     let deleted = failed(CatalogError::NotFound);
     assert_eq!(resend.next(deleted).unwrap(), gone(runs[4]));
-    assert!(child(resend.next(IoResult::Done)));
+    assert!(child(resend.next(settled())));
     let unresolved = failed(CatalogError::Unavailable("no placement".into()));
     assert_eq!(resend.next(unresolved).unwrap(), Next::Done(()));
 }

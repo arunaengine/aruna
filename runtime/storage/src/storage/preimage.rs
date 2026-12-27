@@ -12,7 +12,7 @@ use aruna_core::errors::StorageError;
 use aruna_core::keyspaces::USAGE_PREIMAGE_KEYSPACE;
 use aruna_core::structs::storage::usage::USAGE_SOURCE_KEYSPACES;
 use byteview::ByteView;
-use fjall::Readable;
+use commonstorage::{Readable, Snapshot, WriteTransaction};
 use tracing::warn;
 
 use super::worker::{FjallStorage, Store, iterate_page};
@@ -22,8 +22,6 @@ type PageResult = (Vec<(ByteView, ByteView)>, Option<ByteView>);
 /// Value tag of a row that did not exist when the rebuild began.
 const ABSENT: u8 = 0;
 const PRESENT: u8 = 1;
-/// Key of no kept row, since kept rows always hold a zero byte.
-const FLUSH_MARK: &[u8] = b"flush";
 
 pub(super) fn is_source(key_space: &str) -> bool {
     USAGE_SOURCE_KEYSPACES.contains(&key_space)
@@ -42,20 +40,14 @@ pub(super) fn tagged(key_space: &str, key: &[u8]) -> ByteView {
     ByteView::from(row)
 }
 
-/// Flushes a tombstone into `kept`. Fjall keeps every journal after a clear of a keyspace
-/// without tables, also across restarts, until that keyspace flushes again.
-fn flush_mark(kept: &fjall::Keyspace) -> fjall::Result<()> {
-    kept.remove(FLUSH_MARK)?;
-    kept.rotate_memtable().map(drop)
-}
-
-/// Flushes the kept values at open if they have no table, since a restart replays clears.
+/// Releases the write log of the kept values at open if only that holds them, since a restart
+/// replays clears.
 pub(super) fn flush_empty(store: &Store) {
     let Ok(Some(kept)) = store.existing_keyspace(USAGE_PREIMAGE_KEYSPACE) else {
         return;
     };
-    if kept.inner().table_count() == 0
-        && let Err(error) = flush_mark(kept.inner())
+    if kept.disk_bytes() == 0
+        && let Err(error) = kept.release_journal()
     {
         warn!(%error, "Old journals stay until the kept values flush");
     }
@@ -86,25 +78,37 @@ impl FjallStorage {
     /// already. Only this worker commits, so nothing lands between this read and the commit.
     pub(super) fn keep_preimages<'a>(
         &self,
-        tx: &mut fjall::OptimisticWriteTx,
+        tx: &mut WriteTransaction,
         rows: impl IntoIterator<Item = (&'a str, &'a ByteView)>,
     ) -> Result<(), StorageError> {
         if self.usage_shadow.is_empty() {
             return Ok(());
         }
+        self.store.resolve_keyspace(USAGE_PREIMAGE_KEYSPACE)?;
+        self.keep_values(&self.store.db.snapshot(), tx, rows)
+    }
+
+    /// Stages in `tx` the value each source row has in `state`, unless one is kept there already.
+    /// It runs within a commit, which must not create the keyspace of the kept values.
+    pub(super) fn keep_values<'a>(
+        &self,
+        state: &impl Readable,
+        tx: &mut WriteTransaction,
+        rows: impl IntoIterator<Item = (&'a str, &'a ByteView)>,
+    ) -> Result<(), StorageError> {
         let mut rows = rows.into_iter().filter(|(space, _)| is_source(space));
-        let Some(first) = rows.next() else {
+        let Some(first) = rows.next().filter(|_| !self.usage_shadow.is_empty()) else {
             return Ok(());
         };
-        let snapshot = self.store.db.read_tx();
-        let kept = self.store.resolve_keyspace(USAGE_PREIMAGE_KEYSPACE)?;
+        let kept = self.store.existing_keyspace(USAGE_PREIMAGE_KEYSPACE)?;
+        let kept = kept.ok_or_else(|| StorageError::KeyspaceError("no kept values".into()))?;
         for (key_space, key) in std::iter::once(first).chain(rows) {
             let row = tagged(key_space, key);
-            if snapshot.get(&kept, &row).map_err(read_error)?.is_some() {
+            if state.get(&kept, &row).map_err(read_error)?.is_some() {
                 continue;
             }
             let keyspace = self.store.resolve_keyspace(key_space)?;
-            let value = snapshot.get(&keyspace, key).map_err(read_error)?;
+            let value = state.get(&keyspace, key).map_err(read_error)?;
             tx.insert(kept.clone(), row, kept_row(value.as_deref()));
         }
         Ok(())
@@ -127,16 +131,16 @@ impl FjallStorage {
     /// Drops every kept value; called only while no rebuild runs.
     pub(super) fn clear_preimages(&self) -> Result<(), StorageError> {
         let kept = self.store.resolve_keyspace(USAGE_PREIMAGE_KEYSPACE)?;
-        kept.inner()
-            .clear()
-            .and_then(|()| flush_mark(kept.inner()))
-            .map_err(|error| StorageError::WriteError(error.to_string()))
+        kept.clear().map_err(|error| {
+            self.metrics.refuse_writes(&self.store.db, &error);
+            StorageError::WriteError(error.to_string())
+        })
     }
 
     /// Reads `key` as it was when the rebuild began.
     pub(super) fn view_get(
         &self,
-        snapshot: &fjall::Snapshot,
+        snapshot: &Snapshot,
         key_space: &str,
         key: &[u8],
     ) -> Result<Option<ByteView>, StorageError> {
@@ -151,17 +155,14 @@ impl FjallStorage {
         let Some(keyspace) = self.store.existing_keyspace(key_space)? else {
             return Ok(None);
         };
-        Ok(snapshot
-            .get(&keyspace, key)
-            .map_err(read_error)?
-            .map(Into::into))
+        snapshot.get(&keyspace, key).map_err(read_error)
     }
 
     /// One page of `key_space` as it was when the rebuild began: the snapshot's rows with the
     /// kept values laid over them, up to the last key both pages cover.
     pub(super) fn view_page(
         &self,
-        snapshot: &fjall::Snapshot,
+        snapshot: &Snapshot,
         key_space: &str,
         prefix: Option<&ByteView>,
         start: Option<&IterStart>,
@@ -175,6 +176,9 @@ impl FjallStorage {
             Some(kept) if is_source(key_space) => kept,
             _ => return Ok((rows, next)),
         };
+        if let Some(IterStart::Before(_)) = start {
+            return Err(StorageError::InvalidEffect);
+        }
         let (kept_prefix, kept_start) = kept_cursor(key_space, prefix, start);
         let kept_page = iterate_page(
             snapshot,
@@ -197,6 +201,7 @@ pub(super) fn kept_cursor(
     let kept_start = start.map(|start| match start {
         IterStart::After(key) => IterStart::After(tagged(key_space, key)),
         IterStart::At(key) => IterStart::At(tagged(key_space, key)),
+        IterStart::Before(key) => IterStart::Before(tagged(key_space, key)),
     });
     (kept_prefix, kept_start)
 }

@@ -13,7 +13,7 @@ use aruna_core::events::Event;
 use aruna_core::federation::{PUBLISH_SOON, RealmDescriptor, RegistrationMode, Signed};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::FEDERATION_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{encoded_row, read_row, values};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::task::{TaskEffect, TaskEvent, TaskKey};
@@ -121,7 +121,7 @@ impl PublishSoonOperation {
 
 /// Decides the publication and records the attempt before any request is sent, so a crash
 /// cannot repeat withdrawals beyond the bound.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PublishOperation {
     realm_id: RealmId,
     node_id: NodeId,
@@ -134,6 +134,10 @@ type PublishTurn = Result<Next<Publication>, PublishError>;
 impl Operation for PublishOperation {
     type Output = Publication;
     type Error = PublishError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 
     fn first(&mut self) -> PublishTurn {
         let state = (FEDERATION_KEYSPACE, STATE_KEY.into());
@@ -655,5 +659,23 @@ mod tests {
             refused.next(error),
             Err(PublishError::Timer("full".to_string()))
         );
+    }
+
+    // Two runs at once count two withdrawal attempts, so the bound holds.
+    #[tokio::test]
+    async fn runs_count_apart() {
+        let config = config(RegistrationMode::Disabled, true);
+        let target = DocumentTarget::RealmConfig {
+            realm_id: config.realm_id,
+        };
+        let value = postcard::to_allocvec(&config).unwrap().into();
+        let rows = [(target.storage_keyspace(), target.storage_key(), value)];
+        let publish = async |context: DriverContext| {
+            let publish = || PublishOperation::new(config.realm_id, reporter());
+            aruna_runner::driver::drive_retry(publish, &context, b"federation")
+                .await
+                .unwrap();
+        };
+        aruna_runner::testing::assert_serial(&rows, publish, publish).await;
     }
 }

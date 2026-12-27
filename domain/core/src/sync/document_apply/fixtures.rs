@@ -4,7 +4,7 @@
 
 use std::any::Any;
 use std::fmt::Debug;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use ulid::Ulid;
 
@@ -16,13 +16,21 @@ use crate::admin_documents::{
 use crate::calls::{ChildOutcome, IoResult};
 use crate::config_authority::AdminEventValidation;
 use crate::document::{BatchEvent, DocumentEvent, DocumentTarget};
-use crate::structs::identity::auth::Actor;
+use crate::structs::identity::auth::{Actor, NodeCapabilities};
 use crate::structs::identity::realm::RealmId;
 use crate::structs::placement::record::PlacementRef;
+use crate::testing::realm_signer;
 use crate::user::id::UserId;
 
+/// The realm of [`signer`].
 pub(super) fn realm() -> RealmId {
-    RealmId::from_bytes([1; 32])
+    static REALM: LazyLock<RealmId> = LazyLock::new(|| realm_signer(1).0);
+    *REALM
+}
+
+/// What a management node of the realm signs with.
+pub(super) fn signer() -> NodeCapabilities {
+    realm_signer(1).1
 }
 
 pub(super) fn node() -> crate::id::NodeId {
@@ -56,6 +64,7 @@ fn admin_event(
         origin_node_id: node(),
         origin_seq: seq,
         observed: AdminDocumentClock::default(),
+        known_clocks: None,
         actor: Actor {
             node_id: node(),
             user_id: UserId::nil(realm()),
@@ -105,11 +114,22 @@ pub(super) fn wrapped(event: AdminDocumentEvent) -> DocumentEvent {
     }
 }
 
+/// The first document of the actor's first event on the realm config topic.
+pub(super) fn identity() -> crate::structs::sync_quarantine::SyncQuarantineIdentity {
+    crate::structs::sync_quarantine::SyncQuarantineIdentity {
+        topic: config_topic(),
+        actor: actor(),
+        actor_seq: 1,
+        position: 0,
+    }
+}
+
 pub(super) fn batch_event(event: DocumentEvent) -> BatchEvent {
     BatchEvent {
         event,
         actor: actor(),
         actor_seq: 1,
+        position: 0,
         publisher_allowed: true,
     }
 }
@@ -118,12 +138,12 @@ pub(super) fn batch_event(event: DocumentEvent) -> BatchEvent {
 pub(super) fn check_plan(event: AdminDocumentEvent) -> ValidateAdminPlan {
     ValidateAdminPlan {
         topic_id: config_topic(),
-        actor_id: actor(),
         target: config_target(),
         event,
         realm_id: realm(),
         placement: PlacementRef::NIL,
         signature: signature(),
+        ahead: Default::default(),
         cache: None,
     }
 }
@@ -179,6 +199,7 @@ pub(super) fn info_upsert_epoch(
         topic,
         actor: irokle::actor_id_for(topic, peer),
         actor_seq: seq,
+        position: 0,
     };
     let utilization = NodeUtilization {
         storage_bytes_used: seq,

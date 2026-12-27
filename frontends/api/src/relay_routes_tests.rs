@@ -308,6 +308,26 @@ async fn no_management_target() {
 }
 
 #[tokio::test]
+async fn late_target_found() {
+    // A node that just joined learns the management nodes after its first requests.
+    let fixture = setup(Vec::new()).await;
+    let app = relay_app(fixture.state.clone());
+    let response = app.clone().oneshot(token_request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let (upstream, handle) = fake_upstream().await;
+    write_row(
+        &fixture.state,
+        MANAGEMENT_URL_KEYSPACE,
+        fixture.state.get_realm_id().as_bytes().to_vec(),
+        postcard::to_allocvec(&vec![upstream]).unwrap(),
+    )
+    .await;
+    let response = app.oneshot(token_request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    handle.abort();
+}
+
+#[tokio::test]
 async fn client_hop_ignored() {
     // A device passes registration, merges and attaches on even when a client claims a hop;
     // the management node sees the claimed hop with this node appended.

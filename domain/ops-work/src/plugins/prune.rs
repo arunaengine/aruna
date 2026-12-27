@@ -171,6 +171,11 @@ impl Operation for PruneHooks {
     type Output = usize;
     type Error = StoreError;
 
+    /// A delivery id is stored once, and no install that is removed gets ids again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<usize>, StoreError> {
         Ok(Next::Call(Self::times()))
     }

@@ -17,8 +17,8 @@ use super::family::{
     verify_update_chain,
 };
 use super::identity::{
-    JobExecutionClass, JobId, JobState, LEASE_INDEX_PREFIX, PRUNE_INDEX_PREFIX, RECORD_KEY_PREFIX,
-    RETENTION_MS,
+    DUE_INDEX_PREFIX, JobExecutionClass, JobId, JobState, LEASE_INDEX_PREFIX, PRUNE_INDEX_PREFIX,
+    RECORD_KEY_PREFIX, RETENTION_MS,
 };
 use super::input::{
     CollisionPolicy, CompositionError, ExecutionSpec, ExportRoCrateSpec, ImportMetadataTarget,
@@ -30,10 +30,10 @@ use super::input::{
 use super::local::{
     AttemptControl, JobRecord, JobResultPayload, JobTransitionError, OutputCommitIntent,
     OutputObject, WorkspaceMode, attempt_external_name, cleanup_dedup_key, cleanup_job_id,
-    crate_dedup_key, crate_job_id, due_index_key, encode_dedup_value, job_owner_cursor,
-    job_prune_key, job_record_key, lease_index_key, owner_index_key, owner_index_prefix,
-    parse_dedup_value, parse_owner_key, parse_schedule_key, user_dedup_key, validate_transition,
-    workspace_credential_id,
+    crate_dedup_key, crate_job_id, due_index_key, encode_dedup_value, external_due_key,
+    job_owner_cursor, job_prune_key, job_record_key, lease_index_key, owner_index_key,
+    owner_index_prefix, parse_dedup_value, parse_owner_key, parse_schedule_key, user_dedup_key,
+    validate_transition, workspace_credential_id,
 };
 use super::membership::{Membership, NotRun, left_executions, membership, not_run};
 use super::prune::{
@@ -2207,8 +2207,11 @@ fn due_index_ordered() {
 fn prefixes_disjoint() {
     let id = JobId::from_bytes([1u8; 16]);
     let due = due_index_key(5, id);
+    let external = external_due_key(5, id);
     let lease = lease_index_key(5, id);
     let prune = job_prune_key(5, id);
+    assert!(!external.starts_with(DUE_INDEX_PREFIX));
+    assert_eq!(parse_schedule_key(&external).unwrap(), (5, id));
     assert!(due < lease);
     assert!(lease < prune);
     assert!(!due.starts_with(LEASE_INDEX_PREFIX));

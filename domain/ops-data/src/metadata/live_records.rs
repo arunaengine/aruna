@@ -8,9 +8,7 @@ use aruna_core::errors::StorageError;
 use aruna_core::keyspaces::{
     DOCUMENT_INDEX_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
 };
-use aruna_core::metadata::{
-    GraphLifecycleRecord, MetadataLifecycleRecord, REGISTRY_CANDIDATE_LIMIT,
-};
+use aruna_core::metadata::{GraphLifecycleRecord, MetadataLifecycleRecord};
 use aruna_core::operation::Operation;
 use aruna_core::rows::read_row;
 use aruna_core::storage_entries::{
@@ -20,6 +18,9 @@ use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::{Key, TxnId, Value};
 use thiserror::Error;
 use ulid::Ulid;
+
+/// Most records whose lifecycle rows one read asks for.
+const LIFECYCLE_BATCH: usize = 1024;
 
 #[derive(Debug, Error, PartialEq)]
 pub enum LiveRecordsError {
@@ -41,7 +42,7 @@ impl From<IoError> for LiveRecordsError {
     }
 }
 
-/// Reads the graph and document lifecycle of every record, [`REGISTRY_CANDIDATE_LIMIT`] records
+/// Reads the graph and document lifecycle of every record, [`LIFECYCLE_BATCH`] records
 /// per batch, in `txn_id` when given, and keeps the records neither marks as deleted.
 #[derive(Debug, PartialEq)]
 pub struct LiveRecordsOperation {
@@ -64,7 +65,7 @@ impl LiveRecordsOperation {
     /// The records whose lifecycle rows the next batch reads.
     fn batch(&self) -> &[MetadataRegistryRecord] {
         let rest = &self.records[self.checked..];
-        &rest[..rest.len().min(REGISTRY_CANDIDATE_LIMIT)]
+        &rest[..rest.len().min(LIFECYCLE_BATCH)]
     }
 
     fn check(&mut self, values: Vec<Option<Value>>) -> Result<(), LiveRecordsError> {
@@ -223,17 +224,21 @@ fn document_lifecycle_deleted(
         .map_err(|error| LiveRecordsError::Invalid(error.to_string()))?;
     let matches = match &lifecycle {
         MetadataLifecycleRecord::Upsert { event }
-        | MetadataLifecycleRecord::UpsertWithMessage { event, .. } => {
+        | MetadataLifecycleRecord::UpsertWithMessage { event, .. }
+        | MetadataLifecycleRecord::Create { event, .. } => {
             event.record.document_id == record.document_id
                 && event.record.graph_iri == record.graph_iri
                 && event.record.realm_id == record.realm_id
                 && event.record.group_id == record.group_id
         }
-        MetadataLifecycleRecord::Delete { event } => {
-            event.tombstone.document_id == record.document_id
-                && event.tombstone.graph_iri == record.graph_iri
-                && event.tombstone.realm_id == record.realm_id
-                && event.tombstone.group_id == record.group_id
+        MetadataLifecycleRecord::Delete { .. } | MetadataLifecycleRecord::DeleteSeen { .. } => {
+            let tombstone = lifecycle.deletion().map(|event| &event.tombstone);
+            tombstone.is_some_and(|tombstone| {
+                tombstone.document_id == record.document_id
+                    && tombstone.graph_iri == record.graph_iri
+                    && tombstone.realm_id == record.realm_id
+                    && tombstone.group_id == record.group_id
+            })
         }
     };
     if !matches {
@@ -241,13 +246,14 @@ fn document_lifecycle_deleted(
             "metadata document lifecycle record mismatch".to_string(),
         ));
     }
+    // Whether a deletion that names what it had seen hides the document, its graph row says.
     Ok(matches!(lifecycle, MetadataLifecycleRecord::Delete { .. }))
 }
 
 #[cfg(test)]
 mod call_tests {
     use super::*;
-    use crate::metadata::timestamp_sweep::state_machine_tests::{document, record_bytes};
+    use crate::tests::metadata::{document, record_bytes};
     use aruna_core::events::{Event, StorageEvent};
     use aruna_core::metadata::MetadataDeleteRecord;
 
@@ -343,12 +349,12 @@ mod call_tests {
         // No records need no read; more than one batch holds are read one batch after another.
         let mut empty = LiveRecordsOperation::new(Vec::new(), None);
         assert_eq!(empty.first(), Ok(Next::Done(Vec::new())));
-        let records = [vec![record(1); REGISTRY_CANDIDATE_LIMIT], vec![record(2)]];
+        let records = [vec![record(1); LIFECYCLE_BATCH], vec![record(2)]];
         let mut operation = LiveRecordsOperation::new(records.concat(), None);
         let read =
             |batch: &[MetadataRegistryRecord]| Ok(Next::Call(IoCall::Read(lifecycle_reads(batch))));
         assert_eq!(operation.first(), read(&records[0]));
-        let values = vec![None; 2 * REGISTRY_CANDIDATE_LIMIT];
+        let values = vec![None; 2 * LIFECYCLE_BATCH];
         assert_eq!(operation.next(IoResult::Values(values)), read(&records[1]));
         let gone = vec![graph_deleted(&record(2)), None];
         let live = operation.next(IoResult::Values(gone));

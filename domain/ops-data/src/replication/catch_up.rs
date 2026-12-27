@@ -12,7 +12,7 @@ use aruna_core::effects::{Effect, NetEffect};
 use aruna_core::events::{Event, NetEvent, StatementSignEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{BOOTSTRAP_KEYSPACE, CATCH_UP_KEYSPACE};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::SettleRowsOperation;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::BucketInfo;
@@ -132,6 +132,11 @@ enum DrainStep {
 impl Operation for ProcessBootstrapOperation {
     type Output = Waited;
     type Error = BlobQueueError;
+
+    /// Only rows without a readable set id go directly, and no writer uses such a key.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Turn<Waited> {
         if self.serving.is_none() {
@@ -729,6 +734,11 @@ enum SeedStep {
 impl Operation for SeedChildOperation {
     type Output = Option<BootstrapCursor>;
     type Error = BlobQueueError;
+
+    /// A cursor that is set back only walks a part of the range again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Turn<Option<BootstrapCursor>> {
         Ok(Next::Call(read_cursor(self.key(self.range.range_id))))

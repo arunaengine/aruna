@@ -4,7 +4,7 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::input::{
     JobPayload, StagingJobCheckpoint, StagingJobSpec,
 };
@@ -126,6 +126,11 @@ impl StartKeptOperation {
 impl Operation for StartKeptOperation {
     type Output = ();
     type Error = StartKeptError;
+
+    /// Only the one range pass of this node works off the row.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> StartNext {
         self.next_job()

@@ -7,11 +7,13 @@ use std::collections::HashSet;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{DOCUMENT_INDEX_KEYSPACE, VALIDATION_STATUS_KEYSPACE};
+use aruna_core::keyspaces::{
+    DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, VALIDATION_STATUS_KEYSPACE,
+};
 use aruna_core::metadata::{
-    MetadataEffect, MetadataError, MetadataEvent, MetadataRawRevision, MetadataValidationViolation,
-    ProfileValidationCompleteness, ProfileValidationFinding, ProfileValidationSeverity,
-    ProfileValidationState, ProfileValidationStatus,
+    MetadataEffect, MetadataError, MetadataEvent, MetadataEventRecord, MetadataRawRevision,
+    MetadataValidationViolation, ProfileValidationCompleteness, ProfileValidationFinding,
+    ProfileValidationSeverity, ProfileValidationState, ProfileValidationStatus,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::profile_shapes::{
@@ -19,23 +21,23 @@ use aruna_core::profile_shapes::{
 };
 use aruna_core::rows::read_row;
 use aruna_core::storage_entries::{
-    metadata_document_key, profile_validation_entry, profile_validation_key,
+    create_event_key, metadata_document_key, profile_validation_entry, profile_validation_key,
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::GroupId;
 use craqle::ShaclValidationResult;
-use oxrdf::{Dataset, NamedNode, NamedOrBlankNode, Term};
+use oxrdf::{Dataset, NamedNode, Term};
 use ulid::Ulid;
 
 use super::rules::{
-    DCTERMS_CONFORMS_TO, DX_PROFILE, EVALUATOR_NAME, data_graph, has_type, not_profiled_status,
-    objects, profile_tags, stale_status, submission_profile_tag,
+    CrateRoot, DCTERMS_CONFORMS_TO, DX_PROFILE, EVALUATOR_NAME, data_graph, has_type,
+    not_profiled_status, objects, stale_status, submission_profile_tag, unprofiled_create,
 };
+use crate::metadata::api::find_record::FindRecordOperation;
 use crate::metadata::builtin::{BUILTIN_REVISION, builtin_shapes};
 use crate::metadata::deletion_guard::metadata_call;
 use crate::metadata::forward::profile_export::ProfileExportOperation;
 use crate::metadata::raw_events::{RawReadError, RawRevisionState};
-use crate::metadata::record_reads::DocumentRecordOperation;
 use crate::metadata::revision_read::{RawStateOperation, RawViewOperation, RawViewOutput};
 use aruna_core::errors::StorageReadError;
 use aruna_core::metadata::api::ExportMetadataResult;
@@ -156,6 +158,8 @@ pub struct ProfileAssessOperation {
     document_id: Ulid,
     scope: ProfileScope,
     jsonld: String,
+    /// The root of the crate, if the caller read it already.
+    root: Option<CrateRoot>,
     /// The Profile the crate is checked against even when it names none.
     forced: Option<String>,
     /// Whether an untagged crate gets the bare structural pass a write enforces.
@@ -206,8 +210,11 @@ impl Operation for ProfileAssessOperation {
         if let Some(iri) = self.forced.clone() {
             return self.resolve(iri);
         }
-        let (data, root) = data_graph(&self.jsonld)?;
-        if let Some(requested_iri) = single_profile_tag(&data, &root)? {
+        let root = match self.root.take() {
+            Some(root) => root,
+            None => CrateRoot::read(&self.jsonld)?,
+        };
+        if let Some(requested_iri) = single_profile_tag(root.tags)? {
             return self.resolve(requested_iri);
         }
         if !self.structural {
@@ -255,6 +262,7 @@ impl ProfileAssessOperation {
             document_id,
             scope,
             jsonld,
+            root: None,
             forced: None,
             structural,
             stage: AssessStage::Evaluate,
@@ -279,6 +287,12 @@ impl ProfileAssessOperation {
             jsonld,
             true,
         )
+    }
+
+    /// Spares the parse of the crate when its `root` is known.
+    pub fn with_root(mut self, root: Option<CrateRoot>) -> Self {
+        self.root = root;
+        self
     }
 
     /// The verdict a write would enforce for an unsaved draft. Without a group only public
@@ -333,7 +347,7 @@ impl ProfileAssessOperation {
         };
         self.requested_iri = requested_iri;
         self.stage = AssessStage::Registry;
-        Ok(Next::Call(IoCall::child(DocumentRecordOperation::new(
+        Ok(Next::Call(IoCall::child(FindRecordOperation::new(
             profile_id,
         ))))
     }
@@ -513,10 +527,14 @@ impl ProfileAssessOperation {
     }
 }
 
-/// Reads the stored validation status of one document.
+/// Reads the stored validation status of one document. A create without a Profile stores none:
+/// its own event says the same, on the node that accepted it and so validated it.
 #[derive(Debug, PartialEq)]
 pub struct StoredStatusOperation {
     document_id: Ulid,
+    local_node: Option<NodeId>,
+    /// Whether the create event is read in place of the missing status.
+    create: bool,
 }
 
 impl Operation for StoredStatusOperation {
@@ -529,21 +547,30 @@ impl Operation for StoredStatusOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, MetadataError> {
-        let status = result
-            .value()?
-            .map(|value| {
-                postcard::from_bytes(&value)
-                    .map_err(aruna_core::errors::ConversionError::from)
-                    .map_err(|error| MetadataError::Backend(error.to_string()))
-            })
-            .transpose()?;
+        let value = result.value()?;
+        if self.create {
+            let create = value.map(|value| decode_row::<MetadataEventRecord>(&value));
+            let create = create.transpose()?;
+            let accepted = create.filter(|event| Some(event.node_id) == self.local_node);
+            return Ok(Next::Done(accepted.map(|event| unprofiled_create(&event))));
+        }
+        if value.is_none() && self.local_node.is_some() {
+            self.create = true;
+            let key = create_event_key(self.document_id);
+            return Ok(Next::Call(read_row(EVENT_LOG_KEYSPACE, key)));
+        }
+        let status = value.map(|value| decode_row(&value)).transpose()?;
         Ok(Next::Done(status))
     }
 }
 
 impl StoredStatusOperation {
-    pub fn new(document_id: Ulid) -> Self {
-        Self { document_id }
+    pub fn new(document_id: Ulid, local_node: Option<NodeId>) -> Self {
+        Self {
+            document_id,
+            local_node,
+            create: false,
+        }
     }
 }
 
@@ -551,6 +578,7 @@ impl StoredStatusOperation {
 /// registered Profile changed or is gone. A built-in Profile carries no id, so nothing ages it.
 #[derive(Debug, PartialEq)]
 pub struct ValidationStatusOperation {
+    local_node: Option<NodeId>,
     record: MetadataRegistryRecord,
     stage: StatusStage,
     status: Option<ProfileValidationStatus>,
@@ -570,6 +598,7 @@ impl Operation for ValidationStatusOperation {
     fn first(&mut self) -> StatusTurn {
         Ok(Next::Call(IoCall::child(StoredStatusOperation::new(
             self.record.document_id,
+            self.local_node,
         ))))
     }
 
@@ -583,8 +612,9 @@ impl Operation for ValidationStatusOperation {
 }
 
 impl ValidationStatusOperation {
-    pub fn new(record: MetadataRegistryRecord) -> Self {
+    pub fn new(local_node: Option<NodeId>, record: MetadataRegistryRecord) -> Self {
         Self {
+            local_node,
             record,
             stage: StatusStage::Stored,
             status: None,
@@ -597,9 +627,9 @@ impl ValidationStatusOperation {
             .ok_or_else(|| MetadataError::Backend("the validation status is missing".to_string()))
     }
 
-    /// A merged document's status is bound to the render it validated, because a merge can
-    /// leave the displayed revision behind the newest event. A status written before the first
-    /// merge still carries only its event id.
+    /// A merged document's status is bound to the render it validated, because a late change
+    /// replaces the text under the same newest event. A status written before the first merge
+    /// still carries only its event id.
     fn stored_read(&mut self, result: IoResult) -> StatusTurn {
         let stored = result.child::<Option<ProfileValidationStatus>, MetadataError>()??;
         let Some(status) = stored else {
@@ -629,12 +659,11 @@ impl ValidationStatusOperation {
         let state = result
             .child::<Option<RawRevisionState>, RawReadError>()?
             .map_err(|error| MetadataError::Backend(error.to_string()))?;
-        let digest = state
-            .and_then(|state| state.revision)
-            .and_then(|revision| revision.dataset_digest);
-        let current = self.status.as_ref().is_some_and(|status| {
-            status.dataset_digest.is_some() && status.dataset_digest == digest
-        });
+        let revision = state.and_then(|state| state.revision);
+        let judged = (self.status.as_ref()).and_then(|status| status.dataset_digest);
+        // A row from before was stored with its status, which names the digest of an older text.
+        let current = revision
+            .is_some_and(|revision| revision.merged.is_some() || revision.dataset_digest == judged);
         self.after_current(current)
     }
 
@@ -652,7 +681,7 @@ impl ValidationStatusOperation {
         };
         self.status = Some(status);
         self.stage = StatusStage::Profile;
-        Ok(Next::Call(IoCall::child(DocumentRecordOperation::new(
+        Ok(Next::Call(IoCall::child(FindRecordOperation::new(
             profile_id,
         ))))
     }
@@ -728,21 +757,12 @@ impl RevalidateOperation {
                 "metadata raw revision has no dataset digest to fence on".to_string(),
             ));
         }
-        let assess = match merged_jsonld(&raw) {
-            Some(jsonld) => ProfileAssessOperation::render(
-                self.local_node,
-                self.record.document_id,
-                self.record.group_id,
-                jsonld.to_string(),
-            ),
-            None => ProfileAssessOperation::new(
-                self.local_node,
-                self.record.document_id,
-                ProfileScope::Group(self.record.group_id),
-                raw.jsonld.clone(),
-                false,
-            ),
-        };
+        let assess = ProfileAssessOperation::render(
+            self.local_node,
+            self.record.document_id,
+            self.record.group_id,
+            raw.jsonld.clone(),
+        );
         self.raw = Some(raw);
         self.stage = RevalidateStage::Assess;
         Ok(Next::Call(IoCall::child(assess)))
@@ -754,15 +774,11 @@ impl RevalidateOperation {
             .take()
             .ok_or_else(|| MetadataError::Backend("the raw revision is missing".to_string()))?;
         let assessed = result.child::<MetadataProfilePreview, MetadataError>()?;
-        let mut status = match merged_jsonld(&raw) {
-            Some(_) => render_verdict(assessed, self.record.document_id),
-            None => assessed?.status,
-        };
+        let mut status = assessed?.status;
         status.dataset_revision = raw.winning_event_id;
         status.dataset_digest = raw.dataset_digest;
         let commit = RevalidateCommitOperation {
             document_id: self.record.document_id,
-            merged: merged_jsonld(&raw).map(str::to_owned),
             digest: raw.dataset_digest,
             status,
             stage: CommitStage::Fence,
@@ -777,7 +793,6 @@ impl RevalidateOperation {
 #[derive(Debug, PartialEq)]
 pub struct RevalidateCommitOperation {
     document_id: Ulid,
-    merged: Option<String>,
     digest: Option<[u8; 32]>,
     status: ProfileValidationStatus,
     stage: CommitStage,
@@ -842,8 +857,7 @@ impl RevalidateCommitOperation {
             } => raw,
         };
         let digest = raw.as_ref().and_then(|raw| raw.dataset_digest);
-        let merged = raw.as_ref().and_then(merged_jsonld);
-        if digest != self.digest || merged != self.merged.as_deref() {
+        if digest != self.digest {
             return Err(revision_changed());
         }
         let row = profile_validation_entry(&self.status)
@@ -868,7 +882,7 @@ pub fn equivalent_profile_iris(iri: &str) -> Vec<String> {
     )
 }
 
-/// Findings that make a document invalid, and so keep the render undisplayed.
+/// Findings that make a document invalid.
 pub fn violation_count(status: &ProfileValidationStatus) -> u32 {
     if status.state != ProfileValidationState::Invalid {
         return 0;
@@ -944,11 +958,7 @@ struct ProfileAssessment {
     structural: Vec<MetadataValidationViolation>,
 }
 
-fn single_profile_tag(
-    data: &Dataset,
-    root: &NamedOrBlankNode,
-) -> Result<Option<String>, MetadataError> {
-    let mut tags = profile_tags(data, root);
+fn single_profile_tag(mut tags: Vec<String>) -> Result<Option<String>, MetadataError> {
     match tags.len() {
         0 => Ok(None),
         1 => Ok(tags.pop()),
@@ -1201,6 +1211,12 @@ fn profiled_status(
     }
 }
 
+fn decode_row<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, MetadataError> {
+    postcard::from_bytes(bytes)
+        .map_err(aruna_core::errors::ConversionError::from)
+        .map_err(|error| MetadataError::Backend(error.to_string()))
+}
+
 fn mark_stale(status: &mut ProfileValidationStatus, reason: &str) {
     status.state = ProfileValidationState::Stale;
     status.completeness = ProfileValidationCompleteness::Incomplete;
@@ -1235,10 +1251,6 @@ fn unavailable_error(code: &str, message: &str, revision: Option<&str>) -> Metad
         profile_revision: revision.map(str::to_string),
         completeness: ProfileValidationCompleteness::Incomplete,
     }])
-}
-
-fn merged_jsonld(raw: &MetadataRawRevision) -> Option<&str> {
-    raw.merged.as_ref().map(|merged| merged.jsonld.as_str())
 }
 
 fn revision_changed() -> MetadataError {

@@ -10,7 +10,7 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{AUTOMATION_CREATES_KEYSPACE, AUTOMATION_INTENTS_KEYSPACE};
 use aruna_core::metadata::AuthToken;
 use aruna_core::metadata::api::CreateDocumentPayload;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::CallIntent;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
@@ -73,6 +73,11 @@ enum DatasetPhase {
 impl Operation for DatasetStageOp {
     type Output = StageOutcome;
     type Error = AutomationError;
+
+    /// The begun intent makes this run the only writer; a rerun would end as unknown.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<StageOutcome>, AutomationError> {
         let auth = automation_auth_for(&self.auto, &self.firing.spec, self.local.1)
@@ -468,8 +473,10 @@ mod tests {
         let path = dir.path().join("meta");
         let node = fixture.actor.node_id;
         let options = aruna_rdf_graph::GraphOptions::default();
-        let graph = aruna_rdf_graph::GraphHandle::open(&path, node, None, None, options).unwrap();
         let mut ctx = fixture.ctx.clone();
+        let storage = ctx.storage_handle.clone();
+        let graph = aruna_rdf_graph::GraphHandle::open(&path, node, None, storage, options);
+        let graph = graph.unwrap();
         ctx.storage_handle.install_metadata_indexes(path);
         ctx.graph_handle = Some(graph);
         let env = Env {

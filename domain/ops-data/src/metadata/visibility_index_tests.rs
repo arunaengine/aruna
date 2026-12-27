@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::metadata::api::MetadataApiError;
+use crate::metadata::api::public_page::{EARLIEST_PAGES, EarliestPublicOperation};
 use crate::metadata::repository::create_outbox_entries;
 use aruna_core::calls::ChildOutcome;
 use aruna_core::events::{Event, StorageEvent};
@@ -55,8 +57,8 @@ async fn visible_page(
     .await
 }
 
-async fn earliest_visible(context: &DriverContext) -> Result<Option<u64>, VisibilityError> {
-    drive(EarliestVisibleOperation::new(), context).await
+async fn earliest_visible(context: &DriverContext) -> Result<Option<u64>, MetadataApiError> {
+    drive(EarliestPublicOperation::new(REALM, None), context).await
 }
 
 async fn effective_datestamp(
@@ -195,7 +197,7 @@ async fn seed_group(context: &DriverContext, group_id: Ulid, policies: Vec<Reque
 async fn seed_record(context: &DriverContext, record: &MetadataRegistryRecord) {
     let writes = create_outbox_entries(
         record,
-        &crate::tests::metadata::create_audit(record),
+        Some(&crate::tests::metadata::create_audit(record)),
         Ulid::generate(),
         None,
     )
@@ -361,19 +363,19 @@ async fn unbuilt_fails_closed() {
     ));
     assert!(matches!(
         earliest_visible(&context).await,
-        Err(VisibilityError::Unavailable)
+        Err(MetadataApiError::ServiceUnavailable)
     ));
 }
 
 // Too many rows that opened together leave later rows unread, which may show an earlier date.
 #[test]
 fn spent_walk_early() {
-    let mut walk = EarliestVisibleOperation::new();
+    let mut walk = EarliestPublicOperation::new(REALM, None);
     let mut turn = walk.first();
     let opened = record(Ulid::nil(), Ulid::from_bytes([7; 16]), 900, true);
     for changed_ms in 1..=EARLIEST_PAGES as u64 {
         assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
-        let key = index_key(1, changed_ms, opened.document_id);
+        let key = position_cursor((changed_ms, opened.document_id));
         let first = (changed_ms == 1).then(|| (key.clone(), opened.clone()));
         let page = VisiblePage {
             entries: first.into_iter().collect(),
@@ -381,7 +383,7 @@ fn spent_walk_early() {
             more: true,
             budget_hit: true,
         };
-        let page = ChildOutcome::new(Ok::<_, VisibilityError>(page));
+        let page = ChildOutcome::new(Ok::<_, MetadataApiError>(page));
         turn = walk.next(IoResult::Child(page));
     }
     assert_eq!(turn.ok(), Some(Next::Done(Some(EARLIEST_PAGES as u64))));

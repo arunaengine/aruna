@@ -11,7 +11,7 @@ use aruna_core::keyspaces::{
     WORKFLOW_CRATE_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
 };
 use aruna_core::metadata::AuthToken;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::job::local::JobRecord;
@@ -512,6 +512,11 @@ impl DeleteRunOperation {
 impl Operation for DeleteRunOperation {
     type Output = ();
     type Error = CatalogError;
+
+    /// A finished run and its ended firing never change again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, CatalogError> {
         let access = RunAccessOperation::new(&self.auth, self.run_id, Need::Write);

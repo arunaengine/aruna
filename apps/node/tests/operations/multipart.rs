@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::topology::open_store;
 use aruna_blob::blob::BlobHandler;
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::calls::CallRun;
@@ -43,7 +44,6 @@ use aruna_p2p::NetHandle;
 use aruna_p2p::dht::storage::decode_entries;
 use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aruna_runner::testing::read_value;
-use aruna_storage::storage;
 use aruna_storage::storage::memory::MemoryStorage;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{create_dir_all, exists, read_dir};
@@ -1934,7 +1934,7 @@ async fn setup_s3_context() -> (TestContext, HashMap<String, String>) {
     ]);
     let temp_dir = tempfile::tempdir().unwrap();
     let temp_root = temp_dir.path().to_str().unwrap();
-    let storage_handle = storage::worker::FjallStorage::open(temp_root).unwrap();
+    let storage_handle = open_store(temp_root, Default::default()).unwrap();
     let net_handle = NetHandle::new(aruna_runner::testing::local_net(), storage_handle.clone())
         .await
         .unwrap();

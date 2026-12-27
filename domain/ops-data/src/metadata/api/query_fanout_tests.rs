@@ -305,7 +305,7 @@ fn remote_asks_peer() {
         node: node(2),
         auth_token: None,
     };
-    let mut fetch = TieFetchOperation::new(partition, (None, ASK.to_string()), None, 5_000);
+    let mut fetch = TieFetchOperation::new((partition, None), (None, ASK.to_string()), None, 5_000);
     fetch.stamp(1_000);
     let Ok(Next::Call(IoCall::Effect(call))) = fetch.first() else {
         panic!("expected one peer request");
@@ -322,7 +322,7 @@ fn remote_asks_peer() {
 /// What a node reads when its store refuses the query for good.
 fn refused() -> Result<MetadataQueryResults, MetadataReadError> {
     let partition = Partition::Local(realm(), None);
-    let mut fetch = TieFetchOperation::new(partition, (None, ASK.to_string()), None, 5_000);
+    let mut fetch = TieFetchOperation::new((partition, None), (None, ASK.to_string()), None, 5_000);
     fetch.first().unwrap();
     let limit = MetadataError::InvalidInput("result rows exceeds limit 10000".to_string());
     let answer = ChildOutcome::new(Err::<MetadataQueryResults, _>(limit));
@@ -348,6 +348,7 @@ fn refused_query_fails() {
         let mut fanout = NodeFanoutOperation::new((realm(), node(1)), scope, label, calls);
         fanout.first().unwrap();
         let results = (results.into_iter())
+            .map(|part| part.map(|results| (results, ShardSet::default())))
             .map(|part| GroupResult::Done(Box::new(Event::Child(ChildOutcome::new(part)))))
             .collect();
         fanout.next(IoResult::Group(GroupEvent::Finished { results }))

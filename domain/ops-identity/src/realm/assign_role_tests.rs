@@ -182,7 +182,7 @@ fn seeds_missing_role() {
     ));
     assert_eq!(events[1].target, target);
     assert_eq!(events[1].origin_seq, 2);
-    assert_eq!(events[1].observed.sequence_for(&actor.node_id), 1);
+    assert_eq!(events[1].observed.sequence_for(actor.node_id), 1);
     assert!(matches!(
         &events[1].op,
         AdminDocumentOperation::RealmAssignmentAdded {
@@ -240,10 +240,11 @@ fn writes_assignment_atomically() {
     let target = AdminDocumentTarget::Realm { realm_id };
     let mut operation = RoleWrite::new(input);
 
-    assert!(matches!(operation.first(), Ok(Next::Call(IoCall::Read(reads))) if reads.len() == 2));
+    assert!(matches!(operation.first(), Ok(Next::Call(IoCall::Read(reads))) if reads.len() == 3));
     let turn = operation.next(IoResult::Values(vec![
         Some(auth_doc.to_bytes(&actor).unwrap().into()),
         Some(postcard::to_allocvec(&previous_state).unwrap().into()),
+        None,
     ]));
     let (updated_auth_doc, reducer_state, outbox_records) = match turn {
         Ok(Next::Call(IoCall::Write(writes))) => {

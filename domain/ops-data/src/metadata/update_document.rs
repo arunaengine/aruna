@@ -4,34 +4,34 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::crate_ids::encode_document;
+use aruna_core::document::DocumentTarget;
 use aruna_core::effects::{Effect, IterStart, StorageEffect};
 use aruna_core::errors::ConversionError;
 use aruna_core::events::Event;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
-    CREATE_ACCEPTANCE_KEYSPACE, EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE,
-    MATERIALIZATION_STATUS_KEYSPACE, METADATA_ACTOR_KEYSPACE, METADATA_CHECKPOINT_KEYSPACE,
-    METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE, RAW_BUDGET_KEYSPACE,
-    REALM_CONFIG_KEYSPACE,
+    EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
+    METADATA_ACTOR_KEYSPACE, METADATA_CHECKPOINT_KEYSPACE, METADATA_INDEX_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE, REALM_CONFIG_KEYSPACE,
 };
 use aruna_core::metadata::api::UpdateDocumentMutation;
 use aruna_core::metadata::{
-    EVENT_LIMIT, MaterializationState, MaterializationStatusRecord, MetadataActor, MetadataBatch,
-    MetadataBatchSource, MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload,
-    MetadataEventRecord, MetadataLifecycleRecord, MetadataMaterializationRecord,
+    EVENT_LIMIT, EventSize, MaterializationState, MaterializationStatusRecord, MetadataActor,
+    MetadataBatch, MetadataBatchSource, MetadataEffect, MetadataError, MetadataEvent,
+    MetadataEventPayload, MetadataEventRecord, MetadataMaterializationRecord,
     ProfileValidationStatus, RAW_BYTES_LIMIT, RawOriginBudget, raw_quotas,
 };
 use aruna_core::operation::{AfterConflict, Operation, TransactionMode};
-use aruna_core::plugin_runs::{SourceEvent, SourceKind, journal_entries};
+use aruna_core::placement::fence::WriteFence;
+use aruna_core::plugin_runs::{SourceEvent, SourceKind, audited_entries};
 use aruna_core::rows::read_row;
 use aruna_core::storage_entries::{
-    commit_message_entry, create_acceptance_key, document_lifecycle_entry, event_log_key,
-    event_log_prefix, materialization_status_key, metadata_actor_entry, metadata_actor_key,
-    metadata_registry_key, pending_projection_key, pending_projection_target,
-    profile_validation_entry, raw_budget_entry, raw_budget_key, sync_revision_entry,
+    commit_message_entry, create_event_key, document_event_key, event_log_prefix,
+    materialization_status_key, metadata_actor_entry, metadata_actor_key, metadata_registry_key,
+    pending_projection_key, pending_projection_target, profile_validation_entry,
+    shard_revision_entry, shard_revision_read, shard_revision_value, stale_index_deletes,
 };
 use aruna_core::structs::identity::realm::RealmConfigDocument;
-use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::{
     MetadataAuditRecord, MetadataRegistryRecord,
 };
@@ -47,10 +47,9 @@ use crate::metadata::profile::rules::{
     submission_profile_tag,
 };
 use crate::metadata::repository::{
-    create_outbox_record, event_projection_entries, event_record, registry_outbox_record,
-    schedule_materialization,
+    create_outbox_record, event_projection_entries, event_record, schedule_materialization,
 };
-use aruna_ops_identity::sync::outbox::record::{outbox_write_entry, schedule_drain_effect};
+use aruna_ops_identity::sync::outbox::record::schedule_drain_effect;
 use aruna_ops_identity::sync::shard_placement::sort_node_ids;
 
 const RAW_EVENT_LIMIT: usize = EVENT_LIMIT as usize;
@@ -480,11 +479,11 @@ impl UpdateDocumentOperation {
             realm_config: self.realm_config.take(),
             route_profile_status: self.route_profile_status.take(),
             message: self.message.clone(),
-            raw_budget: None,
             accepted_create: None,
+            revision: None,
             window: None,
             opening: None,
-            fenced: Vec::new(),
+            fence: WriteFence::default(),
             stage: CommitStage::Registry,
             now_ms: 0,
         })
@@ -519,15 +518,17 @@ pub struct UpdateCommitOperation {
     realm_config: Option<RealmConfigDocument>,
     route_profile_status: Option<ProfileValidationStatus>,
     message: Option<String>,
-    raw_budget: Option<RawOriginBudget>,
     accepted_create: Option<MetadataEventRecord>,
-    /// The latest checkpoint; raw budgets count events from it on.
+    /// The stored revision of the document. That of a deletion which the document outlived may be
+    /// newer than this change, from a clock ahead of this one.
+    revision: Option<Value>,
+    /// The latest checkpoint; the budget counts events from it on.
     window: Option<Ulid>,
     /// That checkpoint's event, which sets the window's quota.
     opening: Option<MetadataEventRecord>,
-    /// Buckets this update publishes onto and the activation generation each
+    /// The bucket this update publishes onto and the activation generation it
     /// resolved at, read as a fence inside the write transaction.
-    fenced: Vec<(PlacementRef, u64)>,
+    fence: WriteFence,
     stage: CommitStage,
     now_ms: u64,
 }
@@ -542,12 +543,14 @@ enum CommitStage {
     Opening(Ulid),
     /// Reading the latest checkpoint, which opens the current history window.
     Window,
-    /// Reading this node's budget, the accepted create, the fences and the window's opening.
+    /// Reading the accepted create, the fences and the window's opening.
     Sidecars,
     /// Reading the history window's event sizes.
     History,
     /// Writing the event, its projection work and the sidecars.
     Write,
+    /// Deleting the index rows of the record before.
+    Stale,
 }
 
 impl Operation for UpdateCommitOperation {
@@ -577,6 +580,14 @@ impl Operation for UpdateCommitOperation {
             CommitStage::Sidecars => self.sidecars_read(result),
             CommitStage::History => self.history_read(result),
             CommitStage::Write => {
+                result.done()?;
+                let record = &self.update_event()?.record;
+                let stale = self.stored.as_ref();
+                let stale = stale.map(|stored| stale_index_deletes(stored, record));
+                self.stage = CommitStage::Stale;
+                Ok(Next::Call(IoCall::Delete(stale.unwrap_or_default())))
+            }
+            CommitStage::Stale => {
                 result.done()?;
                 Ok(Next::Done(self.update_event()?.record.clone()))
             }
@@ -660,33 +671,16 @@ impl UpdateCommitOperation {
     /// The buckets this update publishes onto and the generation each resolves
     /// at. Empty before the realm's first candidate map, where no activation
     /// exists and no transition can be in flight.
-    fn fenced_buckets(&self, record: &MetadataRegistryRecord) -> Vec<(PlacementRef, u64)> {
-        let Some(config) = self.realm_config.as_ref() else {
-            return Vec::new();
-        };
-        [
-            record.placement,
-            aruna_core::placement::registry_placement(config, record),
-        ]
-        .into_iter()
-        .filter_map(|placement| {
-            let generation = aruna_core::placement::fence::write_generation(config, &placement)?;
-            Some((placement, generation))
-        })
-        .collect()
+    fn document_fence(&self, record: &MetadataRegistryRecord) -> WriteFence {
+        let mut fence = WriteFence::default();
+        if let Some(config) = self.realm_config.as_ref() {
+            let node_id = self.config.actor.node_id;
+            fence.add_document(record.realm_id, config, node_id, record.placement);
+        }
+        fence
     }
 
-    fn generation_of(&self, placement: &PlacementRef) -> u64 {
-        self.fenced
-            .iter()
-            .find(|(bucket, _)| bucket == placement)
-            .map_or(0, |(_, generation)| *generation)
-    }
-
-    fn update_rows(
-        &self,
-        next_raw_budget: &RawOriginBudget,
-    ) -> Result<Vec<(&'static str, Key, Value)>, UpdateDocumentError> {
+    fn update_rows(&self) -> Result<Vec<(&'static str, Key, Value)>, UpdateDocumentError> {
         let event = self.update_event()?;
         let now = self.now_ms;
         let audit = self.audit_record(event);
@@ -694,33 +688,23 @@ impl UpdateCommitOperation {
         // never mints the lifecycle sync topic genesis.
         let message = self.message.as_deref();
         let lifecycle_outbox =
-            create_outbox_record(event, message, self.realm_config.as_ref(), false)
-                .fenced_at(self.generation_of(&event.record.placement));
+            create_outbox_record(event, (message, None), self.realm_config.as_ref(), false)
+                .fenced_at(
+                    (self.fence).generation(&event.record.realm_id, &event.record.placement),
+                );
         let outbox = (!event.record.holder_node_ids.is_empty()).then_some(&lifecycle_outbox);
         let status = MaterializationStatusRecord::pending(event, now);
         let job = MetadataMaterializationRecord::new(event, now);
         let record = event_record(self.stored.as_ref(), event);
         let mut writes = event_projection_entries(event, &record, &audit, outbox, &status, &job)?;
-        // Refresh the everywhere-bound registry row so non-holders see the new
-        // revision, not just the bucket's holders.
-        if let Some(registry_outbox) =
-            registry_outbox_record(event, self.realm_config.as_ref(), false).map(|record| {
-                let generation = self.generation_of(&record.placement);
-                record.fenced_at(generation)
-            })
-        {
-            writes.push(outbox_write_entry(&registry_outbox).map_err(ConversionError::from)?);
-        }
         if let Some(message) = message {
             writes.push(commit_message_entry(event, message)?);
         }
-        let lifecycle = MetadataLifecycleRecord::for_event(event.clone(), self.message.clone());
-        writes.push(document_lifecycle_entry(&lifecycle)?);
         // The accepting node journals a content change for plugins in its commit batch.
         if let Some(updated) = SourceEvent::from_metadata(event, now)
             && updated.kind == SourceKind::DatasetUpdated
         {
-            writes.extend(journal_entries(&updated)?);
+            writes.extend(audited_entries(&updated)?);
         }
         if outbox.is_none() {
             let aruna_core::document::DocumentOutboxEvent::Upsert { change, .. } =
@@ -728,9 +712,15 @@ impl UpdateCommitOperation {
             else {
                 unreachable!("metadata lifecycle update outbox must be an upsert");
             };
-            writes.push(sync_revision_entry(&lifecycle_outbox.target, &change)?);
+            writes.push(shard_revision_entry(&lifecycle_outbox.target, &change)?);
         }
-        writes.push(raw_budget_entry(next_raw_budget)?);
+        if let Some(stored) = &self.revision {
+            let (space, key) = revision_row(&event.record);
+            let stored = shard_revision_value(space, stored)?;
+            let is_older =
+                |row: &Value| shard_revision_value(space, row).is_ok_and(|new| new < stored);
+            writes.retain(|row| (row.0, &row.1) != (space, &key) || !is_older(&row.2));
+        }
         if let Some(actor) = &self.actor {
             writes.push(metadata_actor_entry(actor)?);
         }
@@ -820,23 +810,12 @@ impl UpdateCommitOperation {
         .ok_or(UpdateDocumentError::RawLimit)
     }
 
-    fn valid_budget(&self, budget: &RawOriginBudget, quota: &RawOriginBudget) -> bool {
-        budget.document_id == self.config.document_id
-            && budget.node_id == self.config.actor.node_id
-            && budget.event_limit == quota.event_limit
-            && budget.byte_limit == quota.byte_limit
-            && budget.events >= quota.events
-            && budget.encoded_bytes >= quota.encoded_bytes
-            && budget.events <= budget.event_limit
-            && budget.encoded_bytes <= budget.byte_limit
-    }
-
     fn history_budget(
         &self,
         values: &[(ByteView, ByteView)],
         next_start_after: Option<&ByteView>,
     ) -> Result<(RawOriginBudget, usize, u64), UpdateDocumentError> {
-        if values.len() > RAW_EVENT_LIMIT || next_start_after.is_some() {
+        if next_start_after.is_some() {
             return Err(UpdateDocumentError::RawLimit);
         }
         let Some(create) = self.accepted_create.as_ref() else {
@@ -863,24 +842,28 @@ impl UpdateCommitOperation {
             None => self.origin_quota(create)?,
         };
         let prefix = event_log_prefix(self.config.document_id);
-        let mut events = 0u32;
-        let mut encoded_bytes = 0u64;
-        let mut total_bytes = 0u64;
-        let mut saw_create = false;
+        let mut sizes = Vec::with_capacity(values.len().saturating_add(1));
+        if self.window.is_none() {
+            sizes.push(EventSize::of(create).map_err(|_| UpdateDocumentError::RawLimit)?);
+        }
         for (key, value) in values {
-            let size: aruna_core::metadata::EventSize =
-                postcard::from_bytes(value).map_err(|_| UpdateDocumentError::RawLimit)?;
             if key.len() != 32 || !key.starts_with(&prefix) {
                 return Err(UpdateDocumentError::RawLimit);
             }
+            sizes.push(postcard::from_bytes(value).map_err(|_| UpdateDocumentError::RawLimit)?);
+        }
+        if sizes.len() > RAW_EVENT_LIMIT {
+            return Err(UpdateDocumentError::RawLimit);
+        }
+        let mut events = 0u32;
+        let mut encoded_bytes = 0u64;
+        let mut total_bytes = 0u64;
+        for size in &sizes {
             total_bytes = total_bytes
                 .checked_add(size.bytes)
                 .ok_or(UpdateDocumentError::RawLimit)?;
             if total_bytes > RAW_BYTES_LIMIT {
                 return Err(UpdateDocumentError::RawLimit);
-            }
-            if key.get(16..32) == Some(opening.event_id.to_bytes().as_slice()) {
-                saw_create = true;
             }
             if size.node_id == self.config.actor.node_id {
                 events = events.checked_add(1).ok_or(UpdateDocumentError::RawLimit)?;
@@ -889,7 +872,7 @@ impl UpdateCommitOperation {
                     .ok_or(UpdateDocumentError::RawLimit)?;
             }
         }
-        if !saw_create || events > quota.event_limit || encoded_bytes > quota.byte_limit {
+        if events > quota.event_limit || encoded_bytes > quota.byte_limit {
             return Err(UpdateDocumentError::RawLimit);
         }
         Ok((
@@ -901,25 +884,20 @@ impl UpdateCommitOperation {
                 events,
                 encoded_bytes,
             },
-            values.len(),
+            sizes.len(),
             total_bytes,
         ))
     }
 
+    /// Whether the update still fits the window and what this node may write of it.
     fn check_raw_budget(
         &self,
+        budget: &RawOriginBudget,
         history_events: usize,
         history_bytes: u64,
-        quota: &RawOriginBudget,
-    ) -> Result<RawOriginBudget, UpdateDocumentError> {
+    ) -> Result<(), UpdateDocumentError> {
         let event = self.update_event()?;
-        if history_events >= RAW_EVENT_LIMIT {
-            return Err(UpdateDocumentError::RawLimit);
-        }
-        let Some(budget) = self.raw_budget.as_ref() else {
-            return Err(UpdateDocumentError::RawLimit);
-        };
-        if !self.valid_budget(budget, quota) || budget.events >= budget.event_limit {
+        if history_events >= RAW_EVENT_LIMIT || budget.events >= budget.event_limit {
             return Err(UpdateDocumentError::RawLimit);
         }
         let event_bytes =
@@ -938,18 +916,9 @@ impl UpdateCommitOperation {
         if encoded_bytes > budget.byte_limit {
             return Err(UpdateDocumentError::RawLimit);
         }
-        Ok(RawOriginBudget {
-            document_id: budget.document_id,
-            node_id: budget.node_id,
-            event_limit: budget.event_limit,
-            byte_limit: budget.byte_limit,
-            events: budget
-                .events
-                .checked_add(1)
-                .ok_or(UpdateDocumentError::RawLimit)?,
-            encoded_bytes,
-        })
+        Ok(())
     }
+
     fn registry_read(&mut self, result: IoResult) -> CommitTurn {
         let bytes = result
             .value()?
@@ -1019,7 +988,7 @@ impl UpdateCommitOperation {
         let mut record = self.updated_record(stored.clone());
         record.public = public;
         self.update_event = Some(self.update_event_record(&record)?);
-        self.fenced = self.fenced_buckets(&record);
+        self.fence = self.document_fence(&record);
         self.stage = CommitStage::Window;
         let last = StorageEffect::Last {
             key_space: METADATA_CHECKPOINT_KEYSPACE,
@@ -1040,43 +1009,37 @@ impl UpdateCommitOperation {
             ),
             None => None,
         };
-        let realm_id = self.update_event()?.record.realm_id;
+        let record = &self.update_event()?.record;
         let mut reads = vec![
             (
-                RAW_BUDGET_KEYSPACE,
-                raw_budget_key(self.config.document_id, self.config.actor.node_id),
+                EVENT_LOG_KEYSPACE,
+                create_event_key(self.config.document_id),
             ),
-            (
-                CREATE_ACCEPTANCE_KEYSPACE,
-                create_acceptance_key(self.config.document_id),
-            ),
+            revision_row(record),
         ];
         // The fence joins this transaction's read set, so a
         // departing holder's close conflicts an uncommitted write.
-        reads.extend(
-            self.fenced.iter().map(|(placement, _)| {
-                aruna_core::placement::fence::fence_read(&realm_id, placement)
-            }),
-        );
+        reads.extend(self.fence.reads());
         reads.extend(self.window.map(|checkpoint| {
             (
                 EVENT_LOG_KEYSPACE,
-                event_log_key(self.config.document_id, checkpoint),
+                document_event_key(self.config.document_id, checkpoint),
             )
         }));
         self.stage = CommitStage::Sidecars;
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
-    /// Checks the fences, the accepted create and this node's budget row.
+    /// Checks the fences and the accepted create.
     fn sidecars_read(&mut self, result: IoResult) -> CommitTurn {
         let values = result.values()?;
-        let [raw_budget, accepted_create, rest @ ..] = values.as_slice() else {
+        let [accepted_create, revision, rest @ ..] = values.as_slice() else {
             return Err(UpdateDocumentError::Io(IoError::Unexpected {
                 expected: "the raw sidecar values",
                 got: "fewer values",
             }));
         };
+        self.revision = revision.clone();
         let (fences, opening) = match self.window {
             Some(_) => match rest.split_last() {
                 Some((opening, fences)) => (fences, opening.clone()),
@@ -1093,46 +1056,26 @@ impl UpdateCommitOperation {
                 _ => return Err(UpdateDocumentError::RawLimit),
             };
         }
-        if fences.len() != self.fenced.len() {
+        let keys = self.fence.reads().into_iter().map(|(_, key)| key);
+        let rows: Vec<_> = keys.zip(fences.iter().cloned()).collect();
+        if fences.len() != rows.len() {
             return Err(UpdateDocumentError::Io(IoError::Unexpected {
                 expected: "one fence value per fenced bucket",
                 got: "another count of fence values",
             }));
         }
-        let admitted = self
-            .fenced
-            .iter()
-            .zip(fences)
-            .all(|((_, generation), value)| {
-                aruna_core::placement::fence::admits(value.as_ref(), *generation)
-            });
-        if !admitted {
+        if !self.fence.admits(&rows) {
             return Err(UpdateDocumentError::PlacementFenced);
         }
         let create: MetadataEventRecord = accepted_create
             .as_deref()
             .and_then(|value| postcard::from_bytes(value).ok())
             .ok_or(UpdateDocumentError::RawLimit)?;
-        let quota = self.origin_quota(&create)?;
+        self.origin_quota(&create)?;
         self.accepted_create = Some(create);
-        self.raw_budget = raw_budget
-            .as_deref()
-            .map(postcard::from_bytes::<RawOriginBudget>)
-            .transpose()
-            .map_err(|_| UpdateDocumentError::RawLimit)?;
-        // Within a checkpoint window the log recount replaces the stored row.
-        if self.window.is_some() {
-            self.raw_budget = None;
-        } else if self
-            .raw_budget
-            .as_ref()
-            .is_some_and(|budget| !self.valid_budget(budget, &quota))
-        {
-            return Err(UpdateDocumentError::RawLimit);
-        }
-        let start = self
-            .window
-            .map(|checkpoint| IterStart::At(event_log_key(self.config.document_id, checkpoint)));
+        let start = self.window.map(|checkpoint| {
+            IterStart::At(document_event_key(self.config.document_id, checkpoint))
+        });
         self.stage = CommitStage::History;
         // Size rows stand in for the events, so the budget never decodes the history.
         let sizes = StorageEffect::Iter {
@@ -1148,14 +1091,17 @@ impl UpdateCommitOperation {
     /// Counts the window's history against the budget and writes the update.
     fn history_read(&mut self, result: IoResult) -> CommitTurn {
         let (values, next_start_after) = result.page()?;
-        let (reconstructed, history_events, history_bytes) =
+        let (budget, history_events, history_bytes) =
             self.history_budget(&values, next_start_after.as_ref())?;
-        // Log keys end in the event id, so the last one is the newest event.
+        // Size keys end in the event id, so the last one is the newest event after the create.
+        let create = self.accepted_create.as_ref().map(|create| create.event_id);
         let logged = values
             .last()
             .and_then(|(key, _)| key.get(16..32))
             .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
-            .map_or(Ulid::nil(), Ulid::from_bytes);
+            .map(Ulid::from_bytes)
+            .or(create)
+            .unwrap_or(Ulid::nil());
         // An entry can arrive before its event, and a change has to follow that one as well.
         let current = (self.stored.as_ref()).map_or(logged, |row| logged.max(row.last_event_id));
         if let Some(expected) = self.config.expected_revision
@@ -1171,37 +1117,24 @@ impl UpdateCommitOperation {
         if self.event_id <= current {
             return Err(IoError::Conflict.into());
         }
-        let quota = RawOriginBudget {
-            events: 0,
-            encoded_bytes: 0,
-            ..reconstructed.clone()
-        };
-        if self
-            .raw_budget
-            .as_ref()
-            .is_some_and(|stored| stored != &reconstructed)
-        {
-            return Err(UpdateDocumentError::RawLimit);
-        }
-        self.raw_budget = Some(reconstructed);
-        let next_raw_budget = match self.config.mutation {
+        match self.config.mutation {
             // The checkpoint is the first event of the window it opens.
             UpdateDocumentMutation::Checkpoint => {
-                let checkpoint = self.update_event()?;
-                let bytes = postcard::experimental::serialized_size(checkpoint)
-                    .map_err(|_| UpdateDocumentError::RawLimit)? as u64;
-                RawOriginBudget {
-                    events: 1,
-                    encoded_bytes: bytes,
-                    ..self.window_quota(checkpoint)?
-                }
+                self.window_quota(self.update_event()?)?;
             }
-            _ => self.check_raw_budget(history_events, history_bytes, &quota)?,
-        };
-        let writes = self.update_rows(&next_raw_budget)?;
+            _ => self.check_raw_budget(&budget, history_events, history_bytes)?,
+        }
+        let writes = self.update_rows()?;
         self.stage = CommitStage::Write;
         Ok(Next::Call(IoCall::Write(writes)))
     }
+}
+
+/// The row with the newest revision of a document, which its holders compare.
+fn revision_row(record: &MetadataRegistryRecord) -> (&'static str, Key) {
+    let document_id = record.document_id;
+    let target = DocumentTarget::MetadataDocumentLifecycle { document_id };
+    shard_revision_read(&target, &record.placement)
 }
 
 /// The batch source a mutation plans from; a checkpoint plans none.

@@ -5,12 +5,14 @@
 use std::collections::HashMap;
 use std::time::UNIX_EPOCH;
 
+use aruna_core::errors::{StorageError, StorageReadError};
 use aruna_core::jobs::WireArtifact;
 use aruna_core::structs::checksum::HASH_BLAKE3;
 use aruna_core::structs::execution::job::input::ExportOmissionCounts;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
 use aruna_core::structs::storage::format::StoredFormat;
+use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use futures_util::stream;
 
 use super::*;
@@ -118,16 +120,19 @@ fn artifact_uses_stem() {
 // A verified artifact reads its document for the file name.
 #[test]
 fn ready_artifact_named() {
-    let mut read_op = OwnedArtifactOperation::new(owner(), job_id(), 5);
-    assert!(is_child(&read_op.first().unwrap()));
-    let next = read_op.next(found(Some(export_record(Some(artifact())))));
-    assert!(matches!(next, Ok(Next::Call(IoCall::Read(_)))));
-    let done = read_op.next(IoResult::Values(vec![None])).unwrap();
-    assert!(matches!(
-        done,
-        Next::Done(ArtifactLookup::Ready(ready))
-            if ready.size == 4 && ready.filename.ends_with(".zip") && ready.source().is_some()
-    ));
+    let unanswered = Err(StorageReadError::Storage(StorageError::Timeout));
+    for document in [Ok(None::<MetadataRegistryRecord>), unanswered] {
+        let mut read_op = OwnedArtifactOperation::new(owner(), job_id(), 5);
+        assert!(is_child(&read_op.first().unwrap()));
+        let next = read_op.next(found(Some(export_record(Some(artifact())))));
+        assert!(is_child(&next.unwrap()));
+        let done = read_op.next(child(document)).unwrap();
+        assert!(matches!(
+            done,
+            Next::Done(ArtifactLookup::Ready(ready))
+                if ready.size == 4 && ready.filename.ends_with(".zip") && ready.source().is_some()
+        ));
+    }
 }
 
 // Other jobs and an export that gave up have no artifact, and a running export is pending.

@@ -401,7 +401,7 @@ fn operator_drain() -> OperatorDrainOperation {
 #[test]
 fn drain_republishes_revision() {
     let mut operation = operator_drain();
-    let flag = IoCall::child(SetDrainOperation::new(true));
+    let flag = IoCall::retry(SetDrainOperation::new(true), b"operator-drain");
     assert_eq!(operation.first(), Ok(Next::Call(flag)));
     let answer = operation.next(child::<_, IoError>(Ok(true)));
     assert_eq!(answer, Ok(Next::Call(row_call(node()))));

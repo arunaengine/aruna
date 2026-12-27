@@ -4,11 +4,12 @@
 
 use super::MergeError;
 use aruna_core::admin_documents::{
-    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget, KnownClocks,
 };
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::errors::ConversionError;
 use aruna_core::id::NodeId;
+use aruna_core::id_mint::{IdMint, NewEvent};
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState, decode_reducer_state};
 use aruna_core::storage_entries::{
     conflict_write_entries, reducer_state_entry, stale_conflict_deletes,
@@ -56,15 +57,15 @@ impl Change {
         })
     }
 
-    /// Applies `op` as a new event with the id `event_id`, minted by the merge run.
+    /// Applies `op` as a new event, minted by the merge run.
     pub(super) fn apply(
         &mut self,
         actor: &Actor,
         op: AdminDocumentOperation,
-        event_id: ulid::Ulid,
+        minted: NewEvent,
     ) -> Result<(), MergeError> {
         self.events
-            .push(self.state.apply_operation(actor, op, event_id)?);
+            .push(self.state.apply_operation(actor, op, minted)?);
         Ok(())
     }
 
@@ -76,7 +77,7 @@ impl Change {
         roles: &mut HashMap<RoleId, Role>,
         (handed, held): (&[RoleId], &[RoleId]),
         (survivor, merged): (UserId, UserId),
-        (ids, now_ms): (&mut aruna_core::id_mint::IdMint, u64),
+        (ids, now_ms): (&mut IdMint, u64),
     ) -> Result<(), MergeError> {
         let group = matches!(self.state.target, AdminDocumentTarget::Group { .. });
         for (role_id, user_id, added) in handed
@@ -85,14 +86,10 @@ impl Change {
             .chain(held.iter().map(|role_id| (*role_id, merged, false)))
         {
             if self.unseeded(role_id, group) {
-                self.apply(actor, seed_op(role_id, group), ids.mint(now_ms))?;
+                self.apply(actor, seed_op(role_id, group), ids.mint_event(now_ms))?;
             }
-            let event_id = ids.mint(now_ms);
-            self.apply(
-                actor,
-                assignment_op(role_id, user_id, added, group),
-                event_id,
-            )?;
+            let minted = ids.mint_event(now_ms);
+            self.apply(actor, assignment_op(role_id, user_id, added, group), minted)?;
         }
         let assignments = if group {
             self.state.materialized_group_assignments()
@@ -159,6 +156,8 @@ pub(super) struct Batch {
     pub(super) writes: Vec<(KeySpace, Key, Value)>,
     pub(super) deletes: Vec<(KeySpace, Key)>,
     pub(super) fence: WriteFence,
+    /// What this node knew of the realm before the merge.
+    pub(super) known_clocks: KnownClocks,
 }
 
 impl Batch {
@@ -178,12 +177,17 @@ impl Batch {
         ));
         let generation = self.fence.generation(&realm_id, &placement);
         for event in &change.events {
+            let event_id = event.event_id;
+            let event = match event.target.names_clocks() {
+                true => DocumentOutboxEvent::known_admin(event.clone(), &self.known_clocks),
+                false => DocumentOutboxEvent::admin(event.clone()),
+            };
             let record = new_identified_record(
-                event.event_id,
+                event_id,
                 node_id,
                 document.clone(),
                 Vec::new(),
-                DocumentOutboxEvent::admin(event.clone()),
+                event,
                 placement,
                 false,
             )

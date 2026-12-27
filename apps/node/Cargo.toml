@@ -56,9 +56,9 @@ irokle = { workspace = true }
 
 # The rest
 async-trait = { workspace = true }
+commonstorage = { workspace = true }
 dirs = { workspace = true }
 dotenvy = { workspace = true }
-fjall = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
 iroh = { workspace = true }

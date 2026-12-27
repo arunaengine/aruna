@@ -13,7 +13,7 @@ use aruna_core::effects::Effect;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{COMPUTE_DEPARTURE_KEYSPACE, JOB_RESERVATION_KEYSPACE};
 use aruna_core::node::state::{START_FENCE_KEY, restored_row};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::values;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::membership::left_executions;
@@ -91,6 +91,11 @@ impl RaiseFenceOperation {
 impl Operation for RaiseFenceOperation {
     type Output = ();
     type Error = IoError;
+
+    /// Runs alone when the node starts, before a peer reaches it.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
         Ok(Next::Call(IoCall::Read(vec![restored_row()])))
@@ -203,6 +208,11 @@ impl LiftFenceOperation {
 impl Operation for LiftFenceOperation {
     type Output = bool;
     type Error = IoError;
+
+    /// Only a start or a restore raises the fence, and each pass marks what left.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

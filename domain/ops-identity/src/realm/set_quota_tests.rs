@@ -296,7 +296,7 @@ fn write_keeps_newer() {
     assert_eq!(written.quota, custom_quota());
     let state = aruna_core::reducer::decode_reducer_state(&value_of(&reducer_key)).unwrap();
     assert!(state.applied_event_ids.contains(&prior.event_id));
-    assert_eq!(state.applied_event_ids.len(), 3);
+    assert_eq!(state.applied_event_ids.len(), 2);
 
     let Ok(Next::Then { output, .. }) = write.next(IoResult::Done) else {
         panic!("expected the config with the drain wake");
@@ -476,6 +476,7 @@ fn quota_conflict_state(
             origin_node_id: origin,
             origin_seq: 1,
             observed: AdminDocumentClock::default(),
+            known_clocks: None,
             actor: actor(seed, realm_id),
             op: AdminDocumentOperation::ConfigQuotaSet { quota },
         };
@@ -487,7 +488,7 @@ fn quota_conflict_state(
 }
 
 #[test]
-fn conflicted_quota_skipped() {
+fn latest_quota_applied() {
     let realm_id = RealmId::from_bytes([9; 32]);
     let quota_a = QuotaConfig {
         default_quota_bytes: Some(1_000),
@@ -497,21 +498,10 @@ fn conflicted_quota_skipped() {
         default_quota_bytes: Some(2_000),
         ..QuotaConfig::default()
     };
-    let state = quota_conflict_state(realm_id, quota_a, quota_b);
-    assert!(state.conflicts.contains_key(CONFIG_QUOTA_PATH));
-    assert!(state.materialized_realm_quota().is_none());
-
-    let original = QuotaConfig {
-        default_quota_bytes: Some(42),
-        ..QuotaConfig::default()
-    };
+    let state = quota_conflict_state(realm_id, quota_a, quota_b.clone());
     let mut document = RealmConfigDocument::new(realm_id, Vec::new(), 3);
-    document.quota = original.clone();
     apply_reducer_quota(&mut document, &state);
-    assert_eq!(
-        document.quota, original,
-        "conflicted quota path must not clobber the stored quota"
-    );
+    assert_eq!(document.quota, quota_b);
 }
 
 #[test]
@@ -534,6 +524,7 @@ fn materialized_quota_applied() {
             origin_node_id: iroh::SecretKey::from_bytes(&[1; 32]).public(),
             origin_seq: 1,
             observed: AdminDocumentClock::default(),
+            known_clocks: None,
             actor: actor(1, realm_id),
             op: AdminDocumentOperation::ConfigQuotaSet {
                 quota: quota.clone(),

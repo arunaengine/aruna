@@ -9,7 +9,7 @@ use aruna_compute::registry::ExecutorRegistry;
 use aruna_core::backoff::conflict_backoff;
 use aruna_core::calls::CallRun;
 use aruna_core::compute::offer::BackendLimits;
-use aruna_core::effects::{BlobEffect, Effect, StorageEffect};
+use aruna_core::effects::{BlobEffect, Effect, GroupForm, StorageEffect};
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::heartbeat::{Heard, HeldHeartbeat, Here, MAX_HEARTBEAT_AGE};
@@ -32,9 +32,11 @@ use futures_util::future::BoxFuture;
 use std::any::{type_name, type_name_of_val};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
+use std::panic::resume_unwind;
 use std::pin::Pin;
 use std::time::Duration;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{Instrument, debug, debug_span, error, trace, warn};
 
@@ -46,17 +48,20 @@ use crate::recorder;
 mod groups;
 #[path = "holds.rs"]
 mod holds;
+#[path = "sets.rs"]
+mod sets;
 #[path = "transactions.rs"]
 mod transactions;
 
 use groups::{GroupEnd, run_group};
-use holds::{holding, take_hold};
+use holds::{holding, holds_nothing, take_hold};
 use transactions::{
     TransactionEffect, TransactionTracker, abort_leaked_transaction, commit_done, extend_unblocked,
     transaction_effect,
 };
 
 pub use aruna_core::calls::HangLimits;
+pub(crate) use sets::graph_call;
 
 /// Drives an operation under one wall-clock deadline. Cleanup after expiry is
 /// bounded and unresolved transaction ownership is handed to storage.
@@ -144,7 +149,8 @@ async fn run_machine<P: Operation>(
         },
         None => take_hold(context, scope).await,
     };
-    let mut run = ParentRun(&mut operation, None);
+    let series = context.storage_handle.author_series();
+    let mut run = ParentRun(&mut operation, None, series);
     let label = deadline.map(|_| operation_name);
     // Heap the effect loop: an adapter may drive another operation inline, and
     // nested effect-loop futures otherwise stack up in one caller's future.
@@ -682,12 +688,13 @@ fn delivery(record: Option<u64>, event: &Event) -> u64 {
 }
 
 /// Parent adapter: the operation borrows, while typed finalization stays in the
-/// parent entry points. The second field is the run's record number when recording is on.
-struct ParentRun<'a, P: Operation>(&'a mut CallRun<P>, Option<u64>);
+/// parent entry points. The second field is the run's record number when recording is on, the
+/// third the series in which this node numbers its events.
+struct ParentRun<'a, P: Operation>(&'a mut CallRun<P>, Option<u64>, u32);
 
 impl<P: Operation> Drive for ParentRun<'_, P> {
     fn start(&mut self) -> Effects {
-        let (now, entropy) = clock::start_stamp();
+        let (now, entropy) = clock::start_stamp(self.2);
         self.1 = recorder::begin(type_name::<CallRun<P>>(), now, &*self.0, entropy);
         self.0.stamp(now);
         self.0.seed(entropy);
@@ -710,12 +717,12 @@ impl<P: Operation> Drive for ParentRun<'_, P> {
 }
 
 /// Suboperation adapter: a boxed child yields an event from `finalize` instead
-/// of a typed result. The second field is the run's record number when recording is on.
-struct SubRun<'a>(&'a mut dyn SubOperation, Option<u64>);
+/// of a typed result. The other fields are those of [`ParentRun`].
+struct SubRun<'a>(&'a mut dyn SubOperation, Option<u64>, u32);
 
 impl Drive for SubRun<'_> {
     fn start(&mut self) -> Effects {
-        let (now, entropy) = clock::start_stamp();
+        let (now, entropy) = clock::start_stamp(self.2);
         let name = type_name_of_val(&*self.0);
         self.1 = recorder::begin(name, now, &*self.0, entropy);
         self.0.stamp(now);
@@ -745,6 +752,26 @@ type Dispatch<'a> = dyn Fn(Effect, Option<Instant>) -> BoxFuture<'a, Event> + Se
 fn adapter_dispatch(context: &DriverContext, depth: usize) -> Box<Dispatch<'_>> {
     let limits = hang_limits();
     Box::new(move |effect, until| Box::pin(dispatch_bounded(effect, context, depth, until, limits)))
+}
+
+/// Dispatches as [`adapter_dispatch`] does, each effect on a task of its own. The task is stopped
+/// once nobody waits for it any more, which it may outlive for a moment.
+fn task_dispatch(context: &DriverContext, depth: usize) -> Box<Dispatch<'_>> {
+    let limits = hang_limits();
+    Box::new(move |effect, until| {
+        let context = context.clone();
+        let run = async move { dispatch_bounded(effect, &context, depth, until, limits).await };
+        let mut task = JoinSet::new();
+        task.spawn(run.in_current_span());
+        Box::pin(async move {
+            match task.join_next().await {
+                Some(Ok(event)) => event,
+                Some(Err(error)) if error.is_panic() => resume_unwind(error.into_panic()),
+                // Only a runtime that ends cancels a task somebody waits for.
+                _ => std::future::pending().await,
+            }
+        })
+    })
 }
 
 static HANG_LIMITS: std::sync::RwLock<HangLimits> = std::sync::RwLock::new(HangLimits::DEFAULT);
@@ -852,7 +879,10 @@ async fn drive_effects(
                 state.mark_expired();
             }
             if let Effect::Group(group) = effect {
-                let dispatch = adapter_dispatch(context, depth);
+                let dispatch = match group.form {
+                    GroupForm::Tasks if holds_nothing() => task_dispatch(context, depth),
+                    _ => adapter_dispatch(context, depth),
+                };
                 let run = run_group(executable, group, dispatch, context, deadline, &mut state);
                 match Box::pin(run).await {
                     GroupEnd::Stepped(effects) => {
@@ -981,7 +1011,8 @@ pub(crate) fn drive_suboperation<'a>(
                 let _ = operation.abort();
                 return operation.finalize();
             };
-            let mut run = SubRun(operation.as_mut(), None);
+            let series = context.storage_handle.author_series();
+            let mut run = SubRun(operation.as_mut(), None, series);
             let effects = drive_effects(&mut run, context, depth, deadline, None);
             let mut state = holding(scope, effects).await;
 
@@ -1085,3 +1116,7 @@ where
 #[cfg(test)]
 #[path = "driver_tests.rs"]
 mod test;
+
+#[cfg(test)]
+#[path = "staged_tests.rs"]
+mod staged_test;

@@ -314,6 +314,110 @@ fn snapshot_reads_only() {
     assert_eq!(operation.finalize(), Err(refused));
 }
 
+/// Runs the child that `effects` ask for, answering its reads with no row and its changes as done.
+fn run_child(effects: Effects) -> Event {
+    let [Effect::SubOperation(mut child)] = <[Effect; 1]>::try_from(effects.into_vec()).unwrap()
+    else {
+        panic!("a child is asked for");
+    };
+    let mut effects = child.start();
+    while let Some(Effect::Storage(effect)) = effects.pop() {
+        let answer = match effect {
+            StorageEffect::BatchRead { .. } => StorageEvent::BatchReadResult {
+                values: vec![(key("a"), None)],
+            },
+            _ => StorageEvent::BatchWriteResult {
+                entries: Vec::new(),
+            },
+        };
+        effects = child.step(Event::Storage(answer));
+    }
+    child.finalize()
+}
+
+// A child's rows count for its caller: what it read may have changed since, and what it changes
+// without a transaction may rest on what its caller read. After the outcome nothing protects a
+// change either.
+#[test]
+fn child_access_counted() {
+    let write = || IoCall::Write(vec![("rows", key("a"), key("1"))]);
+    let refused = |result: Result<_, IoError>| match result {
+        Err(IoError::Unexpected { got, .. }) => got.ends_with("::Script"),
+        _ => false,
+    };
+    let mut reads = run(
+        script(vec![IoCall::child(script(vec![read_a()])), write()]),
+        false,
+    );
+    let child = run_child(reads.start());
+    assert!(reads.step(child).is_empty());
+    assert!(refused(reads.finalize()));
+
+    let changing = IoCall::child(script(vec![write()]));
+    let mut changes = run(script(vec![read_a(), changing]), false);
+    changes.start();
+    let read = StorageEvent::BatchReadResult {
+        values: vec![(key("a"), None)],
+    };
+    let child = run_child(changes.step(Event::Storage(read)));
+    assert!(changes.step(child).is_empty());
+    assert!(refused(changes.finalize()));
+
+    let mut after = script(vec![read_a()]);
+    after.then = vec![write()];
+    let mut after = run(after, false);
+    after.start();
+    let read = StorageEvent::BatchReadResult {
+        values: vec![(key("a"), None)],
+    };
+    assert!(after.step(Event::Storage(read)).is_empty());
+    assert!(refused(after.finalize()));
+}
+
+// Without a transaction a change after a read rests on rows that may have changed since, so it
+// is refused, also as an effect or in a group; `Separate` allows it.
+#[test]
+fn late_change_refused() {
+    let write = || IoCall::Write(vec![("rows", key("a"), key("1"))]);
+    let effect = || {
+        storage(StorageEffect::Delete {
+            key_space: "rows",
+            key: key("a"),
+            txn_id: None,
+        })
+    };
+    let group = IoCall::Group(EffectGroup {
+        members: vec![effect()],
+        limit: 1,
+        form: GroupForm::Window,
+    });
+    let read = || {
+        Event::Storage(StorageEvent::BatchReadResult {
+            values: vec![(key("a"), None)],
+        })
+    };
+    for change in [write(), IoCall::Effect(Box::new(effect())), group] {
+        let mut refused = run(script(vec![read_a(), change]), false);
+        assert_eq!(refused.start().len(), 1);
+        assert!(refused.step(read()).is_empty());
+        assert!(matches!(
+            refused.finalize(),
+            Err(IoError::Unexpected { got, .. }) if got.ends_with("::Script")
+        ));
+    }
+    let mut separate = script(vec![read_a(), write()]);
+    separate.mode = TransactionMode::Separate;
+    let mut separate = CallRun::new(separate);
+    separate.start();
+    assert_eq!(separate.step(read()).len(), 1);
+    let mut blind = run(script(vec![write(), read_a()]), false);
+    assert_eq!(blind.start().len(), 1);
+    let written = Event::Storage(StorageEvent::BatchWriteResult {
+        entries: Vec::new(),
+    });
+    assert_eq!(blind.step(written).len(), 1);
+}
+
 #[test]
 fn direct_pages_syncs() {
     let page = IoCall::Page {
@@ -405,39 +509,54 @@ fn finished() -> GroupEvent {
     }
 }
 
+// A call and a further group of the same form join the open window.
 #[test]
 fn window_adds_members() {
-    let window = IoCall::Group(EffectGroup {
-        members: vec![Effect::Delay(Duration::from_secs(1))],
-        limit: 2,
-        form: GroupForm::Window,
-    });
-    let mut procedure = script(vec![window]);
-    procedure.on_member = Some(IoCall::Delay(Duration::from_secs(2)));
-    let mut operation = run(procedure, false);
-    assert!(matches!(operation.start().as_slice(), [Effect::Group(_)]));
-    let first = GroupEvent::Member {
-        index: 0,
-        result: GroupResult::Done(Box::new(Event::Delayed)),
-    };
-    let effects = operation.step(Event::Group(first));
-    assert_eq!(
-        effects.as_slice(),
-        &[Effect::Delay(Duration::from_secs(2))],
-        "the call joins the open window"
-    );
-    let second = GroupEvent::Member {
-        index: 1,
-        result: GroupResult::Done(Box::new(Event::Delayed)),
-    };
-    assert!(operation.step(Event::Group(second)).is_empty());
-    assert!(!operation.is_complete());
-    assert!(operation.step(Event::Group(GroupEvent::Closed)).is_empty());
-    let Ok(seen) = operation.finalize() else {
-        panic!("the window run finishes");
-    };
-    assert_eq!(seen.len(), 3);
-    assert_eq!(seen[2], IoResult::Group(GroupEvent::Closed));
+    let forms = [GroupForm::Window, GroupForm::Tasks];
+    for (form, grouped) in forms
+        .into_iter()
+        .flat_map(|form| [(form, false), (form, true)])
+    {
+        let window = IoCall::Group(EffectGroup {
+            members: vec![Effect::Delay(Duration::from_secs(1))],
+            limit: 2,
+            form,
+        });
+        let mut procedure = script(vec![window]);
+        let later = Duration::from_secs(2);
+        procedure.on_member = Some(match grouped {
+            true => IoCall::Group(EffectGroup {
+                members: vec![Effect::Delay(later)],
+                limit: 2,
+                form,
+            }),
+            false => IoCall::Delay(later),
+        });
+        let mut operation = run(procedure, false);
+        assert!(matches!(operation.start().as_slice(), [Effect::Group(_)]));
+        let first = GroupEvent::Member {
+            index: 0,
+            result: GroupResult::Done(Box::new(Event::Delayed)),
+        };
+        let effects = operation.step(Event::Group(first));
+        assert_eq!(
+            effects.as_slice(),
+            &[Effect::Delay(later)],
+            "the call joins the open window"
+        );
+        let second = GroupEvent::Member {
+            index: 1,
+            result: GroupResult::Done(Box::new(Event::Delayed)),
+        };
+        assert!(operation.step(Event::Group(second)).is_empty());
+        assert!(!operation.is_complete());
+        assert!(operation.step(Event::Group(GroupEvent::Closed)).is_empty());
+        let Ok(seen) = operation.finalize() else {
+            panic!("the window run finishes");
+        };
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[2], IoResult::Group(GroupEvent::Closed));
+    }
 }
 
 #[test]
@@ -1145,4 +1264,108 @@ fn reads_task_events() {
         got: "IoResult::Woke",
     };
     assert_eq!(IoResult::Woke.task(), Err(refused));
+}
+
+fn stage() -> Effect {
+    Effect::Metadata(MetadataEffect::StageGraphs {
+        changes: vec![MetadataEffect::DeleteGraph {
+            graph_iri: "urn:graph".to_string(),
+        }],
+        records: Vec::new(),
+    })
+}
+
+fn staged(txn_id: TxnId) -> Event {
+    Event::Metadata(MetadataEvent::GraphsStaged {
+        txn_id,
+        answers: Vec::new(),
+    })
+}
+
+// The transaction of staged graph changes becomes the one of the run: its rows join it, its
+// outcome commits it and its failure aborts it.
+#[test]
+fn run_owns_stage() {
+    let write = || IoCall::Write(vec![("rows", key("a"), key("b"))]);
+    let begun = || {
+        let calls = vec![IoCall::from(stage()), read_a(), write()];
+        let mut operation = run(script(calls), true);
+        assert_eq!(operation.start().as_slice(), &[stage()]);
+        let read = StorageEffect::BatchRead {
+            reads: vec![("rows", key("a"))],
+            txn_id: Some(txn()),
+        };
+        assert_eq!(operation.step(staged(txn())).as_slice(), &[storage(read)]);
+        operation
+    };
+    let values = |values| Event::Storage(StorageEvent::BatchReadResult { values });
+    let mut operation = begun();
+    let joined = StorageEffect::BatchWrite {
+        writes: vec![("rows", key("a"), key("b"))],
+        txn_id: Some(txn()),
+    };
+    let read = values(vec![(key("a"), None)]);
+    assert_eq!(operation.step(read).as_slice(), &[storage(joined)]);
+    let entries = vec![("rows", key("a"))];
+    let written = Event::Storage(StorageEvent::BatchWriteResult { entries });
+    let commit = StorageEffect::CommitTransaction { txn_id: txn() };
+    assert_eq!(operation.step(written).as_slice(), &[storage(commit)]);
+
+    let mut operation = begun();
+    let abort = StorageEffect::AbortTransaction { txn_id: txn() };
+    let short = values(Vec::new());
+    assert_eq!(operation.step(short).as_slice(), &[storage(abort)]);
+}
+
+// A stage the graph store refused begins nothing, so the next storage call opens a transaction.
+#[test]
+fn refused_stage_opens() {
+    let mut operation = run(script(vec![IoCall::from(stage()), read_a()]), true);
+    operation.start();
+    let refused = Event::Metadata(MetadataEvent::Error {
+        graph_iri: None,
+        error: crate::metadata::MetadataError::HandleMissing,
+    });
+    let start = storage(StorageEffect::StartTransaction { read: false });
+    assert_eq!(operation.step(refused).as_slice(), &[start]);
+}
+
+// Staged changes a run could not commit with its rows are refused before anyone stages them.
+#[test]
+fn misplaced_stage_refused() {
+    let refused = |operation: CallRun<Script>| {
+        let error = operation.finalize().unwrap_err();
+        let expected = "MetadataEffect::StageGraphs";
+        assert!(matches!(error, IoError::Unexpected { got, .. } if got == expected));
+    };
+    for mode in [
+        TransactionMode::None,
+        TransactionMode::Separate,
+        TransactionMode::ReadSnapshot,
+    ] {
+        let mut alone = script(vec![IoCall::from(stage())]);
+        alone.mode = mode;
+        let mut operation = CallRun::new(alone);
+        assert!(operation.start().is_empty(), "{mode:?}");
+        refused(operation);
+    }
+    let mut late = run(script(vec![read_a(), IoCall::from(stage())]), true);
+    late.start();
+    late.step(started());
+    let read = StorageEvent::BatchReadResult {
+        values: vec![(key("a"), None)],
+    };
+    let abort = StorageEffect::AbortTransaction { txn_id: txn() };
+    let ended = late.step(Event::Storage(read));
+    assert_eq!(ended.as_slice(), &[storage(abort)]);
+    refused(late);
+
+    let group = EffectGroup {
+        members: vec![stage()],
+        limit: 1,
+        form: GroupForm::Window,
+    };
+    let mut grouped = run(script(vec![IoCall::Group(group)]), true);
+    assert!(grouped.start().is_empty());
+    refused(grouped);
 }

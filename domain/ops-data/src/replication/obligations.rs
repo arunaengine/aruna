@@ -356,6 +356,11 @@ impl Operation for RetireObligationsOperation {
     type Output = ();
     type Error = BlobQueueError;
 
+    /// Only the one queue pass of this node moves the cursor.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Turn<()> {
         if self.obligations.is_empty() && self.jobs.is_empty() {
             if self.cursor.0 == self.cursor.1 {
@@ -719,8 +724,9 @@ impl WriteJobsOperation {
             return self.queue_relationships();
         }
         self.step = LiveStep::Members;
-        let persist = PersistJobsOperation::new(members, None);
-        Ok(Next::Call(IoCall::child(persist)))
+        Ok(Next::Call(
+            PersistJobsOperation::new(members, None).into_call(),
+        ))
     }
 
     fn queue_relationships(&mut self) -> Turn<LiveRepairWrite> {
@@ -745,8 +751,9 @@ impl WriteJobsOperation {
         }
         let continuation = (!self.cursor.relationships_complete).then(|| self.cursor.clone());
         self.step = LiveStep::Relationships;
-        let persist = PersistJobsOperation::new(jobs, continuation);
-        Ok(Next::Call(IoCall::child(persist)))
+        Ok(Next::Call(
+            PersistJobsOperation::new(jobs, continuation).into_call(),
+        ))
     }
 }
 
@@ -933,7 +940,7 @@ impl ExistingJobsOperation {
 }
 
 /// Queues the jobs a stored job does not already cover.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct PersistJobsOperation {
     jobs: Vec<BlobJobRecord>,
     continuation: Option<LiveReplicationContinuation>,
@@ -943,6 +950,10 @@ struct PersistJobsOperation {
 impl Operation for PersistJobsOperation {
     type Output = LiveRepairWrite;
     type Error = BlobQueueError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 
     fn first(&mut self) -> Turn<LiveRepairWrite> {
         if self.jobs.is_empty() {
@@ -990,6 +1001,11 @@ impl PersistJobsOperation {
             continuation,
             writing: None,
         }
+    }
+
+    fn into_call(self) -> IoCall {
+        let seed = self.jobs.first().map(|job| job.job_id.to_bytes());
+        IoCall::retry(self, &seed.unwrap_or_default())
     }
 
     fn finish(&mut self, queued: usize) -> Turn<LiveRepairWrite> {
@@ -1134,12 +1150,48 @@ fn no_progress() -> LiveRepairWrite {
 #[cfg(test)]
 mod step_tests {
     use super::*;
+    use aruna_core::structs::identity::auth::AuthContext;
+    use aruna_core::structs::identity::realm::RealmId;
+    use aruna_core::structs::storage::replication_queue::ReplicationMode;
+    use aruna_core::structs::storage::replication_queue::{
+        ReplicateScopeInput, ReplicateScopeTarget,
+    };
+    use aruna_runner::driver::{DriverContext, drive_retry};
+    use aruna_runner::testing::{assert_serial, write_entries};
+    use ulid::Ulid;
 
     fn empty_page() -> IoResult {
         IoResult::Page {
             rows: Vec::new(),
             next: None,
         }
+    }
+
+    // A job that failed and waits while a change queues its own stays.
+    #[tokio::test]
+    async fn failed_job_stays() {
+        let input = ReplicateScopeInput {
+            bucket: "bucket".to_string(),
+            target: ReplicateScopeTarget::Bucket,
+            target_node_id: iroh::SecretKey::from_bytes(&[2; 32]).public(),
+            auth_context: AuthContext::new(Default::default(), RealmId::from_bytes([1; 32])),
+            replicate_delete_markers: true,
+            mode: ReplicationMode::Live,
+        };
+        let job = BlobJobRecord::new(input, None, 5, Ulid::from_parts(1, 1));
+        let failed = BlobJobRecord {
+            attempts: 2,
+            ..job.clone()
+        };
+        let queue = async |context: DriverContext| {
+            let persist = || PersistJobsOperation::new(vec![job.clone()], None);
+            drive_retry(persist, &context, b"jobs").await.unwrap();
+        };
+        let fail = async |context: DriverContext| {
+            let rows = vec![blob_job_entry(&failed).unwrap()];
+            write_entries(&context.storage_handle, rows).await;
+        };
+        assert_serial(&[], queue, fail).await;
     }
 
     #[test]

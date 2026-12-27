@@ -520,19 +520,18 @@ fn saturated_duplicate_progresses() {
 
     for _ in 0..4 {
         let depth = MAX_PAGINATION_DEPTH;
-        let a_limit = resume_fetch_limit(&resume, node_id(1), 1, depth);
-        let b_limit = resume_fetch_limit(&resume, node_id(2), 1, depth);
-        let a_page: Vec<_> = a_hits.iter().take(a_limit).cloned().collect();
-        let b_page: Vec<_> = b_hits.iter().take(b_limit).cloned().collect();
+        let limit = resume_fetch_limit(&resume, 1, depth);
+        let a_page: Vec<_> = a_hits.iter().take(limit).cloned().collect();
+        let b_page: Vec<_> = b_hits.iter().take(limit).cloned().collect();
         let node_results = vec![
             NodeSearchResult {
                 node_id: node_id(1),
-                saturated: a_page.len() >= a_limit,
+                saturated: a_page.len() >= limit,
                 hits: a_page,
             },
             NodeSearchResult {
                 node_id: node_id(2),
-                saturated: b_page.len() >= b_limit,
+                saturated: b_page.len() >= limit,
                 hits: b_page,
             },
         ];
@@ -592,15 +591,13 @@ fn paginate_stops_depth() {
 }
 
 #[test]
-fn resume_defaults_deepest() {
+fn resume_uses_deepest() {
     let mut resume = HashMap::new();
     resume.insert(node_id(1), 4);
     resume.insert(node_id(2), 7);
-    assert_eq!(resume_fetch_limit(&resume, node_id(1), 3, 1000), 7);
-    // Unknown node uses the deepest known resume plus a page.
-    assert_eq!(resume_fetch_limit(&resume, node_id(9), 3, 1000), 10);
+    assert_eq!(resume_fetch_limit(&resume, 3, 1000), 10);
     // Empty resume is the first-page case.
-    assert_eq!(resume_fetch_limit(&HashMap::new(), node_id(9), 3, 1000), 3);
+    assert_eq!(resume_fetch_limit(&HashMap::new(), 3, 1000), 3);
     // Depth cap clamps the fetch.
-    assert_eq!(resume_fetch_limit(&resume, node_id(2), 100, 25), 25);
+    assert_eq!(resume_fetch_limit(&resume, 100, 25), 25);
 }

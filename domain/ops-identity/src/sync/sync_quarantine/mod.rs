@@ -65,7 +65,7 @@ pub struct QuarantinePruneResult {
     pub usage: SyncQuarantineUsage,
 }
 
-/// One bounded page of rows in key order (`topic || actor || actor_seq`).
+/// One bounded page of rows in key order (`topic || actor || actor_seq || position`).
 fn page_call(request: &QuarantinePageRequest) -> IoCall {
     let limit = request
         .limit

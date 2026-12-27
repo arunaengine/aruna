@@ -5,20 +5,20 @@
 use crate::explorer::ExplorerError;
 use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
 use aruna_core::structs::identity::node_state::PersistedNodeState;
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, Readable};
+use commonstorage::{Database, Readable};
 
 pub(crate) mod cursor_repair;
 pub(crate) mod floor_repair;
 pub(crate) mod node_layout;
 pub(crate) mod topic_purge;
-mod topic_rows;
+pub(crate) mod topic_rows;
 
 /// The node state, with the realm and the secret the node derives its sealing keys from.
-pub(crate) fn node_state(
-    db: &OptimisticTxDatabase,
-) -> Result<Option<PersistedNodeState>, ExplorerError> {
-    let rows = db.keyspace(NODE_STATE_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let Some(value) = db.read_tx().get(&rows, NODE_STATE_KEY)? else {
+pub(crate) fn node_state(db: &Database) -> Result<Option<PersistedNodeState>, ExplorerError> {
+    let Some(rows) = db.existing_keyspace(NODE_STATE_KEYSPACE)? else {
+        return Ok(None);
+    };
+    let Some(value) = db.snapshot().get(&rows, NODE_STATE_KEY)? else {
         return Ok(None);
     };
     let state = postcard::from_bytes::<PersistedNodeState>(&value)
@@ -32,31 +32,28 @@ fn decode_error(name: &str, key: &[u8], error: impl std::fmt::Display) -> Explor
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::fixtures::open_database;
     use aruna_core::structs::identity::realm::RealmId;
-    use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, Readable};
+    use commonstorage::{KeyspaceOptions, Readable};
     use std::collections::BTreeMap;
     use std::path::Path;
 
     const REALM: RealmId = RealmId([3u8; 32]);
 
     pub(super) fn write(path: &Path, keyspace: &str, entries: Vec<(&[u8], Vec<u8>)>) {
-        let db = OptimisticTxDatabase::builder(path).open().unwrap();
-        let keyspace = db
-            .keyspace(keyspace, KeyspaceCreateOptions::default)
-            .unwrap();
-        let mut txn = db.write_tx().unwrap();
+        let db = open_database(path);
+        let keyspace = db.keyspace(keyspace, KeyspaceOptions::default()).unwrap();
+        let mut txn = db.transaction().unwrap();
         for (key, value) in entries {
             txn.insert(keyspace.clone(), key, value);
         }
-        txn.commit().unwrap().unwrap();
+        txn.commit().unwrap();
     }
 
     pub(super) fn read(path: &Path, keyspace: &str) -> BTreeMap<Vec<u8>, Vec<u8>> {
-        let db = OptimisticTxDatabase::builder(path).open().unwrap();
-        let keyspace = db
-            .keyspace(keyspace, KeyspaceCreateOptions::default)
-            .unwrap();
-        db.read_tx()
+        let db = open_database(path);
+        let keyspace = db.keyspace(keyspace, KeyspaceOptions::default()).unwrap();
+        db.snapshot()
             .iter(&keyspace)
             .map(|entry| {
                 let (key, value) = entry.into_inner().unwrap();

@@ -89,6 +89,11 @@ impl Operation for RemoveImportOperation {
     type Output = ();
     type Error = ImportRuleError;
 
+    /// The rule is gone, and every writer below its id checks the rule first.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> RemoveTurn {
         match self.group_id {
             Some(group_id) => {

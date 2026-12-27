@@ -110,10 +110,11 @@ impl Operation for SubmitJobOperation {
     type Output = SubmitJobResult;
     type Error = SubmitJobError;
 
+    /// Without checks only the rows of a new job are written.
     fn transaction(&self) -> TransactionMode {
         match self.checks() {
             true => TransactionMode::Write,
-            false => TransactionMode::None,
+            false => TransactionMode::Separate,
         }
     }
 

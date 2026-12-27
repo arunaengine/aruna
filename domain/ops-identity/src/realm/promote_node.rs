@@ -346,6 +346,7 @@ mod tests {
     use aruna_core::events::{Event, MetadataAnswer, NetEvent};
     use aruna_core::keyspaces::AUTH_KEYSPACE;
     use aruna_core::metadata::protocol::decode_message;
+    use aruna_core::operation::TransactionMode;
     use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmId};
     use aruna_core::types::{Key, KeySpace, Value};
     use aruna_core::user::id::UserId;
@@ -564,6 +565,10 @@ mod tests {
     impl Operation for Answered {
         type Output = bool;
         type Error = PromoteNodeError;
+
+        fn transaction(&self) -> TransactionMode {
+            TransactionMode::Separate
+        }
 
         fn stamp(&mut self, now_ms: u64) {
             self.operation.stamp(now_ms);

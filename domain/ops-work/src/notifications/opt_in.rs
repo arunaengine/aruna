@@ -12,7 +12,7 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::USER_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::outbound::{OutboundEffect, OutboundEvent};
 use aruna_core::rows::{read_row, values};
 use aruna_core::structs::execution::email::{EMAIL_CATEGORIES, EmailPreference};
@@ -190,6 +190,11 @@ fn written(turn: Result<Next<Vec<u8>>, SettingError>) -> Turn {
 impl Operation for SetEmailOperation {
     type Output = EmailPreference;
     type Error = EmailError;
+
+    /// The setting is a row of its own id; a later change of profile or account comes after it.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

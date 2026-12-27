@@ -7,6 +7,7 @@ mod commit_group;
 pub mod faults;
 pub mod handle;
 mod hot_cache;
+pub mod joined;
 #[cfg(debug_assertions)]
 mod ledger;
 pub mod lifecycle;
@@ -17,13 +18,17 @@ pub mod owner;
 pub mod persistence;
 mod policies;
 mod preimage;
+mod queue_fronts;
 mod rebuild;
 mod records;
 pub mod sealing;
 mod shutdown;
+mod staged;
 mod telemetry;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_attached;
 #[cfg(test)]
 mod tests_cache;
 #[cfg(test)]
@@ -33,7 +38,11 @@ mod tests_config;
 #[cfg(test)]
 mod tests_counters;
 #[cfg(test)]
+mod tests_fronts;
+#[cfg(test)]
 mod tests_health;
+#[cfg(test)]
+mod tests_joined;
 #[cfg(test)]
 mod tests_memory;
 #[cfg(test)]

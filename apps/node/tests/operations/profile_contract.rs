@@ -73,18 +73,25 @@ async fn check_profile(
     drive(check, context).await.map(profile_verdict)
 }
 
+/// The node of [`build_context`], which has no network handle to tell it.
+fn accepting_node() -> aruna_core::id::NodeId {
+    iroh::SecretKey::from_bytes(&[77u8; 32]).public()
+}
+
 async fn load_validation_status(
     context: &DriverContext,
     document_id: Ulid,
 ) -> Result<Option<ProfileValidationStatus>, MetadataError> {
-    drive(StoredStatusOperation::new(document_id), context).await
+    let status = StoredStatusOperation::new(document_id, Some(accepting_node()));
+    drive(status, context).await
 }
 
 async fn current_validation_status(
     context: &DriverContext,
     record: &MetadataRegistryRecord,
 ) -> Result<ProfileValidationStatus, MetadataError> {
-    drive(ValidationStatusOperation::new(record.clone()), context).await
+    let status = ValidationStatusOperation::new(Some(accepting_node()), record.clone());
+    drive(status, context).await
 }
 
 async fn revalidate_current(
@@ -1704,12 +1711,12 @@ async fn build_context(
     let metadata_dir = tempfile::tempdir()?;
     let storage = MemoryStorage::open();
     let realm_id = RealmId([77u8; 32]);
-    let node_id = iroh::SecretKey::from_bytes(&[77u8; 32]).public();
+    let node_id = accepting_node();
     let graph = aruna_rdf_graph::GraphHandle::open(
         metadata_dir.path(),
         node_id,
         None,
-        None,
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default().with_validation_disabled(validator_disabled),
     )?;
     storage.install_metadata_indexes(metadata_dir.path());

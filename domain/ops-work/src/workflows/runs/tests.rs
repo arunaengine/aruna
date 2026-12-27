@@ -16,7 +16,7 @@ use aruna_core::keyspaces::{
     APPLETS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, REALM_CONFIG_KEYSPACE, RUN_EVENT_KEYSPACE,
     RUN_LOG_KEYSPACE, WORKFLOW_CRATE_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::{
     InputMode, InputSelection, InputSource, OutputDestination, WORKFLOW_CONTROL_TAG,
@@ -1076,6 +1076,10 @@ impl Operation for FirstPage {
     type Output = ();
     type Error = CatalogError;
 
+    fn transaction(&self) -> TransactionMode {
+        self.delete.transaction()
+    }
+
     fn first(&mut self) -> Result<Next<()>, CatalogError> {
         self.delete.first()
     }
@@ -1604,6 +1608,18 @@ pub(super) fn changed_task(record: &WorkflowRunRecord, state: RunState) -> Workf
             error: None,
         },
     )
+}
+
+// Two ends of a run may publish its crate; an id that comes after a failed one names no document.
+#[test]
+fn late_crate_unlinked() {
+    let mut run = sample_run();
+    run.state = RunState::Succeeded;
+    run.provenance_crate = true;
+    run.provenance_status = Some("failed".into());
+    let claim = RunChange::CrateId(Ulid::from_bytes([7; 16]));
+    super::change_run(&mut run, claim, 1, &mut Vec::new()).unwrap();
+    assert_eq!(run.crate_document(), None);
 }
 
 pub(super) fn sample_run() -> WorkflowRunRecord {

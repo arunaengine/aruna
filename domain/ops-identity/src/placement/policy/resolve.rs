@@ -6,7 +6,7 @@
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::POLICY_CACHE_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::values;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::policy::{PlacementPolicyRef, VerifiedPolicy};
@@ -69,6 +69,11 @@ enum ResolveState {
 impl Operation for ResolvePolicyOperation {
     type Output = ResolvedPolicy;
     type Error = ReadPolicyError;
+
+    /// Only hints are evicted, and a lost one is asked for again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> ResolveTurn {
         let read = (POLICY_CACHE_KEYSPACE, cache_key(&self.config.policy_ref));
@@ -591,6 +596,10 @@ mod tests {
     impl Operation for FetchedResolve {
         type Output = ResolvedPolicy;
         type Error = ReadPolicyError;
+
+        fn transaction(&self) -> TransactionMode {
+            self.resolve.transaction()
+        }
 
         fn first(&mut self) -> ResolveTurn {
             self.resolve.first()

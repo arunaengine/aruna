@@ -30,11 +30,11 @@ fn apply_operation_event() {
         .unwrap();
 
     assert_eq!(first.origin_seq, 1);
-    assert_eq!(first.observed.sequence_for(&actor.node_id), 0);
+    assert_eq!(first.observed.sequence_for(actor.node_id), 0);
     assert_eq!(second.origin_seq, 2);
-    assert_eq!(second.observed.sequence_for(&actor.node_id), 1);
+    assert_eq!(second.observed.sequence_for(actor.node_id), 1);
     assert!(second.observed.observes(&first.dot()));
-    assert_eq!(state.clock.sequence_for(&actor.node_id), 2);
+    assert_eq!(state.clock.sequence_for(actor.node_id), 2);
     assert_eq!(state.materialized_user_name().as_deref(), Some("Alice"));
     assert_eq!(
         state.materialized_user_attributes().get("department"),
@@ -283,7 +283,7 @@ fn same_origin_converge() {
             ("orcid".to_string(), "0000-0002-1825-0097".to_string()),
         ])
     );
-    assert_eq!(newer_first.clock.sequence_for(&origin), 2);
+    assert_eq!(newer_first.clock.sequence_for(origin), 2);
 }
 
 #[test]

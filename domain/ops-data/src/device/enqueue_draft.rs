@@ -3,12 +3,18 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::effects::Effect;
 use aruna_core::errors::ConversionError;
-use aruna_core::keyspaces::{DEVICE_INTAKE_KEYSPACE, DEVICE_REPLICA_KEYSPACE};
-use aruna_core::metadata::MetadataActor;
+use aruna_core::events::Event;
+use aruna_core::keyspaces::{
+    DEVICE_INTAKE_KEYSPACE, DEVICE_REPLICA_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
+};
+use aruna_core::metadata::{
+    GraphLifecycleRecord, MetadataActor, MetadataBatch, MetadataEffect, MetadataEvent,
+};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::{PrefixPages, read_row};
-use aruna_core::storage_entries::metadata_actor_entry;
+use aruna_core::rows::{PrefixPages, decoded, read_row};
+use aruna_core::storage_entries::{graph_lifecycle_key, metadata_actor_entry};
 use thiserror::Error;
 
 use super::publish_queue::{
@@ -23,6 +29,7 @@ pub struct EnqueueDraftInput {
 
 /// Counts the queue and writes the entry, its fence row, the advanced actor and the edited
 /// replica's count in one transaction while the queue holds fewer than [`MAX_PUBLISH_ENTRIES`].
+/// An edit changes the local graph in the same transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EnqueueDraftOperation {
     input: EnqueueDraftInput,
@@ -30,6 +37,8 @@ pub struct EnqueueDraftOperation {
     actor: Option<MetadataActor>,
     /// The replica the edit changes; its count of pending edits rises with the entry.
     replica: Option<ReplicaRecord>,
+    /// The edit as the local graph takes it.
+    batch: Option<MetadataBatch>,
     /// Issue time of the token that authored the entry, stored atomically with it.
     issued_at: u64,
     step: EnqueueStep,
@@ -37,6 +46,10 @@ pub struct EnqueueDraftOperation {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EnqueueStep {
+    /// The staged edit, which begins the transaction.
+    Merge,
+    /// Whether the graph was deleted.
+    Alive,
     Count,
     Replica,
     Write,
@@ -54,6 +67,8 @@ pub enum EnqueueDraftError {
     MissingPayload,
     #[error("the authoring queue already holds the maximum of {limit} drafts")]
     QueueFull { limit: usize },
+    #[error("the local graph did not take the edit: {0}")]
+    Refused(String),
 }
 
 impl EnqueueDraftOperation {
@@ -62,6 +77,7 @@ impl EnqueueDraftOperation {
             input,
             actor: None,
             replica: None,
+            batch: None,
             issued_at: 0,
             step: EnqueueStep::Count,
         }
@@ -78,9 +94,44 @@ impl EnqueueDraftOperation {
         self
     }
 
+    /// Merges `batch` into the local graph with the commit that queues the entry.
+    pub fn with_batch(mut self, batch: MetadataBatch) -> Self {
+        self.batch = Some(batch);
+        self
+    }
+
     pub fn with_fence(mut self, issued_at: u64) -> Self {
         self.issued_at = issued_at;
         self
+    }
+
+    fn merge(&mut self, batch: MetadataBatch) -> IoCall {
+        self.step = EnqueueStep::Merge;
+        let merge = MetadataEffect::MergeBatch {
+            graph_iri: batch.graph_iri.clone(),
+            batch,
+        };
+        let stage = MetadataEffect::StageGraphs {
+            changes: vec![merge],
+            records: Vec::new(),
+        };
+        IoCall::from(Effect::Metadata(stage))
+    }
+
+    fn merged(&mut self, result: IoResult) -> Result<IoCall, EnqueueDraftError> {
+        let answer = match result.event()? {
+            Event::Metadata(MetadataEvent::GraphsStaged { mut answers, .. }) => answers.pop(),
+            Event::Metadata(event) => Some(event),
+            _ => None,
+        };
+        match answer {
+            Some(MetadataEvent::BatchMerged { graph_iri, .. }) => {
+                self.step = EnqueueStep::Alive;
+                let key = graph_lifecycle_key(&graph_iri);
+                Ok(read_row(GRAPH_LIFECYCLE_KEYSPACE, key))
+            }
+            other => Err(EnqueueDraftError::Refused(format!("{other:?}"))),
+        }
     }
 
     fn write(&mut self) -> Result<IoCall, EnqueueDraftError> {
@@ -120,11 +171,24 @@ impl Operation for EnqueueDraftOperation {
         {
             return Err(EnqueueDraftError::MissingPayload);
         }
-        Ok(Next::Call(count_call()))
+        Ok(Next::Call(match self.batch.take() {
+            Some(batch) => self.merge(batch),
+            None => count_call(),
+        }))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<PublishEntry>, EnqueueDraftError> {
         match self.step {
+            EnqueueStep::Merge => Ok(Next::Call(self.merged(result)?)),
+            EnqueueStep::Alive => {
+                let lifecycle: Option<GraphLifecycleRecord> = decoded(result)?;
+                if lifecycle.is_some_and(|lifecycle| lifecycle.is_deleted()) {
+                    let reason = "the document is deleted".to_string();
+                    return Err(EnqueueDraftError::Refused(reason));
+                }
+                self.step = EnqueueStep::Count;
+                Ok(Next::Call(count_call()))
+            }
             EnqueueStep::Count => {
                 let (rows, _) = result.page()?;
                 if rows.len() >= MAX_PUBLISH_ENTRIES {

@@ -3,16 +3,19 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use crate::apply_queue::{ApplyQueue, NextPass, PassEnd};
 use crate::peer_frames::{PeerLimits, PeerRead, read_peer, write_peer};
 use aruna_blob::blob::inbound::{InboundError, refuse_stream};
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::alpn::Alpn;
 use aruna_core::document::{AppliedStep, DocumentEvictedDocument, DocumentTarget};
+use aruna_core::document_apply::ApplyError;
 use aruna_core::document_apply::reconcile::ReconcileTopicsOperation;
 use aruna_core::effects::Effect;
+use aruna_core::errors::StorageError;
 use aruna_core::events::Event;
 use aruna_core::handle::Handle;
 use aruna_core::id::NodeId;
@@ -31,7 +34,6 @@ use aruna_ops_data::s3::summary_refresh::RefreshUsageOperation;
 use aruna_ops_identity::onboarding::retire_removed::RetireRemovedOperation;
 use aruna_ops_identity::placement::process_placements::PlacementReconcileOutcome;
 use aruna_ops_identity::placement::process_placements::ReconcilePlacementsOperation;
-use aruna_ops_identity::queue_backoff::retry_delay_ms;
 use aruna_ops_identity::sync::evicted::ReemitEvictedOperation;
 use aruna_ops_identity::sync::shard_placement::schedule_placement_deadline;
 use aruna_ops_work::node::applied_drain::SettleAppliedOperation;
@@ -46,7 +48,7 @@ use aruna_runner::jobs::runtime::JobsRuntime;
 use aruna_scheduler::shutdown::Shutdown;
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tokio::time::sleep;
 use tracing::{Instrument, Span, debug, error, field, info, info_span, trace, warn};
 use ulid::Ulid;
@@ -139,10 +141,10 @@ impl Drop for IncomingFixture {
     }
 }
 
-/// Runs the follow-ups the applies stored, which the applied drain owns. A pass whose leftover
-/// work the drain's timer did not take fails, so it runs again and arms it then.
-pub(crate) async fn settle_followups(context: &DriverContext) -> bool {
-    match drive(SettleAppliedOperation::new(), context).await {
+/// Hands the follow-ups the applies stored to the applied drain, which owns them. A pass whose
+/// follow-ups the drain's timer did not take fails, so it runs again and arms it then.
+async fn settle_followups(context: &DriverContext) -> bool {
+    match drive(SettleAppliedOperation::handing_over(), context).await {
         Ok(settled) => settled,
         Err(error) => {
             warn!(%error, "Queued follow-ups of a document sync were not settled");
@@ -368,29 +370,33 @@ impl InboundEventHandler for OperationsInboundHandler {
     async fn handle_evicted_documents(&self, documents: Vec<DocumentEvictedDocument>) -> bool {
         reemit_evicted_documents(self.context.as_ref(), documents).await
     }
+
+    async fn handle_fetched_topics(&self, topics: Vec<irokle::TopicId>) {
+        self.document_sync_reconcile
+            .trigger(self.context.clone(), topics);
+    }
 }
 
 // Coalesces concurrent inbound reconcile triggers: one run in flight, all
-// further triggers fold their topic sets into a single queued re-run.
+// further triggers fold their topic sets into the queue it takes them from.
 #[derive(Debug, Default)]
 struct DocumentReconcileCoalescer {
-    state: Mutex<DocumentReconcileQueue>,
+    queue: Mutex<ApplyQueue>,
+    /// Wakes the loop while it only waits for a failed topic.
+    triggered: Notify,
     shutdown: Shutdown,
-}
-
-#[derive(Debug, Default)]
-struct DocumentReconcileQueue {
-    running: bool,
-    queued: BTreeSet<irokle::TopicId>,
-    queued_since: Option<Instant>,
 }
 
 impl DocumentReconcileCoalescer {
     fn new(shutdown: Shutdown) -> Self {
         Self {
-            state: Mutex::default(),
             shutdown,
+            ..Self::default()
         }
+    }
+
+    fn queue(&self) -> MutexGuard<'_, ApplyQueue> {
+        self.queue.lock().unwrap_or_else(|lock| lock.into_inner())
     }
 
     fn trigger(self: &Arc<Self>, context: Arc<DriverContext>, topics: Vec<irokle::TopicId>) {
@@ -399,44 +405,29 @@ impl DocumentReconcileCoalescer {
         if self.shutdown.is_triggered() {
             return;
         }
-        {
-            let mut state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
-            state.queued.extend(topics);
-            if !state.queued.is_empty() && state.queued_since.is_none() {
-                state.queued_since = Some(Instant::now());
-            }
-            if state.running || state.queued.is_empty() {
-                return;
-            }
-            state.running = true;
+        if !self.queue().add(topics, Instant::now()) {
+            self.triggered.notify_one();
+            return;
         }
         let coalescer = self.clone();
         self.shutdown.spawn(async move {
-            let mut failures = 0u32;
-            while !coalescer.shutdown.is_triggered() {
-                let batch: Vec<irokle::TopicId> = {
-                    let mut state = coalescer
-                        .state
-                        .lock()
-                        .unwrap_or_else(|lock| lock.into_inner());
-                    if state.queued.is_empty() {
-                        state.running = false;
-                        state.queued_since = None;
-                        return;
+            loop {
+                if coalescer.shutdown.is_triggered() {
+                    coalescer.queue().clear();
+                }
+                let next = coalescer.queue().next(Instant::now());
+                match next {
+                    NextPass::Run(topics) => {
+                        let search = coalescer.queue().searches(&topics);
+                        let end = reconcile_inbound_topics(&context, topics.clone(), search).await;
+                        coalescer.queue().finished(topics, end, Instant::now());
                     }
-                    state.queued_since = None;
-                    std::mem::take(&mut state.queued).into_iter().collect()
-                };
-                if reconcile_inbound_topics(&context, batch.clone()).await {
-                    failures = 0;
-                } else {
-                    coalescer.trigger(context.clone(), batch);
-                    let retry_after = Duration::from_millis(retry_delay_ms(failures));
-                    failures = failures.saturating_add(1);
-                    tokio::select! {
-                        _ = sleep(retry_after) => {}
-                        _ = coalescer.shutdown.cancelled() => return,
-                    }
+                    NextPass::Wait(pause) => tokio::select! {
+                        _ = sleep(pause) => {}
+                        _ = coalescer.triggered.notified() => {}
+                        _ = coalescer.shutdown.cancelled() => {}
+                    },
+                    NextPass::Idle => return,
                 }
             }
         });
@@ -456,12 +447,8 @@ impl DocumentReconcileCoalescer {
     }
 
     fn lag_snapshot(&self) -> (usize, bool, u64) {
-        let state = self.state.lock().unwrap_or_else(|lock| lock.into_inner());
-        let oldest_age_ms = state
-            .queued_since
-            .map(|since| duration_ms(since.elapsed()))
-            .unwrap_or(0);
-        (state.queued.len(), state.running, oldest_age_ms)
+        let (depth, running, age) = self.queue().lag(Instant::now());
+        (depth, running, duration_ms(age))
     }
 }
 
@@ -530,25 +517,38 @@ fn spawn_queue_gauge(coalescer: Weak<DocumentReconcileCoalescer>, shutdown: &Shu
     });
 }
 
+/// Runs one bounded pass and tells what it left and what failed. With `search` it also releases the
+/// waiting admin events that are ready.
 async fn reconcile_inbound_topics(
     context: &Arc<DriverContext>,
     topics: Vec<irokle::TopicId>,
-) -> bool {
+    search: bool,
+) -> PassEnd {
     let Some(net_handle) = context.net_handle.clone() else {
-        return true;
+        return PassEnd::Applied {
+            left: Vec::new(),
+            failed: BTreeSet::new(),
+        };
     };
+    let first = topics.first().copied();
     let run_started = Instant::now();
     let topic_count = topics.len();
     // Each apply stores its metadata follow-up in its own transaction, so a cleanup refused
     // after the cursor moved is never lost; the applied drain owns it from there.
     let reconcile = ReconcileTopicsOperation::new(*net_handle.realm_id(), topics)
         .reloading_peers()
-        .queuing_followups(net_handle.node_id(), AppliedStep::Metadata);
+        .queuing_followups(net_handle.node_id(), AppliedStep::Metadata)
+        .searching(search)
+        .bounded();
     let targets = match drive(reconcile, context).await {
         Ok(targets) => targets,
         Err(err) => {
             error!(error = ?err, "Failed to reconcile inbound document sync topics");
-            return false;
+            return match err {
+                ApplyError::Storage(StorageError::TransactionConflict) => PassEnd::Conflict,
+                ApplyError::Storage(_) => PassEnd::Broken,
+                _ => PassEnd::Lost,
+            };
         }
     };
     let reconcile_elapsed = run_started.elapsed();
@@ -558,10 +558,18 @@ async fn reconcile_inbound_topics(
     if let Some(error) = &targets.failed {
         error!(%error, "An inbound document sync topic failed");
     }
-    let complete = targets.failed.is_none();
+    let end = |settled: bool| {
+        let mut failed = targets.failed_topics.clone();
+        // Another pass arms the timer that did not take the follow-ups.
+        failed.extend(first.filter(|_| !settled));
+        PassEnd::Applied {
+            left: targets.left.clone(),
+            failed,
+        }
+    };
     if applied == 0 {
         // A pass that applied nothing still hands on work an earlier pass could not.
-        return settle_followups(context).await && complete;
+        return end(settle_followups(context).await);
     }
     let dashboard_changed = targets
         .targets
@@ -622,21 +630,20 @@ async fn reconcile_inbound_topics(
     if let Err(error) = drive(refresh, context).await {
         warn!(%error, "Watch interest refresh stopped after a document sync");
     }
-    let followups_started = Instant::now();
     let settled = settle_followups(context).await;
     info!(
         event = "pipeline.reconcile.summary",
         topics = topic_count,
+        left = targets.left.len(),
         applied,
         reconcile_ms = duration_ms(reconcile_elapsed),
-        followups_ms = duration_ms(followups_started.elapsed()),
         total_ms = duration_ms(run_started.elapsed()),
         "Inbound document sync reconcile summary"
     );
     if dashboard_changed {
         context.notify_dashboard_change();
     }
-    settled && complete
+    end(settled)
 }
 
 /// The bao plane input: admits the peer, registers the stream, reads its first frame within
@@ -775,6 +782,11 @@ fn schedule_sync_maintenance(
             let Some(coalescer) = coalescer.upgrade() else {
                 return;
             };
+            if let Some(net_handle) = &context.net_handle {
+                net_handle.restart_scans();
+            }
+            // Whatever kept a waiting admin event that is ready, the next pass releases it.
+            coalescer.queue().search();
             coalescer.trigger_all(context.clone());
             cycle = cycle.saturating_add(1);
             run_maintenance(&context, "periodic", cycle).await;

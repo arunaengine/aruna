@@ -58,6 +58,10 @@ impl AdminDocumentState {
             AdminDocumentOperation::ConfigQuotaSet { quota } => {
                 self.apply_config_setting(event, CONFIG_QUOTA_PATH, quota_value(quota));
             }
+            AdminDocumentOperation::ConfigQuotaReplaced { quota, replicas } => {
+                self.apply_config_setting(event, CONFIG_QUOTA_PATH, quota_value(quota));
+                self.apply_config_setting(event, CONFIG_REPLICAS_PATH, replicas_value(replicas));
+            }
             AdminDocumentOperation::ConfigComputeSet { compute } => {
                 self.apply_config_setting(event, CONFIG_COMPUTE_PATH, compute_value(compute));
             }

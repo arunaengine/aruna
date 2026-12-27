@@ -19,7 +19,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::{
     STAGING_MANIFEST_KEYSPACE, STAGING_QUEUE_KEYSPACE, STAGING_STATE_KEYSPACE,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::staging_checkpoint::checkpoint_key;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::{StagingJobCheckpoint, StagingJobSpec};
@@ -58,6 +58,11 @@ pub struct SeedCheckpointOperation {
 impl Operation for SeedCheckpointOperation {
     type Output = ();
     type Error = StagingStoreError;
+
+    /// The row belongs to a job that is not queued yet.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, StagingStoreError> {
         let value = postcard::to_allocvec(&self.checkpoint)
@@ -238,6 +243,11 @@ enum ClearStep {
 impl Operation for ClearRowsOperation {
     type Output = ();
     type Error = IoError;
+
+    /// The rows belong to a job that has ended, so nothing writes below its id.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
         Ok(self.page())

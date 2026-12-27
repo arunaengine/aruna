@@ -67,6 +67,8 @@ impl DocumentSyncService {
         self.node
             .seal_topic(topic_id)
             .map_err(|error| NetError::Bootstrap(error.to_string()))?;
+        // The set may be old when the shard comes back, so its events wait for a new one.
+        self.shard_publishers.write().remove(&topic_id);
         self.flush_database()?;
         Ok(self
             .node
