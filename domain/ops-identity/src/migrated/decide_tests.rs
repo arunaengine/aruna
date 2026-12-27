@@ -135,8 +135,7 @@ fn holding(seed: u8, states: Vec<AdminDocumentState>) -> NodePart {
 }
 
 // A right that one node had refused goes for all, also if that node lacks the whole group. As it
-// was that of the only administrator, the owner takes over. A node that had refused it only since it
-// lacked the group gets it.
+// was that of the only administrator, the owner takes over. A node that had not judged it gets it.
 #[test]
 fn denied_rights_go() {
     let (before, role) = members();
@@ -182,15 +181,21 @@ fn denied_rights_go() {
             format!("user {user_id} in the administrator role {role_id} (\"admin\") goes for all");
         assert!(list.contains(&gone), "{list}");
 
-        let decision = decided(states, "group does not exist");
-        assert_eq!(holders(&decision), [user_id], "{}", decision.differences);
-        let [entry] = &decision.differences.refused[..] else {
-            panic!("{}", decision.differences);
-        };
-        assert!(
-            entry.contains(&format!("node {} had refused", node(2))),
-            "{entry}"
-        );
+        let not_judged = [
+            "group does not exist",
+            "shard publisher is outside the current holder set",
+        ];
+        for reason in not_judged {
+            let decision = decided(states.clone(), reason);
+            assert_eq!(holders(&decision), [user_id], "{}", decision.differences);
+            let [entry] = &decision.differences.refused[..] else {
+                panic!("{}", decision.differences);
+            };
+            assert!(
+                entry.contains(&format!("node {} had refused", node(2))),
+                "{entry}"
+            );
+        }
     }
     // A node that gave the same membership by itself does not refuse it any more.
     let mut given = before;

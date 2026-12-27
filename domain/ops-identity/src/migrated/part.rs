@@ -61,13 +61,23 @@ pub enum OpenCause {
     Waiting,
 }
 
-/// The reason of the old release for a change whose group it did not have.
-const LACKED_GROUP: &str = "group does not exist";
+/// The reasons of the old releases for a change of rights that the node did not judge: it lacked what
+/// it needed for that, or the node that passed the change on was not the right one.
+const NOT_JUDGED: [&str; 8] = [
+    "group does not exist",
+    "group authorization state is unavailable",
+    "realm authorization state is unavailable",
+    "current realm config is unavailable",
+    "membership request is unavailable",
+    "deletion participant set has not synchronized",
+    "shard publisher is outside the current holder set",
+    "relayed admin event publisher is not a realm relay node",
+];
 
 impl OpenCause {
-    /// Whether the node refused the change itself, and did not only lack the group it belongs to.
+    /// Whether the node looked at the change itself and refused it.
     pub(super) fn denies(&self) -> bool {
-        matches!(self, Self::Refused { reason, .. } if reason != LACKED_GROUP)
+        matches!(self, Self::Refused { reason, .. } if !NOT_JUDGED.contains(&&reason[..]))
     }
 }
 

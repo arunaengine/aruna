@@ -449,9 +449,8 @@ fn shared_role(roles: &[&Role]) -> Role {
     shared
 }
 
-/// Takes back each role and membership that a node had refused, unless that node only lacked the
-/// group, and answers these memberships. The owner of a group and the nodes of the realm stay, and
-/// the report names them.
+/// Takes back each role and membership that a node had judged and refused, and answers these
+/// memberships. The owner of a group and the nodes of the realm stay, and the report names them.
 fn withhold(
     joined: &mut AdminDocumentState,
     nodes: &[NodePart],
