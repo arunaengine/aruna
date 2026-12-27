@@ -79,6 +79,9 @@ pub struct ValuePage {
 /// Why a page of another migrated node did not arrive.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PageError {
+    /// This node itself could not ask, which says nothing about the other one.
+    #[error("{0}")]
+    Local(String),
     /// The node could not be reached at all.
     #[error("{0}")]
     Silent(String),

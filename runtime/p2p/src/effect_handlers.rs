@@ -366,7 +366,7 @@ pub async fn handle_net_effect(ctx: &NetEffectContext, effect: NetEffect) -> Net
         NetEffect::ConfigCatchUp(_) => NetEvent::ConfigCatchUp(CatchUpEvent::Failed(
             "the realm config catch-up must be run by the operations runner".to_string(),
         )),
-        NetEffect::MigratedPage { .. } => NetEvent::MigratedPage(Err(PageError::Refused(
+        NetEffect::MigratedPage { .. } => NetEvent::MigratedPage(Err(PageError::Local(
             "a migrated node must be asked by the operations runner".to_string(),
         ))),
         NetEffect::Notification(_) => NetEvent::Notification(Err(

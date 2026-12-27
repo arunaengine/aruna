@@ -68,9 +68,13 @@ struct Lost {
 impl Lost {
     /// Takes in what `node` answered. Says whether it is gone.
     fn is_gone<T>(&mut self, node: NodeId, answer: &Result<T, PageError>) -> bool {
-        if !matches!(answer, Err(PageError::Silent(_))) {
-            self.heard.insert(node);
-            return false;
+        match answer {
+            Err(PageError::Silent(_)) => {}
+            Err(PageError::Local(_)) => return false,
+            _ => {
+                self.heard.insert(node);
+                return false;
+            }
         }
         let since = self.silent_since.entry(node).or_insert_with(Instant::now);
         self.named.contains(&node) && !self.heard.contains(&node) && since.elapsed() >= SILENT_FOR
@@ -79,6 +83,7 @@ impl Lost {
     fn missing(&self, node_id: NodeId, error: PageError) -> Missing {
         let is_silent = matches!(error, PageError::Silent(_));
         let reason = match (is_silent, self.heard.contains(&node_id)) {
+            _ if matches!(error, PageError::Local(_)) => format!("cannot be asked now ({error})"),
             (false, _) => format!("is there, but: {error}"),
             (true, true) => format!("answered before and does not now ({error})"),
             (true, false) => format!("does not answer ({error})"),
@@ -213,6 +218,8 @@ async fn try_meeting(
             // The one that is gone may have decided, and another one took it.
             for peer in remaining_nodes(&parts, &gone, own.node_id)? {
                 let kept = read_value(driver_ctx, Some(peer), MigratedValue::Decision).await;
+                // A refusal here is an answer like any other.
+                lost.is_gone(peer, &kept);
                 if let Ok(Some(kept)) = kept {
                     return decided(&kept);
                 }
@@ -327,7 +334,7 @@ async fn read_value(
     value: MigratedValue,
 ) -> Result<Option<ValuePage>, PageError> {
     let read = drive(ReadValueOperation::new(peer, value), driver_ctx).await;
-    read.map_err(|error| PageError::Refused(error.to_string()))?
+    read.map_err(|error| PageError::Local(error.to_string()))?
 }
 
 /// Answers the other nodes of the realm only what the meeting needs. Every other request ends
@@ -342,5 +349,39 @@ impl InboundEventHandler for MeetingHandler {
         if alpn == Alpn::Shard {
             crate::peer_frames::serve_page(&self.context, stream, node_id).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A server that its realm left out must not take running ones for gone, whatever it was told.
+    #[test]
+    fn answers_end_silence() {
+        let node = |seed| iroh::SecretKey::from_bytes(&[seed; 32]).public();
+        let long_ago = Instant::now().checked_sub(2 * SILENT_FOR);
+        let mut lost = Lost {
+            named: BTreeSet::from([node(1), node(2)]),
+            silent_since: BTreeMap::new(),
+            heard: BTreeSet::new(),
+        };
+        let silent: Result<(), _> = Err(PageError::Silent("timed out".to_string()));
+        assert!(
+            !lost.is_gone(node(1), &silent),
+            "one slow answer is no long silence"
+        );
+        for seed in 1..=3 {
+            lost.silent_since.insert(node(seed), long_ago.unwrap());
+        }
+        assert!(!lost.is_gone(node(3), &silent), "nobody named it");
+        // Trouble of this node itself is neither silence nor an answer.
+        let local: Result<(), _> = Err(PageError::Local("no connection left".to_string()));
+        assert!(!lost.is_gone(node(1), &local) && lost.is_gone(node(1), &silent));
+        assert!(!lost.is_gone::<()>(node(2), &Err(PageError::NoMember)));
+        assert!(
+            !lost.is_gone(node(2), &silent),
+            "it runs, as it refused before"
+        );
     }
 }

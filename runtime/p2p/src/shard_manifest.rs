@@ -76,14 +76,14 @@ impl NetHandle {
             value,
             index,
         };
-        let frame = encode_frame(&request, MAX_REQUEST_SIZE).map_err(PageError::Refused)?;
+        let frame = encode_frame(&request, MAX_REQUEST_SIZE).map_err(PageError::Local)?;
         let stream = self.open_stream(node_id, Alpn::Shard).await;
         let mut stream = stream.map_err(|error| {
             let reason = error.to_string();
-            let is_closed = reason.contains(ADMISSION_CLOSE) || reason.contains(PEER_CLOSED);
-            match is_closed || matches!(error, NetError::LocalUnavailable(_)) {
-                true => refusal(reason),
-                false => PageError::Silent(reason),
+            match error {
+                NetError::LocalUnavailable(_) => PageError::Local(reason),
+                _ if reason.contains(PEER_CLOSED) => refusal(reason),
+                _ => PageError::Silent(reason),
             }
         })?;
         let answer = exchange(&mut stream, &frame, MAX_PAGE_RESPONSE).await;
