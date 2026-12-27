@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use aruna::inbound::initialize_held_holder;
-use aruna_api::monitoring::Readiness;
+use aruna_api::monitoring::{Readiness, StartWait};
 use aruna_compute::registry::ExecutorRegistry;
 use aruna_core::compute::Secret;
 use aruna_core::effects::StorageEffect;
@@ -1042,7 +1042,7 @@ async fn waiting_owner_refuses() -> TestResult<()> {
     let job = split.submit(1, &addresses[1]).await.unwrap();
 
     let (readiness, shutdown) = (Readiness::new(), Shutdown::new());
-    readiness.set_waiting(true);
+    readiness.set_waiting(Some(StartWait::Restored));
     initialize_held_holder(
         there.context.clone(),
         RoCrateLimits::default(),
@@ -1075,7 +1075,7 @@ async fn waiting_owner_refuses() -> TestResult<()> {
     assert_eq!(refused.kind, JobErrorKind::Retryable, "{refused:?}");
     assert!(refused.message.contains(waits), "{refused:?}");
 
-    readiness.set_waiting(false);
+    readiness.set_waiting(None);
     for (task_id, address) in (4..).zip(&addresses) {
         assert_eq!(split.current().await.version, Some(first.to_string()));
         assert_eq!(split.content(address).await.0, b"first");
