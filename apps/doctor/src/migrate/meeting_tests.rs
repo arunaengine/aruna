@@ -419,6 +419,21 @@ async fn gone_server_ends() {
     }
     let refused = take(&folders[gone].to, &decision).await.unwrap_err();
     assert!(refused.to_string().contains("decided without this node"));
+    // It comes back, and somebody there names the others as gone. They answer, so it stays closed.
+    let others = BTreeSet::from([ids[one], ids[two]]);
+    leave_out(&folders[gone].to, &others).unwrap();
+    let lost = Server::start(&folders[gone].to).await;
+    lost.learn(&[&first, &second]).await;
+    let meeting = lost.meet();
+    let told = poll_until(CAP, async || match lost.readiness.waiting() {
+        Some(StartWait::Migrated(reason)) if reason.contains("is there, but") => Some(reason),
+        _ => None,
+    });
+    let reason = told.await.unwrap();
+    assert!(!reason.contains("--without"), "{reason}");
+    assert!(lost.is_open().await && !meeting.is_finished());
+    meeting.abort();
+    lost.stop().await;
     first.stop().await;
     second.stop().await;
     let ended = poll_until(CAP, async || {
