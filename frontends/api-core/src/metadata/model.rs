@@ -396,12 +396,13 @@ pub struct RawRoCrateResponse {
     pub projected_event_id: Option<String>,
     pub context_digest: String,
     pub dataset_digest: Option<String>,
-    /// Present only while the merged graph fails profile validation.
+    /// Present only while `raw` does not fit the Profile of the dataset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merged: Option<MergedRoCrateResponse>,
 }
 
-/// The merged graph while it is invalid: what the editor opens to fix it.
+/// The note that the shown crate does not fit its Profile: the same crate again as `rocrate`, and
+/// how many findings the last check of it had.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[schema(as = MetadataMergedRoCrateResponse)]
 pub struct MergedRoCrateResponse {
