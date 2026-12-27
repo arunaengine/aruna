@@ -4,7 +4,6 @@
 
 use crate::shared;
 
-use aruna_core::errors::StorageError;
 use aruna_core::onboarding::{
     BootstrapOnboardingRequest, OnboardingMode, OnboardingPurpose, OnboardingSecret,
     OnboardingSecretRecord, node_proof_message,
@@ -17,10 +16,8 @@ use aruna_ops_identity::document_repository::GetConfigOperation;
 use aruna_ops_identity::onboarding::create_secret::{CreateSecretInput, CreateSecretOperation};
 use aruna_ops_identity::onboarding::read_secret::ReadSecretOperation;
 use aruna_ops_identity::onboarding::reserve_secret::{ReserveSecretInput, ReserveSecretOperation};
-use aruna_ops_identity::realm::ensure_config::{
-    EnsureConfigError, EnsureConfigOperation, EnsureConfigParams,
-};
-use aruna_runner::driver::{DriverContext, drive};
+use aruna_ops_identity::realm::ensure_config::{EnsureConfigOperation, EnsureConfigParams};
+use aruna_runner::driver::{DriverContext, drive, drive_retry};
 use ed25519_dalek::{Signer, SigningKey};
 use reqwest::StatusCode;
 use shared::{
@@ -127,30 +124,23 @@ async fn evicted_device_refused() -> TestResult<()> {
         })
     };
     drive(reserve(), seed.context.as_ref()).await?;
-    let ensure = EnsureConfigParams {
-        actor: Actor {
-            node_id: seed.net.node_id(),
-            user_id: UserId::nil(realm_id),
-            realm_id,
-        },
-        target_node_id: device_id,
-        target_node_kind: RealmNodeKind::User { owner },
-        metadata_replication_factor: METADATA_REPLICATION_FACTOR,
-        realm_description: String::new(),
-        create_if_missing: false,
-        reject_kind_mismatch: true,
+    // The servers may still exchange a change of the same configuration.
+    let ensure = || {
+        EnsureConfigOperation::new(EnsureConfigParams {
+            actor: Actor {
+                node_id: seed.net.node_id(),
+                user_id: UserId::nil(realm_id),
+                realm_id,
+            },
+            target_node_id: device_id,
+            target_node_kind: RealmNodeKind::User { owner },
+            metadata_replication_factor: METADATA_REPLICATION_FACTOR,
+            realm_description: String::new(),
+            create_if_missing: false,
+            reject_kind_mismatch: true,
+        })
     };
-    // The nodes still write the realm configuration after the promotion, so this may lose a conflict.
-    loop {
-        let ensure = EnsureConfigOperation::new(ensure.clone());
-        match drive(ensure, seed.context.as_ref()).await {
-            Err(EnsureConfigError::StorageError(StorageError::TransactionConflict)) => {}
-            ensured => {
-                ensured?;
-                break;
-            }
-        }
-    }
+    drive_retry(ensure, seed.context.as_ref(), device_id.as_bytes()).await?;
     let manager_lists = || lists(manager.context.as_ref(), realm_id, &device_name);
     wait_until(
         "the second manager listing the device",

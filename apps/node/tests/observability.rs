@@ -244,7 +244,6 @@ mod process {
     use std::net::{TcpListener, UdpSocket};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
-    use std::sync::atomic::{AtomicU16, Ordering};
     use std::time::Duration;
 
     /// Deadlock guard only: a breach means the process never reached the gate.
@@ -280,26 +279,43 @@ mod process {
         }
     }
 
-    /// The first of the ports below, in groups of four, and how many groups there are.
-    const FIRST_PORT: u16 = 20_000;
-    const PORT_GROUPS: u16 = 3_000;
+    struct Ports {
+        http: TcpListener,
+        p2p: UdpSocket,
+        ops: TcpListener,
+        s3: TcpListener,
+    }
 
-    static LAUNCHES: AtomicU16 = AtomicU16::new(0);
+    /// A free port below those the system gives to any other process, as the node binds it only
+    /// after it was let go here. Each test process starts at places of its own.
+    fn bind_free<T>(bind: impl Fn((&'static str, u16)) -> std::io::Result<T>) -> T {
+        let start = std::process::id() * 4 % 12_000;
+        let mut ports = (0..12_000).map(|step| 20_000 + ((start + step) % 12_000) as u16);
+        (ports.find_map(|port| bind(("127.0.0.1", port)).ok())).expect("a free port")
+    }
 
-    /// The ports of one launch: REST, network, operations and S3. The node binds them a moment
-    /// later, so they lie below the range from which the system gives ports to other tests.
-    fn node_ports() -> [u16; 4] {
-        let launch = LAUNCHES.fetch_add(1, Ordering::Relaxed);
-        let own = (std::process::id() % u32::from(PORT_GROUPS)) as u16 + launch * 97;
-        (0..PORT_GROUPS)
-            .map(|step| FIRST_PORT + (own + step) % PORT_GROUPS * 4)
-            .map(|first| [first, first + 1, first + 2, first + 3])
-            .find(|[http, p2p, ops, s3]| {
-                let listens = |port: &u16| TcpListener::bind(("127.0.0.1", *port)).is_ok();
-                let receives = UdpSocket::bind(("127.0.0.1", *p2p)).is_ok();
-                receives && [http, ops, s3].into_iter().all(listens)
-            })
-            .expect("four free ports")
+    fn bind_port() -> TcpListener {
+        bind_free(TcpListener::bind)
+    }
+
+    impl Ports {
+        fn new() -> Self {
+            Self {
+                http: bind_port(),
+                p2p: bind_free(UdpSocket::bind),
+                ops: bind_port(),
+                s3: bind_port(),
+            }
+        }
+
+        fn values(&self) -> (u16, u16, u16, u16) {
+            (
+                self.http.local_addr().expect("http addr").port(),
+                self.p2p.local_addr().expect("p2p addr").port(),
+                self.ops.local_addr().expect("ops addr").port(),
+                self.s3.local_addr().expect("s3 addr").port(),
+            )
+        }
     }
 
     impl NodeEnv {
@@ -401,7 +417,8 @@ mod process {
         }
 
         fn launch_mode(&self, paths: LaunchPaths) -> NodeProcess {
-            let [http_port, p2p_port, ops_port, s3_port] = node_ports();
+            let ports = Ports::new();
+            let (http_port, p2p_port, ops_port, s3_port) = ports.values();
             let log = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -420,6 +437,7 @@ mod process {
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(log))
                 .stderr(Stdio::from(errlog));
+            drop(ports);
             let child = command.spawn().expect("spawn aruna process");
             NodeProcess {
                 child,
