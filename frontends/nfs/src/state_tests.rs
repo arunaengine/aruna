@@ -296,3 +296,30 @@ fn unlock_per_open() {
     table.drop_lock(&lock_two, tail, false).expect("unlock two");
     assert!(!table.has_locks(&second.other));
 }
+
+#[test]
+fn relock_moves_range() {
+    // An owner locks two ranges through two opens and then both through the first one: only the
+    // first open holds them now, so the second one closes and its unlock takes nothing away.
+    let fixture = fixture();
+    let mut table = StateTable::new(3);
+    let file = object(&fixture.export, 5);
+    let mut opened = |name: &'static [u8]| {
+        let caller = caller(&fixture, &fixture.export);
+        let open = table.record_open(owner(1, name), file, caller.clone(), (3, 0));
+        let lock = table.lock_state(open.other, owner(1, b"l"), file, caller);
+        (open.other, lock)
+    };
+    let ((first, lock_one), (second, lock_two)) = (opened(b"o1"), opened(b"o2"));
+    let range = |offset, length| LockRange { offset, length };
+    table.add_lock(&lock_one, range(0, 10)).expect("lock first");
+    table
+        .add_lock(&lock_two, range(10, 10))
+        .expect("lock second");
+    let held = table.add_lock(&lock_one, range(0, 20)).expect("lock both");
+    assert_eq!(held.seqid, 2);
+    assert!(table.has_locks(&first));
+    assert!(!table.has_locks(&second));
+    table.close(&second);
+    assert!(table.has_locks(&first));
+}

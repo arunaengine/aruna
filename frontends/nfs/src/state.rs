@@ -278,18 +278,16 @@ impl StateTable {
         other
     }
 
-    /// Records a locked range on `other` after LOCK and advances its seqid.
+    /// Records a locked range on `other` after LOCK and advances its seqid. The owner's states
+    /// through other opens give the range up, as the file has one lock of this owner there.
     pub fn add_lock(&mut self, other: &[u8; 12], range: LockRange) -> Result<Stateid, NfsStat4> {
-        let entry = self.entries.get_mut(other).ok_or(NfsStat4::BadStateid)?;
-        let StateKind::Lock { ranges, .. } = &mut entry.kind else {
-            return Err(NfsStat4::BadStateid);
-        };
-        insert_range(ranges, range);
-        entry.seqid = next_seqid(entry.seqid);
-        Ok(Stateid {
-            seqid: entry.seqid,
-            other: *other,
-        })
+        let stateid = self.drop_lock(other, range, true)?;
+        if let Some(entry) = self.entries.get_mut(other)
+            && let StateKind::Lock { ranges, .. } = &mut entry.kind
+        {
+            insert_range(ranges, range);
+        }
+        Ok(stateid)
     }
 
     /// Cuts an unlocked range from this lock owner's states on the file and advances `other`.
