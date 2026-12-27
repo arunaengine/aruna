@@ -459,19 +459,28 @@ fn newer_record_kept() {
     use crate::device::replica_store::store_replica;
     use aruna_core::calls::{ChildOutcome, IoCall, IoError, Next};
     use aruna_core::operation::Operation;
-    let mut edit = editing(true);
+    let begun = || {
+        let mut edit = editing(true);
+        edit.record.as_mut().unwrap().public = true;
+        edit.step = EditStep::Current;
+        edit.batch = Some(MetadataBatch {
+            graph_iri: record().graph_iri,
+            actor: [7u8; 32],
+            counter: 1,
+            base_clock: VectorClock::default(),
+            ops: Vec::new(),
+            timestamp_millis: 9,
+        });
+        edit
+    };
+    // Without the stored row nothing is written, since its readers are not known.
+    let mut unread = begun();
+    let failed = Err::<Option<ReplicaRecord>, _>(IoError::Conflict);
+    let turn = unread.next(IoResult::Child(ChildOutcome::new(failed)));
+    assert!(turn.is_ok() && unread.step == EditStep::Arm);
+    let mut edit = begun();
     let mut current = edit.replica.clone();
     current.record.as_mut().unwrap().public = false;
-    edit.record.as_mut().unwrap().public = true;
-    edit.step = EditStep::Current;
-    edit.batch = Some(MetadataBatch {
-        graph_iri: record().graph_iri,
-        actor: [7u8; 32],
-        counter: 1,
-        base_clock: VectorClock::default(),
-        ops: Vec::new(),
-        timestamp_millis: 9,
-    });
     let read = Ok::<_, IoError>(Some(current.clone()));
     edit.next(IoResult::Child(ChildOutcome::new(read))).unwrap();
     let text = Ok::<_, DeviceEditError>("{}".to_string());

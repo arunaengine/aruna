@@ -158,11 +158,14 @@ impl Operation for ApplyEditOperation {
                     Err(DeviceEditError::Unavailable)
                 }
             },
-            // The caller read the replica before this hold; a discard may have changed it since.
+            // The caller read the replica before this hold, and a refresh may have changed its
+            // readers since. Without the row of now the queued edit shows with the next render.
             EditStep::Current => {
-                if let Ok(Some(current)) = result.child::<Option<ReplicaRecord>, IoError>()? {
-                    self.replica = current;
-                }
+                let current = result.child::<Option<ReplicaRecord>, IoError>()?;
+                let Ok(Some(current)) = current else {
+                    return Ok(self.arm());
+                };
+                self.replica = current;
                 self.step = EditStep::Render;
                 let render = render(&self.record()?.graph_iri);
                 Ok(Next::Call(IoCall::child(render)))
@@ -170,14 +173,8 @@ impl Operation for ApplyEditOperation {
             EditStep::Render => self.store(result.child::<String, DeviceEditError>()??),
             EditStep::Store => {
                 result.child::<(), IoError>()?.ok();
-                self.step = EditStep::Arm;
-                let arm = TaskEffect::ScheduleIdleTimer {
-                    key: TaskKey::DrainDeviceIntake,
-                    after: Duration::ZERO,
-                };
-                Ok(Next::Call(IoCall::from(Effect::Task(arm))))
+                Ok(self.arm())
             }
-            // Wakes the publish drain so a reachable realm sees the edit at once.
             EditStep::Arm => {
                 if let Event::Task(TaskEvent::Error { message, .. }) = result.event()? {
                     warn!(%message, "Failed to arm the device publish drain");
@@ -195,6 +192,16 @@ impl ApplyEditOperation {
 
     fn authored(&self) -> Result<&MetadataBatchSource, IoError> {
         self.authored.as_ref().ok_or(IoError::Unfinished)
+    }
+
+    /// Wakes the publish drain so a reachable realm sees the edit at once.
+    fn arm(&mut self) -> Next<MetadataRegistryRecord> {
+        self.step = EditStep::Arm;
+        let arm = TaskEffect::ScheduleIdleTimer {
+            key: TaskKey::DrainDeviceIntake,
+            after: Duration::ZERO,
+        };
+        Next::Call(IoCall::from(Effect::Task(arm)))
     }
 
     /// Picks the next dot of this device's actor and plans the edit without changing the graph.
