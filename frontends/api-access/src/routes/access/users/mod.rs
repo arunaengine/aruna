@@ -24,7 +24,7 @@ pub use self::profile::{
 pub use self::token::{TOKEN_EXPIRY_SECONDS, TokenQuery, ensure_active};
 use crate::auth::OidcIdentity;
 pub use crate::auth::{MIN_QUERY_CHARS, authorize_directory};
-use crate::error::ServerError;
+use crate::error::{OidcError, ServerError};
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::user::User;
 use serde::{Deserialize, Serialize};
@@ -92,20 +92,16 @@ async fn validate_oidc_provider(
     ),
     ServerError,
 > {
-    let validator = state
-        .oidc_validator()
-        .map_err(|_| ServerError::Unauthorized)?;
-    let selector = validator
-        .token_selector(token)
-        .map_err(|_| ServerError::Unauthorized)?;
+    let validator = state.oidc_validator().map_err(oidc_error)?;
+    let selector = validator.token_selector(token).map_err(oidc_error)?;
     let provider = state
         .get_oidc_provider(&selector)
         .await
-        .map_err(|_| ServerError::Unauthorized)?;
+        .map_err(oidc_error)?;
     let oidc_identity = validator
         .validate(&provider, token)
         .await
-        .map_err(|_| ServerError::Unauthorized)?;
+        .map_err(oidc_error)?;
     Ok((provider, oidc_identity))
 }
 
@@ -116,6 +112,22 @@ async fn validate_oidc_token(
     validate_oidc_provider(state, token)
         .await
         .map(|(_, identity)| identity)
+}
+
+fn oidc_error(error: OidcError) -> ServerError {
+    match error {
+        OidcError::ProviderUnavailable | OidcError::Http(_) | OidcError::Serde(_) => {
+            ServerError::ServiceUnavailableReason("sign-in provider is unavailable".to_string())
+        }
+        OidcError::NotConfigured
+        | OidcError::ProviderNotFound
+        | OidcError::UnsupportedAlgorithm
+        | OidcError::MissingKeyId
+        | OidcError::SigningNotFound
+        | OidcError::MissingSubject
+        | OidcError::Internal(_)
+        | OidcError::Jwt(_) => ServerError::Unauthorized,
+    }
 }
 
 #[cfg(test)]
