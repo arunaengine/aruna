@@ -752,7 +752,7 @@ struct UnreadStreamState {
     mode: UnreadStreamMode,
     shutdown: CancellationToken,
     initial_done: bool,
-    last_emitted: Option<u64>,
+    last_emitted: Option<(u64, bool)>,
     remote_poll: Duration,
     local_recheck: Duration,
     next_holder_recheck: Instant,
@@ -1079,7 +1079,7 @@ fn unread_count_stream(
                     .run_until_cancelled(fetch_unread_count(&state))
                     .await?;
                 if let Some((count, capped)) = fetched {
-                    state.last_emitted = Some(count);
+                    state.last_emitted = Some((count, capped));
                     return Some(((count, capped), state));
                 }
             }
@@ -1136,11 +1136,13 @@ fn unread_count_stream(
                         continue;
                     };
                     // Wakes emit unconditionally (the bell refetches the list); the
-                    // poll and recheck backstop emit only when the count changed.
-                    if !matches!(step, StreamStep::Emit) && state.last_emitted == Some(count) {
+                    // poll and recheck backstop emit only when the count or cap changed.
+                    if !matches!(step, StreamStep::Emit)
+                        && state.last_emitted == Some((count, capped))
+                    {
                         continue;
                     }
-                    state.last_emitted = Some(count);
+                    state.last_emitted = Some((count, capped));
                     return Some(((count, capped), state));
                 }
             }

@@ -391,6 +391,8 @@ impl DocumentSyncService {
         let mut whole = true;
         type SyncGroups =
             BTreeMap<BTreeSet<PeerId>, (PeerSelection, Vec<(::irokle::TopicId, Option<u64>)>)>;
+        // A group of nodes that fails must not keep the groups after it from their turn.
+        let mut failed = Ok(());
         for chunk in topic_ids.chunks(BATCH_TOPIC_LIMIT) {
             let mut groups: SyncGroups = BTreeMap::new();
             for topic_id in chunk.iter().copied() {
@@ -419,10 +421,10 @@ impl DocumentSyncService {
                 for (topic_id, turn) in topics {
                     self.advance_cursor(topic_id, turn)?;
                 }
-                result?;
+                failed = failed.and(result);
             }
         }
-        Ok(whole)
+        failed.map(|()| whole)
     }
 
     /// The topics of `topic_ids` in which this node has an own event that it has not applied. A

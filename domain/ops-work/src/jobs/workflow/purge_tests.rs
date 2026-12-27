@@ -342,6 +342,17 @@ fn at_delete() -> PurgeTurnOperation {
     page
 }
 
+// A purge that stops between two pages never leaves an older version of a key as the newest one.
+#[test]
+fn newest_version_last() {
+    let of = |keys: &str| -> Vec<_> { keys.chars().map(|key| version(&key.to_string())).collect() };
+    for (page, deleted) in [("aab", "aa"), ("abb", "a"), ("aaa", "aa"), ("a", "a")] {
+        let mut items = of(page);
+        hold_newest(&mut items);
+        assert_eq!(items, of(deleted), "{page}");
+    }
+}
+
 // A denied key is a verdict on the purge.
 #[test]
 fn denied_key_fails() {

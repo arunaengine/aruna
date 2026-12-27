@@ -19,6 +19,7 @@ use aruna_core::structs::execution::job::input::{
 };
 use aruna_core::structs::execution::job::local::OutputObject;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
+use aruna_core::structs::identity::user::User;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::placement::transition::{
     BucketCompletion, BucketDrain, BucketPlan, PlacementTransition, TransitionPlan,
@@ -489,6 +490,21 @@ pub fn actor(node_id: NodeId) -> Actor {
         user_id: user(),
         realm_id: REALM,
     }
+}
+
+/// The stored row of the account `user_id` with the attributes `marks`.
+pub fn account_row(user_id: UserId, marks: &[(&str, &str)]) -> Vec<u8> {
+    let attributes = marks
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()));
+    let user = User {
+        user_id,
+        name: "member".into(),
+        subject_ids: Vec::new(),
+        alias_user_ids: Default::default(),
+        attributes: attributes.collect(),
+    };
+    user.to_bytes(&actor(node(1))).expect("account encodes")
 }
 
 /// Stores this realm config in place of the one a context holds.

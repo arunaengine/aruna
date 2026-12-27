@@ -24,6 +24,7 @@ use tracing::{debug, warn};
 use crate::jobs::fence::{LiftFenceOperation, catch_up_peers};
 use crate::jobs::lifecycle::LifecycleError;
 use crate::jobs::lifecycle::held::HeldReservations;
+use crate::node::stop_work::StopWorkOperation;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 
 /// Spacing of the passes after the node caught up; each one refreshes the last contact.
@@ -72,6 +73,8 @@ enum CatchUpStep {
     Contact,
     /// Caught up: the start fence is lifted once the executions of a closed interval are marked.
     Lift,
+    /// The work of accounts that were switched off is cancelled.
+    StopWork,
 }
 
 type CatchUpNext = Result<Next<CatchUpOutcome>, IoError>;
@@ -153,6 +156,14 @@ impl Operation for CatchUpOperation {
             CatchUpStep::Lift => {
                 if let Err(error) = result.child::<bool, IoError>()? {
                     warn!(error = %error, "The start fence was not lifted");
+                }
+                self.step = CatchUpStep::StopWork;
+                let stop = StopWorkOperation::new(self.local, self.realm_id);
+                Ok(Next::Call(IoCall::child(stop)))
+            }
+            CatchUpStep::StopWork => {
+                if let Err(error) = result.child::<(), IoError>()? {
+                    warn!(error = %error, "Work of switched-off accounts was not all stopped");
                 }
                 self.finish(true)
             }

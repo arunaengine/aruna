@@ -58,6 +58,17 @@ pub enum AppendVaultError {
     /// This node holds no replica of the user's vault; the caller forwards to `holders`.
     #[error("node holds no replica of the user's vault")]
     NotHolder { holders: Vec<NodeId> },
+    /// The other holders may have newer saves than the `heads` here; `saved` when one is no marker.
+    #[error("check peer holders before deleting")]
+    CheckPeers {
+        holders: Vec<NodeId>,
+        heads: Vec<Ulid>,
+        saved: bool,
+    },
+    #[error("a peer vault holder refused the caller")]
+    PeerDenied,
+    #[error("peer vault holders could not be checked: {0}")]
+    PeerUnavailable(String),
     #[error("vault placement cut over mid-write; retry")]
     PlacementFenced,
     #[error("the user has published the most key records allowed")]
@@ -102,6 +113,8 @@ pub struct AppendVaultOperation {
     delete_heads: Vec<Ulid>,
     delete_markers: Vec<VaultRevision>,
     delete_live: bool,
+    observed_heads: Vec<Ulid>,
+    checked_peers: bool,
     ids: IdMint,
 }
 
@@ -189,6 +202,8 @@ impl Operation for AppendVaultOperation {
         matches!(
             error,
             AppendVaultError::NotHolder { .. }
+                | AppendVaultError::CheckPeers { .. }
+                | AppendVaultError::PeerDenied
                 | AppendVaultError::Record(_)
                 | AppendVaultError::TooManyKeys
         )
@@ -211,7 +226,18 @@ impl AppendVaultOperation {
             delete_heads: Vec::new(),
             delete_markers: Vec::new(),
             delete_live: false,
+            observed_heads: Vec::new(),
+            checked_peers: false,
             ids: IdMint::default(),
+        }
+    }
+
+    /// Retries a delete after peer holders were checked, retiring exactly the `observed` heads.
+    pub fn with_observed(config: AppendVaultConfig, observed: Vec<Ulid>) -> Self {
+        Self {
+            observed_heads: observed,
+            checked_peers: true,
+            ..Self::new(config)
         }
     }
 
@@ -311,13 +337,34 @@ impl AppendVaultOperation {
 
     /// Chains delete markers so each names at most `MAX_PREDECESSORS` heads.
     fn delete_heads(&mut self, planned: Box<Planned>) -> AppendTurn {
+        if self.checked_peers {
+            // A save that arrived after the look at the peers stays.
+            self.delete_live = !self.observed_heads.is_empty();
+            self.delete_heads = std::mem::take(&mut self.observed_heads);
+        } else {
+            let holders: Vec<_> = planned
+                .holders
+                .iter()
+                .copied()
+                .filter(|holder| *holder != self.config.node_id)
+                .collect();
+            if !holders.is_empty() {
+                return Err(AppendVaultError::CheckPeers {
+                    holders,
+                    heads: std::mem::take(&mut self.delete_heads),
+                    saved: self.delete_live,
+                });
+            }
+        }
         if !self.delete_live {
             let markers = std::mem::take(&mut self.delete_markers);
             return Ok(Next::Done(VaultAppended::Heads(markers)));
         }
-        let mut heads = std::mem::take(&mut self.delete_heads)
-            .into_iter()
-            .peekable();
+        let mut ids = std::mem::take(&mut self.delete_heads);
+        ids.sort_unstable();
+        ids.dedup();
+        ids.retain(|id| *id != self.config.record_id);
+        let mut heads = ids.into_iter().peekable();
         let mut previous = None;
         let mut records = Vec::new();
         loop {
@@ -753,14 +800,20 @@ mod tests {
         let (config, holders) = config_bytes();
         let mut operation = operation(holders[0], VaultChange::Delete);
         read_rows(&mut operation, config.clone()).unwrap();
+        // Another holder may have a save that has not arrived here, whatever lies here.
+        let heads = vec![head(1, None), head(2, Some("sealed"))];
+        let checks = AppendVaultError::CheckPeers {
+            holders: vec![holders[1]],
+            heads: [1, 2].map(|id| Ulid::from_bytes([id; 16])).into(),
+            saved: true,
+        };
+        assert_eq!(rows(&mut operation, heads), Err(checks));
+
         // Only delete markers left: nothing to write.
+        let mut operation = AppendVaultOperation::with_observed(operation.config, Vec::new());
+        read_rows(&mut operation, config.clone()).unwrap();
         let turn = rows(&mut operation, vec![head(1, None)]);
         assert!(matches!(turn, Ok(Next::Done(VaultAppended::Heads(heads))) if heads.len() == 1));
-
-        let mut operation = self::operation(holders[0], VaultChange::Delete);
-        read_rows(&mut operation, config).unwrap();
-        let turn = rows(&mut operation, vec![head(1, None), head(2, Some("sealed"))]);
-        assert_eq!(deleted(signed(&mut operation, turn)).len(), 2);
     }
 
     #[test]
@@ -771,8 +824,10 @@ mod tests {
 
         for count in [33, 65] {
             let (config, holders) = config_bytes();
-            let mut operation = operation(holders[0], VaultChange::Delete);
-            operation.config.record_id = Ulid::from_bytes([250; 16]);
+            let mut input = operation(holders[0], VaultChange::Delete).config;
+            input.record_id = Ulid::from_bytes([250; 16]);
+            let seen = (1..=count).map(|id| Ulid::from_bytes([id; 16])).collect();
+            let mut operation = AppendVaultOperation::with_observed(input, seen);
             let original: Vec<_> = (1..=count)
                 .map(|id| head(id, (id == count).then_some("sealed")))
                 .collect();
@@ -907,5 +962,45 @@ mod tests {
             rows(&mut operation, Vec::new()),
             Err(AppendVaultError::UnexpectedEvent { .. })
         ));
+    }
+
+    #[test]
+    fn delete_checks_peers() {
+        // An empty local vault on a multi-holder realm asks callers to check peer holders first.
+        let (config, holders) = config_bytes();
+        let mut operation = operation(holders[0], VaultChange::Delete);
+        read_rows(&mut operation, config.clone()).unwrap();
+        assert_eq!(
+            rows(&mut operation, Vec::new()),
+            Err(AppendVaultError::CheckPeers {
+                holders: vec![holders[1]],
+                heads: Vec::new(),
+                saved: false,
+            })
+        );
+
+        // Retrying with observed peer heads writes a delete marker retiring them without dups.
+        let saved = Ulid::from_bytes([4; 16]);
+        let mut retry = AppendVaultOperation::with_observed(
+            AppendVaultConfig {
+                node_id: holders[0],
+                realm_id: user().realm_id,
+                user_id: user(),
+                record_id: Ulid::from_bytes([9; 16]),
+                change: VaultChange::Delete,
+                now_ms: 5,
+            },
+            vec![saved, saved],
+        );
+        read_rows(&mut retry, config).unwrap();
+        // A save that arrived meanwhile stays.
+        let turn = rows(
+            &mut retry,
+            vec![head(4, Some("sealed")), head(5, Some("later"))],
+        );
+        assert_eq!(
+            deleted(signed(&mut retry, turn)),
+            vec![(VAULT_REVISION_KEYSPACE, user_record_key(user(), saved))]
+        );
     }
 }

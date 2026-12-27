@@ -4,7 +4,9 @@
 
 use super::identity::{JobExecutionClass, JobId, RETENTION_MS};
 use super::local::AttemptIntent;
-use crate::compute::runtimes::{SESSION_RUNTIME_TAG, SESSION_TAG, SESSION_TAG_NOTEBOOK};
+use crate::compute::runtimes::{
+    SESSION_EXPIRY_TAG, SESSION_RUNTIME_TAG, SESSION_TAG, SESSION_TAG_NOTEBOOK,
+};
 use crate::errors::ConversionError;
 use crate::id::NodeId;
 use crate::plugin_installs::{InstallState, PluginInstall};
@@ -1161,6 +1163,11 @@ impl JobPayload {
     pub fn plan_digest(&self) -> [u8; 32] {
         let mut payload = self.clone();
         match &mut payload {
+            JobPayload::Execution(spec)
+                if spec.tags.get(SESSION_TAG).map(String::as_str) == Some(SESSION_TAG_NOTEBOOK) =>
+            {
+                spec.tags.remove(SESSION_EXPIRY_TAG);
+            }
             JobPayload::ExportRoCrate(spec) => {
                 spec.auth_context.session = None;
                 if let Some(credential) = spec

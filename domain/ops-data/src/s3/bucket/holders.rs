@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -14,7 +14,7 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::identity::user::vault::VaultRecords;
 use aruna_core::structs::storage::holders::KeyLookup;
-use aruna_core::types::Value;
+use aruna_core::types::{Key, KeySpace, Value};
 use aruna_core::user::id::UserId;
 use thiserror::Error;
 
@@ -30,8 +30,8 @@ pub enum LookupError {
     Io(#[from] IoError),
 }
 
-/// The key directory answer for each user, marked for an account that was merged into another.
-/// Any failed lookup counts as unavailable, never as a user without keys.
+/// The key directory answer for each user, marked for an account that was merged into another and
+/// joined with the keys of that one. Any failed lookup counts as unavailable, never as no keys.
 #[derive(Debug, PartialEq)]
 pub struct LookupKeysOperation {
     realm_id: RealmId,
@@ -40,6 +40,8 @@ pub struct LookupKeysOperation {
     asked: Option<UserId>,
     /// The account each merged user belongs to; read before the first lookup.
     primaries: Option<BTreeMap<UserId, UserId>>,
+    /// The merged users whose primary lists them too; no other merge adds the primary's keys.
+    confirmed: Option<BTreeSet<UserId>>,
     lookups: BTreeMap<UserId, KeyLookup>,
 }
 
@@ -57,24 +59,14 @@ impl LookupKeysOperation {
             pending: users.into_iter().collect(),
             asked: None,
             primaries: None,
+            confirmed: None,
             lookups: BTreeMap::new(),
         }
     }
 
-    /// The merges the records of the users name; a user of another realm has no record here.
-    fn merges(&self, rows: Vec<Option<Value>>) -> Result<BTreeMap<UserId, UserId>, IoError> {
-        let mut primaries = BTreeMap::new();
-        for (user_id, row) in self.pending.iter().zip(rows) {
-            let Some(row) = row else { continue };
-            let user = User::from_bytes(&row).map_err(|error| IoError::Codec(error.to_string()))?;
-            primaries.extend(user.merged_into().map(|primary| (*user_id, primary)));
-        }
-        Ok(primaries)
-    }
-
     fn ask_next(&mut self) -> Next<Lookups> {
         let Some(user_id) = self.pending.pop_front() else {
-            return Next::Done(std::mem::take(&mut self.lookups));
+            return Next::Done(self.joined());
         };
         self.asked = Some(user_id);
         let config = ReadVaultConfig {
@@ -86,6 +78,46 @@ impl LookupKeysOperation {
         };
         Next::Call(IoCall::child(ReadVaultOperation::new(config)))
     }
+
+    /// The answers, where one for a merged account names its primary.
+    fn joined(&mut self) -> Lookups {
+        let answers = std::mem::take(&mut self.lookups);
+        let mut lookups = answers.clone();
+        for (user_id, primary) in self.primaries.iter().flatten() {
+            let answer = |user_id| answers.get(user_id).cloned();
+            let mut own = answer(user_id).unwrap_or(KeyLookup::Unavailable);
+            if self.confirmed.iter().flatten().any(|user| user == user_id) {
+                own = with_primary(own, answer(primary).unwrap_or(KeyLookup::Unavailable));
+            }
+            lookups.insert(*user_id, KeyLookup::Merged(*primary, Box::new(own)));
+        }
+        lookups
+    }
+}
+
+/// The keys of both accounts of a person. The answer of the primary decides, for its vault is the
+/// one that is left; the merged account only adds the keys that this vault took over.
+fn with_primary(merged: KeyLookup, primary: KeyLookup) -> KeyLookup {
+    match (merged, primary) {
+        (KeyLookup::Keys(merged), KeyLookup::Keys(mut keys)) => {
+            keys.extend(merged);
+            KeyLookup::Keys(keys)
+        }
+        // Its keys still open what is sealed now, also while the primary cannot be asked.
+        (merged @ KeyLookup::Keys(_), _) | (merged, KeyLookup::Missing) => merged,
+        (_, primary) => primary,
+    }
+}
+
+fn user_row(user_id: &UserId) -> (KeySpace, Key) {
+    read_row(&DocumentTarget::User { user_id: *user_id })
+}
+
+/// The user records of a read; a user of another realm has none here.
+fn stored_users(result: IoResult) -> Result<Vec<User>, IoError> {
+    let parse = |row: Value| User::from_bytes(&row);
+    let users = result.values()?.into_iter().flatten().map(parse);
+    (users.collect::<Result<_, _>>()).map_err(|error| IoError::Codec(error.to_string()))
 }
 
 /// A failed or odd answer counts as unavailable, never as a user without keys.
@@ -105,28 +137,41 @@ impl Operation for LookupKeysOperation {
         if self.pending.is_empty() {
             return Ok(self.ask_next());
         }
-        let row = |user_id: &UserId| read_row(&DocumentTarget::User { user_id: *user_id });
-        Ok(Next::Call(IoCall::Read(
-            self.pending.iter().map(row).collect(),
-        )))
+        let rows = self.pending.iter().map(user_row).collect();
+        Ok(Next::Call(IoCall::Read(rows)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Lookups>, LookupError> {
         let Some(primaries) = &self.primaries else {
-            self.primaries = Some(self.merges(result.values()?)?);
-            return Ok(self.ask_next());
+            let users = stored_users(result)?;
+            let merges =
+                (users.iter()).filter_map(|user| Some((user.user_id, user.merged_into()?)));
+            let primaries: BTreeMap<_, _> = merges.collect();
+            let rows = primaries.values().map(user_row).collect();
+            self.primaries = Some(primaries);
+            return Ok(Next::Call(IoCall::Read(rows)));
         };
+        if self.confirmed.is_none() {
+            let mut confirmed = BTreeSet::new();
+            for primary in stored_users(result)? {
+                let mut merged = primary.merged_user_ids();
+                merged.retain(|user_id| primaries.get(user_id) == Some(&primary.user_id));
+                // A primary that holds nothing itself is asked for its keys as well.
+                if !merged.is_empty() && !self.pending.contains(&primary.user_id) {
+                    self.pending.push_back(primary.user_id);
+                }
+                confirmed.extend(merged);
+            }
+            self.confirmed = Some(confirmed);
+            return Ok(self.ask_next());
+        }
         let looked = result.child::<VaultRecords, ReadVaultError>()?;
         let Some(user_id) = self.asked.take() else {
             let got = "a key lookup nobody asked for";
             let expected = "the asked key lookup";
             return Err(IoError::Unexpected { expected, got }.into());
         };
-        let mut lookup = lookup_of(looked);
-        if let Some(primary) = primaries.get(&user_id) {
-            lookup = KeyLookup::Merged(*primary, Box::new(lookup));
-        }
-        self.lookups.insert(user_id, lookup);
+        self.lookups.insert(user_id, lookup_of(looked));
         Ok(self.ask_next())
     }
 }
@@ -134,9 +179,10 @@ impl Operation for LookupKeysOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::s3::bucket::key::test_rows::keys;
     use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::identity::auth::Actor;
-    use aruna_core::user::validation::MERGED_INTO_ATTRIBUTE;
+    use aruna_core::user::validation::{MERGED_INTO_ATTRIBUTE, MERGED_PREFIX};
     use aruna_runner::testing::test_context;
     use aruna_test_harness::s3::test_storage;
     use ulid::Ulid;
@@ -153,14 +199,14 @@ mod tests {
         IoResult::Child(ChildOutcome::new(result))
     }
 
-    /// The stored record of `user_id` after a merge into `primary`.
-    fn merged(user_id: UserId, primary: UserId) -> Value {
+    /// The stored record of `user_id`, whose `attribute` names another account.
+    fn account(user_id: UserId, attribute: &str, other: UserId) -> Value {
         let user = User {
             user_id,
             name: "older".to_string(),
             subject_ids: Vec::new(),
             alias_user_ids: Default::default(),
-            attributes: [(MERGED_INTO_ATTRIBUTE.to_string(), primary.to_string())].into(),
+            attributes: [(attribute.to_string(), other.to_string())].into(),
         };
         let actor = Actor {
             node_id: node(),
@@ -188,7 +234,11 @@ mod tests {
         });
         let read = Next::Call(IoCall::Read(rows.to_vec()));
         assert_eq!(operation.first(), Ok(read));
-        let next = operation.next(IoResult::Values(vec![None, Some(merged(user(2), user(3)))]));
+        let older = account(user(2), MERGED_INTO_ATTRIBUTE, user(3));
+        let next = operation.next(IoResult::Values(vec![None, Some(older)]));
+        let read = Next::Call(IoCall::Read(vec![user_row(&user(3))]));
+        assert_eq!(next, Ok(read));
+        let next = operation.next(IoResult::Values(vec![None]));
         assert!(matches!(next, Ok(Next::Call(IoCall::Child(_)))));
         let next = operation.next(looked(no_keys()));
         assert!(matches!(next, Ok(Next::Call(IoCall::Child(_)))));
@@ -200,6 +250,48 @@ mod tests {
         let silent = Box::new(KeyLookup::Unavailable);
         let expected = KeyLookup::Merged(user(3), silent);
         assert_eq!(lookups.get(&user(2)), Some(&expected));
+    }
+
+    #[test]
+    fn confirmed_merge_joins() {
+        // The primary holds nothing itself. Its keys count for the merged account only when its
+        // own record lists that account.
+        let (older, primary) = (user(2), user(3));
+        let KeyLookup::Keys(records) = keys(primary) else {
+            panic!("the primary has a key");
+        };
+        for confirmed in [false, true] {
+            let mut operation = LookupKeysOperation::new(older.realm_id, node(), [older]);
+            let _ = operation.first();
+            let row = account(older, MERGED_INTO_ATTRIBUTE, primary);
+            let _ = operation.next(IoResult::Values(vec![Some(row)]));
+            let listed = if confirmed { older } else { user(4) };
+            let row = account(primary, &format!("{MERGED_PREFIX}1"), listed);
+            let _ = operation.next(IoResult::Values(vec![Some(row)]));
+            let mut turn = operation.next(looked(no_keys()));
+            if confirmed {
+                assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+                turn = operation.next(looked(Ok(VaultRecords::Keys(records.clone()))));
+            }
+            let Ok(Next::Done(lookups)) = turn else {
+                panic!("expected the lookups, got {turn:?}");
+            };
+            let answer = match confirmed {
+                true => keys(primary),
+                false => KeyLookup::Missing,
+            };
+            let expected = KeyLookup::Merged(primary, Box::new(answer));
+            assert_eq!(lookups.get(&older), Some(&expected));
+        }
+    }
+
+    #[test]
+    fn silent_primary_keeps() {
+        // The keys of the merged account count also while its primary cannot be asked.
+        let known = with_primary(keys(user(2)), KeyLookup::Unavailable);
+        assert_eq!(known, keys(user(2)));
+        let unknown = with_primary(KeyLookup::Missing, KeyLookup::Unavailable);
+        assert_eq!(unknown, KeyLookup::Unavailable);
     }
 
     #[test]
@@ -216,6 +308,7 @@ mod tests {
         let mut asking = LookupKeysOperation::new(RealmId::from_bytes([3; 32]), node(), [user(1)]);
         let _ = asking.first();
         let _ = asking.next(IoResult::Values(vec![None]));
+        let _ = asking.next(IoResult::Values(Vec::new()));
         assert!(asking.next(IoResult::Done).is_err());
     }
 

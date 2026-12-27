@@ -193,7 +193,7 @@ fn plain_objects(dataset: &mut Value) {
     let Value::Object(fields) = dataset else {
         return;
     };
-    for value in fields.values_mut() {
+    let unwrap = |value: &mut Value| {
         let literal = (value.get("@type").and_then(Value::as_str))
             .is_some_and(|kind| kind == "@json" || kind == JSON_LITERAL);
         let inner = value.get("@value").cloned();
@@ -202,6 +202,12 @@ fn plain_objects(dataset: &mut Value) {
                 Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
                 other => other,
             };
+        }
+    };
+    for value in fields.values_mut() {
+        match value {
+            Value::Array(entries) => entries.iter_mut().for_each(unwrap),
+            entry => unwrap(entry),
         }
     }
 }
@@ -276,4 +282,62 @@ pub(crate) fn parse_document(resource: &str) -> Result<Ulid, HostError> {
             format!("{resource} is not a document id"),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unwraps_object_lists() {
+        let base = json!({
+            "@graph": [
+                {"@id": "ro-crate-metadata.json", "about": {"@id": "./"}},
+                {"@id": "./", "@type": "Dataset", "name": "Example"}
+            ]
+        });
+        let patch = json!({
+            "items": [{"a": 1}, {"b": 2}],
+            "meta": {"k": "v"}
+        });
+        let stored: Value =
+            serde_json::from_str(&dataset_change(&base.to_string(), &patch.to_string()).unwrap())
+                .unwrap();
+        let exported = json!({
+            "@graph": [
+                {"@id": "ro-crate-metadata.json", "about": {"@id": "./"}},
+                stored
+            ]
+        });
+        let read: Value =
+            serde_json::from_str(&dataset_of(&exported.to_string()).unwrap()).unwrap();
+        assert_eq!(read["items"], json!([{"a": 1}, {"b": 2}]));
+        assert_eq!(read["meta"], json!({"k": "v"}));
+
+        let mixed = json!({
+            "@graph": [
+                {"@id": "ro-crate-metadata.json", "about": {"@id": "./"}},
+                {
+                    "@id": "./",
+                    "items": [
+                        {"@type": JSON_LITERAL, "@value": "{\"a\":1}"},
+                        {"@type": "@json", "@value": "{\"b\":2}"},
+                        {"@id": "#other"},
+                        {"@type": "http://www.w3.org/2001/XMLSchema#date", "@value": "2026-01-01"}
+                    ]
+                }
+            ]
+        });
+        let read: Value = serde_json::from_str(&dataset_of(&mixed.to_string()).unwrap()).unwrap();
+        assert_eq!(
+            read["items"],
+            json!([
+                {"a": 1},
+                {"b": 2},
+                {"@id": "#other"},
+                {"@type": "http://www.w3.org/2001/XMLSchema#date", "@value": "2026-01-01"}
+            ])
+        );
+    }
 }

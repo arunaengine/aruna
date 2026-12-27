@@ -234,6 +234,11 @@ fn finds_unlocked_generations() {
     let _ = operation.next(rows(vec![(grant.key(), grant.to_bytes().unwrap())]));
     // A former admin keeps an old copy but is no holder any more and is not told.
     let turn = operation.next(rows(vec![copy(user(2), 1), copy(user(4), 1)]));
+    assert!(matches!(
+        &turn,
+        Ok(Next::Call(IoCall::Read(reads))) if reads.len() == 3 && reads[0].0 == USER_KEYSPACE
+    ));
+    let turn = operation.next(IoResult::Values(vec![None; 3]));
     assert_eq!(
         found(turn),
         [RestartedBucket {
@@ -320,7 +325,8 @@ fn unresolved_restart_notified() {
         let values = authority_rows(&info, None, &[]);
         let _ = scan.next(authority(values));
         let _ = scan.next(rows(Vec::new()));
-        let found = found(scan.next(rows(vec![copy(user(1), 1)])));
+        let _ = scan.next(rows(vec![copy(user(1), 1)]));
+        let found = found(scan.next(IoResult::Values(vec![None])));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].generations, [1]);
         let node = iroh::SecretKey::from_bytes(&[2; 32]).public();
@@ -644,4 +650,57 @@ fn overlapping_extensions_kept() {
         Some(NOW + 50),
     );
     assert_eq!(log.open(), [1]);
+}
+
+#[test]
+fn merged_holder_restarted() {
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::user::validation::MERGED_INTO_ATTRIBUTE;
+    use std::collections::HashMap;
+
+    let locked = (
+        b"locked".to_vec(),
+        settings(EncryptionMode::VaultLocked, LOCKED),
+    );
+    let (mut operation, _) = scanned(vec![locked]);
+    let _ = operation.next(rows(vec![key_row(LOCKED, 1, false)]));
+    let mut log = Log::default();
+    log.applied(AuditAction::Unlock, (1, session(1)), None);
+    let stored = (log.stored().iter())
+        .map(|record| (record.key(), record.to_bytes().unwrap()))
+        .collect();
+    let _ = operation.next(rows(stored));
+    let info = bucket_info();
+    let _ = operation.next(bucket_row(&info));
+    let parsed = BucketEncryption::from_bytes(&settings(EncryptionMode::VaultLocked, LOCKED));
+    let values = authority_rows(&info, Some(&parsed.unwrap()), &[user(9)]);
+    let _ = operation.next(authority(values));
+    let grant = BucketHolder {
+        bucket_id: LOCKED,
+        user_id: user(3),
+        origin: HolderOrigin::Explicit,
+        state: GrantState::Ready,
+        granted_by: user(1),
+        granted_at_ms: 1,
+    };
+    let _ = operation.next(rows(vec![(grant.key(), grant.to_bytes().unwrap())]));
+    let turn = operation.next(rows(vec![copy(user(1), 1)]));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Read(reads))) if reads.len() == 3));
+    let actor = Actor {
+        node_id: iroh::SecretKey::from_bytes(&[2; 32]).public(),
+        user_id: user(1),
+        realm_id: RealmId::from_bytes([1; 32]),
+    };
+    let merged = User {
+        user_id: user(1),
+        name: "old".to_string(),
+        subject_ids: Vec::new(),
+        alias_user_ids: Default::default(),
+        attributes: HashMap::from([(MERGED_INTO_ATTRIBUTE.to_string(), user(9).to_string())]),
+    };
+    let merged = Some(Value::from(merged.to_bytes(&actor).unwrap()));
+    // Holders in sorted order are [user(1), user(3), user(9)]: user(1) merges into user(9).
+    let turn = operation.next(IoResult::Values(vec![merged, None, None]));
+    let buckets = found(turn);
+    assert_eq!(buckets[0].holders, vec![user(3), user(9)]);
 }

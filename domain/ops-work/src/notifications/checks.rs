@@ -3,9 +3,12 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::id::NodeId;
-use aruna_core::structs::execution::notification::{NotificationKind, NotificationRecord};
+use aruna_core::structs::execution::notification::{
+    NotificationClass, NotificationKind, NotificationRecord,
+};
 use aruna_core::structs::execution::notification_watch::{
-    WatchEvent, WatchEventDetail, WatchEventKind, parse_watch_path, watch_resource_path,
+    WatchAuthorizationBinding, WatchEvent, WatchEventDetail, WatchEventKind, parse_watch_path,
+    watch_resource_path,
 };
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -41,6 +44,23 @@ pub(crate) fn validate_inbound_batch(
     records: &[NotificationRecord],
     now_ms: u64,
 ) -> Result<(), String> {
+    validate_batch(records, now_ms, validate_inbound_record)
+}
+
+/// Validates stored inbox records moved from a former holder: allows read marks and watch notices,
+/// and rejects bucket deletion records so no peer can spoof a purge without origin checks.
+pub(crate) fn validate_moved_batch(
+    records: &[NotificationRecord],
+    now_ms: u64,
+) -> Result<(), String> {
+    validate_batch(records, now_ms, validate_moved_record)
+}
+
+fn validate_batch(
+    records: &[NotificationRecord],
+    now_ms: u64,
+    check: fn(&NotificationRecord, u64) -> Result<(), String>,
+) -> Result<(), String> {
     if records.len() > OUTBOX_BATCH_SIZE {
         return Err(format!(
             "notification batch count {} exceeds cap {}",
@@ -49,9 +69,111 @@ pub(crate) fn validate_inbound_batch(
         ));
     }
     for record in records {
-        validate_inbound_record(record, now_ms)?;
+        check(record, now_ms)?;
     }
     Ok(())
+}
+
+fn validate_moved_record(record: &NotificationRecord, now_ms: u64) -> Result<(), String> {
+    if matches!(record.kind, NotificationKind::BucketDeleted { .. }) {
+        return Err("bucket deletion notices cannot be moved".to_string());
+    }
+    if record.created_at_ms > now_ms.saturating_add(MAX_FUTURE_SKEW) {
+        return Err(format!(
+            "notification created_at_ms {} is too far in the future",
+            record.created_at_ms
+        ));
+    }
+    if record.notification_id.is_nil() {
+        return Err("notification record has empty notification_id".to_string());
+    }
+    if record.recipient.is_nil() {
+        return Err("notification record has empty recipient".to_string());
+    }
+    let watched = matches!(
+        record.kind,
+        NotificationKind::MetadataCreated { .. }
+            | NotificationKind::DataUploaded { .. }
+            | NotificationKind::SyncCompleted { .. }
+            | NotificationKind::SyncFailed { .. }
+    );
+    if watched {
+        if record.class != NotificationClass::Transient {
+            return Err("resource watch records must be transient".to_string());
+        }
+        let valid = record
+            .watch_authorization
+            .as_ref()
+            .is_some_and(WatchAuthorizationBinding::is_valid);
+        if !valid {
+            return Err("resource watch record has invalid authorization binding".to_string());
+        }
+        return validate_watch_kind(&record.kind);
+    }
+    if record.watch_authorization.is_some() {
+        return Err("non-watch records cannot carry watch authorization".to_string());
+    }
+    validate_inbound_kind(&record.kind, record.recipient.realm_id)
+}
+
+fn validate_watch_kind(kind: &NotificationKind) -> Result<(), String> {
+    match kind {
+        NotificationKind::MetadataCreated {
+            path,
+            group_id,
+            document_id,
+            actor_user_id,
+        } => {
+            if path.is_empty() || group_id.is_nil() || document_id.is_nil() {
+                return Err("notification record has empty metadata watch field".to_string());
+            }
+            validate_group_user("actor_user_id", actor_user_id)
+        }
+        NotificationKind::DataUploaded {
+            path,
+            group_id,
+            node_id,
+            bucket,
+            key,
+            actor_user_id,
+            ..
+        } => {
+            if group_id.is_nil() || bucket.is_empty() || key.is_empty() {
+                return Err("notification record has empty data watch field".to_string());
+            }
+            if path != &watch_resource_path(*group_id, *node_id, bucket, key) {
+                return Err("notification record data path does not match detail".to_string());
+            }
+            validate_group_user("actor_user_id", actor_user_id)
+        }
+        NotificationKind::SyncCompleted {
+            path,
+            group_id,
+            node_id,
+            bucket,
+            relationship_id,
+            actor_user_id,
+            ..
+        }
+        | NotificationKind::SyncFailed {
+            path,
+            group_id,
+            node_id,
+            bucket,
+            relationship_id,
+            actor_user_id,
+            ..
+        } => {
+            validate_sync_path(path, *group_id, *node_id, bucket, *relationship_id)?;
+            if let NotificationKind::SyncFailed { error, .. } = kind
+                && error.is_empty()
+            {
+                return Err("notification record has empty sync error".to_string());
+            }
+            validate_group_user("actor_user_id", actor_user_id)
+        }
+        _ => Err("expected a resource watch notification kind".to_string()),
+    }
 }
 
 pub(crate) fn validate_watch_events(

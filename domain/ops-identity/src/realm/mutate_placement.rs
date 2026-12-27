@@ -5,6 +5,7 @@
 use aruna_core::admin_documents::{AdminDocumentOperation, AdminDocumentTarget};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
+use aruna_core::effects::Effect;
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
@@ -33,8 +34,10 @@ use aruna_core::structs::placement::transition::{
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structs::storage::node_info::reserved_label;
+use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::{Key, KeySpace, Value};
 use std::collections::BTreeMap;
+use std::time::Duration;
 use thiserror::Error;
 use tracing::warn;
 use ulid::Ulid;
@@ -1156,13 +1159,28 @@ impl PlacementWrite {
             .document
             .take()
             .ok_or(MutatePlacementError::NotFinished)?;
-        let calls = vec![
+        let mut calls = vec![
             IoCall::Effect(Box::new(schedule_drain_effect())),
             IoCall::Effect(Box::new(schedule_revalidation(
                 self.actor.realm_id,
                 self.actor.node_id,
             ))),
         ];
+        let moves_nodes = self.mutations.iter().any(|mutation| {
+            matches!(
+                mutation,
+                RealmPlacementMutation::UpsertNode(_)
+                    | RealmPlacementMutation::RemoveNode(_)
+                    | RealmPlacementMutation::SetNodeAttributes { .. }
+            )
+        });
+        if moves_nodes {
+            let sweep = Effect::Task(TaskEffect::ShortenTimer {
+                key: TaskKey::MoveInboxes,
+                after: Duration::ZERO,
+            });
+            calls.push(IoCall::Effect(Box::new(sweep)));
+        }
         Ok(Next::Then { output, calls })
     }
 }

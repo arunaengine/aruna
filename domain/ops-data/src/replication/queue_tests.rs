@@ -8,7 +8,7 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{
     NODE_STATE_KEYSPACE, RELATIONSHIP_IN_KEYSPACE, RELATIONSHIP_OUT_KEYSPACE,
-    REPLICATION_OBLIGATION_KEYSPACE,
+    REPLICATION_OBLIGATION_KEYSPACE, USER_KEYSPACE,
 };
 use aruna_core::plugin_runs::{SourceEvent, SourceKind};
 use aruna_core::structs::sync_relationship::{SyncMode, SyncRelationship, SyncState};
@@ -1341,6 +1341,69 @@ async fn denied_job_fails() {
     assert_eq!(events.len(), 1);
     let transition = format!("sync_failed/{}/{}/", node(1), relationship.id);
     assert!(events[0].source.starts_with(&transition));
+}
+
+#[tokio::test]
+async fn switched_off_stops() {
+    // A sync ends with its reason while the account of its creator is switched off. One that was
+    // merged goes on, and so does the sync once its creator is back and resumed it.
+    use aruna_core::structs::identity::user::User;
+    use aruna_core::user::validation::{DEACTIVATED_ATTRIBUTE, MERGED_INTO_ATTRIBUTE};
+
+    let storage = MemoryStorage::open();
+    let context = plain_context(&storage);
+    let group_id = Ulid::from_parts(2, 2);
+    write_bucket(&storage, "bucket").await;
+    write_auth_docs(&storage, group_id).await;
+    write_group(&storage, group_id).await;
+    write_materialized_version(&storage, "bucket", "key", Ulid::from_parts(5, 5)).await;
+    let relationship = relationship(77, 2, None, true);
+    let stopped = SyncState::Failed {
+        reason: "account_deactivated".to_string(),
+    };
+    let (off, merged) = (DEACTIVATED_ATTRIBUTE, MERGED_INTO_ATTRIBUTE);
+    let accounts: [(&[&str], SyncState); 3] = [
+        (&[off], stopped),
+        (&[off, merged], SyncState::Enabled),
+        (&[], SyncState::Enabled),
+    ];
+    for (marks, state) in accounts {
+        let mark = |key: &&str| (key.to_string(), user().to_string());
+        let account = User {
+            user_id: user(),
+            name: "member".to_string(),
+            subject_ids: Vec::new(),
+            alias_user_ids: Default::default(),
+            attributes: marks.iter().map(mark).collect(),
+        };
+        let actor = Actor {
+            node_id: node(1),
+            user_id: user(),
+            realm_id: realm(),
+        };
+        let (key, row) = (user().to_bytes(), account.to_bytes(&actor).unwrap());
+        write_queue_record(&storage, USER_KEYSPACE, key.to_vec(), row).await;
+        // Resuming stores the relationship as enabled again. A single copy has none.
+        write_relationship(&storage, &relationship).await;
+        let sync = QueueBlobOperation::new_relationship(on_demand_input(), None, relationship.id);
+        for queue in [sync, QueueBlobOperation::new(on_demand_input(), None)] {
+            drive(queue, &context).await.expect("queue succeeds");
+        }
+        assert_eq!(read_jobs(&storage).await.len(), 2);
+
+        // A single copy is sent only by a node that knows its own identity.
+        let serving = Some((node(1), realm()));
+        let batch = ProcessBatchOperation::new(MetadataPages, NodeRouting::default(), serving);
+        drive(batch, &context).await.expect("the batch runs");
+        let stored = read_relationships(&storage, "bucket").await.unwrap();
+        assert_eq!(stored[0].state, state, "{marks:?}");
+        let error = stored[0].status.last_error.as_deref();
+        let named = error == Some("account_deactivated");
+        assert_eq!(named, state != SyncState::Enabled, "{error:?}");
+        // The copies of a stopped account leave the queue; others wait for their target.
+        let left = if named { 0 } else { 2 };
+        assert_eq!(read_jobs(&storage).await.len(), left, "{marks:?}");
+    }
 }
 
 #[tokio::test]

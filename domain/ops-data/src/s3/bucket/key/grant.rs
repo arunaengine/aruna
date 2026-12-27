@@ -72,6 +72,14 @@ pub struct GrantInput {
     pub now_ms: u64,
 }
 
+impl GrantInput {
+    /// Whether `user_id` is the grantee or the account the grantee was merged into.
+    fn names(&self, user_id: UserId) -> bool {
+        let merged = matches!(self.lookup, KeyLookup::Merged(primary, _) if primary == user_id);
+        merged || user_id == self.user_id
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct GrantResult {
     pub grant: BucketHolder,
@@ -194,7 +202,7 @@ impl GrantHolderOperation {
         };
         let holders: Vec<_> = keys
             .iter()
-            .filter(|record| record.user_id == self.input.user_id)
+            .filter(|record| self.input.names(record.user_id))
             .map(|record| CopyTarget {
                 user_id: record.user_id,
                 key_record: record.record_id,
@@ -219,7 +227,7 @@ impl GrantHolderOperation {
         let (Some(key), Some(mut grant)) = (self.key, self.grant.take()) else {
             return Err(GrantError::ForeignCopy);
         };
-        let foreign = |copy: &SealedCopy| copy.key != key || copy.user_id != grant.user_id;
+        let foreign = |copy: &SealedCopy| copy.key != key || !self.input.names(copy.user_id);
         if copies.iter().any(foreign) {
             return Err(GrantError::ForeignCopy);
         }

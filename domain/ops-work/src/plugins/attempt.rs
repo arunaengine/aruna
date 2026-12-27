@@ -37,6 +37,7 @@ pub struct ClaimedRuns {
 #[derive(Debug, PartialEq)]
 enum ClaimPhase {
     Queue,
+    Refresh,
     Reading(Ulid),
     Saving(Box<PluginRun>),
     DropReading,
@@ -50,12 +51,29 @@ enum ClaimPhase {
 #[derive(Debug, PartialEq)]
 pub struct ClaimRuns {
     config: Arc<RealmConfigDocument>,
+    refreshed: bool,
     local: NodeId,
     active: BTreeMap<Ulid, Ulid>,
     now_ms: u64,
     queue: VecDeque<(Ulid, Ulid)>,
     claimed: Vec<PluginRun>,
     phase: ClaimPhase,
+}
+
+impl Operation for ClaimRuns {
+    type Output = ClaimedRuns;
+    type Error = RunError;
+
+    fn first(&mut self) -> Result<Next<ClaimedRuns>, RunError> {
+        Ok(Next::Call(IoCall::child(unfinished())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<ClaimedRuns>, RunError> {
+        Ok(match self.step(result) {
+            Ok(next) => next,
+            Err(error) => self.end(Some(error)),
+        })
+    }
 }
 
 impl ClaimRuns {
@@ -67,6 +85,7 @@ impl ClaimRuns {
     ) -> Self {
         Self {
             config,
+            refreshed: false,
             local,
             active,
             now_ms,
@@ -93,13 +112,20 @@ impl ClaimRuns {
             let install =
                 (self.config.installs.iter()).find(|install| install.install_id == install_id);
             let Some(install) = install else {
+                if !self.refreshed {
+                    self.queue.push_front((install_id, run_id));
+                    self.phase = ClaimPhase::Refresh;
+                    return Next::Call(config_call(self.config.realm_id));
+                }
                 self.phase = ClaimPhase::DropReading;
                 return Next::Call(IoCall::child(read_run(install_id, run_id)));
             };
             let busy = (self.active.values())
                 .filter(|install| **install == install_id)
                 .count();
-            let ready = install.receiver == self.local && install.state == InstallState::Active;
+            let ready = install.receiver == self.local
+                && install.state == InstallState::Active
+                && !install.paused;
             if !ready || !here || busy >= RUNS_PARALLEL {
                 continue;
             }
@@ -117,6 +143,13 @@ impl ClaimRuns {
         match std::mem::replace(&mut self.phase, ClaimPhase::Queue) {
             ClaimPhase::Queue => {
                 self.queue = result.child::<Vec<(Ulid, Ulid)>, RunError>()??.into();
+                Ok(self.advance())
+            }
+            ClaimPhase::Refresh => {
+                let config = config_answer(result)
+                    .map_err(|error| StoreError::Message(error.to_string()))?;
+                self.config = Arc::new(config);
+                self.refreshed = true;
                 Ok(self.advance())
             }
             ClaimPhase::Reading(install_id) => {
@@ -158,22 +191,6 @@ impl ClaimRuns {
     }
 }
 
-impl Operation for ClaimRuns {
-    type Output = ClaimedRuns;
-    type Error = RunError;
-
-    fn first(&mut self) -> Result<Next<ClaimedRuns>, RunError> {
-        Ok(Next::Call(IoCall::child(unfinished())))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<ClaimedRuns>, RunError> {
-        Ok(match self.step(result) {
-            Ok(next) => next,
-            Err(error) => self.end(Some(error)),
-        })
-    }
-}
-
 /// What an attempt that may run works with.
 #[derive(Debug, PartialEq)]
 pub struct AttemptStart {
@@ -204,8 +221,20 @@ impl BeginAttempt {
 
     fn started(&mut self, config: RealmConfigDocument) -> Result<Next<AttemptStart>, Ended> {
         let id = self.scope.run.install_id;
+        if let Some(reason) = revocation(&config, self.scope.local, id) {
+            return Err(Ended::Cancelled(reason.to_string()));
+        }
         let install = (config.installs.iter()).find(|install| install.install_id == id);
         let install = install.ok_or_else(|| Ended::Cancelled(INSTALL_REMOVED.to_string()))?;
+        if install.receiver != self.scope.local {
+            return Err(Ended::Cancelled(
+                "this node does not run the install".into(),
+            ));
+        }
+        if install.state != InstallState::Active {
+            let state = install.state.as_str();
+            return Err(Ended::Cancelled(format!("the install is {state}")));
+        }
         let start = AttemptStart {
             install: install.clone(),
             config,

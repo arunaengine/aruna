@@ -53,14 +53,18 @@ impl Target {
     }
 }
 
-/// Matches every pending journal row with at most `bound` forward rows per install, a page per
-/// transaction; answers how many rows were read.
+/// Pending journal pages one match pass reads at most, so a steady stream never starves runs.
+pub const MATCH_PAGES: usize = 16;
+
+/// Matches pending journal rows with at most `bound` forward rows per install, a page per
+/// transaction, up to `MATCH_PAGES` pages per pass; answers how many rows were read.
 #[derive(Debug, PartialEq)]
 pub struct MatchJournal {
     targets: Vec<Target>,
     keep: bool,
     now_ms: u64,
     bound: usize,
+    pages: usize,
     read: usize,
     /// The size of the scanned page while its match runs; `None` while scanning.
     scanned: Option<usize>,
@@ -71,6 +75,9 @@ impl Operation for MatchJournal {
     type Error = StoreError;
 
     fn first(&mut self) -> Result<Next<usize>, StoreError> {
+        if self.pages == 0 {
+            return Ok(Next::Done(0));
+        }
         Ok(Next::Call(self.scan()))
     }
 
@@ -85,7 +92,8 @@ impl Operation for MatchJournal {
             return Ok(Next::Call(self.page(keys)));
         };
         self.read += answer.child::<usize, StoreError>()??;
-        Ok(match scanned < JOURNAL_PAGE {
+        self.pages = self.pages.saturating_sub(1);
+        Ok(match scanned < JOURNAL_PAGE || self.pages == 0 {
             true => Next::Done(self.read),
             false => Next::Call(self.scan()),
         })
@@ -99,6 +107,7 @@ impl MatchJournal {
             keep,
             now_ms,
             bound,
+            pages: MATCH_PAGES,
             read: 0,
             scanned: None,
         }

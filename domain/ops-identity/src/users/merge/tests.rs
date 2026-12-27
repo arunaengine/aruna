@@ -282,13 +282,42 @@ fn foreign_deny_refused() {
 }
 
 #[test]
+fn late_deny_refused() {
+    // The grant was handed over before; its deny arrived only now and must not vanish.
+    let (survivor, merged) = (id(1), id(2));
+    let all = paths("all", &[("/r/g/1/**", Permission::WRITE)], &[survivor]);
+    let deny = |path| paths("no-secret", &[(path, Permission::DENY)], &[merged]);
+    let late = roles(vec![all.clone(), deny("/r/g/1/secret/**")]);
+    assert_eq!(
+        plan::refuse_late(&[&late], &[], survivor, merged),
+        Err(MergeError::RoleConflict("no-secret".to_string()))
+    );
+    let elsewhere = roles(vec![all, deny("/r/g/2/**")]);
+    let unrelated = plan::refuse_late(&[&elsewhere], &[], survivor, merged);
+    assert_eq!(unrelated, Ok(()));
+}
+
+#[test]
 fn unrelated_deny_stays() {
     let (survivor, merged) = (id(1), id(2));
     let data = paths("data", &[("/r/g/1/data/**", Permission::READ)], &[merged]);
     let other = paths("no-other", &[("/r/g/2/**", Permission::DENY)], &[merged]);
-    let roles = roles(vec![data.clone(), other]);
-    let plans = plan::hand_over(&[&roles], &[], survivor, merged).unwrap();
-    assert_eq!(plans[0].0, vec![data.role_id]);
+    let documents = roles(vec![data.clone(), other.clone()]);
+    let plans = plan::hand_over(&[&documents], &[], survivor, merged).unwrap();
+    // The deny stays with the older account, for a grant that may still arrive.
+    assert_eq!(plans[0], (vec![data.role_id], vec![data.role_id]));
+    let late = paths("late", &[("/r/g/2/**", Permission::READ)], &[merged]);
+    let mut expected = vec![other.role_id, late.role_id];
+    expected.sort();
+    let documents = roles(vec![other, late]);
+    let plans = plan::hand_over(&[&documents], &[], survivor, merged).unwrap();
+    assert_eq!(plans[0], (expected.clone(), expected));
+    // One that would only limit what the survivor has already goes, so a repeat finds nothing late.
+    let own = paths("own", &[("/r/g/3/**", Permission::READ)], &[survivor]);
+    let deny = paths("no-raw", &[("/r/g/3/raw/**", Permission::DENY)], &[merged]);
+    let documents = roles(vec![own, deny.clone()]);
+    let plans = plan::hand_over(&[&documents], &[], survivor, merged).unwrap();
+    assert_eq!(plans[0], (Vec::new(), vec![deny.role_id]));
 }
 
 #[test]
@@ -591,13 +620,13 @@ fn repeat_cuts_off() {
     operation.first().unwrap();
     let turn = operation.next(read(vec![bytes(&user(1, &["s"])), bytes(&merged)]));
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
-    let realm = RealmConfigDocument::new(REALM, Vec::new(), 3);
-    let cutoff = IoResult::Child(ChildOutcome::new(Ok::<_, RevokeTokenError>(realm)));
-    let Ok(Next::Done(outcome)) = operation.next(cutoff) else {
+    assert_eq!(operation.state, MergeState::Transaction);
+    let expected = operation.empty_outcome(true);
+    let done = IoResult::Child(ChildOutcome::new(Ok::<_, MergeError>(expected.clone())));
+    let Ok(Next::Done(outcome)) = operation.next(done) else {
         panic!("expected the repeat outcome");
     };
-    assert!(outcome.repeated);
-    assert_eq!(outcome.subjects, 0);
+    assert_eq!(outcome, expected);
 }
 
 // Changes of the status of one of the accounts contradict, although it is stored as active. The
@@ -962,4 +991,477 @@ fn coordinator_hands_off() {
     assert_eq!(hand_off(target, Some(old)), Err(MergeError::NotCoordinator));
     let demoted = [(old, RealmNodeKind::Server)];
     assert_eq!(hand_off_in(target, Some(old), &demoted), Ok(Some(target)));
+}
+
+fn signed_head(
+    seed: u8,
+    user_id: UserId,
+    rev: u8,
+    predecessors: &[u8],
+    payload: Option<&str>,
+) -> aruna_core::structs::identity::user::vault::VaultRevision {
+    use aruna_core::structs::identity::user::vault::VaultRevision;
+    use aruna_core::structs::placement::record::PlacementRef;
+    let secret = iroh::SecretKey::from_bytes(&[seed; 32]);
+    let mut head = VaultRevision {
+        realm_id: REALM,
+        user_id,
+        revision_id: Ulid::from_bytes([rev; 16]),
+        predecessors: predecessors
+            .iter()
+            .map(|id| Ulid::from_bytes([*id; 16]))
+            .collect(),
+        payload: payload.map(str::to_string),
+        node_id: secret.public(),
+        placement: PlacementRef::NIL,
+        created_at_ms: 1,
+        signature: None,
+    };
+    head.signature = Some(secret.sign(&head.signing_bytes().unwrap()));
+    head
+}
+
+fn vault_config(peers: &[NodeId]) -> Value {
+    let mut realm = RealmConfigDocument::new(REALM, Vec::new(), peers.len().max(1) as u32);
+    realm.seed_default_placement();
+    for peer in peers {
+        realm.ensure_node(*peer, RealmNodeKind::Management);
+    }
+    realm.to_bytes(&actor(id(1))).unwrap().into()
+}
+
+type VaultPeer<'a> =
+    &'a mut dyn FnMut(
+        NodeId,
+        aruna_core::effects::VaultQuery,
+    )
+        -> Result<Vec<aruna_core::structs::identity::user::vault::VaultRevision>, ()>;
+
+fn step_vault(
+    effect: aruna_core::effects::Effect,
+    config_bytes: &Value,
+    local_rows: &[(aruna_core::types::Key, Value)],
+    peer_reply: VaultPeer<'_>,
+) -> Event {
+    use aruna_core::effects::{Effect, IterStart, NetEffect, StorageEffect};
+    use aruna_core::events::{
+        GroupEvent, GroupResult, MetadataAnswer, NetEvent, PeerRequestError, StorageEvent,
+    };
+    use aruna_core::metadata::protocol::{
+        MetadataTransportMessage, decode_message, encode_message,
+    };
+    use aruna_core::structs::identity::user::vault::VaultRecords;
+
+    match effect {
+        Effect::Storage(StorageEffect::BatchRead { reads, .. }) => {
+            let values = reads
+                .into_iter()
+                .map(|(_, key)| (key, Some(config_bytes.clone())))
+                .collect();
+            Event::Storage(StorageEvent::BatchReadResult { values })
+        }
+        Effect::Storage(StorageEffect::Iter {
+            prefix,
+            start,
+            limit,
+            ..
+        }) => {
+            let mut rows: Vec<_> = local_rows
+                .iter()
+                .filter(|(key, _)| {
+                    prefix
+                        .as_ref()
+                        .is_none_or(|pref| key.starts_with(pref.as_ref()))
+                        && match &start {
+                            None => true,
+                            Some(IterStart::After(after)) => key > after,
+                            Some(IterStart::At(at)) => key >= at,
+                        }
+                })
+                .take(limit + 1)
+                .cloned()
+                .collect();
+            let next_start_after = if rows.len() > limit {
+                rows.truncate(limit);
+                rows.last().map(|(key, _)| key.clone())
+            } else {
+                None
+            };
+            Event::Storage(StorageEvent::IterResult {
+                values: rows,
+                next_start_after,
+            })
+        }
+        Effect::Net(NetEffect::MetadataRequest(req)) => {
+            let MetadataTransportMessage::FetchVaultRecords { query, .. } =
+                decode_message(&req.frame).unwrap()
+            else {
+                panic!("expected vault fetch");
+            };
+            let result = match peer_reply(req.peer, query) {
+                Ok(heads) => Ok(
+                    encode_message(&MetadataTransportMessage::FetchedVaultRecords {
+                        result: Ok(VaultRecords::Heads(heads)),
+                    })
+                    .unwrap(),
+                ),
+                Err(()) => Err(PeerRequestError::TimedOut),
+            };
+            Event::Net(NetEvent::MetadataAnswer(Box::new(MetadataAnswer {
+                peer: req.peer,
+                elapsed: Duration::ZERO,
+                result,
+            })))
+        }
+        Effect::Group(group) => {
+            let mut results = Vec::with_capacity(group.members.len());
+            for member in group.members {
+                let ev = step_vault(member, config_bytes, local_rows, peer_reply);
+                results.push(GroupResult::Done(Box::new(ev)));
+            }
+            Event::Group(GroupEvent::Finished { results })
+        }
+        Effect::SubOperation(mut sub) => {
+            let mut effects = sub.start();
+            while !sub.is_complete() {
+                let eff = effects.into_iter().next().expect("sub effect");
+                let ev = step_vault(eff, config_bytes, local_rows, peer_reply);
+                effects = sub.step(ev);
+            }
+            sub.finalize()
+        }
+        other => panic!("unexpected vault effect: {other:?}"),
+    }
+}
+
+/// Drives a vault check child against local rows and per-peer vault answers.
+fn drive_vault(
+    turn: Turn,
+    config_bytes: &Value,
+    local_rows: &[(aruna_core::types::Key, Value)],
+    peer_reply: VaultPeer<'_>,
+) -> IoResult {
+    let Ok(Next::Call(IoCall::Child(mut child))) = turn else {
+        panic!("expected vault check child");
+    };
+    let mut effects = child.start();
+    while !child.is_complete() {
+        let eff = effects.into_iter().next().expect("vault effect");
+        let ev = step_vault(eff, config_bytes, local_rows, peer_reply);
+        effects = child.step(ev);
+    }
+    IoResult::Event(Box::new(child.finalize()))
+}
+
+#[test]
+fn stale_holder_refused() {
+    // Returning stale holder has orig; peer accepted newer; primary copied only orig -> refused.
+    let (a, b) = (id(1), id(2));
+    let peer = iroh::SecretKey::from_bytes(&[4u8; 32]).public();
+    let cfg = vault_config(&[node(), peer]);
+    let orig = signed_head(9, b, 1, &[], Some("orig"));
+    let newer = signed_head(4, b, 2, &[1], Some("newer"));
+    let copied = signed_head(9, a, 3, &[], Some("orig"));
+    let local_rows = vec![
+        (orig.target().storage_key(), orig.to_bytes().unwrap().into()),
+        (
+            copied.target().storage_key(),
+            copied.to_bytes().unwrap().into(),
+        ),
+    ];
+
+    let mut operation = MergeUsersOperation::new(config(a, b));
+    operation.first().unwrap();
+    let check_b = operation.next(read(vec![bytes(&user(1, &[])), bytes(&user(2, &["s"]))]));
+    let b_res = drive_vault(check_b, &cfg, &local_rows, &mut |_, _| {
+        Ok(vec![newer.clone()])
+    });
+    let check_a = operation.next(b_res);
+    let a_res = drive_vault(check_a, &cfg, &local_rows, &mut |_, _| {
+        Ok(vec![copied.clone()])
+    });
+    assert_eq!(operation.next(a_res).err(), Some(MergeError::VaultPresent));
+    assert_ne!(operation.state, MergeState::Transaction);
+
+    // When the peer holder does not answer, the merge fails unavailable instead of committing.
+    let mut unavailable = MergeUsersOperation::new(config(a, b));
+    unavailable.first().unwrap();
+    let check_b = unavailable.next(read(vec![bytes(&user(1, &[])), bytes(&user(2, &["s"]))]));
+    let b_res = drive_vault(check_b, &cfg, &local_rows, &mut |_, _| Err(()));
+    assert!(matches!(unavailable.next(b_res), Err(MergeError::Vault(_))));
+}
+
+#[test]
+fn fresh_copy_accepted() {
+    // Opposite case: primary holds the newer payload the peer accepted, so merge proceeds.
+    let (a, b) = (id(1), id(2));
+    let peer = iroh::SecretKey::from_bytes(&[4u8; 32]).public();
+    let cfg = vault_config(&[node(), peer]);
+    let orig = signed_head(9, b, 1, &[], Some("orig"));
+    let newer = signed_head(4, b, 2, &[1], Some("newer"));
+    let copied = signed_head(9, a, 3, &[], Some("newer"));
+    let local_rows = vec![
+        (orig.target().storage_key(), orig.to_bytes().unwrap().into()),
+        (
+            copied.target().storage_key(),
+            copied.to_bytes().unwrap().into(),
+        ),
+    ];
+
+    let mut operation = MergeUsersOperation::new(config(a, b));
+    operation.first().unwrap();
+    let check_b = operation.next(read(vec![bytes(&user(1, &[])), bytes(&user(2, &["s"]))]));
+    let b_res = drive_vault(check_b, &cfg, &local_rows, &mut |_, _| {
+        Ok(vec![newer.clone()])
+    });
+    let check_a = operation.next(b_res);
+    let a_res = drive_vault(check_a, &cfg, &local_rows, &mut |_, _| {
+        Ok(vec![copied.clone()])
+    });
+    let turn = operation.next(a_res);
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(operation.state, MergeState::Transaction);
+}
+
+#[test]
+fn paged_vault_checked() {
+    // 33 ordered heads on B: first 32 hold "same", 33rd holds "extra"; A holds only "same".
+    let (a, b) = (id(1), id(2));
+    let cfg = vault_config(&[node()]);
+    let mut local_rows: Vec<_> = (1..=33u8)
+        .map(|rev| {
+            let payload = if rev == 33 { "extra" } else { "same" };
+            let head = signed_head(9, b, rev, &[], Some(payload));
+            (head.target().storage_key(), head.to_bytes().unwrap().into())
+        })
+        .collect();
+    let copied = signed_head(9, a, 1, &[], Some("same"));
+    local_rows.push((
+        copied.target().storage_key(),
+        copied.to_bytes().unwrap().into(),
+    ));
+    local_rows.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut operation = MergeUsersOperation::new(config(a, b));
+    operation.first().unwrap();
+    let check_b = operation.next(read(vec![bytes(&user(1, &[])), bytes(&user(2, &["s"]))]));
+    let b_res = drive_vault(check_b, &cfg, &local_rows, &mut |_, _| {
+        panic!("single holder asks no peer")
+    });
+    let check_a = operation.next(b_res);
+    let a_res = drive_vault(check_a, &cfg, &local_rows, &mut |_, _| {
+        panic!("single holder asks no peer")
+    });
+    assert_eq!(operation.next(a_res).err(), Some(MergeError::VaultPresent));
+    assert_ne!(operation.state, MergeState::Transaction);
+}
+
+#[test]
+fn repeat_moves_late() {
+    // A delayed group assignment lands on B after the first merge; repeating moves it to A.
+    let (a, b) = (id(1), id(2));
+    let manager = iroh::SecretKey::from_bytes(&[5u8; 32]).public();
+    let manager_actor = Actor {
+        node_id: manager,
+        user_id: id(8),
+        realm_id: REALM,
+    };
+    let group_id = Ulid::from_bytes([7u8; 16]);
+    let target = AdminDocumentTarget::Group { group_id };
+    let editor = role("editor", Permission::READ, &[]);
+    let mut peer_state = AdminDocumentState::new(target.clone());
+    let seed_event = peer_state
+        .apply_operation(
+            &manager_actor,
+            AdminDocumentOperation::GroupRoleAdded {
+                role_id: editor.role_id,
+            },
+            Ulid::from_bytes([10u8; 16]),
+        )
+        .unwrap();
+    let mut coord_state = AdminDocumentState::new(target);
+    coord_state.apply(&seed_event).unwrap();
+
+    // Manager commits the assignment while the coordinator is away and merges B into A first.
+    let delayed = peer_state
+        .apply_operation(
+            &manager_actor,
+            AdminDocumentOperation::GroupAssignmentAdded {
+                role_id: editor.role_id,
+                user_id: b,
+            },
+            Ulid::from_bytes([11u8; 16]),
+        )
+        .unwrap();
+    // Now the delayed assignment arrives on the coordinator after the initial merge finished.
+    coord_state.apply(&delayed).unwrap();
+    let mut late_editor = editor.clone();
+    late_editor.assigned_users.insert(b);
+    let group = GroupAuthorizationDocument {
+        group_id,
+        roles: roles(vec![late_editor]),
+        policies: Vec::new(),
+    };
+
+    let mut merged = user(2, &[]);
+    merged
+        .attributes
+        .insert(MERGED_INTO_ATTRIBUTE.to_string(), a.to_string());
+    merged
+        .attributes
+        .insert(DEACTIVATED_ATTRIBUTE.to_string(), "true".to_string());
+    let mut realm = RealmConfigDocument::new(REALM, Vec::new(), 3);
+    realm.ensure_node(node(), RealmNodeKind::Management);
+    realm.ensure_node(manager, RealmNodeKind::Management);
+    let realm_bytes: Option<Value> = Some(realm.to_bytes(&actor(a)).unwrap().into());
+
+    let mut repeat = config(a, b);
+    repeat.merged_live = false;
+    repeat.merged_login = None;
+    let mut operation = MergeUsersOperation {
+        phase: Phase::Write,
+        repeated: true,
+        ..MergeUsersOperation::new(repeat)
+    };
+    let reads = staged_cutoff(&mut operation, realm_bytes.clone());
+    assert!(matches!(reads, Ok(Next::Call(IoCall::Read(_)))));
+    assert_eq!(operation.state, MergeState::ReadDocuments);
+    let scan = operation.next(read(vec![
+        bytes(&user(1, &["s"])),
+        bytes(&merged),
+        None,
+        None,
+        None,
+        None,
+        realm_bytes,
+        pin(Some(node())),
+        None,
+        None,
+    ]));
+    assert!(matches!(
+        scan,
+        Ok(Next::Call(IoCall::Page { space, .. })) if space == AUTH_KEYSPACE
+    ));
+    let details = operation.next(IoResult::Page {
+        rows: vec![(
+            ByteView::from(group_id.to_bytes().to_vec()),
+            group.to_bytes(&actor(b)).unwrap().into(),
+        )],
+        next: None,
+    });
+    assert!(matches!(details, Ok(Next::Call(IoCall::Read(ref r))) if r.len() == 1));
+    let state_bytes = Some(reducer_state_entry(&coord_state).unwrap().2);
+    let staged = operation.next(read(vec![state_bytes]));
+    let rows = writes(&staged);
+
+    let group_target = DocumentTarget::GroupAuthorization { group_id };
+    let group_after = GroupAuthorizationDocument::from_bytes(written(
+        &rows,
+        AUTH_KEYSPACE,
+        &group_target.storage_key(),
+    ))
+    .unwrap();
+    let role_after = &group_after.roles[&editor.role_id];
+    assert!(role_after.assigned_users.contains(&a));
+    assert!(!role_after.assigned_users.contains(&b));
+
+    // Replicating the emitted admin events converges the peer's reducer to A holding the role.
+    let emitted: Vec<_> = rows
+        .iter()
+        .filter(|(space, _, _)| *space == SYNC_OUTBOX_KEYSPACE)
+        .filter_map(|(_, _, value)| postcard::from_bytes::<DocumentOutboxRecord>(value).ok())
+        .filter_map(|record| match record.event {
+            DocumentOutboxEvent::AdminOperation { event, .. } => Some(*event),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(emitted.len(), 2);
+    assert_eq!(emitted[0].actor.user_id, b);
+    assert_eq!(emitted[1].actor.user_id, b);
+    for event in &emitted {
+        peer_state.apply(event).unwrap();
+    }
+    let assigned = peer_state.materialized_group_assignments();
+    assert!(assigned[&editor.role_id].contains(&a));
+    assert!(!assigned[&editor.role_id].contains(&b));
+
+    let mut turn = operation.next(IoResult::Done);
+    let turn = loop {
+        turn = match turn {
+            Ok(Next::Call(IoCall::Read(_))) => operation.next(read(Vec::new())),
+            Ok(Next::Call(IoCall::Page { .. })) => operation.next(IoResult::Page {
+                rows: Vec::new(),
+                next: None,
+            }),
+            Ok(Next::Call(IoCall::Write(_) | IoCall::Delete(_))) => operation.next(IoResult::Done),
+            other => break other,
+        };
+    };
+    let Ok(Next::Then { output, .. }) = turn else {
+        panic!("expected repeat commit with outbox wake");
+    };
+    assert!(output.repeated);
+    assert_eq!(output.groups, 1);
+}
+
+#[test]
+fn repeat_refuses_conflict() {
+    // Opposite case: a delayed deny that overlaps A's own grant is still refused on repeat.
+    let (a, b) = (id(1), id(2));
+    let group_id = Ulid::from_bytes([8u8; 16]);
+    let own = paths("own", &[("/r/g/1/secret/**", Permission::READ)], &[a]);
+    let all = paths("all", &[("/r/g/1/**", Permission::WRITE)], &[b]);
+    let deny = paths("no-secret", &[("/r/g/1/secret/**", Permission::DENY)], &[b]);
+    let group = GroupAuthorizationDocument {
+        group_id,
+        roles: roles(vec![own, all, deny]),
+        policies: Vec::new(),
+    };
+    let mut merged = user(2, &[]);
+    merged
+        .attributes
+        .insert(MERGED_INTO_ATTRIBUTE.to_string(), a.to_string());
+    merged
+        .attributes
+        .insert(DEACTIVATED_ATTRIBUTE.to_string(), "true".to_string());
+    let mut realm = RealmConfigDocument::new(REALM, Vec::new(), 3);
+    realm.ensure_node(node(), RealmNodeKind::Management);
+    let realm_bytes: Option<Value> = Some(realm.to_bytes(&actor(a)).unwrap().into());
+
+    let mut repeat = config(a, b);
+    repeat.merged_live = false;
+    repeat.merged_login = None;
+    let mut operation = MergeUsersOperation {
+        phase: Phase::Write,
+        repeated: true,
+        ..MergeUsersOperation::new(repeat)
+    };
+    staged_cutoff(&mut operation, realm_bytes.clone()).unwrap();
+    operation
+        .next(read(vec![
+            bytes(&user(1, &["s"])),
+            bytes(&merged),
+            None,
+            None,
+            None,
+            None,
+            realm_bytes,
+            pin(Some(node())),
+            None,
+            None,
+        ]))
+        .unwrap();
+    operation
+        .next(IoResult::Page {
+            rows: vec![(
+                ByteView::from(group_id.to_bytes().to_vec()),
+                group.to_bytes(&actor(b)).unwrap().into(),
+            )],
+            next: None,
+        })
+        .unwrap();
+    assert_eq!(
+        operation.next(read(vec![None])).err(),
+        Some(MergeError::RoleConflict("no-secret".to_string()))
+    );
 }

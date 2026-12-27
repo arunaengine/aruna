@@ -8,6 +8,7 @@ use aruna_core::compute::ResourceEnvelope;
 use aruna_core::compute::quota::JobReservationRecord;
 use aruna_core::document::DocumentTarget;
 use aruna_core::effects::{Effect, JobRecordFrame, StorageEffect};
+use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
@@ -17,14 +18,12 @@ use aruna_core::keyspaces::{
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{self, values};
 use aruna_core::structs::execution::job::family::{
-    EffectiveResources, JobFamilyRecord, JobRecordKind, LaunchIntent, RecordVerdict,
+    EffectiveResources, JobFamilyRecord, JobRecordEnvelope, LaunchIntent, RecordVerdict,
 };
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::job::local::{JobRecord, RunLink, run_crate_key};
-use aruna_core::structs::execution::job::record_keys::{
-    family_prefix, kind_prefix, prune_rows, record_key,
-};
+use aruna_core::structs::execution::job::record_keys::{family_prefix, prune_rows, record_key};
 use aruna_core::structs::execution::job::record_rows::{
     OutboxEntry, ProjectionCache, from_bytes, to_bytes,
 };
@@ -35,8 +34,10 @@ use aruna_core::types::{Key, Value};
 use tracing::{debug, warn};
 use ulid::Ulid;
 
+use super::launch_admit::already_running;
 use super::{LifecycleError, stored_view};
 use crate::jobs::records::verify::{Evidence, FamilyView};
+use crate::jobs::records::{MAX_PROJECTION_RECORDS, RECORD_PAGE_SIZE, RecordStoreError};
 use aruna_core::install_work::{Found, WorkLookup, WorkState};
 use aruna_core::install_work::{TaskRow, task_place};
 
@@ -121,6 +122,7 @@ pub struct ReserveExecutionOperation {
     cache: Option<ProjectionCache>,
     /// The fenced work row's lookup, while it is read.
     work: Option<WorkLookup>,
+    records: Vec<JobRecordEnvelope>,
     /// Whether the family holds a cancel record, read in the transaction.
     cancelled: bool,
     state: ReserveState,
@@ -133,7 +135,7 @@ enum ReserveState {
     ReadWork,
     ReadTask,
     ReadCache,
-    ReadCancel,
+    ReadFamily,
     Write,
 }
 
@@ -151,6 +153,7 @@ impl Operation for ReserveExecutionOperation {
         matches!(
             error,
             LifecycleError::Capacity
+                | LifecycleError::AlreadyRunning
                 | LifecycleError::NotHolder
                 | LifecycleError::RealmConfigMissing
         )
@@ -198,20 +201,9 @@ impl Operation for ReserveExecutionOperation {
                 if value.is_some() && self.cache.is_none() {
                     warn!("Job projection cache is unreadable");
                 }
-                self.state = ReserveState::ReadCancel;
-                Ok(Next::Call(IoCall::Page {
-                    space: FAMILY_RECORD_KEYSPACE,
-                    prefix: kind_prefix(&self.family(), JobRecordKind::Cancel),
-                    after: None,
-                    limit: 1,
-                }))
+                self.scan_family(None)
             }
-            // A cancel recorded before this launch's row exists flags the row inserted here.
-            (ReserveState::ReadCancel, result) => {
-                self.cancelled = !result.page()?.0.is_empty();
-                self.state = ReserveState::Write;
-                Ok(Next::Call(IoCall::Write(self.batch_writes()?)))
-            }
+            (ReserveState::ReadFamily, result) => self.read_family(result),
             (ReserveState::Write, IoResult::Done) => {
                 debug!(execution_id = %self.config.execution_id, "Execution capacity reserved");
                 Ok(Next::Done(self.config.execution_id))
@@ -233,6 +225,7 @@ impl ReserveExecutionOperation {
             held: Vec::new(),
             cache: None,
             work: None,
+            records: Vec::new(),
             cancelled: false,
             state: ReserveState::ReadConfig,
         }
@@ -310,6 +303,60 @@ impl ReserveExecutionOperation {
             FAMILY_PROJECTION_KEYSPACE,
             family_prefix(&self.family()),
         )])))
+    }
+
+    fn scan_family(&mut self, after: Option<Key>) -> Step<Ulid> {
+        self.state = ReserveState::ReadFamily;
+        Ok(Next::Call(IoCall::Page {
+            space: FAMILY_RECORD_KEYSPACE,
+            prefix: family_prefix(&self.family()),
+            after,
+            limit: RECORD_PAGE_SIZE,
+        }))
+    }
+
+    /// Reads the family inside the transaction so concurrent offers cannot double-run or miss a
+    /// cancel recorded before this launch's row exists.
+    fn read_family(&mut self, result: IoResult) -> Step<Ulid> {
+        let (rows, next) = result.page()?;
+        for (_, value) in rows {
+            self.records.push(from_bytes::<JobRecordEnvelope>(&value)?);
+        }
+        match next {
+            Some(_) if self.records.len() >= MAX_PROJECTION_RECORDS => {
+                Err(RecordStoreError::EvidenceIncomplete.into())
+            }
+            Some(after) => self.scan_family(Some(after)),
+            None => self.check_family(),
+        }
+    }
+
+    fn check_family(&mut self) -> Step<Ulid> {
+        let (mine, launch_id) = (self.config.execution_id, self.config.launch.launch_id);
+        let local = self.config.local_node_id;
+        let mut own = Vec::new();
+        for envelope in &self.records {
+            match &envelope.record {
+                JobFamilyRecord::Cancel(_) => self.cancelled = true,
+                JobFamilyRecord::Receipt(receipt) if receipt.execution_id != mine => {
+                    if receipt.launch_id == launch_id {
+                        return Err(StorageError::TransactionConflict.into());
+                    }
+                    if receipt.executor_node_id == local {
+                        own.push(receipt.execution_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let active = own
+            .iter()
+            .any(|id| self.held.iter().any(|row| row.execution_id == *id));
+        if !own.is_empty() && (active || already_running(self.family(), &self.records, local)) {
+            return Err(LifecycleError::AlreadyRunning);
+        }
+        self.state = ReserveState::Write;
+        Ok(Next::Call(IoCall::Write(self.batch_writes()?)))
     }
 
     fn batch_writes(&self) -> Result<Vec<(&'static str, Key, Value)>, LifecycleError> {

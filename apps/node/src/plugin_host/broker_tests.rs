@@ -20,6 +20,8 @@ use aruna_ops_work::plugins::dataset::{
     content_urls, dataset_change, dataset_crate, same_revision,
 };
 use aruna_ops_work::plugins::grants::install_scope;
+use aruna_ops_work::plugins::intents::unknown_row;
+use aruna_ops_work::plugins::rows::write_rows;
 use aruna_runner::driver::drive;
 use std::collections::BTreeMap;
 
@@ -635,6 +637,8 @@ async fn keyed_creates() {
     let first = create("elabftw/exp-1", "Exp 1", "e1", 0);
     let created = creator.metadata_create(&cx(), first.clone()).await.unwrap();
     project(&broker.ctx).await;
+    // A later attempt that runs out of time before it reads the stored reply does not end it.
+    creator.abandoned(&cx(), &first.intent).await;
     assert_eq!(
         creator.metadata_create(&cx(), first.clone()).await,
         Ok(created.clone())

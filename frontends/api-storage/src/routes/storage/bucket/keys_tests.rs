@@ -10,11 +10,13 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::key_seal::{SealedSecret, SeedRng, open_sealed};
 use aruna_core::keyspaces::{
     BUCKET_ENCRYPTION_KEYSPACE, BUCKET_HOLDER_KEYSPACE, BUCKET_KEY_KEYSPACE, KEY_COPY_KEYSPACE,
-    S3_BUCKET_KEYSPACE, USER_KEYSPACE,
+    REALM_CONFIG_KEYSPACE, S3_BUCKET_KEYSPACE, USER_KEY_KEYSPACE, USER_KEYSPACE,
 };
 use aruna_core::structs::identity::auth::{Actor, NodeCapabilities};
-use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::identity::user::User;
+use aruna_core::structs::identity::user::vault::{UserKeyRecord, user_record_key};
+use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::blob::{Backend, BackendConfig, BucketInfo};
 use aruna_core::structs::storage::encryption::{
     BucketEncryption, BucketHolder, BucketKeyRecord, CopyTarget, EncryptionMode, GrantState,
@@ -22,6 +24,7 @@ use aruna_core::structs::storage::encryption::{
 };
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::user::validation::{MERGED_INTO_ATTRIBUTE, MERGED_PREFIX};
+use aruna_core::vault_format::key_fingerprint;
 use aruna_p2p::NetHandle;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 use aruna_runner::driver::DriverContext;
@@ -611,4 +614,157 @@ async fn merged_vault_once() {
     // Every account stays listed as a holder; only the count joins the two.
     assert_eq!(before.holders.len(), 3);
     assert_eq!(before.recovery.ready_holders, Some(2));
+}
+
+/// Stores an explicit grant of `user_id` in this state.
+async fn store_grant(fixture: &Fixture, user_id: UserId, state: GrantState) {
+    let grant = BucketHolder {
+        bucket_id: BUCKET_ID,
+        user_id,
+        origin: HolderOrigin::Explicit,
+        state,
+        granted_by: fixture.owner.user_id,
+        granted_at_ms: 1,
+    };
+    let row = grant.to_bytes().unwrap();
+    write_row(&fixture.state, BUCKET_HOLDER_KEYSPACE, grant.key(), row).await;
+}
+
+/// Unlocks the bucket as its owner, which seals the missing copies, and locks it again. Answers
+/// the state of the only grant and the owners of the copies.
+async fn seal_round(fixture: &Fixture, private: &SecretBytes) -> (GrantState, Vec<UserId>) {
+    let opened = unlock(fixture, &fixture.owner, private.expose()).await;
+    assert_eq!(opened.unwrap().0.state, "unlocked");
+    let locked = lock_bucket(
+        State(fixture.state.clone()),
+        UnrestrictedAuth(fixture.owner.clone()),
+        Path(BUCKET.to_string()),
+    );
+    let _ = locked.await.unwrap();
+    let group_id = bucket_info(&fixture.state, BUCKET).await.unwrap().group_id;
+    let snapshot = read_snapshot(&fixture.state, BUCKET, group_id).await;
+    let snapshot = snapshot.unwrap();
+    let owners = snapshot.copies.iter().map(|copy| copy.user_id).collect();
+    (snapshot.grants[0].state, owners)
+}
+
+#[tokio::test]
+async fn merged_grant_sealed() {
+    // The older account was granted the key and never had one of its own; it was then merged.
+    let fixture = fixture().await;
+    let (admin, older) = (fixture.owner.user_id, fixture.grantee);
+    let (realm_id, node_id) = (admin.realm_id, fixture.state.get_node_id());
+    let primary = UserId::local(Ulid::generate(), realm_id);
+    let mut realm = RealmConfigDocument::new(realm_id, Vec::new(), 1);
+    realm.seed_default_placement();
+    realm.ensure_node(node_id, RealmNodeKind::Management);
+    let actor = Actor {
+        node_id,
+        user_id: admin,
+        realm_id,
+    };
+    let row = realm.to_bytes(&actor).unwrap();
+    let key = realm_id.as_bytes().to_vec();
+    write_row(&fixture.state, REALM_CONFIG_KEYSPACE, key, row).await;
+    let public_key = public_key_of(&SecretBytes::new(vec![9; 32])).unwrap();
+    let record = UserKeyRecord {
+        realm_id,
+        user_id: primary,
+        record_id: Ulid::from_bytes([9; 16]),
+        key_id: "slot".to_string(),
+        public_key,
+        fingerprint: key_fingerprint(&public_key),
+        has_recovery: true,
+        node_id,
+        placement: PlacementRef::NIL,
+        created_at_ms: 1,
+        signature: None,
+    };
+    let key = user_record_key(primary, record.record_id).to_vec();
+    let row = record.to_bytes().unwrap();
+    write_row(&fixture.state, USER_KEY_KEYSPACE, key, row).await;
+    let private = locked_bucket(&fixture, admin, admin).await;
+    store_grant(&fixture, older, GrantState::Pending).await;
+
+    // A merge that only one of the two records names hands out nothing.
+    let back = || vec![(MERGED_INTO_ATTRIBUTE.to_string(), primary)];
+    for (listed, pointed) in [(vec![lists(older)], Vec::new()), (Vec::new(), back())] {
+        store_user(&fixture, primary, listed).await;
+        store_user(&fixture, older, pointed).await;
+        let round = seal_round(&fixture, &private).await;
+        assert_eq!(round, (GrantState::Pending, vec![admin]));
+    }
+    // Once both do, the next unlock by anybody seals a copy to the account that is left.
+    store_user(&fixture, primary, vec![lists(older)]).await;
+    let (state, mut owners) = seal_round(&fixture, &private).await;
+    owners.retain(|owner| *owner != admin);
+    assert_eq!((state, owners), (GrantState::Ready, vec![primary]));
+    // A grant that waits although that account has its copy already does not wait for ever.
+    store_grant(&fixture, older, GrantState::Pending).await;
+    assert_eq!(seal_round(&fixture, &private).await.0, GrantState::Ready);
+
+    // The account that is left opens its copy with its own key and unlocks the bucket alone.
+    let auth = AuthContext {
+        user_id: primary,
+        ..fixture.owner.clone()
+    };
+    let Json(answer) = copies_of(&fixture, &auth).await.unwrap();
+    let copy = &answer.copies[0];
+    let bytes = |text: &String| BASE64_STANDARD.decode(text).unwrap();
+    let sealed = SealedSecret {
+        enc: bytes(&copy.enc).try_into().unwrap(),
+        ciphertext: bytes(&copy.ciphertext),
+    };
+    let key = BucketKeyRef::new(BUCKET_ID, 1);
+    let info = copy_info(realm_id, node_id, key, primary, record.record_id);
+    let opened = open_sealed(&[9; 32], &sealed, &info, &[]).unwrap();
+    let view = unlock(&fixture, &auth, &opened).await.unwrap().0;
+    assert_eq!(view.state, "unlocked");
+}
+
+#[tokio::test]
+async fn last_grant_deletes() {
+    // Both accounts of a person were granted the key. The copies of both stay with the first
+    // removal, whichever grant it takes, and go with the second one.
+    for older_first in [true, false] {
+        let fixture = fixture().await;
+        let (admin, older) = (fixture.owner.user_id, fixture.grantee);
+        let primary = UserId::local(Ulid::generate(), admin.realm_id);
+        locked_bucket(&fixture, admin, admin).await;
+        store_user(&fixture, primary, vec![lists(older)]).await;
+        let back = (MERGED_INTO_ATTRIBUTE.to_string(), primary);
+        store_user(&fixture, older, vec![back]).await;
+        for (user_id, seed) in [(older, 2), (primary, 3)] {
+            store_grant(&fixture, user_id, GrantState::Ready).await;
+            let sealed = copy(user_id, seed);
+            let row = sealed.to_bytes().unwrap();
+            write_row(&fixture.state, KEY_COPY_KEYSPACE, sealed.key(), row).await;
+        }
+        let mut targets = [older, primary];
+        if !older_first {
+            targets.reverse();
+        }
+        let group_id = bucket_info(&fixture.state, BUCKET).await.unwrap().group_id;
+        let mut left = Vec::new();
+        for target in targets {
+            let listed = list_holders(
+                State(fixture.state.clone()),
+                UnrestrictedAuth(fixture.owner.clone()),
+                Path(BUCKET.to_string()),
+            );
+            let removed = remove_holder(
+                State(fixture.state.clone()),
+                UnrestrictedAuth(fixture.owner.clone()),
+                Path((BUCKET.to_string(), target.to_string())),
+                Query(RemovalQuery {
+                    revision: listed.await.unwrap().0.revision,
+                    confirm_recovery: true,
+                }),
+            );
+            assert_eq!(removed.await.unwrap(), StatusCode::NO_CONTENT);
+            let snapshot = read_snapshot(&fixture.state, BUCKET, group_id).await;
+            left.push(snapshot.unwrap().copies.len());
+        }
+        assert_eq!(left, [3, 1], "older first: {older_first}");
+    }
 }

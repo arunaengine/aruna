@@ -43,8 +43,7 @@ use aruna_ops_data::s3::object::read_access::{SourceReadError, SourceReadOperati
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::realm::mutate_placement::node_kind;
 
-/// Unfinished runs one status scan counts before it stops. A device queues its
-/// owner's work, not a realm's, so the count is bounded instead of paged.
+/// Unfinished runs one page of a status scan reads at a time.
 const MAX_RUN_SCAN: usize = 64;
 
 /// One owner-initiated run of the local executor.
@@ -466,12 +465,13 @@ pub struct LocalRuns {
     paused: bool,
 }
 
-/// Counts the owner's unfinished runs from durable job records, stopping at [`MAX_RUN_SCAN`],
-/// then reads the operator drain.
+/// Counts the owner's unfinished runs page by page, then reads the operator drain.
 #[derive(Debug, PartialEq)]
 pub struct LocalRunsOperation {
     owner: UserId,
-    counted: Option<(u32, u32)>,
+    running: u32,
+    queued: u32,
+    draining: bool,
 }
 
 impl Operation for LocalRunsOperation {
@@ -479,27 +479,30 @@ impl Operation for LocalRunsOperation {
     type Error = LocalExecutionError;
 
     fn first(&mut self) -> Result<Next<LocalRuns>, LocalExecutionError> {
-        let filter: fn(&JobRecord) -> bool = unfinished_run;
-        let list = ListJobsOperation::new(self.owner, None, MAX_RUN_SCAN, filter);
-        Ok(Next::Call(IoCall::child(list)))
+        Ok(self.page(None))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<LocalRuns>, LocalExecutionError> {
-        let Some((running, queued)) = self.counted else {
-            let page = result.child::<(Vec<JobRecord>, Option<Vec<u8>>), ListJobsError>()?;
-            let (records, _) = page.map_err(unavailable)?;
-            let queued = (records.iter())
-                .filter(|record| record.state == JobState::Queued)
-                .count();
-            self.counted = Some(((records.len() - queued) as u32, queued as u32));
-            return Ok(Next::Call(IoCall::child(DrainStateOperation::new())));
-        };
-        let drain = result.child::<DrainState, DrainStateError>()?;
-        Ok(Next::Done(LocalRuns {
-            running,
-            queued,
-            paused: drain.map_err(unavailable)?.operator_draining,
-        }))
+        if self.draining {
+            let drain = result.child::<DrainState, DrainStateError>()?;
+            return Ok(Next::Done(LocalRuns {
+                running: self.running,
+                queued: self.queued,
+                paused: drain.map_err(unavailable)?.operator_draining,
+            }));
+        }
+        let page = result.child::<(Vec<JobRecord>, Option<Vec<u8>>), ListJobsError>()?;
+        let (records, next) = page.map_err(unavailable)?;
+        let queued = (records.iter())
+            .filter(|record| record.state == JobState::Queued)
+            .count();
+        self.running = self.running.saturating_add((records.len() - queued) as u32);
+        self.queued = self.queued.saturating_add(queued as u32);
+        if let Some(cursor) = next {
+            return Ok(self.page(Some(cursor)));
+        }
+        self.draining = true;
+        Ok(Next::Call(IoCall::child(DrainStateOperation::new())))
     }
 }
 
@@ -507,8 +510,16 @@ impl LocalRunsOperation {
     pub fn new(owner: UserId) -> Self {
         Self {
             owner,
-            counted: None,
+            running: 0,
+            queued: 0,
+            draining: false,
         }
+    }
+
+    fn page(&self, cursor: Option<Vec<u8>>) -> Next<LocalRuns> {
+        let filter: fn(&JobRecord) -> bool = unfinished_run;
+        let list = ListJobsOperation::new(self.owner, cursor, MAX_RUN_SCAN, filter);
+        Next::Call(IoCall::child(list))
     }
 }
 

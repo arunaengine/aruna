@@ -235,7 +235,7 @@ fn unexpected_results_fail() {
     assert!(emit.next(IoResult::Done).is_err());
 }
 
-fn holders_answer(holders: Option<(NodeId, Vec<NodeId>)>) -> IoResult {
+fn holders_answer(holders: Option<(NodeId, Option<Vec<NodeId>>)>) -> IoResult {
     IoResult::Event(Box::new(Event::Net(NetEvent::WatchHolders(holders))))
 }
 
@@ -253,7 +253,7 @@ fn event_reads_holders() {
         emit.first(),
         Ok(Next::Call(IoCall::from(Effect::Net(holders))))
     );
-    let found = holders_answer(Some((node_id(1), vec![node_id(2)])));
+    let found = holders_answer(Some((node_id(1), Some(vec![node_id(2)]))));
     assert!(matches!(emit.next(found), Ok(Next::Call(IoCall::Child(_)))));
     assert_eq!(
         emit.next(child::<Vec<NodeId>, IoError>(Ok(Vec::new()))),
@@ -263,7 +263,7 @@ fn event_reads_holders() {
     let mut failed = EmitEventOperation::new(event);
     failed.first().unwrap();
     failed
-        .next(holders_answer(Some((node_id(1), Vec::new()))))
+        .next(holders_answer(Some((node_id(1), Some(Vec::new())))))
         .unwrap();
     let error = IoError::Unexpected {
         expected: "an answer",
@@ -272,6 +272,65 @@ fn event_reads_holders() {
     assert_eq!(
         failed.next(child::<Vec<NodeId>, IoError>(Err(error.clone()))),
         Err(error)
+    );
+}
+
+/// An unknown realm cache triggers a rebuild before emitting; a failed rebuild returns an error
+/// so the drain keeps the event instead of dropping it as delivered.
+#[test]
+fn unknown_cache_rebuilds() {
+    let event = event(user(1, 2));
+    let realm_id = event.realm_id;
+    let mut emit = EmitEventOperation::new(event.clone());
+    let (path, kind) = (event.path.clone(), event.kind);
+    let query = || {
+        let path = path.clone();
+        IoCall::from(Effect::Net(NetEffect::WatchHolders {
+            realm_id,
+            path,
+            kind,
+        }))
+    };
+    assert_eq!(emit.first(), Ok(Next::Call(query())));
+    let rebuild = || IoCall::child(RebuildTableOperation::realm(realm_id));
+    assert_eq!(
+        emit.next(holders_answer(Some((node_id(1), None)))),
+        Ok(Next::Call(rebuild()))
+    );
+    let mut table = WatchInterestTable::default();
+    let entry = aruna_core::structs::execution::notification_watch::WatchInterestEntry {
+        path_prefix: String::new(),
+        event_mask: WatchEventMask::from_kinds([WatchEventKind::DataUploaded]),
+    };
+    table.insert(realm_id, node_id(2), vec![entry]);
+    let expected_nodes = table.clone().take_realm(realm_id);
+    let update = NetEffect::UpdateRealmInterest {
+        realm_id,
+        nodes: Some(expected_nodes),
+    };
+    assert_eq!(
+        emit.next(child::<_, InterestError>(Ok(table))),
+        Ok(Next::Call(IoCall::from(Effect::Net(update))))
+    );
+    let recorded = IoResult::Event(Box::new(Event::Net(NetEvent::Recorded)));
+    assert_eq!(emit.next(recorded), Ok(Next::Call(query())));
+    let found = holders_answer(Some((node_id(1), Some(vec![node_id(2)]))));
+    assert!(matches!(emit.next(found), Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(
+        emit.next(child::<Vec<NodeId>, IoError>(Ok(Vec::new()))),
+        Ok(Next::Done(Vec::new()))
+    );
+
+    let mut failed = EmitEventOperation::new(event);
+    failed.first().unwrap();
+    assert_eq!(
+        failed.next(holders_answer(Some((node_id(1), None)))),
+        Ok(Next::Call(rebuild()))
+    );
+    let err = InterestError::Io(IoError::Unfinished);
+    assert_eq!(
+        failed.next(child::<WatchInterestTable, _>(Err(err))),
+        Err(IoError::Unfinished)
     );
 }
 

@@ -136,7 +136,16 @@ fn request_digest(
     let mut hasher = blake3::Hasher::new();
     hasher.update(REQUEST_DIGEST_DOMAIN);
     hasher.update(&created_by.to_storage_key());
-    hasher.update(&postcard::to_allocvec(spec)?);
+    // The bearer's expiry bounds the session credential, not the logical request itself.
+    let session = spec.tags.get(SESSION_TAG).map(String::as_str) == Some(SESSION_TAG_NOTEBOOK);
+    let encoded = if session && spec.tags.contains_key(SESSION_EXPIRY_TAG) {
+        let mut normalized = spec.clone();
+        normalized.tags.remove(SESSION_EXPIRY_TAG);
+        postcard::to_allocvec(&normalized)?
+    } else {
+        postcard::to_allocvec(spec)?
+    };
+    hasher.update(&encoded);
     hasher.update(ingress_node_id.as_bytes());
     // Only the exact pins identify the request; metadata, grants and public reads may change.
     let pins: Vec<_> = captured_inputs
@@ -507,6 +516,52 @@ mod tests {
         let bounded = bounded.identity().unwrap().request_digest;
         assert_ne!(bounded, first.request_digest);
         assert_eq!(bounded, again.identity().unwrap().request_digest);
+    }
+
+    #[test]
+    fn session_expiry_ignored() {
+        use crate::structs::execution::job::input::JobPayload;
+
+        let request = |expiry: Option<&str>, idle: &str| {
+            let mut spec = session_spec();
+            spec.tags
+                .insert(SESSION_IDLE_TAG.to_string(), idle.to_string());
+            if let Some(expiry) = expiry {
+                spec.tags
+                    .insert(SESSION_EXPIRY_TAG.to_string(), expiry.to_string());
+            }
+            SubmissionRequest {
+                created_by: UserId::nil(crate::structs::identity::realm::RealmId([1; 32])),
+                spec,
+                scope: SubmissionScope::Keyed("notebook-1".to_string()),
+                retention_ms: 1,
+                ingress_node_id: iroh::SecretKey::from_bytes(&[2; 32]).public(),
+                captured_inputs: Vec::new(),
+                output_policies: Vec::new(),
+                input_pages: None,
+                admit_by: None,
+            }
+        };
+        let first = request(Some("1000"), "600000");
+        let renewed = request(Some("2000"), "600000");
+        let changed = request(Some("2000"), "300000");
+
+        assert_eq!(session_of(&first.spec).unwrap().expires_at_ms, Some(1000));
+        assert_eq!(session_of(&renewed.spec).unwrap().expires_at_ms, Some(2000));
+        assert_eq!(first.identity().unwrap(), renewed.identity().unwrap());
+        assert_eq!(
+            JobPayload::Execution(first.spec).plan_digest(),
+            JobPayload::Execution(renewed.spec.clone()).plan_digest()
+        );
+        // Changing an actual session option still produces a different digest.
+        assert_ne!(
+            renewed.identity().unwrap().request_digest,
+            changed.identity().unwrap().request_digest
+        );
+        assert_ne!(
+            JobPayload::Execution(renewed.spec).plan_digest(),
+            JobPayload::Execution(changed.spec).plan_digest()
+        );
     }
 
     #[test]

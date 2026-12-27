@@ -5,7 +5,10 @@
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::structs::execution::job::input::StagingJobSpec;
+use aruna_core::structs::execution::job::input::{
+    JobPayload, StagingJobCheckpoint, StagingJobSpec,
+};
+use aruna_core::structs::execution::job::local::GLOBAL_DEDUP_PREFIX;
 use aruna_core::structs::storage::blob::BucketIdentity;
 use aruna_core::types::{Key, Value};
 use thiserror::Error;
@@ -79,6 +82,7 @@ impl StartKeptOperation {
             bucket_identity: self.bucket,
             ..spec
         };
+        let dedup = self.dedup_key(&spec, resume.as_ref());
         self.step = StartStep::Handed;
         let handed = HandedJobOperation::new(
             spec,
@@ -86,8 +90,27 @@ impl StartKeptOperation {
             local,
             JOB_RETENTION_MS,
             (self.serving, self.now_ms),
-        );
+        )
+        .with_dedup(dedup);
         Ok(Next::Call(IoCall::child(handed)))
+    }
+
+    /// Stable dedup key for the head of `ready`, so a retry after a crash joins that job. An ended
+    /// job gives its key free, for the range may come back with another import of the same files.
+    fn dedup_key(&self, spec: &StagingJobSpec, resume: Option<&StagingJobCheckpoint>) -> Vec<u8> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"aruna/handed-import/v1");
+        hasher.update(self.key.as_ref());
+        hasher.update(&(self.kept.ready.len() as u64).to_be_bytes());
+        hasher.update(&JobPayload::Staging(spec.clone()).plan_digest());
+        if let Ok(bytes) = postcard::to_allocvec(&resume) {
+            hasher.update(&bytes);
+        }
+        let mut key = Vec::with_capacity(GLOBAL_DEDUP_PREFIX.len() + 14 + 32);
+        key.extend_from_slice(GLOBAL_DEDUP_PREFIX);
+        key.extend_from_slice(b"handed-import/");
+        key.extend_from_slice(hasher.finalize().as_bytes());
+        key
     }
 
     fn keep_rest(&mut self) -> StartNext {
@@ -140,7 +163,6 @@ mod tests {
     use aruna_core::calls::ChildOutcome;
     use aruna_core::id::NodeId;
     use aruna_core::structs::execution::job::identity::JobId;
-    use aruna_core::structs::execution::job::input::StagingJobCheckpoint;
     use aruna_core::structs::execution::staging::StagingStrategy;
     use aruna_core::structs::identity::auth::AuthContext;
     use aruna_core::structs::identity::realm::RealmId;
@@ -279,5 +301,61 @@ mod tests {
         assert!(is_child(&operation.first()));
         let error = operation.next(failed()).unwrap_err();
         assert_eq!(error, StartKeptError::NotDropped(down()));
+    }
+
+    // Retrying a handed row after a crash before `keep_rest` joins the queued job instead of
+    // starting a second one, while two identical entries in one row still start two jobs.
+    #[tokio::test]
+    async fn retry_joins_job() {
+        use aruna_core::document::DocumentTarget;
+        use aruna_core::effects::StorageEffect;
+        use aruna_core::keyspaces::JOB_KEYSPACE;
+        use aruna_core::structs::identity::auth::Actor;
+        use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
+        use aruna_runner::driver::drive;
+        use aruna_runner::testing::test_context;
+        use aruna_storage::storage::memory::MemoryStorage;
+
+        let ctx = test_context(MemoryStorage::open());
+        let mut config = RealmConfigDocument::new(REALM, Vec::new(), 1);
+        config.ensure_node(node(1), RealmNodeKind::Server);
+        config.seed_default_placement();
+        config.seed_job_control(node(1), 0);
+        config.snapshot_candidate_map();
+        let actor = Actor {
+            node_id: node(1),
+            user_id: UserId::nil(REALM),
+            realm_id: REALM,
+        };
+        let target = DocumentTarget::RealmConfig { realm_id: REALM };
+        let value = config.to_bytes(&actor).expect("config encodes");
+        ctx.storage_handle
+            .send_storage_effect(StorageEffect::Write {
+                key_space: target.storage_keyspace(),
+                key: target.storage_key(),
+                value: value.into(),
+                txn_id: None,
+            })
+            .await;
+
+        let count_jobs = || {
+            MemoryStorage::rows(&ctx.storage_handle)
+                .into_keys()
+                .filter(|(space, _)| *space == JOB_KEYSPACE)
+                .count()
+        };
+        drive(start(1, serving()), &ctx).await.unwrap();
+        assert_eq!(count_jobs(), 1);
+        drive(start(1, serving()), &ctx).await.unwrap();
+        assert_eq!(count_jobs(), 1);
+
+        let mut pair = start(2, serving());
+        pair.key = Key::from(vec![8u8]);
+        drive(pair, &ctx).await.unwrap();
+        assert_eq!(count_jobs(), 3);
+
+        // An ended job gives its key free, so a later handover of the same files runs again.
+        let (spec, _) = start(1, serving()).kept.ready.remove(0);
+        assert!(!JobPayload::Staging(spec).dedup_until_prune());
     }
 }

@@ -63,6 +63,7 @@ use crate::node::presence_timer::PresenceTimerOperation;
 use crate::node::range_timer::RangeTimerOperation;
 use crate::notifications::deliver::{DeliverBatchOperation, DeliverInput};
 use crate::notifications::holder::HolderRead;
+use crate::notifications::move_inbox::{MOVE_RETRY_AFTER, MoveInboxOperation};
 use crate::notifications::outbox::{DELIVERY_RETRY_AFTER, DrainOutboxOperation};
 use crate::notifications::prune::{
     NOTIFICATION_RETRY_AFTER, PRUNE_PAGE_SIZE, PruneNotificationsOperation,
@@ -119,6 +120,7 @@ macro_rules! each_timer {
         match $self {
             TimerOperation::DrainNotificationOutbox($operation) => $body,
             TimerOperation::PruneNotifications($operation) => $body,
+            TimerOperation::MoveInboxes($operation) => $body,
             TimerOperation::PublishWatchInterest($operation) => $body,
             TimerOperation::DrainWatchEvents($operation) => $body,
             TimerOperation::DrainAppliedSync($operation) => $body,
@@ -227,6 +229,7 @@ impl Operation for WaitOperation {
 pub enum TimerOperation {
     DrainNotificationOutbox(DrainOutboxOperation),
     PruneNotifications(PruneNotificationsOperation),
+    MoveInboxes(MoveInboxOperation),
     PublishWatchInterest(PublishInterestOperation),
     DrainWatchEvents(WatchDrainOperation),
     DrainAppliedSync(AppliedDrainOperation),
@@ -340,6 +343,10 @@ pub fn timer_operation(key: &TaskKey, input: &TimerInput) -> Option<TimerOperati
         TaskKey::PruneNotifications => Some(TimerOperation::PruneNotifications(
             PruneNotificationsOperation::new(input.now_ms, PRUNE_PAGE_SIZE),
         )),
+        TaskKey::MoveInboxes => Some(TimerOperation::MoveInboxes(MoveInboxOperation::new(
+            input.local_node,
+            input.now_ms,
+        ))),
         TaskKey::PublishWatchInterest => Some(TimerOperation::PublishWatchInterest(
             PublishInterestOperation::new(input.local_node),
         )),
@@ -1184,6 +1191,16 @@ impl TimerRun for PruneNotificationsOperation {
     }
 }
 
+impl TimerRun for MoveInboxOperation {
+    fn rearm(result: Result<Self::Output, Self::Error>) -> Result<TimerPlan, TimerFailure> {
+        let after = result.map_err(|error| TimerFailure {
+            retry_after: MOVE_RETRY_AFTER,
+            reason: error.to_string(),
+        })?;
+        Ok(TimerPlan::from(Some(after)))
+    }
+}
+
 /// One request read by the peer shell, with what the shell knows about its stream.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PeerInput {
@@ -1394,6 +1411,10 @@ pub fn peer_operation(input: &PeerInput) -> Option<PeerOperation> {
             match postcard::from_bytes(frame) {
                 Ok(NotificationTransportMessage::DeliverBatch { records }) => {
                     let operation = DeliverBatchOperation::new(deliver, records);
+                    Some(PeerOperation::DeliverNotifications(operation))
+                }
+                Ok(NotificationTransportMessage::MoveInbox { records }) => {
+                    let operation = DeliverBatchOperation::moved(deliver, records);
                     Some(PeerOperation::DeliverNotifications(operation))
                 }
                 Ok(NotificationTransportMessage::DeleteWatch { owner, watch_id }) => {

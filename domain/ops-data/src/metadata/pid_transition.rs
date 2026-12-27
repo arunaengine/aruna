@@ -215,11 +215,12 @@ impl PidTransitionOperation {
             retryable: true,
             recorded_at_ms: minted_at_ms,
         };
-        let revision = mapping_revision(&self.route, self.ids.mint(self.now_ms), minted_at_ms);
+        let event_id = self.ids.mint(self.now_ms);
         let mapping = self
             .mapping
             .as_mut()
             .ok_or(PersistentIdError::IntentMissing)?;
+        let revision = mapping_revision(&self.route, event_id, revised_at(mapping, minted_at_ms));
         mapping.processing(revision, Some(failure));
         self.applied = false;
         self.write(Vec::new())
@@ -243,7 +244,11 @@ impl PidTransitionOperation {
             ),
             PidTransition::Fail { failure } => mapping.fail(
                 failure.clone(),
-                mapping_revision(&self.route, event_id, failure.recorded_at_ms),
+                mapping_revision(
+                    &self.route,
+                    event_id,
+                    revised_at(&stored, failure.recorded_at_ms),
+                ),
             ),
             PidTransition::Withdraw {
                 withdrawn_by,
@@ -318,6 +323,11 @@ impl PidTransitionOperation {
             committed: true,
         }))
     }
+}
+
+/// The time of a new revision, after the stored one, so every holder takes the row.
+fn revised_at(stored: &PersistentIdMapping, at_ms: u64) -> u64 {
+    at_ms.max(stored.revision.occurred_at_ms.saturating_add(1))
 }
 
 /// The outcome of a transition that changed nothing.
@@ -426,6 +436,28 @@ mod call_tests {
         };
         assert!(!outcome.mapping.is_active());
         assert!(!outcome.applied && outcome.committed);
+    }
+
+    #[test]
+    fn failure_advances_revision() {
+        // An identifier was added while the provider was asked, so the row is newer than the try.
+        let mut peer = mapping(document());
+        peer.revision.occurred_at_ms = 90;
+        for (transition, reads) in [(failure(), 1), (mint(), 2)] {
+            let mut operation = PidTransitionOperation::new(None, document(), transition);
+            operation.first().unwrap();
+            let mut turn = operation.next(stored(&peer));
+            for _ in 1..reads {
+                turn = operation.next(row(None));
+            }
+            writes(turn);
+            let Ok(Next::Done(outcome)) = operation.next(IoResult::Done) else {
+                panic!("expected the outcome");
+            };
+            let mut held = peer.clone();
+            assert!(held.merge(&outcome.mapping));
+            assert_eq!(held, outcome.mapping);
+        }
     }
 
     #[test]

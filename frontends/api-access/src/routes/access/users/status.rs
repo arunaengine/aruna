@@ -50,6 +50,10 @@ pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
 - Deactivation also retires every other enrollment secret of the user that this management node
   holds, so none of them enrolls a device afterwards. Secrets another management node minted stay
   until they expire.
+- Deactivation of a human account of this realm also stops its unfinished jobs, workflow runs and
+  syncs, on each node by itself and within some minutes. A stopped sync reads as failed with the
+  reason `account_deactivated` until its creator, once reactivated, resumes it. One that had nothing
+  to copy meanwhile goes on by itself. Jobs and runs stay ended.
 - Reactivation lets the account sign in again. Tokens and credentials whose issue time lies before
   the cutoff stay invalid, and so do share links from before the deactivation. New sign-ins and new
   share links work. Removed devices stay removed.

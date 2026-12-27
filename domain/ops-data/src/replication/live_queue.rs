@@ -246,7 +246,8 @@ mod tests {
     }
 
     fn holders(route: Option<(NodeId, Vec<NodeId>)>) -> IoResult {
-        IoResult::Event(Box::new(Event::Net(NetEvent::WatchHolders(route))))
+        let known = route.map(|(node, holders)| (node, Some(holders)));
+        IoResult::Event(Box::new(Event::Net(NetEvent::WatchHolders(known))))
     }
 
     /// A put whose queue step ended, waiting for the matching watch holders.

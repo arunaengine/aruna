@@ -31,6 +31,7 @@ use aruna_core::storage_entries::{
 };
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
+use tracing::warn;
 use ulid::Ulid;
 
 use super::decide::DecideBatch;
@@ -316,10 +317,13 @@ enum CollectPhase {
     Expiring {
         install_id: Ulid,
         receiver: Option<NodeId>,
+        taken: usize,
     },
     Reading {
         install_id: Ulid,
         receiver: NodeId,
+        taken: usize,
+        next: Option<Vec<u8>>,
         rows: VecDeque<(Vec<u8>, Vec<u8>)>,
         current: Box<(Vec<u8>, ForwardRow, usize)>,
     },
@@ -351,14 +355,7 @@ impl Operation for CollectOutbox {
                 if let Some(receiver) = receiver {
                     receiver_requests(&mut self.batches, receiver, self.bound);
                 }
-                self.phase = CollectPhase::Expiring {
-                    install_id,
-                    receiver,
-                };
-                Ok(Next::Call(IoCall::child(expire_rows(
-                    install_id,
-                    self.now_ms,
-                ))))
+                Ok(Next::Call(self.expire_page(install_id, receiver, None, 0)))
             }
             CollectPhase::Dropping => {
                 answer.child::<(), StoreError>()??;
@@ -367,27 +364,45 @@ impl Operation for CollectOutbox {
             CollectPhase::Expiring {
                 install_id,
                 receiver,
+                taken,
             } => {
-                let kept = answer.child::<Rows, StoreError>()??;
+                let (kept, next) = answer.child::<ExpirePage, StoreError>()??;
                 Ok(Next::Call(match receiver {
-                    Some(receiver) => self.next_row(install_id, receiver, kept.into())?,
+                    Some(receiver) => {
+                        self.next_row((install_id, receiver), (taken, next), kept.into())?
+                    }
                     None => self.next_install(),
                 }))
             }
             CollectPhase::Reading {
                 install_id,
                 receiver,
+                mut taken,
+                next,
                 rows,
                 current,
             } => {
                 let (key, row, size) = *current;
-                if !answer.child::<bool, StoreError>()?? {
+                let unreadable = match answer.child::<bool, StoreError>()? {
+                    Ok(unreadable) => unreadable,
+                    Err(error) => {
+                        let source = &row.event.source;
+                        warn!(%install_id, %source, %error, "Could not check plugin event");
+                        true
+                    }
+                };
+                if !unreadable {
                     let requests = receiver_requests(&mut self.batches, receiver, self.bound);
                     let (batch, keys) = requests.room(size);
                     keys.insert((install_id, row.event.source.clone()), key);
                     batch.events.push(row);
+                    taken += 1;
                 }
-                Ok(Next::Call(self.next_row(install_id, receiver, rows)?))
+                Ok(Next::Call(self.next_row(
+                    (install_id, receiver),
+                    (taken, next),
+                    rows,
+                )?))
             }
             CollectPhase::ScanningGaps(mut scan) => match scan.take(answer)? {
                 Some(rows) => self.take_gaps(rows.into()),
@@ -444,21 +459,44 @@ impl CollectOutbox {
         call
     }
 
-    /// The readability check of the next row, or the next install.
-    fn next_row(
+    fn expire_page(
         &mut self,
         install_id: Ulid,
-        receiver: NodeId,
+        receiver: Option<NodeId>,
+        after: Option<Vec<u8>>,
+        taken: usize,
+    ) -> IoCall {
+        self.phase = CollectPhase::Expiring {
+            install_id,
+            receiver,
+            taken,
+        };
+        IoCall::child(expire_rows(install_id, after, self.now_ms))
+    }
+
+    /// The readability check of the next row, the next page of this install, or the next install.
+    fn next_row(
+        &mut self,
+        (install_id, receiver): (Ulid, NodeId),
+        (taken, next): (usize, Option<Vec<u8>>),
         mut rows: VecDeque<(Vec<u8>, Vec<u8>)>,
     ) -> Result<IoCall, StoreError> {
-        let Some((key, value)) = rows.pop_front() else {
+        if taken >= BATCH {
             return Ok(self.next_install());
+        }
+        let Some((key, value)) = rows.pop_front() else {
+            return Ok(match next {
+                Some(after) => self.expire_page(install_id, Some(receiver), Some(after), taken),
+                None => self.next_install(),
+            });
         };
         let row: ForwardRow = decode(&value)?;
         let check = Unreadable::new(&row, self.metadata);
         self.phase = CollectPhase::Reading {
             install_id,
             receiver,
+            taken,
+            next,
             rows,
             current: Box::new((key, row, value.len())),
         };
@@ -853,12 +891,17 @@ impl DropRows {
     }
 }
 
-/// Counts the install's first rows past their send expiry as gaps and deletes them in one
-/// transaction; answers the other rows.
-pub(crate) fn expire_rows(install_id: Ulid, now_ms: u64) -> ExpireRows {
+/// Kept rows of one expired page and the cursor to continue after when more rows follow.
+pub(crate) type ExpirePage = (Rows, Option<Vec<u8>>);
+
+/// Counts the install's rows after `after` past their send expiry as gaps and deletes them in one
+/// transaction; answers the other rows and the cursor to continue after.
+pub(crate) fn expire_rows(install_id: Ulid, after: Option<Vec<u8>>, now_ms: u64) -> ExpireRows {
     ExpireRows {
         install_id,
+        after,
         now_ms,
+        next: None,
         phase: ExpirePhase::Reading,
     }
 }
@@ -866,7 +909,9 @@ pub(crate) fn expire_rows(install_id: Ulid, now_ms: u64) -> ExpireRows {
 #[derive(Debug, PartialEq)]
 pub struct ExpireRows {
     install_id: Ulid,
+    after: Option<Vec<u8>>,
     now_ms: u64,
+    next: Option<Vec<u8>>,
     phase: ExpirePhase,
 }
 
@@ -879,26 +924,27 @@ enum ExpirePhase {
 }
 
 impl Operation for ExpireRows {
-    type Output = Rows;
+    type Output = ExpirePage;
     type Error = StoreError;
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
     }
 
-    fn first(&mut self) -> Result<Next<Rows>, StoreError> {
+    fn first(&mut self) -> Result<Next<ExpirePage>, StoreError> {
         Ok(Next::Call(page_call(
             PLUGIN_OUTBOX_KEYSPACE,
             self.install_id.to_bytes().to_vec(),
-            None,
+            self.after.take(),
             BATCH,
         )))
     }
 
-    fn next(&mut self, answer: IoResult) -> Result<Next<Rows>, StoreError> {
+    fn next(&mut self, answer: IoResult) -> Result<Next<ExpirePage>, StoreError> {
         match std::mem::replace(&mut self.phase, ExpirePhase::Deleting(Vec::new())) {
             ExpirePhase::Reading => {
-                let (rows, _) = page_of(answer)?;
+                let (rows, next) = page_of(answer)?;
+                self.next = next;
                 let mut outbox = Outbox::new(self.now_ms, BTreeMap::new());
                 let (mut kept, mut expired) = (Vec::new(), Vec::new());
                 for (key, value) in rows {
@@ -912,7 +958,7 @@ impl Operation for ExpireRows {
                     }
                 }
                 if expired.is_empty() {
-                    return Ok(Next::Done(kept));
+                    return Ok(Next::Done((kept, self.next.take())));
                 }
                 let ask = outbox.gap_ask();
                 self.phase = ExpirePhase::Gaps(Box::new(outbox), kept, expired);
@@ -930,7 +976,7 @@ impl Operation for ExpireRows {
             }
             ExpirePhase::Deleting(kept) => {
                 done(answer)?;
-                Ok(Next::Done(kept))
+                Ok(Next::Done((kept, self.next.take())))
             }
         }
     }

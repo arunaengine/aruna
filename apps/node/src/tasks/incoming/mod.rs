@@ -375,6 +375,7 @@ impl OperationsTaskHandler {
             | TaskKey::DrainRefreshQueue
             | TaskKey::DrainNotificationOutbox
             | TaskKey::PruneNotifications
+            | TaskKey::MoveInboxes
             | TaskKey::PublishWatchInterest
             | TaskKey::DrainWatchEvents
             | TaskKey::DrainAppliedSync

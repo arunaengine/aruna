@@ -1008,3 +1008,71 @@ async fn restored_timer_fires() {
 
     assert_eq!(*observed.lock().await, Some(key));
 }
+
+// A damaged value on an audit retry row keeps the row and arms it immediately from its key,
+// while a damaged non-audit timer row is still deleted.
+#[tokio::test]
+async fn damaged_audit_restored() {
+    use aruna_core::structs::storage::key_audit::{AuditAction, AuditOutcome, BucketAuditRecord};
+
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let storage =
+        FjallStorage::open(temp_dir.path().to_str().expect("utf-8 path")).expect("storage opens");
+    let record = BucketAuditRecord {
+        event_id: ulid::Ulid::from_parts(5, 1),
+        bucket_id: ulid::Ulid::from_bytes([4; 16]),
+        at_ms: 5,
+        action: AuditAction::Lock,
+        actor: None,
+        node_id: iroh::SecretKey::from_bytes(&[2; 32]).public(),
+        generation: Some(1),
+        session_id: Some(ulid::Ulid::from_bytes([7; 16])),
+        intent_id: None,
+        sequence: None,
+        deadline_ms: None,
+        reason: None,
+        outcome: AuditOutcome::Applied,
+    };
+    let audit_key = TaskKey::RecordAudit {
+        record: Box::new(record),
+    };
+    let audit_row = audit_key.storage_key().expect("key encodes");
+    let other_key = TaskKey::RefreshBlobHolders;
+    let other_row = other_key.storage_key().expect("key encodes");
+    for row_key in [&audit_row, &other_row] {
+        let write = StorageEffect::Write {
+            key_space: TASK_TIMER_KEYSPACE,
+            key: row_key.clone(),
+            value: ByteView::from(vec![0xff, 0xff]),
+            txn_id: None,
+        };
+        storage.send_storage_effect(write).await;
+    }
+
+    let task_handle = TaskHandle::new();
+    let observed = Arc::new(Mutex::new(None));
+    let notify = Arc::new(Notify::new());
+    let handler = RecordingHandler {
+        observed: observed.clone(),
+        notify: notify.clone(),
+    };
+    task_handle.set_inbound_handler(Arc::new(handler)).await;
+    restore_task_timers(&storage, &task_handle, None)
+        .await
+        .expect("timers restore");
+
+    tokio::time::timeout(Duration::from_secs(60), notify.notified())
+        .await
+        .expect("restored audit retry should fire");
+    assert_eq!(*observed.lock().await, Some(audit_key));
+    let audit_read = StorageEffect::Read {
+        key_space: TASK_TIMER_KEYSPACE,
+        key: audit_row,
+        txn_id: None,
+    };
+    assert!(matches!(
+        storage.send_storage_effect(audit_read).await,
+        Event::Storage(StorageEvent::ReadResult { value: Some(_), .. })
+    ));
+    assert_eq!(read_timer(&storage, &other_key).await.expect("reads"), None);
+}

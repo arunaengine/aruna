@@ -279,7 +279,10 @@ fn record_watch(effect: NetEffect, net_handle: Option<&NetHandle>) -> Result<Eve
         }
         NetEffect::UpdateRealmInterest { realm_id, nodes } => {
             if let Some(net_handle) = net_handle {
-                net_handle.update_realm_interest(realm_id, nodes);
+                match nodes {
+                    Some(nodes) => net_handle.update_realm_interest(realm_id, nodes),
+                    None => net_handle.clear_realm_interest(realm_id),
+                }
             }
         }
         NetEffect::WatchHolders {
@@ -289,7 +292,8 @@ fn record_watch(effect: NetEffect, net_handle: Option<&NetHandle>) -> Result<Eve
         } => {
             let holders = net_handle.map(|net_handle| {
                 let interest = net_handle.watch_interest_snapshot();
-                let holders = interest.matching_nodes(realm_id, &path, kind);
+                let holders = (!interest.is_unknown(realm_id))
+                    .then(|| interest.matching_nodes(realm_id, &path, kind));
                 (net_handle.node_id(), holders)
             });
             return Ok(Event::Net(NetEvent::WatchHolders(holders)));
