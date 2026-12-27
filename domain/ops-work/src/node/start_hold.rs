@@ -86,10 +86,17 @@ impl Operation for StartHoldOperation {
                 Err(_) => Ok(Next::Done(Some(StartGap::Settings))),
             },
             HoldStep::Round(gap) => {
-                if let CatchUpEvent::Counted { target } = catch_up_answer(result)? {
-                    self.targets.push(target);
+                match catch_up_answer(result)? {
+                    CatchUpEvent::Counted { target } => {
+                        self.targets.push(target);
+                        self.asked += 1;
+                    }
+                    // A silent node takes half a minute, so this try does not ask it again.
+                    _ => {
+                        self.peers.remove(self.asked);
+                        self.management -= usize::from(self.asked < self.management);
+                    }
                 }
-                self.asked += 1;
                 self.round(gap)
             }
             HoldStep::Applied(gap) => match (catch_up_answer(result)?, gap) {

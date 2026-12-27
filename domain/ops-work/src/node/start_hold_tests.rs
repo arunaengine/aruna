@@ -112,6 +112,8 @@ fn silent_managers_replaced() {
     hold.next(silent()).unwrap();
     assert!(matches!(hold.next(counted()), Ok(Next::Call(_))));
     assert_eq!(hold.step, HoldStep::Applied(StartGap::Settings));
+    // The silent one is not asked for the rights as well.
+    assert_eq!(hold.next(covered(true)), asks(StartGap::Rights, 3));
 }
 
 // The settings, the rights and every shard have to be there, in this order.
