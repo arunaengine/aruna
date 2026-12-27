@@ -1175,7 +1175,8 @@ async fn start_asks_owner() -> TestResult<()> {
 
 /// A run holds the storage rules of such a file from its start on. A rule that does not allow the
 /// node of the run refuses the start and names the file, the rule and the node. A pin of an older
-/// version replaces the name, so the rules of the newest one do not count.
+/// version replaces the name, so the rules of the newest one do not count, nor does a file that the
+/// person cannot read.
 #[tokio::test]
 async fn start_keeps_rules() -> TestResult<()> {
     let split = SplitRun::start(3).await?;
@@ -1210,8 +1211,7 @@ async fn start_keeps_rules() -> TestResult<()> {
         assert!(text.contains(part), "{part} is missing in: {text}");
     }
     let workflow = (split.run.workflow_id, split.run.version);
-    let named = json!({ "reads": "s3://split/z/two.txt" });
-    let mut request = run_request(group, workflow, named);
+    let mut request = run_request(group, workflow, json!({}));
     let (bucket, version_id) = ("split".to_owned(), versions[0]);
     let pin = json!({ "bucket": bucket, "key": FAR_KEY, "version_id": version_id.to_string() });
     request.inputs_json = Some(json!({ "reads": pin }).to_string());
@@ -1223,8 +1223,11 @@ async fn start_keeps_rules() -> TestResult<()> {
         source_node_id: None,
     }];
     let creator = split.realm.auth_for(split.person);
-    let start = StartRunOperation::new(&creator, split.serving(), request);
-    let pinned = drive(start, &split.ctx).await?.record;
-    assert_eq!(pinned.storage_rules, vec![open]);
+    for replaced in ["s3://split/z/two.txt", "s3://nowhere/old.txt"] {
+        request.values = json!({ "reads": replaced });
+        let start = StartRunOperation::new(&creator, split.serving(), request.clone());
+        let pinned = drive(start, &split.ctx).await?.record;
+        assert_eq!(pinned.storage_rules, vec![open], "{replaced}");
+    }
     Ok(())
 }

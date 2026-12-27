@@ -193,6 +193,8 @@ pub struct StartRunOperation {
     applet: Option<AppletOrigin>,
     bad_address: Option<String>,
     pending: Vec<PinnedInput>,
+    /// The files that the values name, but for the pinned ones.
+    refs: Vec<FileRef>,
     /// The asked files of split buckets, and the storage rules of those on other nodes.
     parts: Vec<PinnedInput>,
     part_rules: Vec<Carrier>,
@@ -222,11 +224,23 @@ type AdmitNext = Result<Next<AdmittedRun>, CatalogError>;
 impl StartRunOperation {
     pub fn new(auth: &AuthContext, node: (NodeId, RealmId), request: RunRequest) -> Self {
         let mut pending = request.inputs.clone();
+        // A pin replaces the address of its input, which the run then never reads. Inputs that do
+        // not fit the values are refused once the start is checked.
+        let (values, inputs) = (request.values.to_string(), &request.inputs_json);
+        let merged = merge_run_inputs(node.0, &values, inputs.as_deref());
         let mut refs = Vec::new();
-        let bad_address = value_refs(&request.values, &mut refs).err();
+        let named = merged.as_ref().unwrap_or(&request.values);
+        let bad_address = value_refs(named, &mut refs).err();
+        refs.retain(|(bucket, key, version, holder)| {
+            let holder = holder.unwrap_or(node.0);
+            !pending.iter().any(|pin| {
+                let pinned = (&pin.bucket, &pin.key, Some(pin.version_id));
+                pinned == (bucket, key, *version) && pin.source_node_id.unwrap_or(node.0) == holder
+            })
+        });
         let mut value_heads = Vec::new();
         let mut value_dirs = Vec::new();
-        for (bucket, key, version, source_node_id) in refs {
+        for (bucket, key, version, source_node_id) in refs.clone() {
             if version.is_none() && source_node_id.is_none_or(|n| n == node.0) {
                 if key.is_empty() || key.ends_with('/') {
                     if !value_dirs.iter().any(|(b, k)| b == &bucket && k == &key) {
@@ -252,6 +266,7 @@ impl StartRunOperation {
             node,
             disabled_features: BTreeSet::new(),
             pending,
+            refs,
             parts: Vec::new(),
             part_rules: Vec::new(),
             protected: false,
@@ -521,7 +536,6 @@ impl Operation for StartRunOperation {
             }
             AdmitStep::Encryption(view) => {
                 self.protected = self.protection(result)?;
-                self.drop_replaced()?;
                 self.next_part(*view)
             }
             AdmitStep::Config { view, protected } => self.check_node(view, protected, result),
@@ -739,29 +753,6 @@ impl StartRunOperation {
     fn reads_parts(&self) -> bool {
         let limited = self.auth.path_restrictions.is_some() || self.applet.is_some();
         !limited && self.automation.is_none() && !self.protected
-    }
-
-    /// Asks no node for a file whose address a pin replaces, as the run never reads it.
-    fn drop_replaced(&mut self) -> Result<(), CatalogError> {
-        let (values, inputs) = (self.request.values.to_string(), &self.request.inputs_json);
-        let mut refs = Vec::new();
-        let merged = merge_run_inputs(self.node.0, &values, inputs.as_deref())?;
-        value_refs(&merged, &mut refs).map_err(CatalogError::Invalid)?;
-        let is_read = |input: &PinnedInput| {
-            refs.iter().any(|(bucket, key, version, _)| {
-                let version = version.unwrap_or_else(Ulid::nil);
-                (bucket, key, version) == (&input.bucket, &input.key, input.version_id)
-            })
-        };
-        let parts = std::mem::take(&mut self.parts).into_iter();
-        let (read, replaced): (Vec<_>, Vec<_>) = parts.partition(is_read);
-        self.parts = read;
-        self.value_heads.retain(|(bucket, key)| {
-            !replaced.iter().any(|input| {
-                input.version_id.is_nil() && (&input.bucket, &input.key) == (bucket, key)
-            })
-        });
-        Ok(())
     }
 
     /// Asks the node that coordinates the next named file for its exact version and rules. This
@@ -1213,15 +1204,13 @@ impl StartRunOperation {
     /// Reads whether local input buckets (from pins and `values`) and the output bucket encrypt.
     fn encryption(&mut self, view: VersionView) -> AdmitNext {
         let local = self.node.0;
-        let mut refs = Vec::new();
-        value_refs(&self.request.values, &mut refs).map_err(CatalogError::Invalid)?;
         let mut buckets: Vec<String> = (self.request.inputs.iter())
             .filter(|input| input.source_node_id.is_none_or(|node| node == local))
             .map(|input| input.bucket.clone())
             .chain(
-                refs.into_iter()
+                (self.refs.iter())
                     .filter(|(_, _, _, node)| node.is_none_or(|n| n == local))
-                    .map(|(bucket, _, _, _)| bucket),
+                    .map(|(bucket, _, _, _)| bucket.clone()),
             )
             .collect();
         buckets.sort_unstable();
@@ -1518,9 +1507,7 @@ impl StartRunOperation {
         let local = self.node.0;
         let now_secs = self.now_ms / 1000;
         let mut pins = self.request.inputs.clone();
-        let mut refs = Vec::new();
-        value_refs(&self.request.values, &mut refs).map_err(CatalogError::Invalid)?;
-        for (bucket, key, version, source_node_id) in refs {
+        for (bucket, key, version, source_node_id) in self.refs.clone() {
             if let Some(version_id) = version {
                 pins.push(PinnedInput {
                     name: String::new(),
@@ -1768,12 +1755,12 @@ enum AdmitStep {
     Rollback(CatalogError),
 }
 
+/// Bucket, key, version and node of a file that a value names.
+type FileRef = (String, String, Option<Ulid>, Option<NodeId>);
+
 /// Extracts `aruna://` and `s3://` addresses from workflow values so access, encryption, and
 /// remote capture checks cover file-valued parameters under every scheme the coordinator serves.
-fn value_refs(
-    value: &Value,
-    out: &mut Vec<(String, String, Option<Ulid>, Option<NodeId>)>,
-) -> Result<(), String> {
+fn value_refs(value: &Value, out: &mut Vec<FileRef>) -> Result<(), String> {
     match value {
         Value::String(text) if text.starts_with("aruna://") || text.starts_with("s3://") => {
             let parsed = super::data::parse_value(text).map_err(|error| error.to_string())?;
