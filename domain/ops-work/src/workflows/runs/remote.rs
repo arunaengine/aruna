@@ -782,22 +782,19 @@ impl FindPartOperation {
         node: NodeId,
         answer: Result<LocationSummary, LocationSummaryError>,
     ) -> PartNext {
-        let current = match answer {
-            Ok(summary) => summary.version_id,
+        let refusal = match answer {
+            Ok(summary) => match summary.version_id {
+                Some(version) => return self.found(node, version),
+                None => return Ok(Next::Done(PartAnswer::Missing)),
+            },
             Err(LocationSummaryError::Denied) if !self.refused => {
                 self.refused = true;
                 return self.find_node();
             }
-            Err(LocationSummaryError::Denied) => {
-                let refusal = refusal_error(BaoReadRefusal::ReadDenied);
-                return Ok(Next::Done(PartAnswer::Refused(refusal)));
-            }
-            Err(error) => return Ok(Next::Done(PartAnswer::Refused(no_answer(&error)))),
+            Err(LocationSummaryError::Denied) => refusal_error(BaoReadRefusal::ReadDenied),
+            Err(error) => no_answer(&error),
         };
-        match current {
-            Some(version) => self.found(node, version),
-            None => Ok(Next::Done(PartAnswer::Missing)),
-        }
+        Ok(Next::Done(PartAnswer::Refused(refusal)))
     }
 
     fn found(&mut self, node: NodeId, version: Ulid) -> PartNext {

@@ -242,6 +242,9 @@ pub(crate) fn read_targets(
 /// else may still succeed from another holder later.
 pub(crate) fn stage_error(bucket: &str, key: &str, error: Option<BaoReadError>) -> JobError {
     let message = match &error {
+        Some(BaoReadError::Blob(error)) => format!(
+            "staging {bucket}/{key}: a node that keeps it does not answer, try again later: {error}"
+        ),
         Some(error) => format!("staging {bucket}/{key} failed: {error}"),
         None => format!("staging {bucket}/{key} found no usable holder"),
     };
