@@ -9,6 +9,7 @@ use crate::routes::inventory::InventoryQuery;
 use crate::routes::storage::routing::{admin_check, ensure_group_admin};
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::identity::group_delete::GroupWriteError;
 use aruna_core::structs::storage::blob::BackendRef;
 use aruna_core::structs::storage::cleanup::CleanupStrategy;
 use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage, valid_bucket};
@@ -306,7 +307,8 @@ group's data, so the group write rights that suffice for objects are not enough.
             status = 403,
             description = "Token from another realm, or no WRITE on the group admin path; a group that does not exist answers the same way",
             body = ErrorResponse
-        )
+        ),
+        (status = 409, description = "The group is being deleted", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -629,7 +631,8 @@ pub async fn get_group_backend(
             status = 404,
             description = "No backend with that id belongs to this group on this node",
             body = ErrorResponse
-        )
+        ),
+        (status = 409, description = "The group is being deleted", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -783,7 +786,8 @@ pub async fn delete_group_backend(
             status = 404,
             description = "No backend with that id belongs to this group on this node, including one already drained and removed by the sweep",
             body = ErrorResponse
-        )
+        ),
+        (status = 409, description = "The group is being deleted", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -973,6 +977,9 @@ async fn set_disabled(
         .await
         .map_err(|error| match error {
             SetDisabledError::NotFound => ServerError::NotFound,
+            SetDisabledError::GroupWrite(
+                error @ (GroupWriteError::Frozen | GroupWriteError::Deleted),
+            ) => ServerError::Conflict(error.to_string()),
             other => ServerError::InternalError(other.into()),
         })?;
     stored.ok_or(ServerError::Forbidden)

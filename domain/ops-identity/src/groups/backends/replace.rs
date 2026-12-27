@@ -6,6 +6,7 @@ use super::create::{CreateBackendError, CreateBackendInput};
 use super::validation::{check_identity, check_import_root, validate_backend_input};
 use super::{backend_key, record_writes};
 use crate::auth::checked_write::CheckedWrite;
+use crate::groups::fence::group_fence_key;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::compute::SecretBytes;
 use aruna_core::effects::{BlobEffect, Effect};
@@ -14,6 +15,7 @@ use aruna_core::events::{BlobEvent, Event, StorageEvent};
 use aruna_core::keyspaces::STORAGE_BACKEND_KEYSPACE;
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::values;
+use aruna_core::structs::identity::group_delete::check_group_write;
 use aruna_core::structs::storage::group_backend::{GroupStorage, GroupStorageSecret};
 use aruna_core::types::{GroupId, Key, KeySpace, Value};
 use std::time::{Duration, SystemTime};
@@ -230,9 +232,10 @@ impl Operation for ReplaceWrite {
     }
 
     fn first(&mut self) -> ReplaceTurn {
-        Ok(Next::Call(IoCall::Read(vec![record_row(
-            self.record.backend_id,
-        )])))
+        Ok(Next::Call(IoCall::Read(vec![
+            record_row(self.record.backend_id),
+            group_fence_key(self.group_id),
+        ])))
     }
 
     /// Reading the record again inside the write transaction serializes the
@@ -240,8 +243,9 @@ impl Operation for ReplaceWrite {
     fn next(&mut self, result: IoResult) -> ReplaceTurn {
         match self.stage {
             WriteStage::Verify => {
-                let [value] = values::<1>(result)?;
+                let [value, fence] = values::<2>(result)?;
                 let verified = stored_record(value, self.group_id)?;
+                check_group_write(fence.as_deref())?;
                 self.record.disabled = verified.disabled;
                 self.record.public_config.extend(verified.managed_config());
                 self.stage = WriteStage::Records;
@@ -304,6 +308,9 @@ mod pure_tests {
     use aruna_core::events::{BlobEvent, Event, StorageEvent};
     use aruna_core::operation::{Operation, TransactionMode};
     use aruna_core::structs::identity::auth::{AuthContext, Permission};
+    use aruna_core::structs::identity::group_delete::{
+        GroupDeletePhase, GroupDeleteRecord, GroupWriteError,
+    };
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::storage::cleanup::CleanupStrategy;
     use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage};
@@ -355,6 +362,11 @@ mod pure_tests {
         IoResult::Values(vec![Some(stored.to_bytes().unwrap().into())])
     }
 
+    /// The answer inside the write transaction, with the deletion state of the group.
+    fn verified(stored: &GroupStorage, fence: Option<Value>) -> IoResult {
+        IoResult::Values(vec![Some(stored.to_bytes().unwrap().into()), fence])
+    }
+
     fn event(event: Event) -> IoResult {
         IoResult::Event(Box::new(event))
     }
@@ -380,7 +392,7 @@ mod pure_tests {
         let mut write = operation.write().unwrap();
         assert_eq!(write.transaction(), TransactionMode::Write);
         write.first().unwrap();
-        let Ok(Next::Call(IoCall::Write(writes))) = write.next(read(&stored)) else {
+        let Ok(Next::Call(IoCall::Write(writes))) = write.next(verified(&stored, None)) else {
             panic!("expected the record writes");
         };
         let seal = write.next(IoResult::Done);
@@ -423,6 +435,29 @@ mod pure_tests {
         let refused = ChildOutcome::new(Ok::<Option<GroupStorage>, CreateBackendError>(None));
         let refused = operation.next(IoResult::Child(refused));
         assert_eq!(refused.err(), Some(CreateBackendError::Unauthorized));
+    }
+
+    // The group confirmed its deletion while the endpoint was probed.
+    #[test]
+    fn frozen_group_refused() {
+        let plan = crate::testing::GroupSeed::new(&[1]).plan;
+        let (group_id, backend_id) = (plan.group_id, Ulid::from_bytes([9; 16]));
+        let stored = existing(group_id, backend_id);
+        let mut operation = ReplaceBackendOperation::new(backend_id, input(group_id));
+        operation.first().unwrap();
+        operation.next(read(&stored)).unwrap();
+        let fence = GroupDeleteRecord {
+            plan,
+            phase: GroupDeletePhase::Preparing,
+            deleted_by: None,
+            event: None,
+        };
+        let mut write = operation.write().unwrap();
+        write.first().unwrap();
+        assert_eq!(
+            write.next(verified(&stored, Some(fence.to_bytes().unwrap().into()))),
+            Err(CreateBackendError::GroupWrite(GroupWriteError::Frozen))
+        );
     }
 
     #[test]
@@ -479,7 +514,7 @@ mod pure_tests {
         // The stored keys are only read: the record commits without a vault write.
         let mut write = operation.write().unwrap();
         write.first().unwrap();
-        write.next(read(&stored)).unwrap();
+        write.next(verified(&stored, None)).unwrap();
         let Ok(Next::Done(record)) = write.next(IoResult::Done) else {
             panic!("expected the record without a vault write");
         };
