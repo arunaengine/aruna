@@ -43,7 +43,7 @@ async fn is_held(node: &TestNode) -> bool {
 
 /// One try of the start of `node`: what it lacks, or nothing if it may serve.
 async fn try_start(realm: &Topology, node: &TestNode) -> Result<Option<StartGap>, IoError> {
-    let start = StartHoldOperation::new(node.node_id(), realm.realm_id);
+    let start = StartHoldOperation::new(node.node_id(), realm.realm_id, 0);
     drive(start, node.context.as_ref()).await
 }
 

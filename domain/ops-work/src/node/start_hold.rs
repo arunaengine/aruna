@@ -60,6 +60,8 @@ pub struct StartHoldOperation {
     /// The topics of the held shards, whose stored changes all have to be applied.
     topics: Vec<irokle::TopicId>,
     now_ms: u64,
+    /// When this node started. The time before that says nothing about a change that waits.
+    started_ms: u64,
     step: HoldStep,
 }
 
@@ -170,7 +172,8 @@ impl Operation for StartHoldOperation {
                 // One that cannot be read is never applied, however long the node waits.
                 let mut waiting =
                     (rows.iter()).filter_map(|(_, row)| WaitingEvent::from_bytes(row).ok());
-                if waiting.any(|one| self.now_ms.saturating_sub(one.since_ms) < LONGEST_WAIT_MS) {
+                let since = |one: WaitingEvent| one.since_ms.max(self.started_ms);
+                if waiting.any(|one| self.now_ms.saturating_sub(since(one)) < LONGEST_WAIT_MS) {
                     return Ok(Next::Done(Some(StartGap::Changes)));
                 }
                 Ok(match next {
@@ -187,7 +190,8 @@ impl Operation for StartHoldOperation {
 }
 
 impl StartHoldOperation {
-    pub fn new(local: NodeId, realm_id: RealmId) -> Self {
+    /// Decides for the node `local` that started at `started_ms`.
+    pub fn new(local: NodeId, realm_id: RealmId, started_ms: u64) -> Self {
         Self {
             local,
             realm_id,
@@ -197,6 +201,7 @@ impl StartHoldOperation {
             targets: Vec::new(),
             topics: Vec::new(),
             now_ms: 0,
+            started_ms,
             step: HoldStep::Hold,
         }
     }

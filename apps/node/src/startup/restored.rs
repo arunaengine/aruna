@@ -56,8 +56,9 @@ pub(crate) async fn await_start(
     );
     let mut told: Option<(StartGap, Instant)> = None;
     let mut memory = TimerMemory::default();
+    let started_ms = aruna_clock::unix_timestamp_millis();
     loop {
-        let hold = StartHoldOperation::new(node_id, realm_id);
+        let hold = StartHoldOperation::new(node_id, realm_id, started_ms);
         let gap = tokio::select! {
             _ = stop.cancelled() => return,
             gap = drive(hold, driver_ctx) => gap,
