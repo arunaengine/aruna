@@ -392,6 +392,12 @@ impl Operation for CheckLocationOperation {
     type Error = GitError;
 
     fn first(&mut self) -> Result<Next<()>, GitError> {
+        let dataset = self.location.for_dataset(Ulid::nil());
+        if self.kind == CheckKind::Default && !dataset.valid() {
+            return Err(GitError::Refused(
+                "the prefix leaves no room for the dataset id; choose a shorter one".into(),
+            ));
+        }
         if self.location.bucket == default_bucket(self.group_id) {
             return Ok(Next::Done(()));
         }
