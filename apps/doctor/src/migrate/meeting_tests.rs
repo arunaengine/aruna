@@ -329,7 +329,7 @@ async fn gone_server_ends() {
     let first = Server::start(&folders[one].to).await;
     let second = Server::start(&folders[two].to).await;
     first.learn(&[&second]).await;
-    let meeting = first.meet();
+    let (meeting, other) = (first.meet(), second.meet());
     let hint = format!("`aruna-doctor migrate --without {}` here", ids[gone]);
     let named = poll_until(CAP, async || match first.readiness.waiting() {
         Some(StartWait::Migrated(reason)) if reason.contains(&hint) => Some(reason),
@@ -353,7 +353,7 @@ async fn gone_server_ends() {
     leave(ids[gone]).unwrap();
     let first = Server::start(folder).await;
     first.learn(&[&second]).await;
-    for meeting in [first.meet(), second.meet()] {
+    for meeting in [first.meet(), other] {
         let ended = tokio::time::timeout(CAP, meeting).await;
         ended.unwrap().unwrap().unwrap();
     }
