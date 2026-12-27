@@ -219,9 +219,8 @@ struct Server {
 
 impl Server {
     async fn start(folder: &Path) -> Self {
-        let part = part_of(folder);
         let node = open_stopped(folder, OpenOptions::new().read_only(true)).unwrap();
-        let secret = node_state(&node).unwrap().unwrap().net_secret_key;
+        let state = node_state(&node).unwrap().unwrap();
         // Only the server that decides needs the key of the realm.
         let stranger = || NodeCapabilities::management_node(SigningKey::from_bytes(&[1; 32]));
         let key = realm_key(&node).unwrap_or_else(|_| stranger().unwrap());
@@ -232,8 +231,8 @@ impl Server {
         let storage = storage.unwrap();
         let settings = NetConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
-            secret_key: Some(iroh::SecretKey::from_bytes(&secret)),
-            realm_id: part.realm_id,
+            secret_key: Some(iroh::SecretKey::from_bytes(&state.net_secret_key)),
+            realm_id: state.realm_id,
             discovery_method: DiscoveryMethod::None,
             relay_method: RelayMethod::None,
             ..NetConfig::default()
