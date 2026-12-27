@@ -1269,6 +1269,8 @@ fn late_holder_unowed() {
         .retain(|one| one.node_id != node(9).to_string());
     let left = bucket_membership(&config, &placement, 9);
     assert!(!left.members.contains(&node(9)) && !left.publishers.contains(&node(9)));
+    assert!(!retained_departing_holder(&config, &placement, node(9)));
+    assert!(!drain_pending(&config, u64::MAX));
     assert!(read_holder_sets(&config, &placement).is_ok_and(|asked| !asked.contains(&node(9))));
 
     let (returned, placement) = cut_over(&[1], &[3]);

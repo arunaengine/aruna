@@ -505,7 +505,10 @@ pub fn drain_pending(config: &RealmConfigDocument, now_ms: u64) -> bool {
                 && transition
                     .departing_holders(completion.bucket)
                     .into_iter()
-                    .any(|holder| !transition.drain_reported(completion.bucket, holder))
+                    .any(|holder| {
+                        !transition.drain_reported(completion.bucket, holder)
+                            && is_server(config, holder)
+                    })
         })
     })
 }
@@ -525,6 +528,7 @@ pub fn retained_departing_holder(
                 .departing_holders(placement.shard)
                 .contains(&node_id)
             && !transition.drain_reported(placement.shard, node_id)
+            && is_server(config, node_id)
     })
 }
 
