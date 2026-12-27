@@ -7,12 +7,14 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::{BlobEffect, Effect};
 use aruna_core::keyspaces::{
     ABE_GRANT_KEYSPACE, ABE_REQUEST_KEYSPACE, BUCKET_HOLDER_KEYSPACE, TOKEN_GRANT_KEYSPACE,
+    USER_KEYSPACE,
 };
 use aruna_core::request_policy::CompiledPolicySet;
 use aruna_core::storage_entries::outbox_write_entry;
 use aruna_core::structs::execution::notification::{
     NotificationClass, NotificationKind, NotificationRecord, new_outbox_record,
 };
+use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::abe::{AbeEffect, AbeError};
 use aruna_core::structs::storage::abe_access::{
     GrantContext, KeyGrant, KeyIssuer, KeyRequest, KeyScope, MAX_EPOCHS, MAX_REQUESTS,
@@ -543,14 +545,8 @@ impl KeyOperation {
         while !self.role_holders.is_empty() {
             let take = self.role_holders.len().min(HOLDER_PAGE);
             let chunk: Vec<UserId> = self.role_holders.drain(..take).collect();
-            let notices = match self.notices(chunk) {
-                Ok(notices) => notices,
-                Err(error) => return self.fail(error),
-            };
-            if !notices.is_empty() {
-                self.notify = true;
-                self.state = State::HolderWrite;
-                return Ok(Next::Call(IoCall::Write(notices)));
+            if let Some(turn) = self.read_holders(chunk) {
+                return turn;
             }
         }
         self.explicit_started = true;
@@ -586,11 +582,34 @@ impl KeyOperation {
                 Err(_) => return self.fail(AbeError::Context),
             }
         }
-        let notices = match self.notices(holders) {
-            Ok(notices) => notices,
-            Err(error) => return self.fail(error),
-        };
         self.holder_next = next;
+        self.read_holders(holders)
+            .unwrap_or_else(|| self.holders_written())
+    }
+    /// Reads local holder user rows so merged accounts notify their primary account.
+    fn read_holders(&mut self, mut holders: Vec<UserId>) -> Option<KeyTurn> {
+        holders.retain(|u| u.realm_id == self.auth.realm_id);
+        if holders.is_empty() {
+            return None;
+        }
+        let reads = holders
+            .iter()
+            .map(|u| (USER_KEYSPACE, u.to_bytes().into()))
+            .collect();
+        self.pending_holders = holders;
+        self.state = State::HolderUsers;
+        Some(Ok(Next::Call(IoCall::Read(reads))))
+    }
+    pub(super) fn holder_users(&mut self, values: Vec<Option<Value>>) -> KeyTurn {
+        let holders = std::mem::take(&mut self.pending_holders)
+            .into_iter()
+            .zip(values)
+            .map(|(u, v)| {
+                v.and_then(|b| User::from_bytes(&b).ok()?.merged_into())
+                    .unwrap_or(u)
+            })
+            .collect();
+        let notices = self.notices(holders)?;
         if notices.is_empty() {
             return self.holders_written();
         }

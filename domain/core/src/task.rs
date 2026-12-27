@@ -115,6 +115,8 @@ pub enum TaskKey {
     QueryResultExpiry,
     /// Collects the unreferenced file versions of one table bucket per run, as the node.
     CollectTables,
+    /// Moves stored inbox notices whose recipient moved to another holder after a node change.
+    MoveInboxes,
 }
 
 impl TaskKey {

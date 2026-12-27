@@ -14,6 +14,7 @@ pub mod inbox;
 mod incoming_tests;
 pub mod list;
 pub mod mark_read;
+pub mod move_inbox;
 pub mod opt_in;
 pub mod outbox;
 pub mod placement;

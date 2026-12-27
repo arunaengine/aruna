@@ -142,7 +142,7 @@ fn refresh_rebuilds_realms() {
     let failed = child::<WatchInterestTable, _>(Err(InterestError::Io(IoError::Unfinished)));
     let update = NetEffect::UpdateRealmInterest {
         realm_id: REALM,
-        nodes: Default::default(),
+        nodes: None,
     };
     assert_eq!(
         refresh.next(failed),

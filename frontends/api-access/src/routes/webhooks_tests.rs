@@ -150,3 +150,84 @@ async fn device_node_refuses() {
     let removed = delete_webhook(State(state), UnrestrictedAuth(owner)).await;
     assert!(matches!(removed, Err(ServerError::Conflict(_))));
 }
+
+/// A federated caller from another realm cannot read, set or remove notification settings here.
+#[tokio::test]
+async fn foreign_user_forbidden() {
+    let (_dir, storage) = test_storage();
+    let realm_key = SigningKey::from_bytes(&[6u8; 32]);
+    let realm_id = RealmId::from_bytes(realm_key.verifying_key().to_bytes());
+    let other_realm = RealmId::from_bytes(
+        SigningKey::from_bytes(&[7u8; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    let node_id = iroh::SecretKey::from_bytes(&[21u8; 32]).public();
+    let context = Arc::new(test_context(storage));
+    let capabilities = NodeCapabilities::management_node(realm_key).unwrap();
+    let state = Arc::new(test_state(context.clone(), realm_id, node_id, capabilities).await);
+    let actor = Actor {
+        node_id,
+        user_id: UserId::local(Ulid::generate(), realm_id),
+        realm_id,
+    };
+    let mut config = RealmConfigDocument::new(realm_id, Vec::new(), 3);
+    config.ensure_node(node_id, RealmNodeKind::Management);
+    let write = StorageEffect::Write {
+        key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
+        key: realm_id.as_bytes().to_vec().into(),
+        value: config.to_bytes(&actor).unwrap().into(),
+        txn_id: None,
+    };
+    context
+        .storage_handle
+        .send_effect(Effect::Storage(write))
+        .await;
+
+    let foreign = AuthContext {
+        user_id: UserId::local(Ulid::generate(), other_realm),
+        realm_id,
+        path_restrictions: None,
+        session: None,
+    };
+    assert!(crate::auth::require_unrestricted_auth(&state, Some(foreign.clone())).is_ok());
+
+    let request = || {
+        JsonBody(WebhookRequest {
+            url: "https://hooks.example.org/aruna".to_string(),
+        })
+    };
+    assert!(matches!(
+        set_webhook(
+            State(state.clone()),
+            UnrestrictedAuth(foreign.clone()),
+            request()
+        )
+        .await,
+        Err(ServerError::Forbidden)
+    ));
+    assert!(matches!(
+        get_webhook(State(state.clone()), UnrestrictedAuth(foreign.clone())).await,
+        Err(ServerError::Forbidden)
+    ));
+    assert!(matches!(
+        delete_webhook(State(state.clone()), UnrestrictedAuth(foreign.clone())).await,
+        Err(ServerError::Forbidden)
+    ));
+    assert!(matches!(
+        settings_node(&state, &foreign).await,
+        Err(ServerError::Forbidden)
+    ));
+
+    let local = AuthContext {
+        user_id: actor.user_id,
+        realm_id,
+        path_restrictions: None,
+        session: None,
+    };
+    assert!(
+        set_webhook(State(state), UnrestrictedAuth(local), request())
+            .await
+            .is_ok()
+    );
+}
