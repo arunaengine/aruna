@@ -13,6 +13,7 @@ use aruna_core::metadata::{
 use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::rows::read_row;
 use byteview::ByteView;
+use craqle::VectorClock;
 use thiserror::Error;
 use tracing::warn;
 
@@ -32,6 +33,8 @@ pub enum InstallError {
 pub struct InstallGraphOperation {
     replica: ReplicaRecord,
     graph: Option<GraphState>,
+    /// What a graph without a synced row still holds, as after its dataset was deselected.
+    left: VectorClock,
     now_ms: u64,
     step: InstallStep,
 }
@@ -41,6 +44,8 @@ pub struct InstallGraphOperation {
 enum InstallStep {
     /// Whether the document is still kept here.
     Kept,
+    /// The local graph of a row that no holder has filled yet.
+    Left,
     /// The staged snapshot, which begins the transaction.
     Stage,
     /// The replica row in the transaction.
@@ -53,6 +58,7 @@ impl InstallGraphOperation {
         Self {
             replica,
             graph: Some(graph),
+            left: VectorClock::default(),
             now_ms,
             step: InstallStep::Kept,
         }
@@ -76,8 +82,11 @@ impl InstallGraphOperation {
     fn join(&mut self, graph: GraphState) -> Result<Next<bool>, InstallError> {
         let replica = &mut self.replica;
         let clock = graph.snapshot.clock.clone();
+        replica.local_clock.merge(&self.left);
         let ahead = local_is_ahead(&replica.local_clock, &clock);
-        if !ahead {
+        if ahead {
+            replica.render_behind |= replica.displayed_jsonld.is_empty();
+        } else {
             replica.displayed_jsonld = graph.displayed_jsonld;
             replica.dataset_digest = graph.dataset_digest;
             replica.render_behind = false;
@@ -89,8 +98,9 @@ impl InstallGraphOperation {
         replica.document_path = graph.record.document_path.clone();
         replica.graph_iri = graph.record.graph_iri.clone();
         let mut record = graph.record;
-        // An older public record does not open the newer text that is kept from a private one.
-        record.public &= !ahead || replica.record.as_ref().is_none_or(|held| held.public);
+        // An older public record does not open the newer text that is kept here, unless the record
+        // of that text was public too.
+        record.public &= !ahead || replica.record.as_ref().is_some_and(|held| held.public);
         replica.record = Some(Box::new(record));
         replica.last_error = None;
         replica.findings = graph.findings;
@@ -135,8 +145,25 @@ impl Operation for InstallGraphOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<bool>, InstallError> {
         match self.step {
             InstallStep::Kept => match result.child::<Option<ReplicaRecord>, IoError>()?? {
-                Some(_) => self.stage(),
+                Some(kept) if kept.record.is_some() => self.stage(),
+                Some(kept) => {
+                    self.step = InstallStep::Left;
+                    let graph_iri = kept.graph_iri;
+                    let read = MetadataEffect::GraphSnapshot { graph_iri };
+                    Ok(Next::Call(IoCall::from(Effect::Metadata(read))))
+                }
                 None => Ok(Next::Done(false)),
+            },
+            InstallStep::Left => match result.event()? {
+                Event::Metadata(MetadataEvent::GraphSnapshotResult { snapshot, .. }) => {
+                    self.left = snapshot.clock;
+                    self.stage()
+                }
+                _ => {
+                    let document_id = self.replica.document_id;
+                    warn!(%document_id, "Could not read the local graph before an install");
+                    Ok(Next::Done(false))
+                }
             },
             InstallStep::Stage => {
                 let installed = match result.event()? {
@@ -172,7 +199,7 @@ impl Operation for InstallGraphOperation {
     }
 }
 
-fn local_is_ahead(local: &craqle::VectorClock, remote: &craqle::VectorClock) -> bool {
+fn local_is_ahead(local: &VectorClock, remote: &VectorClock) -> bool {
     matches!(
         compare_metadata_clocks(local, remote),
         MetadataClockRelation::LocalAhead | MetadataClockRelation::Concurrent
@@ -184,7 +211,7 @@ mod tests {
     use super::*;
     use crate::device::replica::ReplicaOrigin;
     use aruna_core::calls::ChildOutcome;
-    use craqle::{ActorId, GraphId, GraphReplicaSnapshot, VectorClock};
+    use craqle::{ActorId, GraphId, GraphReplicaSnapshot};
 
     fn replica() -> ReplicaRecord {
         let record = crate::tests::device::record();
@@ -227,6 +254,17 @@ mod tests {
         IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(replica)))
     }
 
+    /// The local graph, which holds the changes up to `counter`.
+    fn left(counter: u64) -> IoResult {
+        let snapshot = Box::new(graph(counter).snapshot);
+        let graph_iri = replica().graph_iri;
+        let answer = MetadataEvent::GraphSnapshotResult {
+            graph_iri,
+            snapshot,
+        };
+        IoResult::Event(Box::new(Event::Metadata(answer)))
+    }
+
     fn stored(replica: &ReplicaRecord) -> IoResult {
         IoResult::Values(vec![Some(replica.to_bytes().unwrap().into())])
     }
@@ -237,7 +275,8 @@ mod tests {
         let mut install = InstallGraphOperation::new(replica(), graph(1), 9);
         assert_eq!(install.transaction(), TransactionMode::Write);
         install.first().unwrap();
-        let Ok(Next::Call(IoCall::Effect(effect))) = install.next(kept(Some(replica()))) else {
+        install.next(kept(Some(replica()))).unwrap();
+        let Ok(Next::Call(IoCall::Effect(effect))) = install.next(left(1)) else {
             panic!("the snapshot is staged");
         };
         let Effect::Metadata(MetadataEffect::StageGraphs { changes, records }) = *effect else {
@@ -270,6 +309,7 @@ mod tests {
             let mut install = InstallGraphOperation::new(replica(), graph(1), 9);
             install.first().unwrap();
             install.next(kept(Some(replica()))).unwrap();
+            install.next(left(1)).unwrap();
             install
         };
         let mut ahead = replica();
@@ -312,6 +352,33 @@ mod tests {
         assert!(public_after(&held, 2));
         held.record.as_mut().unwrap().public = true;
         assert!(public_after(&held, 1));
+    }
+
+    // The graph of a deselected dataset stays. Selected again, a private text in it stays closed
+    // while the holder lags behind, and it is read from the graph.
+    #[test]
+    fn reselected_stays_private() {
+        for (counter, public) in [(2, false), (1, true)] {
+            let mut incoming = graph(1);
+            incoming.record.public = true;
+            let mut install = InstallGraphOperation::new(replica(), incoming, 9);
+            install.first().unwrap();
+            install.next(kept(Some(replica()))).unwrap();
+            install.next(left(counter)).unwrap();
+            install.next(installed()).unwrap();
+            install.next(stored(&replica())).unwrap();
+            assert_eq!(install.replica.render_behind, !public);
+            assert_eq!(install.replica.record.unwrap().public, public);
+        }
+        let mut unread = InstallGraphOperation::new(replica(), graph(1), 9);
+        unread.first().unwrap();
+        unread.next(kept(Some(replica()))).unwrap();
+        let failed = MetadataEvent::Error {
+            graph_iri: None,
+            error: aruna_core::metadata::MetadataError::InvalidEffect,
+        };
+        let answer = IoResult::Event(Box::new(Event::Metadata(failed)));
+        assert_eq!(unread.next(answer), Ok(Next::Done(false)));
     }
 
     #[test]
