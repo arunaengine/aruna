@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 /// How the working folder begins its name.
-const COPY_PREFIX: &str = ".migrate-";
+pub(super) const COPY_PREFIX: &str = ".migrate-";
 /// The file that Fjall locks while a database is open.
 const LOCK_FILE: &str = "lock";
 /// The folders of Fjall whose files never change once they have their name.
@@ -71,7 +71,7 @@ impl OldCopy {
     /// Links the files that never change and copies all others.
     pub(super) fn fill(&self) -> Result<(), BackupError> {
         println!(
-            "Working on a copy in {}. If this run is killed, delete that folder and start again.",
+            "Working on a copy in {}. A run that is killed can leave that folder behind.",
             self.folder.path().display()
         );
         for (from, to) in &self.places {
@@ -106,7 +106,7 @@ pub(super) fn database_bytes(folder: &Path) -> Result<u64, BackupError> {
 }
 
 /// Keeps the old node from starting, as an open database does.
-fn lock_database(folder: &Path) -> Result<File, BackupError> {
+pub(super) fn lock_database(folder: &Path) -> Result<File, BackupError> {
     let name = || folder.display().to_string();
     let file = File::open(folder.join(LOCK_FILE))
         .map_err(|_| refused(ExplorerError::MissingDatabase(name()).to_string()))?;

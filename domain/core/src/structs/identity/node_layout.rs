@@ -13,6 +13,12 @@ pub const LAYOUT_ROW: &[u8] = b"layout_number";
 /// over its rights, users and settings, which it does when all its nodes meet.
 pub const MIGRATION_ROW: &[u8] = b"open_migration";
 
+/// Inside the folder of a node, the finished new one while `aruna-doctor migrate` moves the entries
+/// of the old one aside.
+pub const NEW_NODE: &str = ".migrated";
+/// The same folder while its entries move to their places.
+pub const PLACED_NODE: &str = ".migrated-placed";
+
 /// The most bytes of a page of a [`MigratedValue`], without its mark.
 const PAGE_BYTES: usize = 256 * 1024;
 
