@@ -171,29 +171,29 @@ pub enum Commands {
         #[arg(long)]
         craqle_path: Option<PathBuf>,
     },
-    /// Bring a stopped node of release 3.0.0-alpha.159, 3.0.0-alpha.231 or 3.0.0-alpha.232 into a new
-    /// folder and compare every row. The old folder stays as it is.
+    /// Bring a stopped node of release 3.0.0-alpha.159, 3.0.0-alpha.231 or 3.0.0-alpha.232 to this
+    /// one and compare every row. The old node goes into `before-migration` in its folder. After a
+    /// kill, run it again.
     Migrate {
-        /// Folder of the stopped node (`DATABASE_DIR`, formerly `STORAGE_PATH`).
+        /// Folder of the stopped node. Without it, the settings of the node name all folders
+        /// (`DATABASE_DIR`, `CRAQLE_STORAGE_PATH`, `DOCUMENT_SYNC_STORAGE_PATH`).
+        database_dir: Option<PathBuf>,
+        /// Write the new node into this new folder and leave the old one as it is, for example on
+        /// another disk. You then have to give the new folder the place of the old one.
         #[arg(long)]
-        from: PathBuf,
-        /// New folder of the node; it must not exist, but its parent must.
-        #[arg(long, required_unless_present = "dry_run")]
         to: Option<PathBuf>,
-        /// Database of the new folder: `fjall` or `sqlite`. The node needs the same
-        /// `ARUNA_DATABASE`.
-        #[arg(long, default_value_t)]
-        database: DatabaseKind,
-        /// Metadata folder (`CRAQLE_STORAGE_PATH`); defaults to `<from>/craqle`.
+        /// Database of the new node: `fjall` or `sqlite`; defaults to `ARUNA_DATABASE`.
+        #[arg(long)]
+        database: Option<DatabaseKind>,
+        /// Metadata folder of the old node; defaults to `<database_dir>/craqle`.
         #[arg(long)]
         craqle_path: Option<PathBuf>,
-        /// Document sync database (`DOCUMENT_SYNC_STORAGE_PATH`); defaults to
-        /// `<from>/document-sync`.
+        /// Document sync database of the old node; defaults to `<database_dir>/document-sync`.
         #[arg(long)]
         sync_path: Option<PathBuf>,
         /// List of the shards whose holders differ, which `compare` made from the present files of
-        /// all nodes. Without it this node announces its documents in every shard as if the holders
-        /// differed. A node of a realm with others needs it if a dataset was deleted there.
+        /// all nodes. It only saves work in a large realm: without it this node announces its
+        /// documents in every shard.
         #[arg(long)]
         open_shards: Option<PathBuf>,
         /// Release that wrote the data. The data shows the later one by itself, except for a server

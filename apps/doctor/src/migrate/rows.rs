@@ -143,10 +143,9 @@ impl OldFolders {
 }
 
 impl OldNode {
-    /// Copies the databases in `folders` into a folder in `beside`, runs the first steps there if
-    /// this node lacks them, and opens the copy as one of the release `named` or shown by its rows.
-    /// `check_space` gets the bytes that this needs and those of the old rows. `abandon` lets the
-    /// steps leave attempts on outside executors behind.
+    /// Copies the databases in `folders` into `beside`, runs the first steps there if they lack them,
+    /// and opens the copy. `check_space` gets the bytes that this needs and those of the old rows.
+    /// `abandon` lets the steps leave attempts on outside executors behind.
     pub(super) fn copied(
         folders: &OldFolders,
         beside: &Path,

@@ -1,5 +1,5 @@
-//! Brings a stopped node of release 3.0.0-alpha.159, 3.0.0-alpha.231 or 3.0.0-alpha.232 into a new
-//! folder, which appears once each of its rows was compared. The old folder stays as it is.
+//! Brings a stopped node of release 3.0.0-alpha.159, 3.0.0-alpha.231 or 3.0.0-alpha.232 to this one.
+//! The new node takes the place of the old one once each of its rows was compared.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -7,7 +7,7 @@ use crate::backup::open_target;
 use crate::bundle::check_target_path;
 use crate::error::CliError;
 use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
-use crate::storage::{STAGING_PREFIX, ensure_target_path};
+use crate::storage::ensure_target_path;
 use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, IMPORT_INTENT_KEYSPACE, NODE_STATE_KEYSPACE};
 use aruna_core::structs::identity::node_layout::SOURCE_ROW;
 use aruna_ops_identity::migrated::part::OpenChange;
@@ -19,10 +19,13 @@ use irokle::DatabaseStorage;
 use irokle::storage::StoragePressure;
 use kinds::{Entry, Kind, graph_entry, node_entry};
 use node_part::store_part;
+use old_copy::COPY_PREFIX;
 use release::{Release, TAKEN};
 use rows::{Fate, NewRows, OldFolders, OldNode, RowCount, Run, Written, count_written};
 use serde::Serialize;
+use std::fs::File;
 use std::path::{Path, PathBuf};
+use swap::{REPORT_FILE, Swap, is_own};
 
 mod admin_events;
 mod announce;
@@ -38,6 +41,8 @@ mod graphs;
 mod holder_tests;
 mod kinds;
 mod later_rows;
+#[cfg(test)]
+mod meeting_tests;
 mod node_part;
 mod old_copy;
 #[cfg(test)]
@@ -45,9 +50,14 @@ mod peer_tests;
 mod postings;
 #[cfg(test)]
 mod realm_tests;
+#[cfg(test)]
+mod registers_tests;
 pub mod release;
 mod rows;
+mod swap;
 mod sync_store;
+#[cfg(test)]
+mod take_tests;
 
 /// The storage layout that the first steps leave.
 const PREPARED_LAYOUT: u32 = 3;
@@ -58,7 +68,8 @@ const OLD_CACHE: u64 = 1 << 30;
 #[derive(Clone, Debug)]
 pub struct MigrateRequest {
     pub from: PathBuf,
-    /// The new folder. A dry run needs none.
+    /// Another folder for the new node, which leaves the old one as it is. Without it the new node
+    /// takes the place of the old one.
     pub to: Option<PathBuf>,
     /// The database of the new folder.
     pub database: DatabaseKind,
@@ -85,7 +96,7 @@ pub struct MigrateOutput {
     keyspaces: Vec<RowCount>,
     /// The rows of the new node, which a dry run only counts.
     written: Vec<Written>,
-    /// Folders with local files that the operator has to move.
+    /// Folders with local files, which stay in the old folder.
     content: Vec<String>,
     /// Changes of rights, groups, users and settings that did not reach every node.
     open_changes: Vec<OpenChange>,
@@ -97,61 +108,113 @@ pub struct MigrateOutput {
 
 /// Migrates a node of the release `named`, or of the one that its data shows.
 pub async fn migrate_node(request: MigrateRequest, named: Option<Release>) -> Result<(), CliError> {
-    let migrate = move || migrate_from(&request, named, free_space);
-    let output = tokio::task::spawn_blocking(migrate).await??;
-    println!("{}", serde_json::to_string_pretty(&output)?);
+    let migrate = move || {
+        let output = migrate_from(&request, named, free_space)?;
+        Ok::<_, BackupError>((output, request))
+    };
+    let (output, request) = tokio::task::spawn_blocking(migrate).await??;
+    let craqle = request.metadata_folder();
+    let swap = Swap::new(&request.from, &craqle);
+    let output = match output {
+        Migration::Done(output) => *output,
+        Migration::Continued => {
+            println!("An earlier run was stopped shortly before its end, which is done now.");
+            tell_end(&swap);
+            return Ok(());
+        }
+        Migration::Current => {
+            println!(
+                "{} has the form of this release already. Nothing was changed.",
+                request.from.display()
+            );
+            return Ok(());
+        }
+    };
     if !output.problems.is_empty() {
         let problems = output.problems.join("\n- ");
         let message = format!(
-            "this node cannot be migrated, and nothing was written. {TAKEN} What stands in the \
+            "this node cannot be migrated, and nothing was changed. {TAKEN} What stands in the \
              way:\n- {problems}"
         );
         return Err(refused(message).into());
+    }
+    if request.dry_run || request.to.is_some() {
+        println!("{}", serde_json::to_string_pretty(&output)?);
     }
     let Some(to) = &output.to else {
         println!("Every row was read and can be migrated. Nothing was written.");
         return Ok(());
     };
-    println!("The new folder holds every row, which was compared. Next steps:");
-    println!(
-        "1. Keep the node stopped. Move {from} aside and move {to} to {from}, since stored paths \
-         of local files begin with that folder.",
-        from = output.from
-    );
-    let mut step = 2;
-    if !output.content.is_empty() {
+    if request.to.is_some() {
         println!(
-            "{step}. Move these folders with local files from the old folder into the new one: {}.",
-            output.content.join(", ")
+            "The new node is in {to}, and each of its rows was compared. The old one is as it was. \
+             Give {to} the place of {}, since stored paths of local files begin with that folder.",
+            output.from
         );
-        step += 1;
+        if !output.content.is_empty() {
+            println!("Move its local files too: {}.", output.content.join(", "));
+        }
+        return Ok(());
     }
-    println!(
-        "{step}. Start the node with the new release. The nodes of a realm agree by themselves over \
-         their rights, users and settings once all of them run, and serve nobody before."
-    );
+    for note in &output.notes {
+        println!("- {note}");
+    }
+    println!("This node is migrated, and each of its rows was compared.");
+    tell_end(&swap);
     Ok(())
+}
+
+fn tell_end(swap: &Swap<'_>) {
+    println!("Report: {}", swap.report().display());
+    println!("{}.", swap.way_back());
+    println!(
+        "Start the node with the new release. The nodes of a realm agree by themselves over their \
+         rights, users and settings once all of them run, and serve nobody before."
+    );
+}
+
+/// What became of a call.
+#[derive(Debug)]
+enum Migration {
+    Done(Box<MigrateOutput>),
+    /// It only did the last steps of a run that was stopped there.
+    Continued,
+    /// The node needs no migration.
+    Current,
 }
 
 fn migrate_from(
     request: &MigrateRequest,
     named: Option<Release>,
     free: impl Fn(&Path) -> Result<u64, BackupError>,
-) -> Result<MigrateOutput, BackupError> {
+) -> Result<Migration, BackupError> {
     let from = &request.from;
-    let craqle = (request.craqle_path.clone()).unwrap_or_else(|| from.join("craqle"));
+    let craqle = request.metadata_folder();
     let folders = OldFolders::new(from, Some(&craqle), request.sync_path.as_ref());
-    let target = match (&request.to, request.dry_run) {
-        (_, true) => None,
-        (Some(to), false) => Some(to),
-        (None, false) => return Err(refused("the new folder has no name".to_string())),
-    };
-    if let Some(to) = target {
-        ensure_target_path(to)?;
-        check_target_path(&[from, &craqle, &folders.sync], to)?;
+    let swap = Swap::new(from, &craqle);
+    let is_swap = request.to.is_none() && !request.dry_run;
+    if is_swap && swap.is_begun()? {
+        swap.finish()?;
+        return Ok(Migration::Continued);
     }
+    if is_current(&folders)? {
+        return Ok(Migration::Current);
+    }
+    let target = match &request.to {
+        _ if request.dry_run => None,
+        Some(to) => {
+            ensure_target_path(to)?;
+            check_target_path(&[from, &craqle, &folders.sync], to)?;
+            Some(to.clone())
+        }
+        None => {
+            swap.check_aside()?;
+            Some(swap.target())
+        }
+    };
     let kind = DatabaseKind::detect(from)?.unwrap_or(DatabaseKind::Fjall);
-    let beside = parent_folder(target.unwrap_or(from));
+    // The disk of the old node, which may be mounted right at its folder.
+    let beside = target.as_deref().map_or(from.as_path(), parent_folder);
     // The old databases stay locked until the new folder has its place.
     let (old, first) = OldNode::copied(
         &folders,
@@ -171,11 +234,12 @@ fn migrate_from(
         .as_ref()
         .map_or_else(Vec::new, |first| first.problems());
     let entry_of = |name: &str| node_entry(name, kind).or(old.release.left_entry(name));
-    let content = check_entries(from, entry_of, &mut problems)?;
-    check_entries(&craqle, graph_entry, &mut problems)?;
+    let mut notes = Vec::new();
+    let content = check_entries(from, entry_of, &mut notes)?;
+    check_entries(&craqle, graph_entry, &mut notes)?;
     for folder in [&folders.sync, &folders.graph] {
         let entry = |name: &str| kind.owns_file(name).then_some(Entry::Database);
-        check_entries(folder, entry, &mut problems)?;
+        check_entries(folder, entry, &mut notes)?;
     }
     check_kinds(&old, &mut problems)?;
     let mut output = MigrateOutput {
@@ -187,18 +251,18 @@ fn migrate_from(
         written: Vec::new(),
         content,
         open_changes: Vec::new(),
-        notes: Vec::new(),
+        notes,
         problems,
     };
     let Some(to) = target else {
         output.take_rows(&old, NewRows::counted(), open_shards.as_ref())?;
-        return Ok(output);
+        return Ok(Migration::Done(Box::new(output)));
     };
     if !output.problems.is_empty() {
-        return Ok(output);
+        return Ok(Migration::Done(Box::new(output)));
     }
     // Every error drops the staging folder, which removes it.
-    let staging = Staging::begin(to, STAGING_PREFIX)?;
+    let staging = Staging::begin(&to, COPY_PREFIX)?;
     let folder = staging.folder();
     println!("Writing the new folder in {}.", folder.display());
     let database = create_target(folder, request.database)?;
@@ -206,7 +270,7 @@ fn migrate_from(
     database.raise_sequence(old.sequence()?)?;
     output.take_rows(&old, NewRows::stored(database), open_shards.as_ref())?;
     if !output.problems.is_empty() {
-        return Ok(output);
+        return Ok(Migration::Done(Box::new(output)));
     }
     #[cfg(test)]
     tests::BEFORE_CHECK.with_borrow(|hook| {
@@ -227,9 +291,73 @@ fn migrate_from(
     store_part(&new, output.open_changes.clone(), is_first)?;
     new.sync(Durability::SyncAll)?;
     drop(new);
+    output.to = Some(request.to.as_ref().unwrap_or(from).display().to_string());
+    if is_swap {
+        let report = File::create(folder.join(REPORT_FILE))?;
+        serde_json::to_writer_pretty(&report, &output).map_err(std::io::Error::other)?;
+        report.sync_all()?;
+    }
     staging.publish()?;
-    output.to = Some(to.display().to_string());
-    Ok(output)
+    if is_swap {
+        // The old databases are still locked.
+        swap.finish()?;
+    }
+    drop(old);
+    Ok(Migration::Done(Box::new(output)))
+}
+
+/// Whether the node has the form of this release, which keeps its graphs in its own database.
+fn is_current(folders: &OldFolders) -> Result<bool, BackupError> {
+    let kinds = (
+        DatabaseKind::detect(&folders.main)?,
+        DatabaseKind::detect(&folders.graph)?,
+    );
+    let (Some(_), None) = kinds else {
+        return Ok(false);
+    };
+    let main = open_stopped(&folders.main, OpenOptions::new().read_only(true))?;
+    refuse_newer(stored_layout(&main)?)?;
+    holds_graphs(&main)
+}
+
+fn holds_graphs(main: &Database) -> Result<bool, BackupError> {
+    let names = main.keyspace_names()?;
+    Ok((names.iter()).any(|name| name.starts_with(GRAPH_SPACE_PREFIX)))
+}
+
+impl MigrateRequest {
+    /// Takes the database from `setting` unless the call names one, and the folders of the node if
+    /// the call names none. Release 3.0.0-alpha.159 named the first one `STORAGE_PATH`.
+    pub(crate) fn read_settings(
+        &mut self,
+        database: Option<DatabaseKind>,
+        setting: impl Fn(&str) -> Option<String>,
+    ) -> Result<(), CliError> {
+        let setting = |name: &str| setting(name).filter(|value| !value.trim().is_empty());
+        self.database = match (database, setting("ARUNA_DATABASE")) {
+            (Some(database), _) => database,
+            (None, Some(name)) => (name.trim().parse()).map_err(std::io::Error::other)?,
+            (None, None) => DatabaseKind::default(),
+        };
+        if self.from != Path::new("") {
+            return Ok(());
+        }
+        let folder = |name| setting(name).map(PathBuf::from);
+        let from = folder("DATABASE_DIR").or_else(|| folder("STORAGE_PATH"));
+        self.from = from.ok_or_else(|| {
+            refused("name the folder of the node, as DATABASE_DIR is not set".to_string())
+        })?;
+        let craqle = self.craqle_path.take();
+        self.craqle_path = craqle.or_else(|| folder("CRAQLE_STORAGE_PATH"));
+        let sync = self.sync_path.take();
+        self.sync_path = sync.or_else(|| folder("DOCUMENT_SYNC_STORAGE_PATH"));
+        Ok(())
+    }
+
+    fn metadata_folder(&self) -> PathBuf {
+        let beside = || self.from.join("craqle");
+        self.craqle_path.clone().unwrap_or_else(beside)
+    }
 }
 
 impl MigrateOutput {
@@ -264,7 +392,7 @@ impl MigrateOutput {
         }
         let unreadable = run.counts.iter().filter_map(RowCount::problem);
         self.problems.extend(unreadable);
-        self.notes = run.notes;
+        self.notes.append(&mut run.notes);
         let mut counts = run.counts.iter();
         let intents = counts.find(|count| count.name == IMPORT_INTENT_KEYSPACE && count.kept > 0);
         if let Some(intents) = intents {
@@ -303,7 +431,7 @@ fn move_rows(run: &mut Run<'_>) -> Result<(), BackupError> {
 /// Refuses a node of a newer release, and one that has this form already.
 fn check_form(main: &Database, from: &Path) -> Result<(), BackupError> {
     refuse_newer(stored_layout(main)?)?;
-    if (main.keyspace_names()?.iter()).any(|name| name.starts_with(GRAPH_SPACE_PREFIX)) {
+    if holds_graphs(main)? {
         return Err(refused(format!(
             "{} has the form of this release already",
             from.display()
@@ -329,11 +457,11 @@ fn check_kinds(old: &OldNode, problems: &mut Vec<String>) -> Result<(), BackupEr
 }
 
 /// Answers the entries of `folder` that hold files of buckets. An entry without a name in the
-/// table is a problem.
+/// table stays where it is.
 fn check_entries(
     folder: &Path,
     entry_of: impl Fn(&str) -> Option<Entry>,
-    problems: &mut Vec<String>,
+    notes: &mut Vec<String>,
 ) -> Result<Vec<String>, BackupError> {
     let mut content = Vec::new();
     for entry in std::fs::read_dir(folder)? {
@@ -341,10 +469,10 @@ fn check_entries(
         match entry_of(&name) {
             Some(Entry::Database | Entry::Remade) => {}
             Some(Entry::Content) => content.push(name),
-            None => problems.push(format!(
-                "this command does not know {} in {}",
-                name,
-                folder.display()
+            None if is_own(&name) => {}
+            None => notes.push(format!(
+                "{} is not taken along, since no release keeps such a file or folder there",
+                folder.join(name).display()
             )),
         }
     }
@@ -408,7 +536,10 @@ fn migrate(
     request: &MigrateRequest,
     free: impl Fn(&Path) -> Result<u64, BackupError>,
 ) -> Result<MigrateOutput, BackupError> {
-    migrate_from(request, None, free)
+    match migrate_from(request, None, free)? {
+        Migration::Done(output) => Ok(*output),
+        other => panic!("nothing was migrated: {other:?}"),
+    }
 }
 
 #[cfg(test)]

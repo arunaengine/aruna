@@ -33,6 +33,7 @@ use crate::report::print_report;
 use crate::storage::{import, snapshot};
 use crate::tokens::{create_bootstrap_token, create_oidc_token, recover_initial_admin, view_token};
 use clap::Parser;
+use commonstorage::DatabaseKind;
 use std::process::ExitCode;
 
 mod backup;
@@ -219,7 +220,7 @@ async fn run_command() -> Result<(), CliError> {
             .await?
         }
         Commands::Migrate {
-            from,
+            database_dir,
             to,
             database,
             craqle_path,
@@ -229,16 +230,17 @@ async fn run_command() -> Result<(), CliError> {
             abandon_attempts,
             dry_run,
         } => {
-            let request = MigrateRequest {
-                from,
+            let mut request = MigrateRequest {
+                from: database_dir.unwrap_or_default(),
                 to,
-                database,
+                database: DatabaseKind::default(),
                 craqle_path,
                 sync_path,
                 open_shards,
                 abandon_attempts,
                 dry_run,
             };
+            request.read_settings(database, |name| dotenvy::var(name).ok())?;
             migrate_node(request, release).await?
         }
         Commands::Check {

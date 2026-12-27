@@ -13,7 +13,7 @@ use super::later_rows::{Told, tell_row};
 use super::release::{Release, TAKEN};
 use super::rows::{OldFolders, OldNode, RowError, decode};
 use super::sync_store::is_left;
-use super::{check_space, first, free_space, parent_folder};
+use super::{check_space, first, free_space, holds_graphs, parent_folder};
 use crate::bundle::{check_target_path, node_id};
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
@@ -1333,8 +1333,7 @@ impl StoppedNode {
         }
         let main = open_stopped(root, OpenOptions::new().read_only(true))?;
         refuse_newer(stored_layout(&main)?)?;
-        let names = main.keyspace_names()?;
-        if (names.iter()).any(|name| name.starts_with(names::GRAPH_SPACE_PREFIX)) {
+        if holds_graphs(&main)? {
             let (node, snapshot) = (node_id(&main)?, main.snapshot());
             let rows = main.existing_keyspace(names::NODE_STATE_KEYSPACE)?;
             let source = rows
