@@ -5,7 +5,6 @@
 use super::{
     MergeError, MergeOutcome, MergeState, MergeUsersConfig, MergeUsersOperation, Phase, plan,
 };
-use crate::auth::revoke_token::RevokeTokenError;
 use aruna_core::admin_documents::{
     AdminDocumentClock, AdminDocumentOperation, AdminDocumentTarget, KnownClocks,
 };
@@ -1076,6 +1075,9 @@ fn step_vault(
                             None => true,
                             Some(IterStart::After(after)) => key > after,
                             Some(IterStart::At(at)) => key >= at,
+                            Some(IterStart::Before(_)) => {
+                                unreachable!("no read goes backwards here")
+                            }
                         }
                 })
                 .take(limit + 1)
