@@ -17,7 +17,7 @@ use aruna_ops_identity::onboarding::create_secret::{CreateSecretInput, CreateSec
 use aruna_ops_identity::onboarding::read_secret::ReadSecretOperation;
 use aruna_ops_identity::onboarding::reserve_secret::{ReserveSecretInput, ReserveSecretOperation};
 use aruna_ops_identity::realm::ensure_config::{EnsureConfigOperation, EnsureConfigParams};
-use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::driver::{DriverContext, drive, drive_retry};
 use ed25519_dalek::{Signer, SigningKey};
 use reqwest::StatusCode;
 use shared::{
@@ -124,20 +124,23 @@ async fn evicted_device_refused() -> TestResult<()> {
         })
     };
     drive(reserve(), seed.context.as_ref()).await?;
-    let ensure = EnsureConfigOperation::new(EnsureConfigParams {
-        actor: Actor {
-            node_id: seed.net.node_id(),
-            user_id: UserId::nil(realm_id),
-            realm_id,
-        },
-        target_node_id: device_id,
-        target_node_kind: RealmNodeKind::User { owner },
-        metadata_replication_factor: METADATA_REPLICATION_FACTOR,
-        realm_description: String::new(),
-        create_if_missing: false,
-        reject_kind_mismatch: true,
-    });
-    drive(ensure, seed.context.as_ref()).await?;
+    // The servers may still exchange a change of the same configuration.
+    let ensure = || {
+        EnsureConfigOperation::new(EnsureConfigParams {
+            actor: Actor {
+                node_id: seed.net.node_id(),
+                user_id: UserId::nil(realm_id),
+                realm_id,
+            },
+            target_node_id: device_id,
+            target_node_kind: RealmNodeKind::User { owner },
+            metadata_replication_factor: METADATA_REPLICATION_FACTOR,
+            realm_description: String::new(),
+            create_if_missing: false,
+            reject_kind_mismatch: true,
+        })
+    };
+    drive_retry(ensure, seed.context.as_ref(), device_id.as_bytes()).await?;
     let manager_lists = || lists(manager.context.as_ref(), realm_id, &device_name);
     wait_until(
         "the second manager listing the device",

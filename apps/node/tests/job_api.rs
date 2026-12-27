@@ -4,9 +4,10 @@
 
 use crate::shared;
 
+use aruna_clock::testing::poll_until;
 use reqwest::{Response, StatusCode};
 use serde_json::{Value, json};
-use shared::{TestResult, create_bearer_token, create_group_http, spawn_seed_node};
+use shared::{TestResult, WAIT_CAP, create_bearer_token, create_group_http, spawn_seed_node};
 
 async fn response_json(response: Response, expected: StatusCode) -> TestResult<Value> {
     let status = response.status();
@@ -235,15 +236,18 @@ async fn admin_job_flow() -> TestResult<()> {
             .await?;
         assert_eq!(artifact.status(), StatusCode::NOT_FOUND);
 
-        let cancelled = client
-            .post(format!("{status_url}/cancel"))
-            .bearer_auth(&bearer)
-            .send()
-            .await?;
-        assert!(matches!(
-            cancelled.status(),
-            StatusCode::OK | StatusCode::ACCEPTED
-        ));
+        // A cancel that meets another change of the job asks the client to try again.
+        let cancelled = poll_until(WAIT_CAP, || async {
+            let cancel = client.post(format!("{status_url}/cancel"));
+            let answer = cancel.bearer_auth(&bearer).send().await.ok()?;
+            (answer.status() != StatusCode::SERVICE_UNAVAILABLE).then_some(answer)
+        });
+        let cancelled = cancelled.await.ok_or("the cancel was never taken")?;
+        let status = cancelled.status();
+        assert!(
+            matches!(status, StatusCode::OK | StatusCode::ACCEPTED),
+            "{status}"
+        );
         let cancelled: Value = cancelled.json().await?;
         assert_eq!(cancelled["cancel_requested"], true);
 
