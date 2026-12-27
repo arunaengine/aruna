@@ -677,12 +677,15 @@ impl ReadDataOperation {
         }
     }
 
-    /// Asks once whether this node knows every file below the target, which a distributed bucket
-    /// may keep on other nodes.
+    /// Asks once whether this node knows what lies at the target and below it, which a distributed
+    /// bucket may keep on other nodes. An exact version has nothing below it.
     fn ask_whole(&mut self, target: &Target, info: &BucketInfo) -> Option<IoCall> {
         let binding = info.distribution.as_ref();
         let binding = binding.filter(|_| !target.owned && !self.whole)?;
-        let ask = route_read(binding, &folder(&target.key), true);
+        let ask = match &self.call {
+            DataCall::List { .. } => route_read(binding, &folder(&target.key), true),
+            _ => route_read(binding, &target.key, target.version.is_none()),
+        };
         self.step = Some(ReadStep::Whole(target.clone(), Box::new(info.clone())));
         Some(IoCall::child(ask))
     }
@@ -781,7 +784,17 @@ impl ReadDataOperation {
     }
 
     fn headed(&mut self, target: Target, info: BucketInfo, result: IoResult) -> ReadNext {
-        match result.child::<HeadObjectResult, HeadObjectError>()? {
+        let head = result.child::<HeadObjectResult, HeadObjectError>()?;
+        let missing = matches!(
+            head,
+            Err(HeadObjectError::NoSuchKey
+                | HeadObjectError::NoSuchVersion
+                | HeadObjectError::DeleteMarker)
+        );
+        if missing && let Some(ask) = self.ask_whole(&target, &info) {
+            return Ok(Next::Call(ask));
+        }
+        match head {
             Ok(_) if target.key.ends_with('/') => Ok(Next::Done(HostRpcResult::StorageStat {
                 entry: Some(Self::folder_entry()),
             })),
@@ -810,9 +823,6 @@ impl ReadDataOperation {
                 | HeadObjectError::NoSuchVersion
                 | HeadObjectError::DeleteMarker,
             ) if target.version.is_none() => {
-                if let Some(ask) = self.ask_whole(&target, &info) {
-                    return Ok(Next::Call(ask));
-                }
                 if !target.owned
                     && remote::has_captured_dir(
                         &self.run,

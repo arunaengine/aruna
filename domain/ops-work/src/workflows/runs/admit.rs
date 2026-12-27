@@ -553,6 +553,7 @@ impl Operation for StartRunOperation {
                 | CatalogError::Forbidden
                 | CatalogError::FeatureOff(..)
                 | CatalogError::Invalid(_)
+                | CatalogError::Unsupported(_)
                 | CatalogError::Conflict(_)
                 | CatalogError::Capacity(_)
                 | CatalogError::TableBucket(_)
@@ -1565,8 +1566,8 @@ const MAX_DIR_PINS: usize = 4096;
 const DIR_LIST_PAGE: usize = 256;
 /// The refusal of an output bucket that is missing or of another group.
 const MISSING_OUTPUT: &str = "the output bucket does not exist";
-const FAR_OUTPUT: &str = "The output folder belongs to another node, at least in part. Start the run \
-                          there or choose another folder.";
+const FAR_OUTPUT: &str = "This node cannot write the whole output folder. Choose another folder, or \
+                          start the run on the node that holds it.";
 
 #[derive(Debug, PartialEq)]
 struct DirScan {

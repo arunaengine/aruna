@@ -3832,8 +3832,8 @@ async fn delivers_to_distributed() {
     }
 }
 
-// A member of a split bucket knows only the files of its own part. So no run sees a part of a folder,
-// and none starts whose results belong to another node.
+// A member of a split bucket knows only the files of its own part. So no run sees a part of a
+// folder or takes a file as missing, and none starts whose results belong to another node.
 #[tokio::test]
 async fn refuses_split_folders() {
     use super::data::{DataCall, ReadDataOperation};
@@ -3884,11 +3884,15 @@ async fn refuses_split_folders() {
     };
     assert_eq!(entries.len(), 1);
     let missing = HostRpcResult::StorageStat { entry: None };
-    assert_eq!(ask(stat("s3://results/a/none.txt")).await, missing);
+    for address in ["a/none.txt", &format!("a/none.txt?version={}", run.run_id)] {
+        let answer = ask(stat(&format!("s3://results/{address}"))).await;
+        assert_eq!(answer, missing, "{address}");
+    }
     for call in [
         list("s3://results/"),
         list("s3://results/z/"),
         stat("s3://results/z/two.txt"),
+        stat(&format!("s3://results/z/two.txt?version={}", run.run_id)),
         stat("s3://results/z"),
     ] {
         refused(ask(call).await);
@@ -3906,7 +3910,7 @@ async fn refuses_split_folders() {
     for prefix in ["", "z", "zebra/out/"] {
         let started = start(json!({}), prefix).await;
         assert!(
-            matches!(&started, Err(CatalogError::Invalid(text)) if text.contains("another node")),
+            matches!(&started, Err(CatalogError::Invalid(text)) if text.contains("whole output folder")),
             "{prefix}: {started:?}"
         );
     }
