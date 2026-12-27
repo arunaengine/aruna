@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use aruna_core::errors::BlobError;
 use aruna_core::stream::{BackendStream, StreamError};
 use bytes::Bytes;
-use futures::StreamExt;
 
 type Blob = BackendStream<Result<Bytes, StreamError>>;
 type Pins = Arc<Mutex<HashMap<String, usize>>>;
@@ -90,10 +89,7 @@ impl ReadPin {
         let Some(pin) = pin else {
             return blob;
         };
-        let held = blob.0.inspect(move |_| {
-            let _ = &pin;
-        });
-        BackendStream(Box::pin(held))
+        blob.on_success(move || drop(pin))
     }
 }
 
@@ -115,6 +111,7 @@ impl Drop for ReadPin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt;
 
     fn blob() -> Blob {
         BackendStream(Box::pin(futures::stream::iter([Ok(Bytes::from_static(
@@ -134,5 +131,15 @@ mod tests {
         assert!(pins.held("copy"));
         drop(second);
         assert!(!pins.held("copy"));
+    }
+
+    // A read that came to its end holds nothing, also while somebody keeps the stream.
+    #[tokio::test]
+    async fn ended_read_frees() {
+        let pins = ReadPins::default();
+        let mut read = pins.pin("copy".to_string(), blob());
+        assert!(read.0.next().await.is_some() && pins.held("copy"));
+        assert!(read.0.next().await.is_none());
+        assert!(!pins.held("copy") && pins.claim("copy").is_ok());
     }
 }
