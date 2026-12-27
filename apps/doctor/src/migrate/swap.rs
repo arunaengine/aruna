@@ -171,13 +171,9 @@ impl<'a> Swap<'a> {
             Ok(())
         };
         step(self.main, &|name| is_node_entry(name) && !is_nested(name))?;
-        for folder in [
-            Some(self.main.join("craqle")),
-            self.craqle.map(Path::to_path_buf),
-        ] {
-            if let Some(folder) = folder {
-                step(&folder, &|name| is_old(graph_entry(name)))?;
-            }
+        let nested_graphs = self.main.join("craqle");
+        for folder in [Some(&*nested_graphs), self.craqle].into_iter().flatten() {
+            step(folder, &|name| is_old(graph_entry(name)))?;
         }
         step(&self.main.join("document-sync"), &|_| false)?;
         Ok(format!(
