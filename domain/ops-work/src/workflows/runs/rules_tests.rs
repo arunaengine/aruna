@@ -214,8 +214,8 @@ async fn ignores_unread_files() {
     assert!(reason.contains("results/open.txt"), "{reason}");
 }
 
-// A resumed run goes on with the rules of the run before it and is checked again, while a
-// repeated one starts with those of its own files.
+// A resumed run goes on with the rules of the run before it, also of one of another node, and is
+// checked again, while a repeated one starts with those of its own files.
 #[tokio::test]
 async fn follows_with_rules() {
     let runs = runs().await;
@@ -236,6 +236,28 @@ async fn follows_with_rules() {
     assert_eq!(resumed.unwrap().storage_rules, both);
     let repeated = drive(follow(&runs, &run, Follow::Repeat), context).await;
     assert_eq!(repeated.unwrap().storage_rules, vec![named.policy_ref()]);
+
+    // The copy of a run of another node, which found a rule while it worked there.
+    let copy = WorkflowRunRecord {
+        run_id: Ulid::from_bytes([42; 16]),
+        node_id: aruna_ops_identity::testing::node(9),
+        state: RunState::Failed,
+        values_json: json!({"message": "Hola"}).to_string(),
+        storage_rules: vec![found.policy_ref()],
+        ..run.clone()
+    };
+    let row = run_key(copy.run_id).to_vec();
+    write(
+        context,
+        WORKFLOW_RUN_KEYSPACE,
+        row,
+        copy.to_bytes().unwrap(),
+    )
+    .await;
+    let resumed = drive(follow(&runs, &copy, Follow::Resume), context).await;
+    let resumed = resumed.unwrap();
+    assert_eq!(resumed.node_id, runs.fixture.node);
+    assert_eq!(resumed.storage_rules, vec![found.policy_ref()]);
 
     govern(&runs, ELSEWHERE, &[]).await;
     let reason = refused(drive(follow(&runs, &run, Follow::Resume), context).await);
