@@ -209,6 +209,10 @@ impl Operation for ApplyRevokeOperation {
         self.now_ms = now_ms;
     }
 
+    fn judges_ends(&self) -> bool {
+        true
+    }
+
     fn first(&mut self) -> ApplyTurn {
         let Some((_, realm_id)) = self.local else {
             return unavailable();

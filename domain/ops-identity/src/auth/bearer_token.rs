@@ -254,6 +254,10 @@ impl Operation for GrantValidOperation {
         self.now_ms = now_ms;
     }
 
+    fn judges_ends(&self) -> bool {
+        true
+    }
+
     fn first(&mut self) -> Result<Next<bool>, ArunaBearerError> {
         let grace = if self.lasting { LASTING_GRANT_SECS } else { 0 };
         if now_secs(self.now_ms) > self.grant.expires_at_secs.saturating_add(grace) {
@@ -361,6 +365,10 @@ impl Operation for DecodeTokenOperation {
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
+    }
+
+    fn judges_ends(&self) -> bool {
+        true
     }
 
     fn first(&mut self) -> DecodeTurn {

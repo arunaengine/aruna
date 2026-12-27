@@ -5,6 +5,7 @@
 use super::*;
 use crate::auth::create_token::{CreateTokenConfig, mint_token};
 use aruna_core::calls::ChildOutcome;
+use aruna_core::operation::boxed_suboperation;
 use aruna_core::structs::identity::auth::{Actor, NodeCapabilities, SessionKind, SessionRef};
 use aruna_core::structs::identity::realm::TokenRevocation;
 use ed25519_dalek::SigningKey;
@@ -317,6 +318,17 @@ fn expiry_uses_stamp() {
     let mut late = decoding(&minted, RevocationCheck::Skipped);
     late.stamp(expiry_ms + 1000);
     assert!(matches!(late.first(), Err(ArunaBearerError::Expired)));
+}
+
+#[test]
+fn ends_ask_wall() {
+    // The runner judges both by the wall clock where it jumped ahead, also below a caller.
+    let minted = minted_at(1_000_000_000);
+    let decode = decoding(&minted, RevocationCheck::Skipped);
+    let user = UserId::local(ulid::Ulid::from_parts(5, 5), realm_of(1));
+    let saved = GrantValidOperation::new(&grant(realm_of(1), None, 1), &user);
+    assert!(boxed_suboperation(decode, |_| Event::Delayed).judges_ends());
+    assert!(boxed_suboperation(saved, |_| Event::Delayed).judges_ends());
 }
 
 #[test]
