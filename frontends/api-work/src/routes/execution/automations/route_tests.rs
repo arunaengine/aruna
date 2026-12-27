@@ -306,6 +306,14 @@ async fn routes_and_switches() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
+    // A removed automation leaves the list, so no filter asks for one.
+    let removed = format!(
+        "/compute/automations?group_id={}&lifecycle=removed",
+        h.group
+    );
+    let (status, _) = h.call(&h.owner, "GET", &removed, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
     // Graph, diff (loop warning on raw write overlap), and dry-run check.
     let (status, graph) = h
         .call(
