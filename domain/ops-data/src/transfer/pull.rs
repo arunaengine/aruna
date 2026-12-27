@@ -17,10 +17,10 @@ use aruna_core::heartbeat::HeartbeatEffect;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
-    BUCKET_ENCRYPTION_KEYSPACE, DISTRIBUTION_KEYSPACE, FILL_CLAIM_KEYSPACE, S3_BUCKET_KEYSPACE,
+    BUCKET_ENCRYPTION_KEYSPACE, DISTRIBUTION_KEYSPACE, S3_BUCKET_KEYSPACE,
 };
 use aruna_core::operation::Operation;
-use aruna_core::rows::{outside_answer, outside_call, read_row};
+use aruna_core::rows::read_row;
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::checksum::HASH_BLAKE3;
 use aruna_core::structs::storage::blob::{BackendLocation, BucketInfo};
@@ -32,7 +32,6 @@ use aruna_core::structs::storage::distribution::{
     DataStrategy, MemberState, MetadataCoverage, RangeBehaviour,
 };
 use aruna_core::structs::storage::encryption::BucketEncryption;
-use aruna_core::types::Key;
 use bytes::Bytes;
 use tracing::warn;
 use ulid::Ulid;
@@ -41,7 +40,8 @@ use super::copy::source_etag;
 use super::purge_steps::{DropCopyOperation, PurgeError};
 use crate::distribution::held::{HeldElsewhere, PullRequest, admitted, held_answer, held_call};
 use crate::distribution::keep::{
-    ClaimFillOperation, Claimed, KeepError, KeptCopy, PublishKeptOperation, Published,
+    ClaimFillOperation, Claimed, FreeClaimOperation, HeldClaim, KeepError, KeptCopy,
+    PublishKeptOperation, Published,
 };
 use crate::holder_choice::{HolderCandidate, HolderChoiceError, HolderChoiceOperation, pick};
 use crate::replication::bao_read::{BaoReadError, BaoReadOutput};
@@ -272,7 +272,7 @@ pub struct FillOperation {
     request: PullRequest,
     kind: KeptKind,
     member: Member,
-    claim: Vec<u8>,
+    claim: HeldClaim,
     step: FillStep,
     location: Option<BackendLocation>,
     now_ms: u64,
@@ -309,11 +309,12 @@ impl Operation for FillOperation {
         if !admitted(self.kind, self.held().size) {
             return Ok(Next::Done(None));
         }
+        self.claim.claim_id = self.mint.mint(self.now_ms);
         let claimed = FillClaim {
-            claim_id: self.mint.mint(self.now_ms),
+            claim_id: self.claim.claim_id,
             claimed_at_ms: self.now_ms,
         };
-        let claim = ClaimFillOperation::new(self.claim.clone(), claimed);
+        let claim = ClaimFillOperation::new(self.claim.key.clone(), claimed);
         Ok(Next::Call(IoCall::child(claim)))
     }
 
@@ -362,7 +363,10 @@ impl Operation for FillOperation {
 impl FillOperation {
     fn new(request: PullRequest, kind: KeptKind, member: Member) -> Self {
         let held = &request.held;
-        let claim = claim_key(kind, held.set_id, held.version_id, held.identity);
+        let claim = HeldClaim {
+            key: claim_key(kind, held.set_id, held.version_id, held.identity),
+            claim_id: Ulid::nil(),
+        };
         Self {
             now_ms: 0,
             mint: IdMint::default(),
@@ -429,7 +433,7 @@ impl FillOperation {
                     blake3,
                     size,
                     location: location.clone(),
-                    claim_key: self.claim.clone(),
+                    claim: self.claim.clone(),
                     capacity: CACHE_CAPACITY_BYTES,
                     order: self.mint.mint(self.now_ms),
                     member_id: self.member.member_id,
@@ -456,7 +460,7 @@ impl FillOperation {
 pub(super) struct KeepCopyOperation {
     copy: Option<KeptCopy>,
     location: BackendLocation,
-    claim: Vec<u8>,
+    claim: HeldClaim,
     step: KeepStep,
     evicted: VecDeque<BackendLocation>,
     /// The evicted copy whose readers are being asked about.
@@ -523,7 +527,7 @@ impl KeepCopyOperation {
     pub(super) fn new(copy: KeptCopy) -> Self {
         Self {
             location: copy.location.clone(),
-            claim: copy.claim_key.clone(),
+            claim: copy.claim.clone(),
             copy: Some(copy),
             step: KeepStep::Publish,
             evicted: VecDeque::new(),
@@ -571,7 +575,7 @@ impl KeepCopyOperation {
 /// Releases a fill claim, so the next read may fill again; a claim that stays goes stale.
 #[derive(Debug, PartialEq)]
 pub(super) struct ReleaseClaimOperation {
-    claim: Vec<u8>,
+    claim: HeldClaim,
 }
 
 impl Operation for ReleaseClaimOperation {
@@ -579,13 +583,12 @@ impl Operation for ReleaseClaimOperation {
     type Error = IoError;
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
-        let key = Key::from(self.claim.clone());
-        let row = (FILL_CLAIM_KEYSPACE, key);
-        Ok(Next::Call(outside_call(IoCall::Delete(vec![row]))))
+        let free = FreeClaimOperation::new(self.claim.clone());
+        Ok(Next::Call(IoCall::child(free)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
-        if let Err(error) = outside_answer(result) {
+        if let Err(error) = result.child::<(), KeepError>()? {
             warn!(%error, "A fill claim stays until it goes stale");
         }
         Ok(Next::Done(()))
@@ -593,7 +596,7 @@ impl Operation for ReleaseClaimOperation {
 }
 
 impl ReleaseClaimOperation {
-    pub(super) fn new(claim: Vec<u8>) -> Self {
+    pub(super) fn new(claim: HeldClaim) -> Self {
         Self { claim }
     }
 }

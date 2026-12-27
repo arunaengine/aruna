@@ -107,9 +107,9 @@ the applet's host node.
             "created_at": "2026-11-24T08:00:00+00:00", "revision": 5
         })),
         (status = 400, description = "Malformed body, a grant outside the group or an invalid origin", body = ErrorResponse),
-        (status = 403, description = "No WRITE on the group's data", body = ErrorResponse),
+        (status = 403, description = "No WRITE on the group's data, or applets are off (code `feature_disabled`)", body = ErrorResponse),
         (status = 404, description = "No such applet", body = ErrorResponse),
-        (status = 409, description = "A stale revision, an unknown version, the applet is taken down, is hosted elsewhere, or applets are off", body = ErrorResponse)
+        (status = 409, description = "A stale revision, an unknown version, or the applet is taken down or hosted elsewhere", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -156,6 +156,7 @@ the host node: the right to publish every file of the version. Approving grants 
 group admin, because it makes the applet's own account.
 
 **Behavior**
+- A paused applet stays paused and serves the version once it is resumed.
 - With grants, the applet gets its own service account and one role holding exactly the
   approved paths. Pausing or taking the applet down removes the role and deactivates the
   account; resuming restores them. A rollback keeps the approved grants."#,
@@ -240,7 +241,10 @@ pub async fn reject(
     description = r#"Serves an earlier approved version that was not taken down.
 
 **Authentication**: realm bearer token without path restrictions, with WRITE on the group's data on the applet's
-host node."#,
+host node.
+
+**Behavior**
+- A paused applet stays paused and serves the version once it is resumed."#,
     params(("applet_id" = String, Path, description = "Applet id; an unparseable id is 404")),
     request_body = VersionAction,
     responses(

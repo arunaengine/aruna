@@ -66,7 +66,7 @@ pub(super) async fn visitor(
     applet_id: Ulid,
 ) -> Option<AuthContext> {
     let token = headers.get("x-aruna-visitor")?.to_str().ok()?;
-    let (auth, _) = bearer_auth(state, token).await?;
+    let (auth, _) = bearer_auth(state, token).await.ok()??;
     let marker = visitor_marker(auth.realm_id, applet_id);
     let restrictions = auth.path_restrictions.as_deref()?;
     let bound = restrictions.len() == 1 && restrictions[0].pattern == marker;

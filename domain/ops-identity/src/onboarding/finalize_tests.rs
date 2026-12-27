@@ -165,10 +165,26 @@ fn consuming() -> FinalizeBootstrapOperation {
 }
 
 fn finished() -> BootstrapFinalizeOutput {
+    let expires_at = input().now + TICKET_TTL_SECS;
+    let ticket = OnboardingTicket::issue(&signing_key(), &realm(), node(2), expires_at, Vec::new());
     BootstrapFinalizeOutput {
         mode: OnboardingMode::Server,
-        onboarding_sync_ticket: ticket(Vec::new()).encode().unwrap(),
+        onboarding_sync_ticket: ticket.unwrap().encode().unwrap(),
     }
+}
+
+// The ticket lives from the end of a slow topic admission, not from the start of the join.
+#[test]
+fn slow_join_ticketed() {
+    let mut operation = ensuring_topics();
+    operation.next(topic_answer(Ok(()))).unwrap();
+    operation.stamp(401_000);
+    operation.next(topic_answer(Ok(()))).unwrap();
+    let Ok(Next::Done(output)) = operation.next(consumed(false)) else {
+        panic!("expected the finished join");
+    };
+    let ticket = OnboardingTicket::decode(&output.onboarding_sync_ticket).unwrap();
+    assert_eq!(ticket.payload.expires_at, 401 + TICKET_TTL_SECS);
 }
 
 #[test]

@@ -488,14 +488,14 @@ async fn backend_statuses(
     description = r#"Health-checks this single node, answered locally and never routed to a peer.
 
 **Authentication**: optional bearer token; every caller is answered, but the amount of detail
-depends on the token, and a token of another realm or one that cannot be validated here counts as
-anonymous.
+depends on the token. A token of another realm or a wrong one counts as anonymous; while the node
+cannot check a token because its storage does not answer, the call gets 503.
 
 **Behavior**
 - The route always returns 200 for a node that is serving requests at all.
 - An anonymous caller sees only what health-checks the node and says where to authenticate: node
-  status, realm id, api version and the public interface urls.
-- A bearer token of this realm adds the node's own identity and capability kind, its start time
+  status, realm id, node id (`peer_id`), api version and the public interface urls.
+- A bearer token of this realm adds the node's capability kind, its start time
   and uptime, its listen addresses, its peer connections and the network service summary.
 - A token with WRITE on the realm configuration admin path additionally reveals the blob and
   database services, every registered storage backend with its quota and used bytes, the portal
@@ -511,9 +511,13 @@ anonymous.
             body = InfoResponse,
             examples(
                 ("Anonymous" = (
-                    summary = "Public health check: status, realm and public urls only",
+                    summary = "Public health check: status, realm, node id and public urls only",
                     value = json!({
-                        "node": {"status": "available", "realm_id": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"},
+                        "node": {
+                            "status": "available",
+                            "realm_id": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+                            "peer_id": "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978"
+                        },
                         "api_version": "3.0.0-alpha.41",
                         "my_addresses": [],
                         "connections": [],
@@ -527,7 +531,7 @@ anonymous.
                     })
                 )),
                 ("Realm token" = (
-                    summary = "A realm member also sees node identity, addresses and peer topology",
+                    summary = "A realm member also sees capabilities, addresses and peer topology",
                     value = json!({
                         "node": {
                             "status": "available",

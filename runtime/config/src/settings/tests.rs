@@ -380,7 +380,8 @@ fn node_labels_validation() {
 fn oidc_providers_parse() {
     assert!(parse(&[]).unwrap().oidc_providers.is_empty());
     let settings = parse(&[
-        ("OIDC_PROVIDER_IDS", "keycloak"),
+        // An id named twice is one provider.
+        ("OIDC_PROVIDER_IDS", "keycloak, keycloak"),
         ("OIDC_KEYCLOAK_ISSUER", "https://issuer.example"),
         ("OIDC_KEYCLOAK_AUDIENCE", "aruna"),
         (

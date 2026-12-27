@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use aruna_core::document::DocumentTarget;
+use aruna_core::errors::StorageError;
 use aruna_core::onboarding::OnboardingPhase;
 use aruna_core::structs::identity::auth::{Actor, NodeCapabilities};
 use aruna_core::structs::identity::realm::RealmNodeKind;
@@ -37,6 +38,8 @@ pub(crate) struct CoreAnnouncement {
 
 /// How long a device waits for the realm documents before it serves anyway.
 const STARTUP_DOCUMENT_FETCH: std::time::Duration = std::time::Duration::from_secs(10);
+/// How often the replay repeats one page after a storage timeout; a second projection changes nothing.
+const REPLAY_RETRIES: usize = 3;
 
 pub(crate) async fn prepare(
     config: &Config,
@@ -391,9 +394,23 @@ async fn replay_until_stopped(
     let local_node = context.net_handle.as_ref().map(|net| net.node_id());
     let mut after = None;
     let mut projected = 0usize;
+    let mut late = 0usize;
     while should_continue() {
-        let page = ReplayPageOperation::new(after, local_node);
-        let (count, next) = drive(page, context).await?;
+        let page = ReplayPageOperation::new(after.clone(), local_node);
+        let (count, next) = match drive(page, context).await {
+            Err(MetadataProjectionError::Storage(StorageError::Timeout))
+                if late < REPLAY_RETRIES =>
+            {
+                late += 1;
+                warn!(
+                    late,
+                    "Storage did not answer in time; replaying the metadata page again"
+                );
+                continue;
+            }
+            page => page?,
+        };
+        late = 0;
         projected = projected.saturating_add(count);
         match next {
             Some(next) => after = Some(next),
@@ -514,6 +531,31 @@ mod tests {
 
         assert!(matches!(ended, Ok((Ok(None), ()))), "the join went on");
         net.shutdown().await;
+    }
+
+    // One slow read does not end the start. A stop ends the tries, and another fault the start.
+    #[tokio::test]
+    async fn slow_replay_repeats() {
+        use aruna_storage::storage::{faults::Fault, memory::MemoryStorage};
+
+        let storage = MemoryStorage::open();
+        let context = aruna_runner::testing::test_context(storage.clone());
+        let late = Some((0, Fault::Lost { applied: false }));
+        MemoryStorage::watch(&storage, late);
+        let replayed = replay_until_stopped(&context, || true).await;
+        assert_eq!(replayed.expect("the second try answers"), 0);
+
+        MemoryStorage::watch(&storage, late);
+        let mut pages = 0;
+        let stopped = replay_until_stopped(&context, || {
+            pages += 1;
+            pages == 1
+        });
+        assert_eq!(stopped.await.expect("a stop is no fault"), 0);
+        assert_eq!(MemoryStorage::watched(&storage).len(), 1);
+
+        MemoryStorage::watch(&storage, Some((0, Fault::Refuse)));
+        assert!(replay_until_stopped(&context, || true).await.is_err());
     }
 
     // Login providers of the settings count only when the realm is created. A later start that

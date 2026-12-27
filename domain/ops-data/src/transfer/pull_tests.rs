@@ -369,13 +369,20 @@ fn avoids_failed_holder() {
     assert!(read.avoiding);
 }
 
-// A claim is deleted outside any transaction, and a failure leaves it to go stale.
+// A claim is freed in a transaction of its own, and a failure leaves it to go stale.
 #[test]
 fn release_tolerates_failure() {
-    let mut release = ReleaseClaimOperation::new(vec![1]);
+    let mut release = ReleaseClaimOperation::new(no_claim());
     assert!(matches!(release.first(), Ok(Next::Call(IoCall::Child(_)))));
-    let failed = child(Err::<IoResult, _>(IoError::Unfinished));
+    let failed = child(Err::<(), _>(KeepError::NotFinished));
     assert_eq!(release.next(failed), Ok(Next::Done(())));
+}
+
+fn no_claim() -> HeldClaim {
+    HeldClaim {
+        key: vec![1],
+        claim_id: Ulid::nil(),
+    }
 }
 
 // A kept copy's stream is handed to the blob backend, which holds it while it is read.
@@ -405,7 +412,7 @@ fn held_copy_spared() {
     let mut keep = KeepCopyOperation {
         copy: None,
         location: location.clone(),
-        claim: Vec::new(),
+        claim: no_claim(),
         step: KeepStep::Publish,
         evicted: VecDeque::from([location.clone(), location.clone()]),
         asked: None,

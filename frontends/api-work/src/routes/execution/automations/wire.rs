@@ -154,7 +154,7 @@ pub struct AutomationPage {
 pub struct ListAutoQuery {
     /// Group ULID whose automations are listed.
     pub group_id: String,
-    /// Optional lifecycle filter (`draft`, `waiting_for_approval`, `active`, `paused`, `removed`).
+    /// Optional lifecycle filter (`draft`, `waiting_for_approval`, `active`, `paused`).
     pub lifecycle: Option<String>,
     /// Optional workflow ULID filter (matches linked primary workflow or any `run` stage).
     pub workflow_id: Option<String>,
@@ -485,7 +485,6 @@ pub fn parse_lifecycle(text: &str) -> ServerResult<Lifecycle> {
         "waiting_for_approval" => Ok(Lifecycle::WaitingForApproval),
         "active" => Ok(Lifecycle::Active),
         "paused" => Ok(Lifecycle::Paused),
-        "removed" => Ok(Lifecycle::Removed),
         other => Err(ServerError::BadRequestReason(format!(
             "unknown lifecycle `{other}`"
         ))),

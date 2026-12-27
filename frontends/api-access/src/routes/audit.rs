@@ -110,12 +110,13 @@ forwards the read under the caller's own token and every peer re-checks that sam
 **Behavior**
 - Audit rows are node-local, so a page merges a slice from every sync-eligible realm node under a
   30 second deadline.
-- `partial` is true when a node did not answer in time, realm membership or its digest changed
+- `partial` is true when a node did not answer in time, the realm configuration changed
   under the read, or a peer's slice was rejected.
 - A partial page never carries `next_cursor`, so an absent cursor on a complete page is the end of
   the trail.
 - `missing_nodes` names up to 64 nodes that did not contribute; `missing_overflow` counts the rest.
-- A `cursor` is bound to this realm, the membership digest, the group and the document filter."#,
+- A `cursor` is bound to this realm, its configuration, the group and the document filter. Any change
+  of the realm configuration, such as a quota, ends it; start again from the oldest record."#,
     params(
         ("group_id" = String, Query, description = "ULID of the group whose audit trail is read"),
         ("document_id" = Option<String>, Query, description = "Narrows the trail to one metadata document ULID; the default is the whole group trail"),
@@ -171,7 +172,7 @@ forwards the read under the caller's own token and every peer re-checks that sam
                 ))
             )
         ),
-        (status = 400, description = "Malformed group or document id, or a cursor that no longer matches this realm, membership digest, group or document filter", body = ErrorResponse),
+        (status = 400, description = "Malformed group or document id, or a cursor that no longer matches this realm, its configuration, the group or the document filter", body = ErrorResponse),
         (status = 401, description = "Missing or invalid bearer token, or a forwarded token the realm peers rejected", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or the caller lacks WRITE on the group's admin path", body = ErrorResponse),
         (status = 503, description = "Concurrent audit reads are admission-limited and this node is saturated, the realm configuration is unreadable, or the merge deadline expired; retryable", body = ErrorResponse)

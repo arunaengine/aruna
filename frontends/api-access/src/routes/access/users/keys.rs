@@ -120,7 +120,8 @@ refused. A caller publishes only their own keys.
         (status = 400, description = "Malformed body, the key id or public key is malformed", body = ErrorResponse),
         (status = 403, description = "The token belongs to another realm or carries path restrictions", body = ErrorResponse),
         (status = 409, description = "The user has published the most key records allowed", body = ErrorResponse),
-        (status = 503, description = "No vault holder accepted the record", body = ErrorResponse)
+        (status = 502, description = "The answer of a holder was lost and the record may be stored; code `relay_failed`", body = ErrorResponse),
+        (status = 503, description = "No vault holder accepted the record; with code `storage_unavailable` it may be stored, so list the keys first", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

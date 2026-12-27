@@ -27,7 +27,7 @@ use tracing::{Span, warn};
 use ulid::Ulid;
 
 use super::hot_cache::{HotCache, Row, cached_slot};
-use super::metrics::{InFlightGuard, StorageMetrics, StorageMetricsSnapshot};
+use super::metrics::{InFlightGuard, StorageMetrics, StorageMetricsSnapshot, UNANSWERED};
 use super::owner::TransactionOwner;
 use super::policies::PolicyPrograms;
 use super::sealing::{open_event, seal_effect};
@@ -883,6 +883,9 @@ impl StorageHandle {
 
         if matches!(error, StorageError::ChannelClosed) {
             self.metrics.channel_closed.store(true, Ordering::Relaxed);
+        }
+        if matches!(error, StorageError::Timeout) {
+            let _ = UNANSWERED.try_with(|late| late.store(true, Ordering::Relaxed));
         }
     }
 }

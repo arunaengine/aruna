@@ -577,8 +577,8 @@ management node serves the call and every other node relays it to one.
   change advances that node's storage subject, which makes it revalidate its registered copies and
   quarantine the ones its new attributes no longer admit, and it serves no governed data until that
   walk finishes. Submitting the values already stored changes nothing.
-- Provisioning is idempotent: an existing binding for the same scope and strategy is returned
-  unchanged instead of allocating a second one.
+- Provisioning is idempotent: an existing binding for the same scope and strategy keeps its handle
+  and no second one is allocated. The response does not name it; `strategy_bindings` are others.
 - `restart_transition` is for a transition that no longer makes progress; `stalled_buckets` and
   `overdue` are hints, since a slow transition raises them too. It starts the running transition of
   the strategy once more, towards the same holders for the buckets that have not moved yet, with new

@@ -187,6 +187,20 @@ fn other_message_rejected() {
     ));
 }
 
+// The caller learns that the id is taken, also when another node holds the policy.
+#[test]
+fn reused_id_named() {
+    let policy_id = policy().policy_id;
+    let reused = || CreatePolicyError::Policy(PlacementPolicyError::PolicyIdReuse { policy_id });
+    let Ok(Next::Done(answer)) = accepted().next(create_failed(reused())) else {
+        panic!("expected the answer of the holder");
+    };
+    assert_eq!(
+        forwarding().next(child(Ok::<_, HolderWriteError>(answer))),
+        Err(PolicyForwardError::Create(reused()))
+    );
+}
+
 #[test]
 fn created_document_answered() {
     assert_eq!(

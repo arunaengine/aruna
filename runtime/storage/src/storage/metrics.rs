@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use parking_lot::{Mutex, RwLock};
+use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -39,6 +40,11 @@ pub(super) fn record_storage_call(
     }
 }
 
+tokio::task_local! {
+    /// Set once storage left a call of the watched request without an answer.
+    pub(super) static UNANSWERED: Arc<AtomicBool>;
+}
+
 #[derive(Debug, Default)]
 pub(super) struct StorageMetrics {
     pub(super) requests_total: AtomicU64,
@@ -51,6 +57,8 @@ pub(super) struct StorageMetrics {
     pub(super) channel_closed: Arc<AtomicBool>,
     /// Latched by the first failed commit or persist: fjall then refuses writes until it reopens.
     pub(super) writes_refused: AtomicBool,
+    /// Whether the disk was full when that commit or persist failed.
+    pub(super) disk_full: AtomicBool,
     pub(super) call_clock: CallClock,
     /// The clocks of the read pool threads.
     pub(super) read_clocks: Mutex<Vec<Arc<CallClock>>>,
@@ -73,6 +81,9 @@ pub(super) struct StorageMetrics {
 
 impl StorageMetrics {
     pub(super) fn refuse_writes(&self, error: &fjall::Error) {
+        if matches!(error, fjall::Error::Io(cause) if cause.kind() == ErrorKind::StorageFull) {
+            self.disk_full.store(true, Ordering::Relaxed);
+        }
         if !self.writes_refused.swap(true, Ordering::Relaxed) {
             error!(
                 event = "storage.writes.refused",
@@ -82,13 +93,22 @@ impl StorageMetrics {
         }
     }
 
+    /// Why storage takes no more writes; its reads go on.
+    pub(super) fn refused(&self) -> Option<StorageFault> {
+        let refused = self.writes_refused.load(Ordering::Relaxed);
+        refused.then(|| match self.disk_full.load(Ordering::Relaxed) {
+            true => StorageFault::DiskFull,
+            false => StorageFault::WritesRefused,
+        })
+    }
+
     /// Reads flags only, so a probe never waits for the storage thread or the disk.
     pub(super) fn fault_at(&self, now: Instant) -> Option<StorageFault> {
         if self.channel_closed.load(Ordering::Relaxed) {
             return Some(StorageFault::WorkerDead);
         }
-        if self.writes_refused.load(Ordering::Relaxed) {
-            return Some(StorageFault::WritesRefused);
+        if let Some(refused) = self.refused() {
+            return Some(refused);
         }
         let read_clocks = self.read_clocks.lock();
         let reads = read_clocks.iter().filter_map(|clock| clock.running(now));
@@ -104,6 +124,15 @@ pub enum StorageFault {
     WorkerDead,
     #[error("storage refuses writes after a failed flush or sync; restart the node")]
     WritesRefused,
+    #[error(
+        "storage refuses writes since the disk is full; free some space, then restart the node"
+    )]
+    DiskFull,
+    /// Only the fault of one request; the storage itself may work.
+    #[error(
+        "storage did not answer in time; a change may have been stored, so look before you repeat it"
+    )]
+    Unanswered,
     #[error("storage worker stuck in one call for {} s; restart the node", .0.as_secs())]
     WorkerStuck(Duration),
 }
