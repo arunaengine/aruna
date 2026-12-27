@@ -326,7 +326,6 @@ async fn servers_meet_themselves() {
     let mut decisions = Vec::new();
     for server in [&one, &two, &three] {
         assert!(!server.is_open().await && !server.readiness.is_waiting());
-        assert!(!server.catches_up().await);
         let read = ReadValueOperation::new(None, MigratedValue::Decision);
         let decision = drive(read, &server.context).await.unwrap().unwrap();
         decisions.push(decision.unwrap());
@@ -350,6 +349,8 @@ async fn latecomer_catches_up() {
     let one = ids.iter().position(decides).unwrap();
     take(&folders[one].to, &decision).await.unwrap();
     let first = Server::start(&folders[one].to).await;
+    // The decision is new, so there is nothing to catch up.
+    assert!(!first.catches_up().await);
     first.serve();
     let late = Server::start(&folders[(one + 1) % 3].to).await;
     late.learn(&[&first]).await;
