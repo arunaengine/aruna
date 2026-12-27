@@ -144,18 +144,20 @@ impl<'a> Swap<'a> {
 
     /// How to go back to the old release, with everything that is not of the new node by name.
     pub(super) fn way_back(&self) -> std::io::Result<String> {
-        // Folders on disks of their own kept their entries.
-        let nested = ["craqle", "document-sync"].map(|name| self.main.join(name));
-        let folders = [Some(self.main), self.craqle].into_iter().flatten();
-        let folders = folders.map(Path::to_path_buf).chain(nested);
+        // Folders on disks of their own kept their entries, and stay for that in the node folder.
+        let nested = ["craqle", "document-sync"];
+        let is_nested =
+            |name: &str| nested.contains(&name) && self.main.join(name).join(OLD_NODE).exists();
         let mut steps = Vec::new();
-        for folder in folders.filter(|folder| folder.join(OLD_NODE).exists()) {
+        let mut step = |folder: &Path, is_new: &dyn Fn(&str) -> bool| -> std::io::Result<()> {
+            if !folder.join(OLD_NODE).exists() {
+                return Ok(());
+            }
             let mut stays = Vec::new();
-            for entry in std::fs::read_dir(&folder)? {
+            for entry in std::fs::read_dir(folder)? {
                 let name = entry?.file_name().to_string_lossy().into_owned();
-                let is_new = is_node_entry(&name) || is_old(graph_entry(&name));
                 let is_work = name == PLACED_NODE || name.starts_with(COPY_PREFIX);
-                if !is_new && !is_work && name != OLD_NODE {
+                if !is_new(&name) && !is_work && name != OLD_NODE {
                     stays.push(format!("`{name}`"));
                 }
             }
@@ -166,7 +168,18 @@ impl<'a> Swap<'a> {
                 folder.display(),
                 stays.join(", ")
             ));
+            Ok(())
+        };
+        step(self.main, &|name| is_node_entry(name) && !is_nested(name))?;
+        for folder in [
+            Some(self.main.join("craqle")),
+            self.craqle.map(Path::to_path_buf),
+        ] {
+            if let Some(folder) = folder {
+                step(&folder, &|name| is_old(graph_entry(name)))?;
+            }
         }
+        step(&self.main.join("document-sync"), &|_| false)?;
         Ok(format!(
             "Way back, which loses what was written since: stop all nodes of the realm. {} Then \
              start the old release on all nodes.\n",

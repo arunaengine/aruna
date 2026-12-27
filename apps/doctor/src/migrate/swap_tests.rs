@@ -174,3 +174,28 @@ fn reads_node_settings() {
     assert_eq!(bare.craqle_path, Some(PathBuf::from("/graphs")));
     assert_eq!((bare.sync_path, bare.database), (None, DatabaseKind::Fjall));
 }
+
+// A folder on a disk of its own keeps its old entries, so the way back must not delete it first.
+#[test]
+fn nested_disks_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    let (main, craqle) = (dir.path().join("node"), dir.path().join("node/craqle"));
+    for folder in [
+        main.join(OLD_NODE),
+        craqle.join(OLD_NODE),
+        craqle.join("search"),
+    ] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    std::fs::write(main.join("version"), b"").unwrap();
+    let back = Swap::new(&main, &craqle).way_back().unwrap();
+    let step = |folder: &Path, stays: &str| {
+        let text = format!(
+            "In {}, delete everything but {stays}, and",
+            folder.display()
+        );
+        assert!(back.contains(&text), "{back}");
+    };
+    step(&main, "`before-migration`, `craqle`");
+    step(&craqle, "`before-migration`");
+}
