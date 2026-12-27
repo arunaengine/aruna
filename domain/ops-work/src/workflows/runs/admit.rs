@@ -695,7 +695,10 @@ impl StartRunOperation {
     /// Resolves head versions of local unversioned file parameters so cross-node resumes keep
     /// exact object identities.
     fn next_head(&mut self, view: VersionView) -> AdmitNext {
-        if let Some((bucket, key)) = self.value_heads.pop() {
+        while let Some((bucket, key)) = self.value_heads.pop() {
+            if self.is_retained(&bucket, &key) {
+                continue;
+            }
             let head = HeadObjectOperation::new(HeadObjectInput {
                 bucket: bucket.clone(),
                 key: key.clone(),
@@ -789,21 +792,12 @@ impl StartRunOperation {
 
     /// Captures authorized versioned file entries below each local directory-valued parameter.
     fn next_dir(&mut self, view: VersionView) -> AdmitNext {
-        let keep = self.lineage.resumes.is_some() || self.lineage.repeats.is_some();
         while let Some((bucket, key)) = self.value_dirs.pop() {
             let prefix = match key.is_empty() || key.ends_with('/') {
                 true => key.clone(),
                 false => format!("{key}/"),
             };
-            let retained = keep
-                && (self.directory_roots.iter().any(|root| {
-                    root.source_node_id.is_none() && root.bucket == bucket && root.prefix == prefix
-                }) || self.directory_pins.iter().any(|pin| {
-                    pin.source_node_id.is_none()
-                        && pin.bucket == bucket
-                        && pin.key.starts_with(&prefix)
-                }));
-            if retained {
+            if self.is_retained(&bucket, &prefix) {
                 continue;
             }
             // The tool was asked for the path as it was named, and is for each entry below.
@@ -821,6 +815,15 @@ impl StartRunOperation {
             return Ok(Next::Call(IoCall::child(access)));
         }
         self.check_output(view)
+    }
+
+    /// Whether a resumed or repeated run holds the address, or a folder it lies in, as the earlier
+    /// run saw it. What was missing there then stays missing.
+    fn is_retained(&self, bucket: &str, key: &str) -> bool {
+        let keep = self.lineage.resumes.is_some() || self.lineage.repeats.is_some();
+        keep && self.directory_roots.iter().any(|root| {
+            root.source_node_id.is_none() && root.bucket == bucket && key.starts_with(&root.prefix)
+        })
     }
 
     /// Checks that the caller may write the output below its prefix.
@@ -1617,14 +1620,8 @@ fn value_refs(
 ) -> Result<(), String> {
     match value {
         Value::String(text) if text.starts_with("aruna://") || text.starts_with("s3://") => {
-            // A `?` before no `name=value` is part of the name, as in a file pattern.
-            let parsed = match text.split_once('?') {
-                Some((_, rest)) if !rest.contains('=') => {
-                    super::data::parse_address(&text.replace('?', "%3F"))
-                }
-                _ => super::data::parse_address(text),
-            };
-            out.push(parsed.map_err(|error| error.to_string())?);
+            let parsed = super::data::parse_value(text).map_err(|error| error.to_string())?;
+            out.push(parsed);
         }
         Value::Array(items) => {
             for item in items {

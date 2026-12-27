@@ -112,7 +112,9 @@ impl Operation for RemoteReadOperation {
                 return Err(IoError::Unfinished.into());
             };
             let checks = remote_dir_checks(&self.run, holder, &bucket, &key);
-            if checks.is_empty() {
+            // Of a folder above a captured one only that part is known here.
+            let whole = has_captured_dir(&self.run, self.run.node_id, holder, &bucket, &key);
+            if checks.is_empty() || !whole {
                 return Self::failed(ContractError::unsupported(format!(
                     "a folder on node {holder} is not listed from here"
                 )));

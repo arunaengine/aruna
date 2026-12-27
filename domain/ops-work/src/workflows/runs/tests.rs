@@ -3372,12 +3372,66 @@ async fn lists_parent_folders() {
         let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(names, ["a.txt", "b"], "{name}");
     }
-    let missing = "s3://results/raeds";
-    let call = DataCall::Stat {
-        address: missing.into(),
+    let stat = |address: &str| DataCall::Stat {
+        address: address.into(),
     };
-    let stat = read(json!({ "reads": missing }), call).await;
-    assert_eq!(stat, HostRpcResult::StorageStat { entry: None });
+    let missing = HostRpcResult::StorageStat { entry: None };
+    let wrong = "s3://results/raeds";
+    assert_eq!(read(json!({ "reads": wrong }), stat(wrong)).await, missing);
+    let inside = stat("s3://results/reads/missing.txt");
+    let folder = json!({ "reads": "s3://results/reads/" });
+    assert_eq!(read(folder, inside).await, missing);
+}
+
+// What was missing in a captured folder stays missing in a repeated run.
+#[tokio::test]
+async fn repeats_missing_folder() {
+    use super::control::{Follow, FollowRunOperation};
+    let runs = runs().await;
+    seed_object(&runs, "results", "reads/a.txt", Ulid::from_bytes([76; 16])).await;
+    let values = json!({ "reads": "s3://results/reads/", "lane": "s3://results/reads/lane" });
+    let started = runs
+        .start(&runs.fixture.alice, runs.request(None, values))
+        .await;
+    let mut record = started.unwrap().record;
+    record.state = RunState::Succeeded;
+    write(
+        &runs.fixture.context,
+        WORKFLOW_RUN_KEYSPACE,
+        super::run_key(record.run_id).to_vec(),
+        record.to_bytes().unwrap(),
+    )
+    .await;
+    seed_object(
+        &runs,
+        "results",
+        "reads/lane/new.txt",
+        Ulid::from_bytes([77; 16]),
+    )
+    .await;
+    let follow = FollowRunOperation::new(
+        &runs.fixture.alice,
+        runs.serving(),
+        record.run_id,
+        Follow::Repeat,
+    );
+    let repeated = drive(follow, &runs.fixture.context).await.unwrap();
+    assert_eq!(repeated.directory_pins, record.directory_pins);
+    assert_eq!(repeated.directory_roots, record.directory_roots);
+}
+
+// A run that another node repeats reads a file pattern on the node of the first run.
+#[test]
+fn holds_file_patterns() {
+    let node = aruna_ops_identity::testing::node(8);
+    let mut values = json!([
+        "s3://b/reads/?.txt",
+        "s3://b/reads/*.txt",
+        "s3://b/a%3F.txt"
+    ]);
+    super::control::values_held_by(&mut values, node);
+    let held = ["reads/?.txt", "reads/*.txt", "a%3F.txt"].map(|key| format!("s3://{node}@b/{key}"));
+    assert_eq!(values, json!(held));
 }
 
 // Same-node resume retains local directory pins, serves captured membership on list, and pins
