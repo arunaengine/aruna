@@ -13,6 +13,7 @@ use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::jobs::{JobEffect, JobEvent};
 use aruna_core::operation::Operation;
+use aruna_core::outbound::RangeEntry;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::checksum::HASH_SHA256;
@@ -41,9 +42,7 @@ use aruna_ops_data::s3::object::get::{
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
-use aruna_ops_data::s3::object::list::{
-    ListBucketError, ListBucketInput, ListBucketOperation, ListBucketResult, ListContinuationToken,
-};
+use aruna_ops_data::s3::object::pages::{ListRequest, ObjectPage};
 use aruna_ops_data::s3::object::put::{
     PutObjectConfig, PutObjectError, PutObjectInput, PutObjectOperation, PutObjectResult,
 };
@@ -58,7 +57,9 @@ use aruna_workflow_contract::{ContractError, DATA_CHUNK_BYTES, HostRpcResult};
 use bytes::Bytes;
 use ulid::Ulid;
 
-use super::remote::{self, FindPartOperation, PartAnswer, RemoteReadOperation};
+use super::remote::{
+    self, FindPartOperation, ListFolderOperation, PartAnswer, RemoteReadOperation,
+};
 use super::rules::{AddRulesOperation, rules_answer};
 use super::{RunChange, changed, creator_auth, start_call};
 use crate::jobs::copy::source_length;
@@ -419,19 +420,15 @@ pub(crate) fn refusal(error: CatalogError, address: &str) -> Result<ContractErro
 pub(super) fn whole_folder(
     route: Result<ReadRoute, GuardError>,
     address: &str,
-    missing: bool,
 ) -> Result<(), CatalogError> {
     match route {
         Ok(ReadRoute::Local { catching_up: false }) => Ok(()),
         Ok(ReadRoute::Local { catching_up: true }) => Err(CatalogError::Unavailable(format!(
             "This node still copies the list of {address}. Try again later."
         ))),
-        Ok(ReadRoute::Holder { .. }) if missing => Err(CatalogError::Unsupported(format!(
-            "{address} does not exist as a file, and a run cannot read folders or patterns of \
-             other nodes yet."
-        ))),
         Ok(ReadRoute::Holder { .. }) => Err(CatalogError::Unsupported(format!(
-            "Files of {address} lie on other nodes. A run cannot read them yet."
+            "Files of {address} lie on other nodes. Runs with encrypted data or a limited access \
+             key, and runs that start automatically, cannot read them yet."
         ))),
         Err(error) => Err(CatalogError::Unavailable(error.to_string())),
     }
@@ -481,10 +478,8 @@ pub struct ReadDataOperation {
     call: DataCall,
     reported_version: Option<Ulid>,
     entries: Vec<ListEntry>,
-    /// This node knows every file of the folder, as asked for a distributed bucket.
-    whole: bool,
-    /// The node that coordinates the name has no file of it, so it can only be one of a folder.
-    missing: bool,
+    /// Files of the folder lie on other nodes, which each page of it asks too.
+    spread: bool,
     step: Option<ReadStep>,
 }
 
@@ -495,7 +490,7 @@ struct ListState {
     stat: bool,
     pending: VecDeque<(String, ListEntry)>,
     checking: Option<ListEntry>,
-    next_token: Option<ListContinuationToken>,
+    next_cursor: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -639,11 +634,8 @@ impl Operation for ReadDataOperation {
                 Err(error) => Self::failed(refusal(error, self.call.address())?),
             },
             ReadStep::Part(target, info) => match result.child::<PartAnswer, CatalogError>()?? {
-                PartAnswer::Here => self.check_encryption(target, info),
-                PartAnswer::Missing => {
-                    self.missing = true;
-                    self.check_encryption(target, info)
-                }
+                // A name without a file there may still be one of a folder.
+                PartAnswer::Here | PartAnswer::Missing => self.check_encryption(target, info),
                 PartAnswer::There(node, target) => {
                     let (run, call) = (self.run.clone(), self.call.clone());
                     self.step = Some(ReadStep::Elsewhere);
@@ -681,11 +673,11 @@ impl Operation for ReadDataOperation {
                 self.accessed(target, *info)
             }
             ReadStep::Head(target, info) => self.headed(target, *info, result),
-            ReadStep::Whole(target, info) => {
+            ReadStep::Whole(target, mut info) => {
                 let member = info.distribution.as_ref().map(|binding| binding.member_id);
                 let asked = match &self.call {
                     DataCall::List { .. } => (false, true),
-                    DataCall::Stat { .. } => (!self.missing, target.version.is_none()),
+                    DataCall::Stat { .. } => (true, target.version.is_none()),
                     DataCall::Download { .. } => (true, false),
                 };
                 let route = result
@@ -693,9 +685,16 @@ impl Operation for ReadDataOperation {
                     .and_then(|view| {
                         known_part(&view, member.unwrap_or_default(), &target.key, asked)
                     });
-                match whole_folder(route, self.call.address(), self.missing) {
+                self.spread = matches!(route, Ok(ReadRoute::Holder { .. }))
+                    && target.version.is_none()
+                    && remote::reads_parts(&self.run);
+                if self.spread {
+                    return self.accessed(target, *info);
+                }
+                match whole_folder(route, self.call.address()) {
+                    // This node knows every file of the folder, like one of its own bucket.
                     Ok(()) => {
-                        self.whole = true;
+                        info.distribution = None;
                         self.accessed(target, *info)
                     }
                     Err(CatalogError::Unsupported(text)) => {
@@ -739,8 +738,7 @@ impl ReadDataOperation {
             call,
             reported_version: None,
             entries: Vec::new(),
-            whole: false,
-            missing: false,
+            spread: false,
             step: None,
         }
     }
@@ -770,7 +768,7 @@ impl ReadDataOperation {
     /// bucket may keep on other nodes.
     fn ask_whole(&mut self, target: &Target, info: &BucketInfo) -> Option<IoCall> {
         let binding = info.distribution.as_ref();
-        let binding = binding.filter(|_| !target.owned && !self.whole)?;
+        let binding = binding.filter(|_| !target.owned && !self.spread)?;
         self.step = Some(ReadStep::Whole(target.clone(), Box::new(info.clone())));
         Some(IoCall::child(bound_view(binding)))
     }
@@ -816,7 +814,7 @@ impl ReadDataOperation {
                         stat: false,
                         pending: pending.into(),
                         checking: None,
-                        next_token: None,
+                        next_cursor: None,
                     });
                 }
                 self.list(target, info, None)
@@ -844,23 +842,20 @@ impl ReadDataOperation {
 
     /// One listing page below the target, as a folder; a stat lists keys to check for a visible
     /// entry.
-    fn list(
-        &mut self,
-        target: Target,
-        info: BucketInfo,
-        token: Option<ListContinuationToken>,
-    ) -> ReadNext {
-        let prefix = folder(&target.key);
+    fn list(&mut self, target: Target, mut info: BucketInfo, cursor: Option<String>) -> ReadNext {
+        // The own area of a run lies here also in a split bucket.
+        info.distribution = info.distribution.filter(|_| self.spread);
         let stat = matches!(self.call, DataCall::Stat { .. });
-        let list = ListBucketOperation::new(ListBucketInput {
+        let request = ListRequest {
             bucket: target.bucket.clone(),
-            group_id: info.group_id,
-            continuation_token: token,
-            max_keys: Some(if stat && target.owned { 1 } else { LIST_KEYS }),
-            prefix: (!prefix.is_empty()).then_some(prefix),
+            prefix: Some(folder(&target.key)),
             delimiter: Some("/".into()),
-            start_after: None,
-        });
+            cursor,
+            limit: if stat && target.owned { 1 } else { LIST_KEYS },
+            partial: false,
+        };
+        let node = (self.node_id, self.run.realm_id);
+        let list = ListFolderOperation::new(&creator_auth(&self.run), node, &info, request);
         self.step = Some(match stat {
             true => ReadStep::Folder(target, Box::new(info)),
             false => ReadStep::List(target, Box::new(info)),
@@ -943,7 +938,7 @@ impl ReadDataOperation {
                         stat: true,
                         pending: pending.into(),
                         checking: None,
-                        next_token: None,
+                        next_cursor: None,
                     });
                 }
                 self.list(target, info, None)
@@ -968,11 +963,10 @@ impl ReadDataOperation {
         stat: bool,
         result: IoResult,
     ) -> ReadNext {
-        let listed = result.child::<ListBucketResult, ListBucketError>()?;
-        let listed = listed.map_err(|error| CatalogError::Storage(error.to_string()))?;
+        let listed = result.child::<ObjectPage<RangeEntry>, CatalogError>()??;
         if target.owned {
             if stat {
-                let exists = !(listed.objects.is_empty() && listed.common_prefixes.is_empty());
+                let exists = !(listed.objects.is_empty() && listed.prefixes.is_empty());
                 return Ok(Next::Done(HostRpcResult::StorageStat {
                     entry: exists.then(Self::folder_entry),
                 }));
@@ -985,22 +979,22 @@ impl ReadDataOperation {
                     .to_owned()
             };
             for object in &listed.objects {
-                if object.head.key == prefix {
+                if object.key == prefix {
                     continue;
                 }
                 self.entries.push(ListEntry {
-                    name: name(&object.head.key),
+                    name: name(&object.key),
                     directory: false,
                 });
             }
-            for common in &listed.common_prefixes {
+            for common in &listed.prefixes {
                 self.entries.push(ListEntry {
                     name: name(common),
                     directory: true,
                 });
             }
-            return match listed.continuation_token {
-                Some(token) => self.list(target, info, Some(token)),
+            return match listed.next_cursor {
+                Some(cursor) => self.list(target, info, Some(cursor)),
                 None => Ok(Next::Done(HostRpcResult::StorageList {
                     entries: std::mem::take(&mut self.entries),
                 })),
@@ -1013,22 +1007,21 @@ impl ReadDataOperation {
                 .trim_end_matches('/')
                 .to_owned()
         };
-        let mut pending =
-            VecDeque::with_capacity(listed.objects.len() + listed.common_prefixes.len());
+        let mut pending = VecDeque::with_capacity(listed.objects.len() + listed.prefixes.len());
         for object in listed.objects {
-            if !stat && object.head.key == prefix {
+            if !stat && object.key == prefix {
                 continue;
             }
-            let display = name(&object.head.key);
+            let display = name(&object.key);
             pending.push_back((
-                object.head.key,
+                object.key,
                 ListEntry {
                     name: display,
                     directory: false,
                 },
             ));
         }
-        for common in listed.common_prefixes {
+        for common in listed.prefixes {
             let display = name(&common);
             pending.push_back((
                 common,
@@ -1044,7 +1037,7 @@ impl ReadDataOperation {
             stat,
             pending,
             checking: None,
-            next_token: listed.continuation_token,
+            next_cursor: listed.next_cursor,
         })
     }
 
@@ -1069,8 +1062,8 @@ impl ReadDataOperation {
             self.step = Some(ReadStep::Filter(Box::new(state)));
             return Ok(Next::Call(IoCall::child(check)));
         }
-        if let Some(token) = state.next_token.take() {
-            return self.list(state.target, state.info, Some(token));
+        if let Some(cursor) = state.next_cursor.take() {
+            return self.list(state.target, state.info, Some(cursor));
         }
         if state.stat {
             return Ok(Next::Done(HostRpcResult::StorageStat { entry: None }));

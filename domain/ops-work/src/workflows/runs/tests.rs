@@ -3873,8 +3873,9 @@ pub(super) fn runs_left_out(run: &WorkflowRunRecord) -> [WorkflowRunRecord; 4] {
     runs
 }
 
-// A member of a split bucket knows only the files of its own part. So no run sees a part of a
-// folder or takes a file as missing, and none starts whose results belong to another node.
+// A member of a split bucket knows only the files of its own part. While the other one cannot be
+// asked, no run sees a part of a folder or takes a file as missing. A run that may not ask is refused
+// at once, and none starts whose results belong to another node.
 #[tokio::test]
 async fn refuses_split_folders() {
     use super::data::{DataCall, ReadDataOperation};
@@ -3926,6 +3927,18 @@ async fn refuses_split_folders() {
         HostRpcResult::Failed(error) => assert!(error.to_string().contains("on other nodes")),
         other => panic!("{other:?}"),
     };
+    let left_out = runs_left_out(&run);
+    let incomplete = async |call: DataCall| {
+        let read = ReadDataOperation::new(run.clone(), runs.fixture.node, call.clone());
+        let answer = drive(read, context).await;
+        assert!(
+            matches!(&answer, Err(CatalogError::Unavailable(text)) if text.contains("cannot be listed completely")),
+            "{call:?}: {answer:?}"
+        );
+        for run in &left_out {
+            refused(ask_as(run, call.clone()).await);
+        }
+    };
 
     // The other part begins with a longer name, which is no reason to refuse the shorter one.
     join(1, 0, "a2").await;
@@ -3936,7 +3949,7 @@ async fn refuses_split_folders() {
     );
     // The cut lies between a file and the folder of its name.
     join(1, 0, "a/").await;
-    refused(ask(stat("s3://results/a")).await);
+    incomplete(stat("s3://results/a")).await;
     join(2, 0, "a/").await;
     let started = start(json!({ "reads": "s3://results/a" }), "hello").await;
     assert!(
@@ -3962,10 +3975,11 @@ async fn refuses_split_folders() {
         panic!("a missing file is downloaded");
     };
     assert!(gone.to_string().contains("does not exist"), "{gone}");
-    refused(ask(list("s3://results/")).await);
-    refused(ask(list("s3://results/z/")).await);
-    // A named file is asked of the other member, which this test has no network for.
-    let left_out = runs_left_out(&run);
+    // The other member is asked for its names and files, which this test has no network for.
+    for folder in ["s3://results/", "s3://results/z/"] {
+        incomplete(list(folder)).await;
+        incomplete(stat(folder)).await;
+    }
     for call in [
         download("s3://results/z/two.txt"),
         stat("s3://results/z/two.txt"),
@@ -3992,7 +4006,7 @@ async fn refuses_split_folders() {
     for reads in ["s3://results/", "s3://results/z/"] {
         let started = start(json!({ "reads": reads }), "hello").await;
         assert!(
-            matches!(&started, Err(CatalogError::Unsupported(text)) if text.contains("on other nodes")),
+            matches!(&started, Err(CatalogError::Unavailable(text)) if text.contains("cannot be listed completely")),
             "{reads}: {started:?}"
         );
     }

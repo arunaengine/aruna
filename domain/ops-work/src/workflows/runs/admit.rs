@@ -6,8 +6,10 @@
 use aruna_core::rows::HeldChange;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::compute::valid_vault_env;
+use aruna_core::effects::{Effect, EffectGroup, GroupForm};
+use aruna_core::events::{Event, GroupEvent};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::job_request::{self, SubmissionScope, SubmitJobError, SubmitJobResult};
@@ -16,7 +18,8 @@ use aruna_core::keyspaces::{
     WORKFLOW_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
 };
 use aruna_core::metadata::AuthToken;
-use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::operation::{Operation, TransactionMode, boxed_suboperation};
+use aruna_core::outbound::RangeEntry;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::execution::job::identity::RETENTION_MS;
 use aruna_core::structs::execution::job::input::{
@@ -34,6 +37,7 @@ use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::blob::{BucketInfo, VersionKey, object_permission_path};
+use aruna_core::structs::storage::distribution::route::ReadRoute;
 use aruna_core::structs::storage::distribution::snapshot::DistributionView;
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::table_bucket::TableBucket;
@@ -44,9 +48,7 @@ use aruna_ops_data::s3::bucket::table::{ReadTableError, ReadTableOperation};
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
-use aruna_ops_data::s3::object::list::{
-    ListBucketError, ListBucketInput, ListBucketOperation, ListBucketResult, ListContinuationToken,
-};
+use aruna_ops_data::s3::object::pages::{ListRequest, ObjectPage};
 use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
@@ -59,7 +61,7 @@ use ulid::Ulid;
 use super::data::{
     ObjectAccessOperation, Target, address_of, address_on, known_part, whole_folder,
 };
-use super::remote::{FindPartOperation, PartAnswer};
+use super::remote::{FindPartOperation, ListFolderOperation, PartAnswer};
 use super::rules::{Carrier, RESUMED_FILE, StartRulesOperation, bucket_name, rules_answer};
 use super::run::merge_run_inputs;
 use super::{RunChange, change_call, changed, events};
@@ -475,7 +477,7 @@ impl Operation for StartRunOperation {
                 }
                 self.next_input(*view)
             }
-            AdmitStep::Part(view, input) => self.part_found(view, input, result),
+            AdmitStep::Parts { view, asked, scan } => self.parts_found(view, asked, scan, result),
             AdmitStep::Head { view, bucket, key } => self.pin_head(view, bucket, key, result),
             AdmitStep::DirVersion {
                 view,
@@ -484,18 +486,24 @@ impl Operation for StartRunOperation {
                 version_id,
             } => self.check_retained(view, bucket, key, version_id, result),
             AdmitStep::DirBucket { view, bucket, key } => self.open_dir(view, bucket, key, result),
-            AdmitStep::DirWhole { view, scan, member } => {
+            AdmitStep::DirWhole {
+                view,
+                mut scan,
+                member,
+            } => {
                 // A name without `/` at its end may be a file of another node.
                 let name = match scan.folder {
                     true => scan.prefix.as_str(),
                     false => scan.prefix.trim_end_matches('/'),
                 };
-                // Its node was asked before, unless the run may not ask it.
-                let missing = !scan.folder && self.reads_parts();
                 let route = result
                     .child::<DistributionView, GuardError>()?
-                    .and_then(|split| known_part(&split, member, name, (!missing, true)));
-                whole_folder(route, &format!("{}/{name}", scan.bucket), missing)?;
+                    .and_then(|split| known_part(&split, member, name, (true, true)));
+                if !matches!(route, Ok(ReadRoute::Holder { .. })) || !self.reads_parts() {
+                    whole_folder(route, &format!("{}/{name}", scan.bucket))?;
+                    // This node knows every file of the folder, like one of its own bucket.
+                    scan.info.distribution = None;
+                }
                 self.list_dir(*view, *scan)
             }
             AdmitStep::DirList { view, scan } => self.queue_listed(view, *scan, result),
@@ -734,67 +742,111 @@ impl StartRunOperation {
         self.check_output(view)
     }
 
-    /// Whether the run reads named files in the parts of other nodes, as its record will say.
+    /// Whether the run reads files in the parts of other nodes, as its record will say.
     fn reads_parts(&self) -> bool {
         let limited = self.auth.path_restrictions.is_some() || self.applet.is_some();
         !limited && self.automation.is_none() && !self.protected
     }
 
-    /// Asks the node that coordinates the next named file for its exact version and rules. This
-    /// comes once it is known whether the run is protected.
+    /// Asks for the named files, and for each file that an earlier run captured. This comes once it
+    /// is known whether the run is protected.
     fn next_part(&mut self, view: VersionView) -> AdmitNext {
-        while let Some(input) = self.parts.pop().filter(|_| self.reads_parts()) {
-            let (bucket, key) = (&input.bucket, &input.key);
-            if key.is_empty() || key.ends_with('/') || self.is_retained(bucket, key) {
-                continue;
-            }
+        let mut asked = std::mem::take(&mut self.parts);
+        asked.retain(|input| {
+            let folder = input.key.is_empty() || input.key.ends_with('/');
+            !input.version_id.is_nil() || !(folder || self.is_retained(&input.bucket, &input.key))
+        });
+        match asked.is_empty() || !self.reads_parts() {
+            true => self.next_head(view),
+            false => self.ask_parts(Box::new(view), asked, None),
+        }
+    }
+
+    /// Asks the nodes that coordinate these files for their exact versions and rules.
+    fn ask_parts(
+        &mut self,
+        view: Box<VersionView>,
+        asked: Vec<PinnedInput>,
+        scan: Option<Box<DirScan>>,
+    ) -> AdmitNext {
+        let ask = |input: &PinnedInput| {
             let target = Target {
-                bucket: bucket.clone(),
-                key: key.clone(),
+                bucket: input.bucket.clone(),
+                key: input.key.clone(),
                 version: (!input.version_id.is_nil()).then_some(input.version_id),
                 owned: false,
                 node: None,
             };
             let find = FindPartOperation::new(self.auth.clone(), self.node.0, target).described();
-            self.step = AdmitStep::Part(Box::new(view), input);
-            return Ok(Next::Call(IoCall::child(find)));
-        }
-        self.next_head(view)
+            Effect::SubOperation(boxed_suboperation(find, |found| {
+                Event::Child(ChildOutcome::new(found))
+            }))
+        };
+        let group = EffectGroup {
+            members: asked.iter().map(ask).collect(),
+            limit: ASKED_AT_ONCE,
+            form: GroupForm::All { deadline: None },
+        };
+        self.step = AdmitStep::Parts { view, asked, scan };
+        Ok(Next::Call(IoCall::Group(group)))
     }
 
-    fn part_found(
+    /// Keeps the version and rules of each file; with `scan` they are listed files of a folder.
+    fn parts_found(
         &mut self,
         view: Box<VersionView>,
-        input: PinnedInput,
+        asked: Vec<PinnedInput>,
+        scan: Option<Box<DirScan>>,
         result: IoResult,
     ) -> AdmitNext {
-        let name = (input.bucket, input.key);
-        match result.child::<PartAnswer, CatalogError>()?? {
-            PartAnswer::Here | PartAnswer::There(..) => return self.next_part(*view),
-            // The name may still be one of a folder.
-            PartAnswer::Missing => self.value_dirs.push(name.clone()),
-            PartAnswer::Described(file) => {
-                let carrier = format!("the file {}", address_of(&name.0, &name.1, None));
-                self.part_rules.push((carrier, file.policies));
-                if input.version_id.is_nil() {
-                    self.value_versions.insert(name.clone(), file.version_id);
+        let IoResult::Group(GroupEvent::Finished { results }) = result else {
+            return Err(IoError::Unfinished.into());
+        };
+        for (input, found) in asked.into_iter().zip(results) {
+            let name = (input.bucket, input.key);
+            let answer = found.child_outcome::<PartAnswer, CatalogError>();
+            match answer.ok_or(IoError::Unfinished)?? {
+                PartAnswer::Here | PartAnswer::There(..) if scan.is_none() => continue,
+                PartAnswer::Here | PartAnswer::There(..) => {
+                    return Err(CatalogError::Unavailable(format!(
+                        "{}/{} is moving to another node. Try again later.",
+                        name.0, name.1
+                    )));
                 }
+                // The name may still be one of a folder; a listed file is deleted by now.
+                PartAnswer::Missing if scan.is_none() => self.value_dirs.push(name.clone()),
+                PartAnswer::Missing => {}
+                PartAnswer::Described(file) => {
+                    let carrier = format!("the file {}", address_of(&name.0, &name.1, None));
+                    self.part_rules.push((carrier, file.policies));
+                    if scan.is_some() {
+                        self.capture_entry(&name.0, name.1, file.version_id)?;
+                        continue;
+                    }
+                    self.retained_pins.retain(|pin| pin.2 != file.version_id);
+                    if input.version_id.is_nil() {
+                        self.value_versions.insert(name.clone(), file.version_id);
+                    }
+                }
+                PartAnswer::Ruled(error) => return Err(error),
+                PartAnswer::Refused(ContractError::Internal { message }) => {
+                    return Err(CatalogError::Unavailable(message));
+                }
+                // The same text for each reason, so it does not tell whether the file is there.
+                PartAnswer::Refused(ContractError::Denied { message }) => {
+                    return Err(CatalogError::Refused(format!(
+                        "{}/{}: {message}",
+                        name.0, name.1
+                    )));
+                }
+                PartAnswer::Refused(_) => return Err(CatalogError::Forbidden),
             }
-            PartAnswer::Ruled(error) => return Err(error),
-            PartAnswer::Refused(ContractError::Internal { message }) => {
-                return Err(CatalogError::Unavailable(message));
-            }
-            // The same text for each reason, so it does not tell whether the file is there.
-            PartAnswer::Refused(ContractError::Denied { message }) => {
-                return Err(CatalogError::Refused(format!(
-                    "{}/{}: {message}",
-                    name.0, name.1
-                )));
-            }
-            PartAnswer::Refused(_) => return Err(CatalogError::Forbidden),
+            self.value_heads.retain(|head| *head != name);
         }
-        self.value_heads.retain(|head| *head != name);
-        self.next_part(*view)
+        match scan {
+            Some(scan) => self.next_dir_auth(*view, *scan),
+            None => self.next_head(*view),
+        }
     }
 
     /// Resolves head versions of local unversioned file parameters so cross-node resumes keep
@@ -1010,35 +1062,34 @@ impl StartRunOperation {
                 source_node_id: None,
             });
         }
-        let scan = DirScan {
+        let scan = Box::new(DirScan {
             bucket,
-            group_id: info.group_id,
+            info,
             prefix,
             folder,
             pending: VecDeque::new(),
             checking: None,
-            next_token: None,
-        };
-        let Some(binding) = &info.distribution else {
-            return self.list_dir(*view, scan);
+            asked: Vec::new(),
+            next_cursor: None,
+        });
+        let Some(binding) = &scan.info.distribution else {
+            return self.list_dir(*view, *scan);
         };
         let (ask, member) = (bound_view(binding), binding.member_id);
-        let scan = Box::new(scan);
         self.step = AdmitStep::DirWhole { view, scan, member };
         Ok(Next::Call(IoCall::child(ask)))
     }
 
     fn list_dir(&mut self, view: VersionView, mut scan: DirScan) -> AdmitNext {
-        let token = scan.next_token.take();
-        let list = ListBucketOperation::new(ListBucketInput {
+        let request = ListRequest {
             bucket: scan.bucket.clone(),
-            group_id: scan.group_id,
-            continuation_token: token,
-            max_keys: Some(DIR_LIST_PAGE),
-            prefix: (!scan.prefix.is_empty()).then(|| scan.prefix.clone()),
+            prefix: Some(scan.prefix.clone()),
             delimiter: None,
-            start_after: None,
-        });
+            cursor: scan.next_cursor.take(),
+            limit: DIR_LIST_PAGE,
+            partial: false,
+        };
+        let list = ListFolderOperation::new(&self.auth, self.node, &scan.info, request);
         self.step = AdmitStep::DirList {
             view: Box::new(view),
             scan: Box::new(scan),
@@ -1053,15 +1104,15 @@ impl StartRunOperation {
         mut scan: DirScan,
         result: IoResult,
     ) -> AdmitNext {
-        let listed = result
-            .child::<ListBucketResult, ListBucketError>()?
-            .map_err(|error| CatalogError::Storage(error.to_string()))?;
+        let listed = result.child::<ObjectPage<RangeEntry>, CatalogError>()??;
         scan.folder |= !listed.objects.is_empty();
         for object in listed.objects {
-            scan.pending.push_back((object.head.key, object.version_id));
+            // Another node lists a name without its version, which then stays nil here.
+            let version_id = object.version_id.parse().unwrap_or_default();
+            scan.pending.push_back((object.key, version_id));
         }
-        scan.next_token = listed.continuation_token;
-        if !scan.folder && scan.next_token.is_none() {
+        scan.next_cursor = listed.next_cursor;
+        if !scan.folder && scan.next_cursor.is_none() {
             // Nothing lies at the address, as with a file pattern or a wrong name.
             self.directory_roots.retain(|root| {
                 root.source_node_id.is_some()
@@ -1082,7 +1133,7 @@ impl StartRunOperation {
                     .at_version(version_id);
                 IoCall::child(access)
             } else {
-                let (realm, group) = (self.auth.realm_id, scan.group_id);
+                let (realm, group) = (self.auth.realm_id, scan.info.group_id);
                 let path = object_permission_path(realm, group, local, &scan.bucket, &key);
                 let extras = PolicyRequestExtras::rest();
                 IoCall::child(AuthorizeOperation::new(
@@ -1096,7 +1147,11 @@ impl StartRunOperation {
             };
             return Ok(Next::Call(call));
         }
-        if scan.next_token.is_some() {
+        if !scan.asked.is_empty() {
+            let asked = std::mem::take(&mut scan.asked);
+            return self.ask_parts(Box::new(view), asked, Some(Box::new(scan)));
+        }
+        if scan.next_cursor.is_some() {
             return self.list_dir(view, scan);
         }
         self.next_dir(view)
@@ -1124,11 +1179,17 @@ impl StartRunOperation {
                 }),
         };
         match allowed {
-            Ok(()) => {
-                if let Some((key, version_id)) = checking {
-                    self.capture_entry(&scan.bucket, key, version_id)?;
-                }
-            }
+            Ok(()) => match checking {
+                Some((key, version_id)) if version_id.is_nil() => scan.asked.push(PinnedInput {
+                    name: String::new(),
+                    bucket: scan.bucket.clone(),
+                    key,
+                    version_id,
+                    source_node_id: None,
+                }),
+                Some((key, version_id)) => self.capture_entry(&scan.bucket, key, version_id)?,
+                None => {}
+            },
             Err(CatalogError::Forbidden | CatalogError::NotFound) => {}
             Err(error) => return Err(error),
         }
@@ -1655,6 +1716,8 @@ impl StartRunOperation {
 const MAX_DIR_PINS: usize = 4096;
 /// Objects requested per listing page while capturing local directory parameters.
 const DIR_LIST_PAGE: usize = 256;
+/// Files whose nodes are asked at the same time.
+const ASKED_AT_ONCE: usize = 16;
 /// The refusal of an output bucket that is missing or of another group.
 const MISSING_OUTPUT: &str = "the output bucket does not exist";
 const FAR_OUTPUT: &str = "This node cannot write the whole output folder. Choose another folder, or \
@@ -1663,13 +1726,16 @@ const FAR_OUTPUT: &str = "This node cannot write the whole output folder. Choose
 #[derive(Debug, PartialEq)]
 struct DirScan {
     bucket: String,
-    group_id: GroupId,
+    /// Names its split only while files of the folder lie on other nodes.
+    info: BucketInfo,
     prefix: String,
     /// The address ends like a folder, or something lies below it.
     folder: bool,
     pending: VecDeque<(String, Ulid)>,
     checking: Option<(String, Ulid)>,
-    next_token: Option<ListContinuationToken>,
+    /// The readable files of the page that other nodes listed.
+    asked: Vec<PinnedInput>,
+    next_cursor: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1683,7 +1749,12 @@ enum AdmitStep {
         digest: [u8; 32],
     },
     Inputs(Box<VersionView>, PinnedInput),
-    Part(Box<VersionView>, PinnedInput),
+    /// Named files, or the ones of a page of a folder, asked of the nodes that coordinate them.
+    Parts {
+        view: Box<VersionView>,
+        asked: Vec<PinnedInput>,
+        scan: Option<Box<DirScan>>,
+    },
     Head {
         view: Box<VersionView>,
         bucket: String,
