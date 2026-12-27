@@ -143,7 +143,9 @@ pub struct AdminAuditPage {
   days were over: the applet and the number of files, never a file name. Its actor is the applet's
   own account.
 - A row is written only after its change succeeded on this node; denied or failed attempts and
-  changes made on other nodes are absent, so every page reports `partial` as true.
+  changes made on other nodes are absent, so every page reports `partial` as true. The exception is
+  `secret_refused`, a refused use of a secret. Its `result` is `succeeded` too, so count uses by
+  `action` and `secret_use.refused`.
 - The realm rows hold every recorded change. The rows of a group hold the changes to its service
   accounts, their tokens and its secrets and the deletions of guest files of its applets, never
   other targets. The `me` rows hold the changes to and read-backs of the caller's user secrets.

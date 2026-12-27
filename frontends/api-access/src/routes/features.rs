@@ -99,6 +99,7 @@ pub struct FeatureState {
 
 **Behavior**
 - A feature missing from the map uses its built-in default: on, except `applets` and `automations`.
+  A missing `runs` follows the portal default `compute` when the realm stores one.
 - Feature keys: `runs`, `workflows`, `notebooks`, `applets`, `vault`, `assistant`, `plugins`,
   `connectors`, `shares`, `placement`, `profiles`, `repositories`, `s3-keys`, `watches`,
   `federation`, `automations`. `workflows` and `notebooks` need `runs`; `automations` needs
@@ -135,7 +136,8 @@ pub async fn get_features(
 management node serves the call and every other node relays it to one.
 
 **Behavior**
-- The body replaces the stored map. A feature absent from it uses its built-in default.
+- The body replaces the stored map. A feature absent from it uses its built-in default, and `runs`
+  the portal default `compute` when the realm stores one.
 - Send the last read revision as `expected_revision` to reject stale changes with `409`.
   Omitting it permits an unconditional replacement.
 - `forced_off` turns a feature off in the whole realm and ignores its group exceptions.

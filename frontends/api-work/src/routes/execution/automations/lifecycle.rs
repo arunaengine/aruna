@@ -138,7 +138,8 @@ pub async fn approve_automation(
         (status = 200, description = "Automation with pending change rejected", body = AutomationBody),
         (status = 400, description = "Malformed body", body = ErrorResponse),
         (status = 403, description = "Human group admin required", body = ErrorResponse),
-        (status = 404, description = "Not found", body = ErrorResponse)
+        (status = 404, description = "Not found", body = ErrorResponse),
+        (status = 409, description = "Revision conflict", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
