@@ -232,6 +232,7 @@ pub async fn bucket_links(
                 let read = RestRead {
                     info: &info,
                     key: &key,
+                    version: params.version_id,
                     headers: &headers,
                     path: &format!("/data/buckets/{bucket}/datasets?{query}"),
                     bearer: bearer_token.as_ref(),
