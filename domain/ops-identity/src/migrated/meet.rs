@@ -23,7 +23,7 @@ use aruna_core::keyspaces::{
 use aruna_core::node::state::hold_row;
 use aruna_core::operation::Operation;
 use aruna_core::storage_entries::{sync_revision_entry, sync_revision_key};
-use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, MigratedValue};
+use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, MigratedValue, PageError};
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::types::{Key, KeySpace, Value};
 use std::collections::{BTreeSet, HashSet};
@@ -47,7 +47,7 @@ pub fn gone_row(gone: &BTreeSet<NodeId>) -> Vec<u8> {
 }
 
 /// Reads a [`MigratedValue`] of this node, or of `peer`, page by page. Answers nothing if the node
-/// does not have it yet, or why the peer did not answer.
+/// does not have it yet, or why a page did not arrive.
 #[derive(Debug, PartialEq)]
 pub struct ReadValueOperation {
     peer: Option<NodeId>,
@@ -68,7 +68,7 @@ impl ReadValueOperation {
 }
 
 impl Operation for ReadValueOperation {
-    type Output = Result<Option<Vec<u8>>, String>;
+    type Output = Result<Option<Vec<u8>>, PageError>;
     type Error = IoError;
 
     fn first(&mut self) -> Result<Next<Self::Output>, IoError> {
@@ -88,8 +88,13 @@ impl Operation for ReadValueOperation {
             None => result.value()?.map(|page| page.to_vec()),
             Some(_) => match result.event()? {
                 Event::Net(NetEvent::MigratedPage(Ok(page))) => page,
-                Event::Net(NetEvent::MigratedPage(Err(reason))) => {
-                    return Ok(Next::Done(Err(reason)));
+                Event::Net(NetEvent::MigratedPage(Err(error))) => {
+                    // A node that gave a page before is not gone.
+                    let error = match error {
+                        PageError::Silent(reason) if self.index > 0 => PageError::Refused(reason),
+                        error => error,
+                    };
+                    return Ok(Next::Done(Err(error)));
                 }
                 _ => return Err(IoError::Unfinished),
             },
@@ -98,7 +103,10 @@ impl Operation for ReadValueOperation {
             // Without its first page the value is not there yet.
             return match self.index {
                 0 => Ok(Next::Done(Ok(None))),
-                index => Ok(Next::Done(Err(format!("the page {index} is missing")))),
+                index => {
+                    let reason = format!("the page {index} is missing");
+                    Ok(Next::Done(Err(PageError::Refused(reason))))
+                }
             };
         };
         self.bytes.extend_from_slice(bytes);
@@ -188,12 +196,12 @@ impl Operation for DroppedRowsOperation {
 
 /// All that the node of `own` writes and deletes to take the `signed` decision, in one transaction.
 /// `found` are the rows of [`DroppedRowsOperation`], and `new_id` makes the ids of announcements. A
-/// node that comes later than the others catches up before it serves, like a restored one.
+/// node that comes too late to go on with the others catches up first, like a restored one.
 pub fn take_plan(
     signed: &Signed<RealmDecision>,
     own: &NodePart,
     found: Vec<(KeySpace, Key)>,
-    now_ms: u64,
+    is_late: bool,
     mut new_id: impl FnMut() -> Ulid,
 ) -> Result<DecidedPlan, DecisionError> {
     let failed = |error: &dyn std::fmt::Display| refused(error.to_string());
@@ -228,7 +236,7 @@ pub fn take_plan(
         writes.push((NODE_STATE_KEYSPACE, Key::from(key), Value::from(page)));
     }
 
-    if decision.is_old(now_ms) {
+    if is_late {
         let (space, key) = hold_row();
         writes.push((space, key, Value::from(&[1][..])));
     }

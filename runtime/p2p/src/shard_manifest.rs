@@ -8,7 +8,7 @@ use std::time::Duration;
 use aruna_core::alpn::Alpn;
 use aruna_core::document::{ManifestHeader, ShardTransportMessage};
 use aruna_core::id::NodeId;
-use aruna_core::structs::identity::node_layout::MigratedValue;
+use aruna_core::structs::identity::node_layout::{MigratedValue, PageError};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::placement::transition::DrainLimit;
@@ -58,21 +58,24 @@ impl NetHandle {
         node_id: NodeId,
         value: MigratedValue,
         index: u32,
-    ) -> Result<Option<Vec<u8>>, String> {
+    ) -> Result<Option<Vec<u8>>, PageError> {
         let request = ShardTransportMessage::MigratedPage {
             realm_id: *self.realm_id(),
             value,
             index,
         };
-        let frame = encode_frame(&request, MAX_REQUEST_SIZE)?;
-        let mut stream =
-            (self.open_stream(node_id, Alpn::Shard).await).map_err(|error| error.to_string())?;
+        let frame = encode_frame(&request, MAX_REQUEST_SIZE).map_err(PageError::Refused)?;
+        let stream = self.open_stream(node_id, Alpn::Shard).await;
+        let mut stream = stream.map_err(|error| PageError::Silent(error.to_string()))?;
         let answer = exchange(&mut stream, &frame, MAX_PAGE_RESPONSE).await;
         close_shard_stream(&mut stream).await;
-        match answer? {
+        match answer.map_err(PageError::Refused)? {
             ShardTransportResponse::MigratedPage(page) => Ok(page),
-            ShardTransportResponse::Reject(reason) => Err(reason),
-            ShardTransportResponse::Manifest(_) => Err("the node answered something else".into()),
+            ShardTransportResponse::Reject(reason) => Err(PageError::Refused(reason)),
+            ShardTransportResponse::Manifest(_) => {
+                let reason = "the node answered something else".to_string();
+                Err(PageError::Refused(reason))
+            }
         }
     }
 

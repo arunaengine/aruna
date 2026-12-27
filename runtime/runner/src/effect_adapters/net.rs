@@ -5,6 +5,7 @@
 use crate::position::{open_position, seal_position};
 use aruna_blob::native::{body_stream, send_request};
 use aruna_core::compute::Secret;
+use aruna_core::structs::identity::node_layout::PageError;
 use rand::distr::Alphanumeric;
 use rand::{RngExt, rng};
 use std::sync::Arc;
@@ -60,7 +61,7 @@ pub(super) async fn dispatch_net(effect: NetEffect, context: &DriverContext) -> 
     if let NetEffect::MigratedPage { peer, value, index } = effect {
         let page = match context.net_handle.as_ref() {
             Some(net) => net.fetch_migrated_page(peer, value, index).await,
-            None => Err("no network".to_string()),
+            None => Err(PageError::Refused("no network".to_string())),
         };
         return Event::Net(NetEvent::MigratedPage(page));
     }

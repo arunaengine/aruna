@@ -65,6 +65,17 @@ impl MigratedValue {
     }
 }
 
+/// Why a page of another migrated node did not arrive.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PageError {
+    /// The node could not be reached at all.
+    #[error("{0}")]
+    Silent(String),
+    /// The node is there, but gave no page.
+    #[error("{0}")]
+    Refused(String),
+}
+
 /// The row of the node state keyspace that names the release `aruna-doctor migrate` took the data
 /// from. A node of the first release that it takes has none.
 pub const SOURCE_ROW: &[u8] = b"migrated_from";
