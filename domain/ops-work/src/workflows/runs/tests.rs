@@ -3648,6 +3648,48 @@ async fn keeps_published_file() {
     assert_ne!(deliver(&second, "a.txt", (source(), false)).await, kept);
 }
 
+// A member of a distributed bucket may hold an old version, so the write decides there, not a look
+// at the copy at hand.
+#[tokio::test]
+async fn distributed_delivery_writes() {
+    use super::data::{WriteBody, WriteObjectOperation};
+    use aruna_core::structs::storage::blob::BucketInfo;
+    use aruna_core::structs::storage::distribution::{DistributionBinding, DistributionRevision};
+
+    let runs = runs().await;
+    let run = runs.started().await;
+    for distributed in [true, false] {
+        let binding = DistributionBinding {
+            set_id: Ulid::from_parts(3, 3),
+            member_id: Ulid::from_parts(4, 4),
+            incarnation: 1,
+            revision: DistributionRevision::default(),
+        };
+        let bucket = BucketInfo {
+            group_id: run.group_id,
+            created_at: std::time::UNIX_EPOCH,
+            created_by: run.created_by,
+            cors_configuration: None,
+            storage_routing: Vec::new(),
+            placement_policies: Vec::new(),
+            placement_policy_generation: 0,
+            compression: Default::default(),
+            distribution: distributed.then_some(binding),
+        };
+        let mut write = WriteObjectOperation::new(
+            (run.clone(), runs.fixture.node),
+            NodeRouting::default(),
+            resolve(&run, "aruna://results/a.txt").unwrap(),
+            WriteBody::Bytes(b"new".to_vec()),
+        )
+        .create_only(true);
+        write.first().unwrap();
+        let answer = ChildOutcome::new(Ok::<_, CatalogError>(bucket));
+        write.next(IoResult::Child(answer)).unwrap();
+        assert_eq!(write.looks_first(), !distributed);
+    }
+}
+
 // Delivering an empty output directory persists a folder marker visible to stat and list.
 #[tokio::test]
 async fn delivers_empty_dir() {

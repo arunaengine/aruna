@@ -1225,7 +1225,9 @@ impl Operation for WriteObjectOperation {
                     Ok(info) => info,
                     Err(error) => return Self::failed(refusal(error, &address)?),
                 };
-                match self.create_only {
+                // In a distributed bucket only the write knows whether this node holds the newest
+                // version, so the file there is looked at after it.
+                match self.create_only && info.distribution.is_none() {
                     true => self.head_target(Some(Box::new(info))),
                     false => self.start(info),
                 }
@@ -1509,6 +1511,11 @@ impl WriteObjectOperation {
 
     fn failed(error: ContractError) -> WriteNext {
         Ok(Next::Done(HostRpcResult::Failed(error)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn looks_first(&self) -> bool {
+        matches!(self.step, WriteStep::Existing(_))
     }
 
     fn start(&mut self, info: BucketInfo) -> WriteNext {
