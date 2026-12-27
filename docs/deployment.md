@@ -117,10 +117,9 @@ in databases of their own: the sync rows in `<DATABASE_DIR>/document-sync` or wh
 finds such a database does not serve: it stays up, `/healthz` answers 503, and the log names the
 folder. If its own database holds rows of an earlier release too, it ends with status 81 before that,
 and the log tells why. Only data of the releases 3.0.0-alpha.159, 3.0.0-alpha.231 and
-3.0.0-alpha.232 can be brought to this release, see
-[Migrating a realm](#migrating-a-realm-from-an-earlier-release). For any other, start the release
-that wrote the data. The migration cannot recognize the data of every other build. If it asks for
-the release, a wrong name can lose data.
+3.0.0-alpha.232 can be brought to this release, with `aruna-doctor migrate`. For any other, start the
+release that wrote the data. The command cannot recognize the data of every other build. If it asks
+for the release, a wrong name can lose data.
 Without a sync database, remove `DOCUMENT_SYNC_STORAGE_PATH`; the node refuses to start while it is
 set. `CRAQLE_STORAGE_PATH` still names the folder of the full text index.
 
@@ -905,36 +904,6 @@ the file. Add `--database sqlite` for a node with `ARUNA_DATABASE=sqlite`.
    Then an operator with WRITE on the realm configuration sends `POST /api/v1/compute/drain` with
    `{"draining": false}`. The fence lifts at the node's next successful catch-up with its
    management peers.
-
-### Migrating a realm from an earlier release
-
-Data of the releases 3.0.0-alpha.159, 3.0.0-alpha.231 and 3.0.0-alpha.232 can be brought to this
-release. All nodes of the realm migrate together, and none starts before the last step. `<data>` is
-the `DATABASE_DIR` of a node.
-
-1. Let Aruna Desktop send all its edits. Stop all nodes and keep a complete copy of their folders.
-2. On every node, run `aruna-doctor migrate <data>` of the image built from `a7e94a903a`. It
-   changes the folder. All later commands are of this release.
-3. On every node, run `aruna-doctor check --database-path <data> --output <node>.json`. It names
-   what stops the migration or gets lost.
-4. With the files of all nodes, run `aruna-doctor compare --shards open.json <files>`. If it lists
-   datasets that end on all nodes, run it again with the code below the list.
-5. On every node, run `aruna-doctor migrate --from <data> --to <new> --open-shards open.json`. Then
-   move `<data>` aside and `<new>` to its place, and the folders that the command names into it.
-   `DATABASE_DIR` keeps its value.
-6. On every node, run `aruna-doctor realm export --database-path <data> --output <node>.export`.
-7. On one management node, run `aruna-doctor realm decide --database-path <data> --output realm.cut
-   <exports>`. Read the differences and run it again with the code below them.
-8. On every node, run `aruna-doctor realm take --database-path <data> --cut realm.cut`.
-9. Remove `DOCUMENT_SYNC_STORAGE_PATH` from the settings. If `CRAQLE_STORAGE_PATH` is set, let it
-   name an empty folder; it now holds only the search index, which the node builds again.
-10. Start all nodes. Then update `aruna-cli` and Aruna Desktop.
-
-A realm with one node leaves out steps 3 and 4, and `--open-shards` in step 5. If the two settings
-of step 9 named folders elsewhere, pass them to `check` and `migrate` as `--sync-path` and
-`--craqle-path`. The files of steps 6 and 7 hold personal data and sealed secrets, so keep them as
-safe as the nodes. Until somebody writes to the new nodes, the way back is the old release on the
-copies of step 1.
 
 ### Upgrading to a new pinned release
 
