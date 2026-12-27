@@ -13,13 +13,15 @@ use aruna_core::keyspaces::{
     ABE_DUE_KEYSPACE, ABE_REISSUE_KEYSPACE, ABE_REKEY_KEYSPACE, AUTH_KEYSPACE,
     BACKEND_IMPORT_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
     BUCKET_CREATION_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, BUCKET_HOLDER_KEYSPACE,
-    BUCKET_KEY_KEYSPACE, BUCKET_OVERFLOW_KEYSPACE, COUNT_QUEUE_KEYSPACE, COVERAGE_COUNT_KEYSPACE,
-    GROUP_ENCRYPTED_KEYSPACE, IMPORT_COUNT_KEYSPACE, IMPORT_DISCOVERY_KEYSPACE,
-    IMPORT_REMOVAL_KEYSPACE, KEY_COPY_KEYSPACE, LINKED_JOB_KEYSPACE, MIGRATION_AHEAD_KEYSPACE,
-    NODE_VAULT_KEYSPACE, RELATIONSHIP_IN_KEYSPACE, RELATIONSHIP_OUT_KEYSPACE, RENAME_MOVE_KEYSPACE,
-    RENAME_TOTAL_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_BACKEND_KEYSPACE, TABLE_BUCKET_KEYSPACE,
-    TABLE_GROUP_KEYSPACE, TABLE_MARKER_KEYSPACE, TABLE_RETIREMENT_KEYSPACE,
-    UPLOAD_INVENTORY_KEYSPACE, UPLOAD_KEYSPACE, USAGE_STATS_KEYSPACE,
+    BUCKET_KEY_KEYSPACE, BUCKET_OVERFLOW_KEYSPACE, CHECK_QUEUE_KEYSPACE,
+    COMPRESSION_MIGRATION_KEYSPACE, COMPRESSION_QUEUE_KEYSPACE, COUNT_QUEUE_KEYSPACE,
+    COVERAGE_COUNT_KEYSPACE, GROUP_ENCRYPTED_KEYSPACE, IMPORT_COUNT_KEYSPACE,
+    IMPORT_DISCOVERY_KEYSPACE, IMPORT_REMOVAL_KEYSPACE, KEY_COPY_KEYSPACE, LINKED_JOB_KEYSPACE,
+    MIGRATION_AHEAD_KEYSPACE, NODE_VAULT_KEYSPACE, RELATIONSHIP_IN_KEYSPACE,
+    RELATIONSHIP_OUT_KEYSPACE, RENAME_MOVE_KEYSPACE, RENAME_TOTAL_KEYSPACE, S3_BUCKET_KEYSPACE,
+    STORAGE_BACKEND_KEYSPACE, STORAGE_CHECK_KEYSPACE, TABLE_BUCKET_KEYSPACE, TABLE_GROUP_KEYSPACE,
+    TABLE_MARKER_KEYSPACE, TABLE_RETIREMENT_KEYSPACE, TRANSITION_KEYSPACE,
+    TRANSITION_QUEUE_KEYSPACE, UPLOAD_INVENTORY_KEYSPACE, UPLOAD_KEYSPACE, USAGE_STATS_KEYSPACE,
 };
 use aruna_core::node::vault::{VaultEntry, VaultPurpose};
 use aruna_core::operation::{Operation, TransactionMode};
@@ -125,6 +127,8 @@ pub struct DeleteBucketOperation {
     table_deletes: Vec<(&'static str, Key)>,
     /// Rules that link this bucket whole to a provider bucket; they go with it.
     links: Vec<BackendImport>,
+    /// The group's rules of other buckets, whose provider buckets stay.
+    others: Vec<BackendImport>,
     /// A set deletion deletes only the member bucket of this binding.
     member: Option<DistributionBinding>,
     /// This node and its realm, set when the group members' notices about the bucket go too.
@@ -223,6 +227,7 @@ impl DeleteBucketOperation {
             key_deletes: Vec::new(),
             table_deletes: Vec::new(),
             links: Vec::new(),
+            others: Vec::new(),
             member: None,
             notices: None,
             notified: false,
@@ -433,7 +438,9 @@ impl DeleteBucketOperation {
     fn links_scanned(&mut self, values: Vec<(Key, Value)>, next: Option<Key>) -> Turn {
         for (_, value) in values {
             let rule = BackendImport::from_bytes(&value)?;
-            if rule.bucket == self.bucket && rule.mapped_bucket().is_some() {
+            if rule.bucket != self.bucket {
+                self.others.push(rule);
+            } else if rule.mapped_bucket().is_some() {
                 self.links.push(rule);
             }
         }
@@ -457,7 +464,8 @@ impl DeleteBucketOperation {
     }
 
     /// Drops the links with a removal mark for their rows. A provider bucket that Aruna created
-    /// on a `delete_empty` storage turns `deleting`, and its mark deletes it once it is empty.
+    /// on a `delete_empty` storage and no other rule uses turns `deleting`, and its mark deletes
+    /// it once it is empty.
     fn storages_read(&mut self, values: Vec<Option<Value>>) -> Turn {
         let group_id = self.group_id.ok_or(DeleteBucketError::DeleteBucketFailed)?;
         let mut writes: Vec<(&'static str, Key, Value)> = Vec::new();
@@ -471,6 +479,10 @@ impl DeleteBucketOperation {
             let buckets: Vec<String> = links
                 .filter_map(|rule| rule.mapped_bucket())
                 .filter(|bucket| record.deletes_empty(bucket))
+                .filter(|bucket| {
+                    let mut others = self.others.iter();
+                    !others.any(|rule| rule.uses_bucket(record.backend_id, bucket))
+                })
                 .map(str::to_string)
                 .collect();
             if buckets.is_empty() {
@@ -552,6 +564,13 @@ impl DeleteBucketOperation {
             (RENAME_TOTAL_KEYSPACE, bucket.clone().into()),
             (MIGRATION_AHEAD_KEYSPACE, bucket.clone().into()),
             (LINKED_JOB_KEYSPACE, bucket.clone().into()),
+            // A bucket created again under this name goes on with no change, move or check.
+            (TRANSITION_KEYSPACE, bucket.clone().into()),
+            (TRANSITION_QUEUE_KEYSPACE, bucket.clone().into()),
+            (COMPRESSION_MIGRATION_KEYSPACE, bucket.clone().into()),
+            (COMPRESSION_QUEUE_KEYSPACE, bucket.clone().into()),
+            (STORAGE_CHECK_KEYSPACE, bucket.clone().into()),
+            (CHECK_QUEUE_KEYSPACE, bucket.clone().into()),
             // A bucket created again under this name starts without its predecessor's count.
             (COVERAGE_COUNT_KEYSPACE, bucket.clone().into()),
             (COUNT_QUEUE_KEYSPACE, bucket.clone().into()),

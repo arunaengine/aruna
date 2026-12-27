@@ -246,6 +246,59 @@ async fn removes_encryption_settings() {
     }
 }
 
+// A bucket created again under the name goes on with no change, move or check of this one.
+#[tokio::test]
+async fn removes_bucket_jobs() {
+    use aruna_runner::testing::write_value;
+
+    let context = aruna_runner::testing::test_context(storage::memory::MemoryStorage::open());
+    let info = BucketInfo {
+        group_id: Ulid::from_bytes([6; 16]),
+        created_at: SystemTime::UNIX_EPOCH,
+        created_by: Default::default(),
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Compression::Off,
+        distribution: None,
+    };
+    let create = CreateBucketOperation::new("bucket-a".to_string(), info);
+    drive(create, &context).await.unwrap();
+    let spaces = [
+        TRANSITION_KEYSPACE,
+        TRANSITION_QUEUE_KEYSPACE,
+        COMPRESSION_MIGRATION_KEYSPACE,
+        COMPRESSION_QUEUE_KEYSPACE,
+        STORAGE_CHECK_KEYSPACE,
+        CHECK_QUEUE_KEYSPACE,
+    ];
+    let storage = &context.storage_handle;
+    for name in ["bucket-a", "bucket-b"] {
+        for space in spaces {
+            write_value(storage, space, name.as_bytes().to_vec(), vec![1]).await;
+        }
+    }
+    let delete = DeleteBucketOperation::new("bucket-a".to_string());
+    drive(delete, &context).await.unwrap();
+    for space in spaces {
+        let read = StorageEffect::Iter {
+            key_space: space,
+            prefix: None,
+            start: None,
+            limit: 10,
+            txn_id: None,
+        };
+        let Event::Storage(StorageEvent::IterResult { values, .. }) =
+            storage.send_storage_effect(read).await
+        else {
+            panic!("missing rows of {space}");
+        };
+        let left: Vec<&[u8]> = values.iter().map(|(key, _)| key.as_ref()).collect();
+        assert_eq!(left, [b"bucket-b"], "{space}");
+    }
+}
+
 #[tokio::test]
 async fn removes_table_rows() {
     // A table bucket's namespace markers and retirement rows go with it; another bucket whose
