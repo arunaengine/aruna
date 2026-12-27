@@ -63,6 +63,8 @@ mod take_tests;
 
 /// The storage layout that the first steps leave.
 const PREPARED_LAYOUT: u32 = 3;
+/// How a note begins that the operator should read at once. All others only stand in the report.
+const ATTENTION: &str = "ATTENTION:";
 /// Block cache of the old database; the 32 MiB default rereads a large index block for each link.
 const OLD_CACHE: u64 = 1 << 30;
 
@@ -163,10 +165,17 @@ pub async fn migrate_node(request: MigrateRequest, named: Option<Release>) -> Re
         }
         return Ok(());
     }
-    for note in &output.notes {
-        println!("- {note}");
+    for note in output
+        .notes
+        .iter()
+        .filter(|note| note.starts_with(ATTENTION))
+    {
+        println!("{note}");
     }
-    println!("This node is migrated, and each of its rows was compared.");
+    println!(
+        "This node is migrated, and each of its rows was compared. The report holds {} notes.",
+        output.notes.len()
+    );
     tell_end(&swap);
     Ok(())
 }
@@ -319,7 +328,7 @@ fn migrate_from(
     let open_changes = output.open_changes.clone();
     if let Some(stop) = store_part(&new, open_changes, &request.without, is_first)? {
         output.notes.push(format!(
-            "ATTENTION: if the other nodes know nothing more than this one, the realm stops at its \
+            "{ATTENTION} if the other nodes know nothing more than this one, the realm stops at its \
              first start: {stop}"
         ));
     }
