@@ -1107,7 +1107,7 @@ async fn rows(context: &DriverContext, space: &'static str, prefix: Vec<u8>) -> 
     }
 }
 
-// Cancel ends a run whose job never started, refuses an ended run, and delete waits for the end.
+// Cancel ends a run whose job never started, another one leaves it so, and delete waits for the end.
 #[tokio::test]
 async fn cancels_and_deletes() {
     let runs = runs().await;
@@ -1127,10 +1127,7 @@ async fn cancels_and_deletes() {
     let cancelled = drive(cancel, context).await.unwrap();
     assert_eq!(cancelled.state, RunState::Cancelled);
     let again = CancelRunOperation::new(&alice, queued.run_id, serving);
-    assert!(matches!(
-        drive(again, context).await,
-        Err(CatalogError::Conflict(_))
-    ));
+    assert_eq!(drive(again, context).await, Ok(cancelled));
 
     let delete = DeleteRunOperation::new(&alice, queued.run_id);
     assert_eq!(drive(delete, context).await, Ok(()));
@@ -3604,6 +3601,9 @@ async fn retains_local_pins() {
             assert!(entries[0].directory);
         }
         other => panic!("expected merged directory entry, got {other:?}"),
+    }
+}
+
 // A delivery that must not overwrite keeps the file of an earlier run, and the run that goes on
 // names that file as delivered, but not as made by itself. Where nothing lies it writes as always.
 #[tokio::test]
@@ -3646,9 +3646,6 @@ async fn keeps_published_file() {
     assert!(fresh.contains("hello/b.txt?version="), "{fresh}");
     assert!(stored_run(&runs, second.run_id).await.origin.is_some());
     assert_ne!(deliver(&second, "a.txt", (source(), false)).await, kept);
-}
-
-    }
 }
 
 // Delivering an empty output directory persists a folder marker visible to stat and list.
@@ -5147,6 +5144,55 @@ async fn cancel_stops_lost() {
     assert_eq!(cancelled.state, RunState::Cancelled);
     let job = drive(read_job_record(job_id), context).await.unwrap();
     assert_eq!(job.expect("the job").state, JobState::Cancelled);
+}
+
+// The node of a job may have missed the cancel of its run. Another cancel of the ended run sends
+// the stop again, while a run that ended otherwise has nothing to cancel.
+#[tokio::test]
+async fn cancels_again() {
+    use crate::jobs::store::row_calls::{insert_job, read_job_record};
+    use aruna_core::structs::execution::job::identity::JobState;
+    use aruna_core::structs::execution::job::input::JobPayload;
+    use aruna_core::structs::execution::job::local::JobRecord;
+
+    let runs = runs().await;
+    let (context, alice) = (&runs.fixture.context, runs.fixture.alice.clone());
+    let run_id = runs.started().await.run_id;
+    let probe = JobPayload::Probe {
+        steps: 1,
+        step_sleep_ms: 0,
+        fail_at: None,
+        panic_at: None,
+        cleanup_marker: None,
+    };
+    let job_id = JobId::from_bytes([12; 16]);
+    let job = JobRecord::new(job_id, probe, alice.user_id, runs.fixture.node, 1, 1, None);
+    drive(insert_job(&job), context).await.unwrap();
+    let mut record = stored_run(&runs, run_id).await;
+    let mut task = changed_task(&record, RunState::Cancelled);
+    (task.task_id, task.child_job_id) = (1, Some(job_id));
+    let change = ChangeRunOperation::new(run_id, vec![RunChange::Task(Box::new(task))]);
+    drive(change, context).await.unwrap();
+
+    (record.local_only, record.attempts) = (true, 1);
+    for (state, stopped) in [
+        (RunState::Failed, false),
+        (RunState::Cancelled, true),
+        (RunState::Cancelled, true),
+    ] {
+        record.state = state;
+        let (key, row) = (run_key(run_id).to_vec(), record.to_bytes().unwrap());
+        write(context, WORKFLOW_RUN_KEYSPACE, key, row).await;
+        let cancel = CancelRunOperation::new(&alice, run_id, runs.serving());
+        match drive(cancel, context).await {
+            Ok(run) => assert!(stopped && run.state == RunState::Cancelled, "{state:?}"),
+            Err(CatalogError::Conflict(_)) => assert!(!stopped, "{state:?} is refused"),
+            Err(error) => panic!("{state:?}: {error}"),
+        }
+        let job = drive(read_job_record(job_id), context).await.unwrap();
+        let ended = job.expect("the job").state == JobState::Cancelled;
+        assert_eq!(ended, stopped, "{state:?}");
+    }
 }
 
 // Cancelling a continued run stops both current tasks and leftover side tasks (including a
