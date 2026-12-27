@@ -163,10 +163,15 @@ fn mark_retries_conflict() {
     };
     let mut mark = HolderReadOperation::new(recipient(), read);
     mark.first().unwrap();
-    let Ok(Next::Call(IoCall::Child(mut sub))) = mark.next(page(vec![named.clone()], None)) else {
-        panic!("a retrying mark child");
+    let marking = mark.next(page(vec![named.clone()], None));
+    let Ok(Next::Call(IoCall::Child(mut marking))) = marking else {
+        panic!("a mark child");
     };
 
+    // Each page is a transaction of its own, which the marking runs as a child.
+    let Some(Effect::SubOperation(mut sub)) = marking.start().pop() else {
+        panic!("a retrying page");
+    };
     let effects = sub.start();
     assert!(matches!(
         effects.as_slice(),
@@ -225,7 +230,9 @@ fn mark_retries_conflict() {
         sequence: 1,
     }));
     assert!(sub.is_complete());
-    let Event::Child(outcome) = sub.finalize() else {
+    marking.step(sub.finalize());
+    assert!(marking.is_complete());
+    let Event::Child(outcome) = marking.finalize() else {
         panic!("a child outcome");
     };
     assert_eq!(
