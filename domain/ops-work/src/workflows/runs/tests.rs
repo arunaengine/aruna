@@ -3832,6 +3832,101 @@ async fn delivers_to_distributed() {
     }
 }
 
+// A member of a split bucket knows only the files of its own part. So no run sees a part of a folder,
+// and none starts whose results belong to another node.
+#[tokio::test]
+async fn refuses_split_folders() {
+    use super::data::{DataCall, ReadDataOperation};
+    use aruna_core::keyspaces::{DISTRIBUTION_KEYSPACE, S3_BUCKET_KEYSPACE};
+    use aruna_core::structs::storage::blob::BucketInfo;
+    use aruna_ops_data::distribution::test_record::{binding, replicated};
+    use aruna_runner::testing::read_value;
+
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    seed_object(&runs, "results", "a/one.txt", Ulid::from_bytes([84; 16])).await;
+    let run = runs.started().await;
+    let name = b"results".to_vec();
+    let row = read_value(&context.storage_handle, S3_BUCKET_KEYSPACE, name.clone()).await;
+    let mut bucket = BucketInfo::from_bytes(&row.unwrap()).unwrap();
+    // Split at "m". With a copy on the other member, both know every file.
+    let mut join = async |member, copies| {
+        let (snapshot, set) = replicated(true, copies);
+        let id = snapshot.set_id().to_bytes().to_vec();
+        write(context, DISTRIBUTION_KEYSPACE, id, set).await;
+        bucket.distribution = Some(binding(&snapshot, member, 5));
+        let row = bucket.to_bytes().unwrap();
+        write(context, S3_BUCKET_KEYSPACE, name.clone(), row).await;
+    };
+    let ask = async |call: DataCall| {
+        let read = ReadDataOperation::new(run.clone(), runs.fixture.node, call);
+        drive(read, context).await.unwrap()
+    };
+    let list = |address: &str| DataCall::List {
+        address: address.into(),
+    };
+    let stat = |address: &str| DataCall::Stat {
+        address: address.into(),
+    };
+    let start = async |values: Value, prefix: &str| {
+        let mut request = runs.request(None, values);
+        request.output.as_mut().unwrap().prefix = prefix.into();
+        runs.start(&runs.fixture.alice, request).await.map(drop)
+    };
+    let refused = |answer: HostRpcResult| match answer {
+        HostRpcResult::Failed(error) => assert!(error.to_string().contains("on other nodes")),
+        other => panic!("{other:?}"),
+    };
+
+    join(1, 0).await;
+    let HostRpcResult::StorageList { entries } = ask(list("s3://results/a/")).await else {
+        panic!("the own part is listed");
+    };
+    assert_eq!(entries.len(), 1);
+    let missing = HostRpcResult::StorageStat { entry: None };
+    assert_eq!(ask(stat("s3://results/a/none.txt")).await, missing);
+    for call in [
+        list("s3://results/"),
+        list("s3://results/z/"),
+        stat("s3://results/z/two.txt"),
+        stat("s3://results/z"),
+    ] {
+        refused(ask(call).await);
+    }
+    start(json!({ "reads": "s3://results/a/" }), "hello")
+        .await
+        .unwrap();
+    for reads in ["s3://results/", "s3://results/z/", "s3://results/z/two.txt"] {
+        let started = start(json!({ "reads": reads }), "hello").await;
+        assert!(
+            matches!(&started, Err(CatalogError::Unsupported(text)) if text.contains("on other nodes")),
+            "{reads}: {started:?}"
+        );
+    }
+    for prefix in ["", "z", "zebra/out/"] {
+        let started = start(json!({}), prefix).await;
+        assert!(
+            matches!(&started, Err(CatalogError::Invalid(text)) if text.contains("another node")),
+            "{prefix}: {started:?}"
+        );
+    }
+
+    join(2, 1).await;
+    for folder in ["s3://results/", "s3://results/a/", "s3://results/z/"] {
+        let answer = ask(list(folder)).await;
+        assert!(
+            matches!(answer, HostRpcResult::StorageList { .. }),
+            "{folder}"
+        );
+    }
+    start(json!({ "reads": "s3://results/" }), "z")
+        .await
+        .unwrap();
+    // A copy takes no writes.
+    let started = start(json!({}), "hello").await;
+    assert!(matches!(started, Err(CatalogError::Invalid(_))));
+}
+
 // Delivering an empty output directory persists a folder marker visible to stat and list.
 #[tokio::test]
 async fn delivers_empty_dir() {

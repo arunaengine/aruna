@@ -26,10 +26,13 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::hint::mint_version;
+use aruna_core::structs::storage::distribution::route::ReadRoute;
 use aruna_core::structs::storage::link::LinkTarget;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
 use aruna_core::structs::storage::origin::VersionOrigin;
 use aruna_core::structs::storage::routing::{NodeRouting, RoutingSnapshot};
+use aruna_ops_data::distribution::guard::GuardError;
+use aruna_ops_data::distribution::routing::route_read;
 use aruna_ops_data::replication::bao_read::BaoReadOutput;
 use aruna_ops_data::s3::object::get::{
     GetObjectError, GetObjectInput, GetObjectOperation, GetObjectResult, LinkedVersion,
@@ -410,6 +413,21 @@ pub(crate) fn refusal(error: CatalogError, address: &str) -> Result<ContractErro
     }
 }
 
+/// Refuses a folder of a distributed bucket unless this node knows every file below it, so that
+/// a run never goes on with a part of them.
+pub(super) fn whole_folder(result: IoResult, address: &str) -> Result<(), CatalogError> {
+    match result.child::<ReadRoute, GuardError>()? {
+        Ok(ReadRoute::Local { catching_up: false }) => Ok(()),
+        Ok(ReadRoute::Local { catching_up: true }) => Err(CatalogError::Unavailable(format!(
+            "This node still copies the list of {address}. Try again later."
+        ))),
+        Ok(ReadRoute::Holder { .. }) => Err(CatalogError::Unsupported(format!(
+            "Files of {address} lie on other nodes. A run cannot read them yet."
+        ))),
+        Err(error) => Err(CatalogError::Unavailable(error.to_string())),
+    }
+}
+
 /// A read-only data call of the coordinator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataCall {
@@ -436,6 +454,8 @@ pub struct ReadDataOperation {
     call: DataCall,
     reported_version: Option<Ulid>,
     entries: Vec<ListEntry>,
+    /// This node knows every file of the folder, as asked for a distributed bucket.
+    whole: bool,
     step: Option<ReadStep>,
 }
 
@@ -458,6 +478,7 @@ enum ReadStep {
     Access(Target),
     Encryption(Target, Box<BucketInfo>),
     Head(Target, Box<BucketInfo>),
+    Whole(Target, Box<BucketInfo>),
     Folder(Target, Box<BucketInfo>),
     List(Target, Box<BucketInfo>),
     Filter(Box<ListState>),
@@ -606,6 +627,16 @@ impl Operation for ReadDataOperation {
                 self.accessed(target, *info)
             }
             ReadStep::Head(target, info) => self.headed(target, *info, result),
+            ReadStep::Whole(target, info) => match whole_folder(result, self.call.address()) {
+                Ok(()) => {
+                    self.whole = true;
+                    self.accessed(target, *info)
+                }
+                Err(CatalogError::Unsupported(text)) => {
+                    Self::failed(ContractError::unsupported(text))
+                }
+                Err(error) => Err(error),
+            },
             ReadStep::Folder(target, info) => self.listed(target, *info, true, result),
             ReadStep::List(target, info) => self.listed(target, *info, false, result),
             ReadStep::Filter(state) => self.filtered(*state, result),
@@ -641,8 +672,19 @@ impl ReadDataOperation {
             call,
             reported_version: None,
             entries: Vec::new(),
+            whole: false,
             step: None,
         }
+    }
+
+    /// Asks once whether this node knows every file below the target, which a distributed bucket
+    /// may keep on other nodes.
+    fn ask_whole(&mut self, target: &Target, info: &BucketInfo) -> Option<IoCall> {
+        let binding = info.distribution.as_ref();
+        let binding = binding.filter(|_| !target.owned && !self.whole)?;
+        let ask = route_read(binding, &folder(&target.key), true);
+        self.step = Some(ReadStep::Whole(target.clone(), Box::new(info.clone())));
+        Some(IoCall::child(ask))
     }
 
     fn failed(error: ContractError) -> ReadNext {
@@ -661,6 +703,9 @@ impl ReadDataOperation {
                 Ok(Next::Call(IoCall::child(head)))
             }
             DataCall::List { .. } => {
+                if let Some(ask) = self.ask_whole(&target, &info) {
+                    return Ok(Next::Call(ask));
+                }
                 if !target.owned
                     && remote::has_captured_dir(
                         &self.run,
@@ -765,6 +810,9 @@ impl ReadDataOperation {
                 | HeadObjectError::NoSuchVersion
                 | HeadObjectError::DeleteMarker,
             ) if target.version.is_none() => {
+                if let Some(ask) = self.ask_whole(&target, &info) {
+                    return Ok(Next::Call(ask));
+                }
                 if !target.owned
                     && remote::has_captured_dir(
                         &self.run,
