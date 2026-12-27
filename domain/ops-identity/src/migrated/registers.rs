@@ -22,6 +22,7 @@ use aruna_core::sync_checks::validate_register_upsert;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use ulid::Ulid;
 
 /// The keyspaces of the writes.
 pub const REGISTER_SPACES: [&str; 3] = [
@@ -102,6 +103,10 @@ impl RegisterWrite {
 
     pub fn author(&self) -> NodeId {
         self.stamp.node_id
+    }
+
+    pub fn write_id(&self) -> Ulid {
+        self.stamp.write_id
     }
 }
 

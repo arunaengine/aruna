@@ -318,14 +318,14 @@ async fn readyz_reports_waiting() {
     let readiness = Readiness::new();
     let ops = MonitoringState::new(ctx, Arc::new(NodeMetrics::new()), readiness.clone());
     let router = router(ops);
-    readiness.set_waiting(true);
+    readiness.set_waiting(Some(StartWait::Restored));
     let (status, body) = request(&router, "/readyz").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let reason = "restored node has not caught up with the other nodes";
     assert!(body.contains(reason), "{body}");
     let (status, _) = request(&router, "/healthz").await;
     assert_eq!(status, StatusCode::OK);
-    readiness.set_waiting(false);
+    readiness.set_waiting(None);
     readiness.set_ready();
     let (_, body) = request(&router, "/readyz").await;
     assert!(!body.contains(reason), "{body}");

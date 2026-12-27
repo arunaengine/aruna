@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use aruna::inbound::initialize_held_holder;
-use aruna_api::monitoring::Readiness;
+use aruna_api::monitoring::{Readiness, StartWait};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::DOCUMENT_LIFECYCLE_KEYSPACE;
 use aruna_core::metadata::api::UpdateDocumentMutation;
@@ -695,7 +695,7 @@ async fn waiting_holders_refuse() -> TestResult<()> {
     wait_until("the dataset is read", outside.0, answers).await?;
 
     let (readiness, shutdown) = (Readiness::new(), Shutdown::new());
-    readiness.set_waiting(true);
+    readiness.set_waiting(Some(StartWait::Restored));
     for holder in &holders {
         initialize_held_holder(
             realm.find(*holder).context.clone(),
@@ -707,7 +707,7 @@ async fn waiting_holders_refuse() -> TestResult<()> {
         );
     }
     assert_eq!(reads().await, Err(MetadataApiError::ServiceUnavailable));
-    readiness.set_waiting(false);
+    readiness.set_waiting(None);
     wait_until("the dataset is read again", outside.0, answers).await?;
     shutdown
         .drain(crate::convergence::NO_PROGRESS_TIMEOUT)

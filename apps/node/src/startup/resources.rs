@@ -215,7 +215,8 @@ pub(crate) async fn acquire(
     let storage_handle = open_storage(&settings)?;
     // Before an operation reads a row or a task starts, so no row of another layout loads.
     super::layout::check_layout(&storage_handle, &settings.storage_path).await?;
-    let old_stores = super::layout::old_stores(&settings).map_err(ResolveError::from)?;
+    let old_stores = super::layout::old_stores(&settings, storage_handle.database().as_ref());
+    let old_stores = old_stores.map_err(ResolveError::from)?;
     // The node runtime always exists here; a missing one is a concrete startup
     // error, never a scheduler-less handle that only looks started.
     let task_handle = TaskHandle::try_new().map_err(std::io::Error::other)?;
@@ -642,6 +643,11 @@ async fn fill(
         net_handle.peer_metrics().register(&acquired.metrics);
     }
     checkpoint(StartupStage::Ops)?;
+    stopped(stop)?;
+
+    // All further steps read rights, users and settings, which a migrated realm decides first.
+    let capabilities = &config.node_capabilities;
+    super::meeting::meet_realm(&driver_ctx, capabilities, &acquired.readiness, stop).await?;
     stopped(stop)?;
 
     // A rebuild is the only local evidence that counters were not carried over. It runs in

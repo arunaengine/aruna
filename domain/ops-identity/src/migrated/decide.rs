@@ -311,14 +311,14 @@ impl Decision {
                 keep_runs(state, decider, new_event(), &mut differences.added)?;
             }
             let actor = decider_actor(decider, config.realm_id);
-            withhold(state, nodes, &actor, &mut new_event)?;
+            let denied = withhold(state, nodes, &actor, &mut new_event)?;
             let nodes_before = nodes.iter().zip(&before);
-            if let Some(op) = lost_administrator(state, &off, nodes_before)? {
+            if let Some(op) = lost_administrator(state, (&off, &denied), nodes_before)? {
                 let applied = state.apply_operation(&actor, op, new_event());
                 applied.map_err(|error| refused(error.to_string()))?;
                 differences.added.push(format!(
-                    "{}: the nodes removed or switched off different administrators, so its owner or \
-                     the one appointed last keeps the role",
+                    "{}: the nodes removed, refused or switched off all its administrators, so its \
+                     owner or the one appointed last has the role",
                     document_name(state)
                 ));
             }
@@ -419,13 +419,14 @@ fn shared_role(roles: &[&Role]) -> Role {
 }
 
 /// Takes back each role and membership that a node had refused, unless that node only lacked the
-/// group. The owner of a group and the nodes of the realm stay, and the report names them.
+/// group, and answers these memberships. The owner of a group and the nodes of the realm stay, and
+/// the report names them.
 fn withhold(
     joined: &mut AdminDocumentState,
     nodes: &[NodePart],
     actor: &Actor,
     new_event: &mut impl FnMut() -> NewEvent,
-) -> Result<(), DecisionError> {
+) -> Result<BTreeSet<(RoleId, UserId)>, DecisionError> {
     let empty = AdminDocumentState::new(joined.target.clone());
     let mut denied = BTreeSet::new();
     for node in nodes {
@@ -440,8 +441,8 @@ fn withhold(
         denied.extend(joined.refused_paths(held.unwrap_or(&empty), &changes));
     }
     let of_group = matches!(joined.target, AdminDocumentTarget::Group { .. });
-    for path in denied {
-        let op = match (assignment(&path), parse_group_role(&path)) {
+    for path in &denied {
+        let op = match (assignment(path), parse_group_role(path)) {
             (Some((role_id, user_id)), _) if of_group => {
                 AdminDocumentOperation::GroupAssignmentRemoved { role_id, user_id }
             }
@@ -454,7 +455,7 @@ fn withhold(
         (joined.apply_operation(actor, op, new_event()))
             .map_err(|error| refused(error.to_string()))?;
     }
-    Ok(())
+    Ok(denied.iter().filter_map(|path| assignment(path)).collect())
 }
 
 /// The node `decider` as the author of what the decision adds.
@@ -529,13 +530,12 @@ fn off_before(
     Ok(before)
 }
 
-/// The change that keeps an administrator for a group that would have none any more, where accounts
-/// that are `off` do not count. Each node kept one, but the old release did not note whom a removal
-/// took, so none of them stays by the joining. Refuses this for the realm itself: its administrator
-/// is found on the old release. Beside each node stand the accounts that were off there.
+/// The change that keeps an administrator for a group that has none after the joining, where accounts
+/// that are `off` and `denied` memberships do not count: the last one would stay by itself. Refuses
+/// this for the realm itself. Beside each node stand the accounts that were off there.
 fn lost_administrator<'a>(
     joined: &AdminDocumentState,
-    off: &BTreeSet<UserId>,
+    (off, denied): (&BTreeSet<UserId>, &BTreeSet<(RoleId, UserId)>),
     nodes: impl Iterator<Item = (&'a NodePart, &'a BTreeSet<UserId>)>,
 ) -> Result<Option<AdminDocumentOperation>, DecisionError> {
     let administrators = |values: Values, off: &BTreeSet<UserId>| -> Vec<(RoleId, UserId)> {
@@ -561,14 +561,20 @@ fn lost_administrator<'a>(
             }
         }
     }
-    let is_lost = joined.group_deletion().is_none()
-        && !earlier.is_empty()
-        && administrators(new_values(joined, joined), off).is_empty();
-    if !is_lost {
+    let now = administrators(new_values(joined, joined), off);
+    let is_lost = joined.group_deletion().is_none() && now.iter().all(|held| denied.contains(held));
+    let Some((_, first, _)) = earlier.first().copied().filter(|_| is_lost) else {
         return Ok(None);
-    }
-    earlier.retain(|(_, _, user_id)| !off.contains(user_id));
+    };
+    let counts =
+        |role_id, user_id| !off.contains(&user_id) && !denied.contains(&(role_id, user_id));
+    earlier.retain(|(_, role_id, user_id)| counts(*role_id, *user_id));
     let owner = joined.materialized_group_owner();
+    if earlier.is_empty() {
+        // Nobody is left who had the role, so only the owner can take it over.
+        let owner = owner.filter(|owner| counts(first, *owner));
+        earlier.extend(owner.map(|owner| (None, first, owner)));
+    }
     let last = earlier
         .into_iter()
         .max_by_key(|(since, role_id, user_id)| (Some(*user_id) == owner, *since, *role_id));
@@ -579,12 +585,12 @@ fn lost_administrator<'a>(
                 user_id,
             }))
         }
-        // All of them are switched off, so the group stays as it is.
+        // Nobody could take the role over, so the group stays as it is.
         (None, AdminDocumentTarget::Group { .. }) => Ok(None),
         _ => Err(refused(format!(
             "{} would have no administrator with an active account any more, since the nodes \
-             removed or switched off different ones. Start the old release on the old folders, make \
-             somebody an administrator there and migrate all nodes again",
+             removed, refused or switched off different ones. Start the old release on the old \
+             folders, make somebody an administrator there and migrate all nodes again",
             document_name(joined)
         ))),
     }
@@ -606,3 +612,7 @@ pub fn whole_config(state: &AdminDocumentState) -> Option<RealmConfigDocument> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+#[path = "decide_tests.rs"]
+mod tests;

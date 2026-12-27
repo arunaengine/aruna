@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use aruna_api::monitoring::Readiness;
+use aruna_api::monitoring::{Readiness, StartWait};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
@@ -36,7 +36,7 @@ pub(crate) async fn note_hold(driver_ctx: &DriverContext, readiness: &Readiness)
         answer,
         Event::Storage(StorageEvent::ReadResult { value: None, .. })
     );
-    readiness.set_waiting(!is_free);
+    readiness.set_waiting((!is_free).then_some(StartWait::Restored));
 }
 
 /// Returns once the node may open its ports, or once `stop` was requested.
@@ -64,7 +64,7 @@ pub(crate) async fn await_start(
         };
         match gap {
             Ok(None) => {
-                readiness.set_waiting(false);
+                readiness.set_waiting(None);
                 info!("The restored node caught up with the other nodes and opens its ports");
                 return;
             }
