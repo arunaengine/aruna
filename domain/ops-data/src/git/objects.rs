@@ -23,12 +23,13 @@ use tracing::debug;
 use ulid::Ulid;
 
 use super::calls::{git_call, git_event};
-use super::records::{InsertRowOperation, LoadRowOperation, SyncedOperation};
+use super::records::{InsertRowOperation, LoadRowOperation, RemoveRowOperation, SyncedOperation};
 use super::{GitError, records};
 use crate::s3::bucket::create::{CreateBucketError, CreateBucketOperation};
 use crate::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
+use crate::s3::object::lookup::{FoundVersion, VersionLookup, VersionLookupError};
 use crate::s3::object::put::{
     PutObjectConfig, PutObjectError, PutObjectInput, PutObjectOperation, PutObjectResult,
 };
@@ -158,6 +159,31 @@ impl Operation for EnsureBucketOperation {
 /// This node's own copy of content with `sha256`, if it has stored one.
 pub(super) fn copy(document: &Document, sha256: &str) -> LoadRowOperation<StoredObject> {
     records::load(LOCAL_OBJECTS, index_key(document, sha256))
+}
+
+/// Forgets this node's copy of content, once its version was deleted for good.
+pub(super) fn forget(document: &Document, sha256: &str) -> RemoveRowOperation {
+    records::remove(LOCAL_OBJECTS, index_key(document, sha256))
+}
+
+/// Asks whether this node still stores the exact version of `object`.
+pub(super) fn stored_call(object: &StoredObject) -> IoCall {
+    let (bucket, key) = (object.bucket.clone(), object.key.clone());
+    IoCall::child(VersionLookup::new(
+        bucket,
+        key,
+        Some(object.version_id),
+        false,
+    ))
+}
+
+/// The answer of a [`stored_call`]; a read that only fails for now proves no absence.
+pub(super) fn stored_answer(result: IoResult) -> Result<bool, GitError> {
+    match result.child::<FoundVersion, VersionLookupError>()? {
+        Ok(_) => Ok(true),
+        Err(VersionLookupError::NoSuchKey | VersionLookupError::NoSuchVersion) => Ok(false),
+        Err(_) => Err(GitError::Unavailable),
+    }
 }
 
 /// What the pending call of storing content answers.
