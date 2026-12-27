@@ -1013,6 +1013,7 @@ fn run_record(restrictions: Option<Vec<PathRestriction>>) -> WorkflowRunRecord {
         automation: None,
         applet: None,
         session: None,
+        storage_rules: Vec::new(),
     }
 }
 

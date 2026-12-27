@@ -692,6 +692,7 @@ async fn deliver_outputs(
     let deliveries = store
         .deliveries(run_id)
         .map_err(|error| ContractError::internal(format!("read deliveries: {error}")))?;
+    let deliveries = store.counting(deliveries);
     let plan = plan_outputs(root, &canonical_root, &deliveries, outputs.as_deref())?;
     let mut receipts = Receipts::default();
     let mut dir_sample: HashMap<String, (String, String)> = HashMap::new();
@@ -718,6 +719,7 @@ async fn deliver_outputs(
         let call = HostRpcRequest::DeliverOutput {
             source_ref,
             target_path: item.target_path.clone(),
+            create_only: item.raw_targets.iter().any(|key| store.keeps(&key.path)),
         };
         let location = match rpc.call(call).await? {
             HostRpcResult::Delivered { location } => location,
@@ -751,6 +753,7 @@ async fn deliver_outputs(
             let call = HostRpcRequest::DeliverOutput {
                 source_ref: String::new(),
                 target_path: format!("{}/", dir.target_path.trim_end_matches('/')),
+                create_only: dir.raw_targets.iter().any(|path| store.keeps(path)),
             };
             match rpc.call(call).await? {
                 HostRpcResult::Delivered { location } => {

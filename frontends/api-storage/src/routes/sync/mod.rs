@@ -42,7 +42,7 @@ use aruna_ops_data::replication::sync_relationship::list::ListRelationshipsOpera
 use aruna_ops_data::replication::sync_relationship::remove::RemoveOutgoingOperation;
 use aruna_ops_data::replication::sync_relationship::store::StoreRelationshipOperation;
 use aruna_ops_data::replication::sync_relationship::{
-    SyncRelationshipDirection, SyncRelationshipError,
+    SyncRelationshipDirection, SyncRelationshipError, blocks_create,
 };
 use aruna_runner::driver::{drive, drive_retry};
 use axum::extract::{Path, Query, State};
@@ -291,6 +291,11 @@ node checks WRITE on the target bucket before it accepts its half of the relatio
 
 **Limits**
 - Source and target must differ.
+- A second relationship with the same source, target and mode is refused with 409. One that failed
+  because its creator lost the access does not count for anybody else: the files it linked keep
+  their names and versions and are linked again through the new relationship. `reference` mode does
+  so at once; a `continuous` one with `preserve` needs one run of the new relationship for it. The
+  older relationship cannot be resumed while the new one exists.
 - Bucket names must be non-empty and free of `/`, and workspace buckets are refused.
 - A bucket stored on several nodes is refused as source and as target. A distributed bucket with
   one member node is refused as target only.
@@ -361,7 +366,7 @@ node checks WRITE on the target bucket before it accepts its half of the relatio
             )
         ),
         (status = 404, description = "The source bucket is unknown to this node, or the target node does not know the target bucket", body = ErrorResponse),
-        (status = 409, description = "An enabled relationship with the same source, target and mode already exists, or the source or target bucket is stored on several nodes", body = ErrorResponse),
+        (status = 409, description = "A relationship with the same source, target and mode already exists, or the source or target bucket is stored on several nodes", body = ErrorResponse),
         (status = 502, description = "The target node could not be reached to store its mirror; nothing was created, a partial mirror is repaired in the background, and the caller may retry", body = ErrorResponse),
         (status = 503, description = "This node has no readable record of the members of the source bucket yet; the caller may retry", body = ErrorResponse)
     ),
@@ -436,17 +441,6 @@ pub async fn create_sync(
         Some(request.source.bucket.clone()),
     )
     .await?;
-    if existing.iter().any(|relationship| {
-        relationship.state != SyncState::Detached
-            && relationship.source == source
-            && relationship.target == target
-            && relationship.mode == mode
-    }) {
-        return Err(ServerError::Conflict(
-            "sync relationship already exists".to_string(),
-        ));
-    }
-
     let relationship = SyncRelationship {
         id: Ulid::generate(),
         source,
@@ -460,6 +454,10 @@ pub async fn create_sync(
         state: SyncState::Enabled,
         status: SyncStatusSnapshot::default(),
     };
+    let mut existing = existing.iter();
+    if existing.any(|existing| blocks_create(existing, &relationship)) {
+        return Err(SyncRelationshipError::Duplicate.into());
+    }
     let context = state.get_ctx();
     drive(
         MirrorRecordOperation::stage(relationship.clone(), SyncMirrorIntent::Reconcile),
@@ -804,7 +802,7 @@ creator may change a relationship, and READ on the source bucket is checked as w
         (status = 400, description = "Malformed body, the path segment is not a valid relationship ULID, or the relationship is in reference mode and the request asked for anything other than preserve", body = ErrorResponse),
         (status = 403, description = "Token from another realm or path-restricted, the relationship was created by another user, or no READ on the source bucket", body = ErrorResponse),
         (status = 404, description = "This node holds no source-side relationship with that id, or the source bucket has gone", body = ErrorResponse),
-        (status = 409, description = "The target bucket is stored on several nodes and takes no sync; the relationship can only be deleted", body = ErrorResponse),
+        (status = 409, description = "The target bucket is stored on several nodes and takes no sync, so the relationship can only be deleted; or it would be enabled again while another one has the same source, target and mode", body = ErrorResponse),
         (status = 500, description = "The change could not be stored, or a resume stored the new state but failed to queue its catch-up backfill; that backfill is then queued with the run endpoint", body = ErrorResponse),
         (status = 502, description = "The target node could not be reached to update its mirror; the stored handling is unchanged and the caller may retry", body = ErrorResponse)
     ),
@@ -824,7 +822,8 @@ pub async fn update_sync(
     ensure_creator(&auth, &relationship)?;
     ensure_source_read(&state, &auth, &relationship).await?;
 
-    let was_enabled = relationship.state == SyncState::Enabled;
+    let before = relationship.state.clone();
+    let was_enabled = before == SyncState::Enabled;
     let mut changed = false;
     if let Some(requested) = request.reference_handling {
         let handling = ReferenceHandling::from(requested);
@@ -845,6 +844,10 @@ pub async fn update_sync(
         let mut response = map_relationship(&relationship);
         annotate(&state, &mut response).await?;
         return Ok(Json(response));
+    }
+    // A paused one counts like an enabled one, so it may not come back beside another either.
+    if !was_enabled && relationship.state != before {
+        refuse_double(&state, &relationship).await?;
     }
     let source_group_id = bucket_info(
         &state,
@@ -874,17 +877,15 @@ pub async fn update_sync(
         let _ = drive(KickRepairOperation::new(), &context).await;
         return Err(error);
     }
-    let updated = match store_relationship(
-        &state,
-        relationship.clone(),
-        SyncRelationshipDirection::Outgoing,
-    )
-    .await
-    {
+    let store = StoreRelationshipOperation::update(relationship, before);
+    let updated = match drive(store, &context).await {
         Ok(updated) => updated,
         Err(error) => {
             let _ = drive(KickRepairOperation::new(), &context).await;
-            return Err(error);
+            return Err(match error {
+                SyncRelationshipError::NotFound => ServerError::NotFound,
+                error => ServerError::InternalError(error.into()),
+            });
         }
     };
     clear_repair(&state, &updated, SyncMirrorIntent::Reconcile).await;
@@ -937,7 +938,7 @@ creator may run a relationship, and READ on the source bucket is checked as well
         (status = 400, description = "The path segment is not a valid relationship ULID, or the stored relationship has no usable source bucket", body = ErrorResponse),
         (status = 403, description = "Token from another realm or path-restricted, the relationship was created by another user, or no READ on the source bucket", body = ErrorResponse),
         (status = 404, description = "This node holds no source-side relationship with that id, or the source bucket has gone", body = ErrorResponse),
-        (status = 409, description = "The relationship is paused; resume it before starting a run", body = ErrorResponse),
+        (status = 409, description = "The relationship is paused, so resume it before starting a run; or it failed and another one has the same source, target and mode by now", body = ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -957,6 +958,7 @@ pub async fn run_sync(
         ));
     }
     if matches!(relationship.state, SyncState::Failed { .. }) {
+        refuse_double(&state, &relationship).await?;
         relationship.state = SyncState::Enabled;
         relationship.status.last_error = None;
         relationship.status.counters.consecutive_failures = 0;
@@ -1412,6 +1414,18 @@ fn filter_relationships(
         })
         .map(|relationship| map_relationship(&relationship))
         .collect()
+}
+
+/// Refuses to switch `relationship` on again while another one does the same, as after somebody
+/// else made the sync again while its creator had no access.
+async fn refuse_double(state: &ServerState, relationship: &SyncRelationship) -> ServerResult<()> {
+    let bucket = relationship.source.bucket().map(str::to_string);
+    let others = list_relationships(state, SyncRelationshipDirection::Outgoing, bucket).await?;
+    let mut others = others.iter().filter(|other| other.id != relationship.id);
+    match others.any(|other| blocks_create(other, relationship)) {
+        true => Err(SyncRelationshipError::Duplicate.into()),
+        false => Ok(()),
+    }
 }
 
 /// Applies a requested state and reports whether anything changed. Resuming a

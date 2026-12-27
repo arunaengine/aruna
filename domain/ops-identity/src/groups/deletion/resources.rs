@@ -36,11 +36,11 @@ use crate::secrets::owner::WriterView;
 const MAX_NAMED: usize = 5;
 const PAGE_ROWS: usize = 128;
 
+// Harvest sources are left out: they are dead without their connector and its running jobs.
 const TABLES: &[(&str, &str, bool)] = &[
     (METADATA_INDEX_KEYSPACE, "metadata documents", true),
     (SOURCE_INDEX_KEYSPACE, "source connectors", true),
     (CONNECTOR_INDEX_KEYSPACE, "repository connectors", true),
-    (HARVEST_SOURCE_KEYSPACE, "harvest sources", true),
     (S3_BUCKET_KEYSPACE, "S3 buckets", false),
     (STORAGE_BACKEND_KEYSPACE, "storage backends", false),
     (USER_ACCESS_KEYSPACE, "active S3 access keys", false),
@@ -394,6 +394,24 @@ mod tests {
         assert_eq!(kinds, ["metadata documents", "source connectors"]);
     }
 
+    #[test]
+    fn sources_never_block() {
+        let group_id = ulid::Ulid::from_bytes([1u8; 16]);
+        let mut check = EmptyCheck::new(group_id, realm(), node(1), SystemTime::UNIX_EPOCH);
+        let mut call = Some(check.call());
+        while let Some(IoCall::Page { space, .. }) = call {
+            let left = (space == HARVEST_SOURCE_KEYSPACE)
+                .then(|| (Key::from(group_id.to_bytes().to_vec()), vec![0].into()));
+            call = check
+                .take(IoResult::Page {
+                    rows: left.into_iter().collect(),
+                    next: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(call, None);
+    }
+
     fn bucket(group_id: GroupId) -> aruna_core::types::Value {
         BucketInfo {
             group_id,
@@ -429,12 +447,12 @@ mod tests {
         let group_id = ulid::Ulid::from_bytes([1u8; 16]);
         let mut check = EmptyCheck::new(group_id, realm(), node(1), SystemTime::UNIX_EPOCH);
         let empty = || page(&[], None);
-        let mut events = vec![empty(), empty(), empty(), empty()];
+        let mut events = vec![empty(), empty(), empty()];
         events.push(page(first, paged.then_some("p1")));
         if paged {
             events.push(page(second, None));
         }
-        events.extend((5..TABLES.len()).map(|_| empty()));
+        events.extend((4..TABLES.len()).map(|_| empty()));
         let mut result = Ok(None);
         for event in events {
             result = check.take(event);

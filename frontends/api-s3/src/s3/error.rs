@@ -748,7 +748,12 @@ fn staging_source_error(error: StagingSourceError) -> S3Error {
             s3_error!(NoSuchKey, "The referenced source object does not exist.")
         }
         StagingSourceError::AccessDenied => {
-            s3_error!(AccessDenied, "Access to the referenced source was denied.")
+            s3_error!(
+                AccessDenied,
+                "Access to the source of this linked file was denied. If a sync made the link, the \
+                 person who made it has no access any more. Somebody who may read the source and \
+                 write here can make the same sync again."
+            )
         }
         err => s3_error!(ServiceUnavailable, "{}", err),
     }

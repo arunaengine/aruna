@@ -816,7 +816,7 @@ async fn foreign_arn_located() {
 async fn unheld_copy_skipped() {
     // A copy whose bucket key the caller lacks does not stop an export into another realm from
     // reading another copy; only when none opens does the job fail with the holder message.
-    let (node, _, viewer, candidates) = two_copies().await;
+    let (node, owner, viewer, candidates) = two_copies().await;
     let ctx = job_context(node.driver.clone(), node.net.node_id());
     let mut spec = remote_spec(viewer.realm_id, viewer);
     spec.selection = Some(
@@ -857,6 +857,20 @@ async fn unheld_copy_skipped() {
         probe_sources(&ctx, &spec, &mut checkpoint, &BTreeMap::new()).await,
         Err(ExportFailure::Permanent(message)) if message == refused.to_string()
     ));
+
+    // A holder waits for the locked key only while no other copy can be read.
+    let spec = remote_spec(owner.realm_id, owner);
+    for (copies, waits) in [(&candidates[..], false), (&candidates[..1], true)] {
+        let mut checkpoint = ExportCheckpoint {
+            entities: vec![entity(copies)],
+            ..Default::default()
+        };
+        let probed = probe_sources(&ctx, &spec, &mut checkpoint, &BTreeMap::new()).await;
+        let locked = matches!(probed, Err(ExportFailure::KeyLocked(_)));
+        assert_eq!(locked, waits);
+        let chosen = probed.ok().map(|entries| entries[0].candidate_index);
+        assert_eq!(chosen, (!waits).then_some(1));
+    }
     node.net.shutdown().await;
 }
 

@@ -11,7 +11,9 @@ use aruna_core::events::{Event, NetEvent};
 use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::notification::NotificationTransportMessage;
-use aruna_core::structs::execution::notification_watch::{WatchEvent, watch_path_matches};
+use aruna_core::structs::execution::notification_watch::{
+    WatchEvent, WatchInterestTable, watch_path_matches,
+};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
@@ -25,6 +27,7 @@ use crate::notifications::watch::digest::{InterestError, InterestOperation};
 use crate::notifications::watch::expansion::{ExpandError, ExpandOutcome, WatchExpandOperation};
 use crate::notifications::watch::listing::{ListWatchesOperation, WatchPage, WatchScope};
 use crate::notifications::watch::records::WatchSubscriptionError;
+use crate::notifications::watch::table::RebuildTableOperation;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 
 type Turn = Result<Next<Vec<NodeId>>, IoError>;
@@ -36,7 +39,17 @@ type Turn = Result<Next<Vec<NodeId>>, IoError>;
 pub struct EmitEventOperation {
     event: WatchEvent,
     only: Option<Vec<NodeId>>,
-    emitting: bool,
+    rebuilt: bool,
+    state: EventState,
+}
+
+#[derive(Debug, Default, PartialEq)]
+enum EventState {
+    #[default]
+    Holders,
+    Rebuild,
+    Update,
+    Emit,
 }
 
 impl Operation for EmitEventOperation {
@@ -44,27 +57,50 @@ impl Operation for EmitEventOperation {
     type Error = IoError;
 
     fn first(&mut self) -> Turn {
-        let holders = NetEffect::WatchHolders {
-            realm_id: self.event.realm_id,
-            path: self.event.path.clone(),
-            kind: self.event.kind,
-        };
-        Ok(Next::Call(IoCall::from(Effect::Net(holders))))
+        self.ask_holders()
     }
 
     fn next(&mut self, result: IoResult) -> Turn {
-        if self.emitting {
-            return result.child::<Vec<NodeId>, IoError>()?.map(Next::Done);
-        }
-        match result.event()? {
-            Event::Net(NetEvent::WatchHolders(None)) => Ok(Next::Done(Vec::new())),
-            Event::Net(NetEvent::WatchHolders(Some((local, holders)))) => {
-                self.emitting = true;
-                let emit = EmitWatchOperation::new(self.event.clone(), local, holders);
-                let emit = emit.only(self.only.clone());
-                Ok(Next::Call(IoCall::child(emit)))
-            }
-            other => Err(unexpected_event("NetEvent::WatchHolders", &other)),
+        match std::mem::take(&mut self.state) {
+            EventState::Holders => match result.event()? {
+                Event::Net(NetEvent::WatchHolders(None)) => Ok(Next::Done(Vec::new())),
+                Event::Net(NetEvent::WatchHolders(Some((local, Some(holders))))) => {
+                    self.state = EventState::Emit;
+                    let emit = EmitWatchOperation::new(self.event.clone(), local, holders);
+                    let emit = emit.only(self.only.clone());
+                    Ok(Next::Call(IoCall::child(emit)))
+                }
+                Event::Net(NetEvent::WatchHolders(Some((_, None)))) => {
+                    if self.rebuilt {
+                        return Err(IoError::Storage(
+                            aruna_core::errors::StorageError::ReadError(
+                                "watch interest cache remained unavailable".to_string(),
+                            ),
+                        ));
+                    }
+                    self.rebuilt = true;
+                    self.state = EventState::Rebuild;
+                    let rebuild = RebuildTableOperation::realm(self.event.realm_id);
+                    Ok(Next::Call(IoCall::child(rebuild)))
+                }
+                other => Err(unexpected_event("NetEvent::WatchHolders", &other)),
+            },
+            EventState::Rebuild => match result.child::<WatchInterestTable, InterestError>()? {
+                Ok(mut table) => {
+                    let realm_id = self.event.realm_id;
+                    let nodes = Some(table.take_realm(realm_id));
+                    self.state = EventState::Update;
+                    let update = NetEffect::UpdateRealmInterest { realm_id, nodes };
+                    Ok(Next::Call(IoCall::from(Effect::Net(update))))
+                }
+                Err(InterestError::Io(error)) => Err(error),
+                Err(InterestError::Encode(reason)) => Err(IoError::Codec(reason)),
+            },
+            EventState::Update => match result.event()? {
+                Event::Net(NetEvent::Recorded) => self.ask_holders(),
+                other => Err(unexpected_event("NetEvent::Recorded", &other)),
+            },
+            EventState::Emit => result.child::<Vec<NodeId>, IoError>()?.map(Next::Done),
         }
     }
 }
@@ -74,8 +110,19 @@ impl EmitEventOperation {
         Self {
             event,
             only: None,
-            emitting: false,
+            rebuilt: false,
+            state: EventState::Holders,
         }
+    }
+
+    fn ask_holders(&mut self) -> Turn {
+        self.state = EventState::Holders;
+        let holders = NetEffect::WatchHolders {
+            realm_id: self.event.realm_id,
+            path: self.event.path.clone(),
+            kind: self.event.kind,
+        };
+        Ok(Next::Call(IoCall::from(Effect::Net(holders))))
     }
 
     /// Delivers again only to the holders an earlier delivery left open; `None` asks them all.

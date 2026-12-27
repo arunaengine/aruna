@@ -409,6 +409,11 @@ pub enum NotificationTransportMessage {
     InboxFull {
         recipient: UserId,
     },
+    /// Moves stored inbox records from a former holder to the current holder without queuing
+    /// email or webhook deliveries; answered by `DeliverAck`.
+    MoveInbox {
+        records: Vec<NotificationRecord>,
+    },
 }
 
 impl NotificationTransportMessage {
@@ -433,6 +438,7 @@ impl NotificationTransportMessage {
             NotificationTransportMessage::WatchEventsAck { .. } => "watch_events_ack",
             NotificationTransportMessage::Unavailable(_) => "unavailable",
             NotificationTransportMessage::InboxFull { .. } => "inbox_full",
+            NotificationTransportMessage::MoveInbox { .. } => "move_inbox",
         }
     }
 }

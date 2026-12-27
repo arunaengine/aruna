@@ -833,8 +833,9 @@ pub enum NetEvent {
     LocalRealm(Option<crate::structs::identity::realm::RealmId>),
     /// Whether the issuer key is a valid public key; `false` also when it went unchecked.
     IssuerKey(bool),
-    /// This node's id and the holders its watch interest matches; `None` without a net handle.
-    WatchHolders(Option<(crate::id::NodeId, Vec<crate::id::NodeId>)>),
+    /// This node's id and the matching holders (`None` while the realm's cache is unknown),
+    /// or `None` without a net handle.
+    WatchHolders(Option<(crate::id::NodeId, Option<Vec<crate::id::NodeId>>)>),
     Heartbeat(crate::heartbeat::HeartbeatEvent),
     MetadataAnswer(Box<MetadataAnswer>),
     /// Whether the peer set follows the configuration, or why it does not.

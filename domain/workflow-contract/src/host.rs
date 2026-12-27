@@ -61,6 +61,9 @@ pub enum HostRpcRequest {
     DeliverOutput {
         source_ref: String,
         target_path: String,
+        /// Keeps a file that lies there already; the answer then names that one.
+        #[serde(default)]
+        create_only: bool,
     },
     /// The run starts; the node stores the start record of its run log.
     RunLogBegin {

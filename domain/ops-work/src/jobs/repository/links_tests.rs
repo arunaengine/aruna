@@ -545,6 +545,33 @@ fn draft_needs_push() {
     assert_eq!(link.remote.revision_id, Some(4));
 }
 
+#[test]
+fn newer_push_stays() {
+    let state = RemoteState {
+        draft: None,
+        latest: None,
+        review: LinkReview::None,
+        files: Vec::new(),
+    };
+    let accept = || operation(LinkChange::Accept(Box::new(state.clone()))).observed(0);
+    let mut stored = link();
+    assert!(outcome(read_commit(accept(), &stored)).is_ok());
+    // A push that began since the state was read stays, whether it still runs or has ended.
+    stored.begin(job(1), now()).unwrap();
+    for active in [Some(job(1)), None] {
+        stored.active_job = active;
+        assert_eq!(
+            outcome(read(&mut accept(), Some(&stored))),
+            Err(LinkError::Busy(LinkBusy))
+        );
+    }
+}
+
+fn read_commit(mut op: ChangeLinkOperation, stored: &RepositoryLink) -> Step {
+    let step = read(&mut op, Some(stored));
+    commit(&mut op, step)
+}
+
 fn pulling() -> RepositoryLink {
     let mut link = link();
     link.direction = LinkDirection::Pull(Box::new(LinkPull {

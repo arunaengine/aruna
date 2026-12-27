@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -594,6 +594,22 @@ pub fn dirty_interest_realm(key: &[u8]) -> Option<RealmId> {
 pub struct WatchInterestTable {
     realms: HashMap<RealmId, HashMap<NodeId, Vec<WatchInterestEntry>>>,
     local: HashMap<Ulid, LocalWatchInterest>,
+    state: CacheState,
+}
+
+/// Tracks realms whose cached interest could not be read from storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CacheState {
+    /// Every realm is known except those whose refresh failed.
+    Known(HashSet<RealmId>),
+    /// A full load failed; only the listed realms were rebuilt since.
+    Unknown(HashSet<RealmId>),
+}
+
+impl Default for CacheState {
+    fn default() -> Self {
+        Self::Known(HashSet::new())
+    }
 }
 
 /// Local watch interest retained until the durable holder digest replicates. Watch IDs permit exact
@@ -606,8 +622,24 @@ struct LocalWatchInterest {
 }
 
 impl WatchInterestTable {
+    /// An empty table after a failed full read; every realm needs a rebuild.
+    pub fn unknown() -> Self {
+        Self {
+            state: CacheState::Unknown(HashSet::new()),
+            ..Self::default()
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.realms.is_empty() && self.local.is_empty()
+    }
+
+    /// Whether `realm_id`'s cached interest is missing because a load or refresh failed.
+    pub fn is_unknown(&self, realm_id: RealmId) -> bool {
+        match &self.state {
+            CacheState::Known(stale) => stale.contains(&realm_id),
+            CacheState::Unknown(known) => !known.contains(&realm_id),
+        }
     }
 
     /// Records a locally-known holder for a freshly created watch so the node
@@ -674,6 +706,27 @@ impl WatchInterestTable {
             self.realms.remove(&realm_id);
         } else {
             self.realms.insert(realm_id, nodes);
+        }
+        match &mut self.state {
+            CacheState::Known(stale) => {
+                stale.remove(&realm_id);
+            }
+            CacheState::Unknown(known) => {
+                known.insert(realm_id);
+            }
+        }
+    }
+
+    /// Drops one realm's cached entries and marks it unknown until a rebuild succeeds.
+    pub fn clear_realm(&mut self, realm_id: RealmId) {
+        self.realms.remove(&realm_id);
+        match &mut self.state {
+            CacheState::Known(stale) => {
+                stale.insert(realm_id);
+            }
+            CacheState::Unknown(known) => {
+                known.remove(&realm_id);
+            }
         }
     }
 

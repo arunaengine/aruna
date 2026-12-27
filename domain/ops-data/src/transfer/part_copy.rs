@@ -144,8 +144,8 @@ impl Operation for PartCopyOperation {
                 self.source_read(result.child::<GetObjectResult, GetObjectError>()??)
             }
             PartCopyStep::Gate => {
-                result.child::<(), PartCopyError>()??;
-                self.store_policies()
+                let generation = result.child::<u64, PartCopyError>()??;
+                self.store_policies(generation)
             }
             PartCopyStep::Store => {
                 result.child::<(), PartCopyError>()??;
@@ -219,14 +219,15 @@ impl PartCopyOperation {
 
     /// Stored before the bytes land: a lost merge must not let the completed object drop the
     /// refs its source carried.
-    fn store_policies(&mut self) -> CopyTurn<PartCopyResult> {
+    fn store_policies(&mut self, generation: u64) -> CopyTurn<PartCopyResult> {
         let source = self.source.as_ref().ok_or(IoError::Unfinished)?;
         if source.source_policies.is_empty() {
             return self.write_part();
         }
         let input = &self.input;
         let target = (input.dest_bucket.as_str(), input.dest_key.as_str());
-        let store = StorePoliciesOperation::new(target, input.upload_id, &source.source_policies);
+        let checked = (source.source_policies.as_slice(), generation);
+        let store = StorePoliciesOperation::new(target, input.upload_id, checked);
         self.step = PartCopyStep::Store;
         Ok(Next::Call(IoCall::child(store)))
     }
@@ -299,9 +300,10 @@ impl Operation for KeepPoliciesOperation {
                 Ok(Next::Call(IoCall::child(gate)))
             }
             KeepStep::Gate => {
-                result.child::<(), PartCopyError>()??;
+                let generation = result.child::<u64, PartCopyError>()??;
                 let target = (self.bucket.as_str(), self.key.as_str());
-                let store = StorePoliciesOperation::new(target, self.upload_id, &self.policies);
+                let checked = (self.policies.as_slice(), generation);
+                let store = StorePoliciesOperation::new(target, self.upload_id, checked);
                 self.step = KeepStep::Store;
                 Ok(Next::Call(IoCall::child(store)))
             }
@@ -339,35 +341,38 @@ struct GatePartOperation {
     refs: Vec<PlacementPolicyRef>,
     group_id: GroupId,
     now_ms: u64,
+    generation: u64,
     checking: bool,
 }
 
+/// Answers the subject generation that the check admitted.
 impl Operation for GatePartOperation {
-    type Output = ();
+    type Output = u64;
     type Error = PartCopyError;
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }
 
-    fn first(&mut self) -> CopyTurn<()> {
+    fn first(&mut self) -> CopyTurn<u64> {
         let gate = GateOperation::new(self.realm_id, self.now_ms);
         Ok(Next::Call(IoCall::child(gate)))
     }
 
-    fn next(&mut self, result: IoResult) -> CopyTurn<()> {
+    fn next(&mut self, result: IoResult) -> CopyTurn<u64> {
         if self.checking {
             let outcome = result.child::<PolicyGateOutcome, ReadPolicyError>()?;
             let outcome =
                 outcome.map_err(|error| UploadPartError::from(PolicyGateError::from(error)))?;
             gate_decision(outcome).map_err(UploadPartError::from)?;
-            return Ok(Next::Done(()));
+            return Ok(Next::Done(self.generation));
         }
         let destination = result.child::<Option<GateContext>, GateContextError>()??;
+        self.generation = (destination.as_ref()).map_or(0, |gate| gate.subject.generation);
         let gate = write_gate(destination.as_ref(), &self.refs, Some(self.group_id))
             .map_err(UploadPartError::from)?;
         let Some(gate) = gate else {
-            return Ok(Next::Done(()));
+            return Ok(Next::Done(self.generation));
         };
         self.checking = true;
         Ok(Next::Call(IoCall::child(gate)))
@@ -381,6 +386,7 @@ impl GatePartOperation {
             refs,
             group_id,
             now_ms: 0,
+            generation: 0,
             checking: false,
         }
     }
@@ -393,6 +399,7 @@ struct StorePoliciesOperation {
     key: String,
     upload_id: Ulid,
     policies: Vec<PlacementPolicyRef>,
+    generation: u64,
     writing: bool,
 }
 
@@ -415,6 +422,10 @@ impl Operation for StorePoliciesOperation {
         }
         let mut record = upload_record(result.value()?)?;
         check_target(&record, (&self.bucket, &self.key))?;
+        // The first rules of an upload bring the generation that every later part is checked for.
+        if record.placement_policies.is_empty() {
+            record.subject_generation = self.generation;
+        }
         if !record.merge_policies(&self.policies)? {
             return Ok(Next::Done(()));
         }
@@ -427,12 +438,17 @@ impl Operation for StorePoliciesOperation {
 }
 
 impl StorePoliciesOperation {
-    fn new((bucket, key): (&str, &str), upload_id: Ulid, policies: &[PlacementPolicyRef]) -> Self {
+    fn new(
+        (bucket, key): (&str, &str),
+        upload_id: Ulid,
+        (policies, generation): (&[PlacementPolicyRef], u64),
+    ) -> Self {
         Self {
             bucket: bucket.to_string(),
             key: key.to_string(),
             upload_id,
             policies: policies.to_vec(),
+            generation,
             writing: false,
         }
     }

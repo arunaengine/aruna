@@ -21,7 +21,8 @@ use aruna_core::secrets::{
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::execution::job::identity::{JobId, RETENTION_MS};
 use aruna_core::structs::execution::job::input::{
-    InputContent, JobPayload, TaskSecretBinding, WORKFLOW_UNPROTECTED_TAG, run_area_bucket,
+    InputContent, JobPayload, TaskSecretBinding, WORKFLOW_UNPROTECTED_TAG, parse_workflow_rules,
+    run_area_bucket,
 };
 use aruna_core::structs::execution::job::local::{JobErrorKind, JobRecord, WorkspaceMode};
 use aruna_core::structs::execution::workflow::{StoredWorkflowLanguage, WorkflowVisibility};
@@ -51,6 +52,7 @@ use aruna_ops_identity::placement::policy::cache::{PolicyCacheEntry, cache_key};
 use aruna_ops_identity::placement::policy::gate::GateOperation;
 use aruna_ops_identity::secrets::SecretChange;
 use aruna_ops_identity::secrets::node::{NodeChange, NodeSecretOperation};
+use aruna_ops_work::jobs::lifecycle::family_reads::FamilyProjectionOperation;
 use aruna_ops_work::jobs::lifecycle::submit_external::{
     ExternalSubmission, IngressNode, SubmitExternalOperation,
 };
@@ -61,7 +63,7 @@ use aruna_ops_work::workflows::CatalogError;
 use aruna_ops_work::workflows::import::{CreateWorkflowOperation, NewWorkflow, SourceInput};
 use aruna_ops_work::workflows::runs::admit::{PinnedInput, RunRequest, StartRunOperation};
 use aruna_ops_work::workflows::runs::control::{Follow, FollowRunOperation};
-use aruna_ops_work::workflows::runs::data::{Target, resolve};
+use aruna_ops_work::workflows::runs::data::{Target, WriteBody, WriteObjectOperation, resolve};
 use aruna_ops_work::workflows::runs::log::{
     AppendLogOperation, LineageLogOperation, LoadLogOperation,
 };
@@ -201,11 +203,12 @@ async fn seed_blob(
     Ok(drive(put, node.context.as_ref()).await?.version_id)
 }
 
-/// Publishes a policy of the group that admits only `nodes`, and lets them know it.
+/// Publishes a policy of the group that admits only `nodes`, and lets `readers` know it.
 async fn seed_policy(
     realm: &Topology,
     group_id: GroupId,
     nodes: &[&TestNode],
+    readers: &[&TestNode],
 ) -> TestResult<PlacementPolicyRef> {
     let selectors = nodes.iter().map(|node| PlacementSelector {
         node_id: Some(node.node_id()),
@@ -228,7 +231,7 @@ async fn seed_policy(
     let claim = claim.signed_with(|message| net.sign(message));
     let document = PlacementPolicyDocument::new(realm.realm_id, &policy, claim);
     let known = PolicyCacheEntry::verified(&document, unix_timestamp_millis());
-    for node in nodes {
+    for node in readers {
         let placed = realm.config.placement_entry(node.node_id());
         let subject = storage_subject(placed.ok_or("a placed node")?, 1);
         let subject = NodeSubjectRecord::seed(subject)?;
@@ -655,7 +658,8 @@ async fn stages_earlier_outputs() -> TestResult<()> {
     let run = drive(StartRunOperation::new(&owner, serving, request), &ctx)
         .await?
         .record;
-    let policy = seed_policy(&realm, group_id, &[home, away]).await?;
+    let both = [home, away];
+    let policy = seed_policy(&realm, group_id, &both, &both).await?;
     let call_node = || CallNode {
         node_id: home.node_id(),
         realm_id: realm.realm_id,
@@ -709,6 +713,7 @@ async fn stages_earlier_outputs() -> TestResult<()> {
     let deliver = HostRpcRequest::DeliverOutput {
         source_ref: staged,
         target_path: "out.bam".into(),
+        create_only: false,
     };
     let call = AnswerCallOperation::new(run.clone(), call_node(), 3, deliver);
     let HostRpcResult::Delivered { location } = drive(call, &ctx).await? else {
@@ -717,6 +722,117 @@ async fn stages_earlier_outputs() -> TestResult<()> {
     let result = resolve(&run, &location)?;
     let delivered = stored_policies(&realm, home, (group_id, result)).await?;
     assert_eq!((copied, delivered), (vec![policy], vec![policy]));
+
+    // A later task without any input carries the rule to whatever node runs it, and is planned
+    // only where the rule allows it.
+    let start = HostRpcRequest::StartTask(Box::new(align_task(4)));
+    let call = AnswerCallOperation::new(run.clone(), call_node(), 4, start);
+    let submitted = wait_until("the later job is stored", home.node_id(), || async {
+        let task = drive(GetTaskOperation::new(&owner, run.run_id, 4), &ctx).await;
+        task.is_ok_and(|task| task.child_job_id.is_some())
+    });
+    tokio::select! {
+        answer = drive(call, &ctx) => {
+            return Err(format!("the later task has no child job: {answer:?}").into());
+        }
+        stored = submitted => stored?,
+    }
+    let task = drive(GetTaskOperation::new(&owner, run.run_id, 4), &ctx).await?;
+    let job_id = task.child_job_id.ok_or("a child job")?;
+    let read = FamilyProjectionOperation::new(job_id, unix_timestamp_millis());
+    let (_, spec) = drive(read, &ctx)
+        .await?
+        .ok_or("the job of the later task")?;
+    assert!(spec.captured_inputs.is_empty());
+    assert_eq!(parse_workflow_rules(&spec.payload.tags)?, vec![policy]);
+    assert_eq!(spec.output_policies, vec![policy]);
+    Ok(())
+}
+
+// A run reads a file of another node only when the rule of the file allows the run's own node, and
+// then writes all its files with that rule. The reason of a refusal reaches the coordinator.
+#[tokio::test]
+async fn reads_remote_rules() -> TestResult<()> {
+    let realm = Topology::spawn(3, 0, 2).await?;
+    let group_id = realm.seed_group().await?;
+    let mut pair = realm.family_nodes();
+    if !record_holders(&realm.config, group_id, pair[0].node_id()).contains(&pair[1].node_id()) {
+        pair.reverse();
+    }
+    let (home, away) = (pair[0], pair[1]);
+    let (ctx, _) = attach_host(home, Value::Null);
+    let owner = realm.auth_context();
+    seed_bucket(&ctx, "results", group_id, realm.user_id, Vec::new()).await;
+    let workflow = drive(
+        CreateWorkflowOperation::new(&owner, home.node_id(), upload_workflow(group_id)),
+        &ctx,
+    )
+    .await?;
+    let request = RunRequest {
+        group_id,
+        workflow_id: workflow.workflow_id,
+        version: workflow.version,
+        values: json!({"message": "remote"}),
+        inputs: Vec::new(),
+        inputs_json: None,
+        output: Some(RunOutput {
+            bucket: "results".to_owned(),
+            prefix: "remote/".to_owned(),
+            node_id: None,
+            dataset_json: None,
+        }),
+        provenance_crate: false,
+        idempotency_key: None,
+        placement_site: None,
+        secrets: BTreeMap::new(),
+    };
+    let serving = (home.node_id(), realm.realm_id);
+    let start = StartRunOperation::new(&owner, serving, request);
+    let run = drive(start, &ctx).await?.record;
+    let call_node = || CallNode {
+        node_id: home.node_id(),
+        realm_id: realm.realm_id,
+        routing: NodeRouting::default(),
+        ingress: IngressNode {
+            local: home.node_id(),
+            realm_id: realm.realm_id,
+            now_ms: unix_timestamp_millis(),
+            fresh: BTreeMap::new(),
+        },
+        disabled: BTreeSet::new(),
+    };
+    let both = [home, away];
+    let closed = seed_policy(&realm, group_id, &[away], &both).await?;
+    let open = seed_policy(&realm, group_id, &both, &both).await?;
+    let mut answers = Vec::new();
+    for (bucket, policy) in [("closed", closed), ("open", open)] {
+        let context = away.context.as_ref();
+        seed_bucket(context, bucket, group_id, realm.user_id, vec![policy]).await;
+        let version = seed_blob(&realm, away, group_id, bucket, "in.bin", SMALL_BYTES).await?;
+        let node = away.node_id();
+        let address = format!("aruna://{bucket}/in.bin?version={version}&node={node}");
+        let read = HostRpcRequest::StorageDownload { address, offset: 0 };
+        let call = AnswerCallOperation::new(run.clone(), call_node(), 1, read);
+        answers.push(drive(call, &ctx).await?);
+    }
+    let HostRpcResult::Failed(ContractError::Denied { message }) = &answers[0] else {
+        return Err(format!("the closed file is refused: {answers:?}").into());
+    };
+    let (rule, here) = (closed.policy_id.to_string(), home.node_id().to_string());
+    for part in ["closed/in.bin", &rule, &here] {
+        assert!(message.contains(part), "{part} is missing in: {message}");
+    }
+    assert!(
+        matches!(&answers[1], HostRpcResult::StorageChunk { bytes, .. } if !bytes.is_empty()),
+        "{answers:?}"
+    );
+    let target = resolve(&run, "aruna-staging://later/note.txt")?;
+    let body = WriteBody::Bytes(b"a note".to_vec());
+    let writer = (run.clone(), home.node_id());
+    let write = WriteObjectOperation::new(writer, NodeRouting::default(), target.clone(), body);
+    drive(write, &ctx).await?;
+    let note = stored_policies(&realm, home, (group_id, target)).await?;
+    assert_eq!(note, vec![open]);
     Ok(())
 }
 

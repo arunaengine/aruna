@@ -339,12 +339,40 @@ fn kept_import_links() {
         owner_node_url: "https://node.example".into(),
     };
     let mut operation = settle(Some(keep), Some(progress(Some(Ulid::nil()))), None);
-    assert!(matches!(
-        operation.first(),
-        Ok(Next::Call(IoCall::Child(_)))
-    ));
+    operation.first().unwrap();
+    assert_eq!(
+        operation.next(IoResult::Values(vec![Some(vec![0].into())])),
+        kept(&operation, LinkStatus::Enabled)
+    );
     let exists = child::<Option<RepositoryLink>, LinkError>(Err(LinkError::Exists));
     assert_eq!(operation.next(exists), Ok(Next::Done(())));
+}
+
+/// The call that stores the link of an import that keeps one, in `status`.
+fn kept(operation: &SettleImportOperation, status: LinkStatus) -> Turn<()> {
+    let mut link = operation.kept_link(true, "https://node.example").unwrap();
+    link.status = status;
+    let change = LinkChange::Create {
+        link: Box::new(link.clone()),
+        secret: None,
+    };
+    let store = ApplyChangeOperation::new(local_scope(), link, change);
+    Ok(Next::Call(IoCall::child(store)))
+}
+
+#[test]
+fn deleted_connector_fails() {
+    let keep = RepositoryPull::Keep {
+        auto_update: true,
+        owner_node_url: "https://node.example".into(),
+    };
+    let mut operation = settle(Some(keep), Some(progress(Some(Ulid::nil()))), None);
+    operation.first().unwrap();
+    let reason = LinkFailure::Other("repository connector unavailable".into());
+    assert_eq!(
+        operation.next(IoResult::Values(vec![None])),
+        kept(&operation, LinkStatus::Failed { reason })
+    );
 }
 
 #[test]

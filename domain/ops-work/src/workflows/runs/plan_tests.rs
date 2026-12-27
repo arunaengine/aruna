@@ -188,6 +188,7 @@ fn cache_hit() -> CacheHit {
             producer_run_id: Ulid::nil(),
             deterministic: true,
             has_secrets: false,
+            storage_rules: Vec::new(),
         },
         foreign: false,
     }

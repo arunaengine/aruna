@@ -160,11 +160,23 @@ fn role_holders_chunked() {
         .map(|n| aruna_core::user::id::UserId::new(Ulid::from_parts(1, n), realm_id))
         .collect();
     let mut operation = holder_fixture(holders);
-    let Some(Ok(Next::Call(IoCall::Write(first)))) = operation.holders() else {
+    let Some(Ok(Next::Call(IoCall::Read(reads)))) = operation.holders() else {
+        panic!("expected the first user batch");
+    };
+    assert_eq!(reads.len(), requests::HOLDER_PAGE);
+    let Ok(Next::Call(IoCall::Write(first))) =
+        operation.next(IoResult::Values(vec![None; requests::HOLDER_PAGE]))
+    else {
         panic!("expected the first chunk");
     };
     assert_eq!(first.len(), requests::HOLDER_PAGE);
-    let Ok(Next::Call(IoCall::Write(rest))) = operation.next(IoResult::Done) else {
+    let Ok(Next::Call(IoCall::Read(reads))) = operation.next(IoResult::Done) else {
+        panic!("expected the remaining user batch");
+    };
+    assert_eq!(reads.len(), 300 - requests::HOLDER_PAGE);
+    let Ok(Next::Call(IoCall::Write(rest))) =
+        operation.next(IoResult::Values(vec![None; 300 - requests::HOLDER_PAGE]))
+    else {
         panic!("expected the rest of the role holders");
     };
     assert_eq!(rest.len(), 300 - requests::HOLDER_PAGE);
@@ -229,7 +241,12 @@ fn holders_told_paged() {
     };
     let page = vec![(Key::from(row.key()), Value::from(row.to_bytes().unwrap()))];
     let next = Some(Key::from(row.key()));
-    let Ok(Next::Call(IoCall::Write(notices))) = operation.holders_read((page, next)) else {
+    let Ok(Next::Call(IoCall::Read(reads))) = operation.holders_read((page, next)) else {
+        panic!("expected the holder user read");
+    };
+    assert_eq!(reads.len(), 1);
+    let Ok(Next::Call(IoCall::Write(notices))) = operation.next(IoResult::Values(vec![None]))
+    else {
         panic!("expected the page's notices");
     };
     assert_eq!(notices.len(), 1);
@@ -238,6 +255,49 @@ fn holders_told_paged() {
         matches!(turn, Ok(Next::Call(IoCall::Page { .. }))),
         "then the next page"
     );
+}
+
+#[test]
+fn merged_holder_notified() {
+    use aruna_core::structs::execution::notification::NotificationOutboxRecord;
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::user::User;
+    use aruna_core::user::validation::MERGED_INTO_ATTRIBUTE;
+
+    let realm_id = RealmId([1; 32]);
+    let member = UserId::new(Ulid::from_bytes([5; 16]), realm_id);
+    let self_old = UserId::new(Ulid::from_bytes([4; 16]), realm_id);
+    let old = UserId::new(Ulid::from_bytes([6; 16]), realm_id);
+    let primary = UserId::new(Ulid::from_bytes([9; 16]), realm_id);
+    let holders = [self_old, old, primary].into_iter().collect();
+    let mut operation = holder_fixture(holders);
+    let Some(Ok(Next::Call(IoCall::Read(reads)))) = operation.holders() else {
+        panic!("expected holder user reads");
+    };
+    assert_eq!(reads.len(), 3);
+    let actor = Actor {
+        node_id: operation.node,
+        user_id: member,
+        realm_id,
+    };
+    let merged = |user_id, target: UserId| {
+        let user = User {
+            user_id,
+            name: "old".into(),
+            subject_ids: Vec::new(),
+            alias_user_ids: Default::default(),
+            attributes: [(MERGED_INTO_ATTRIBUTE.to_string(), target.to_string())].into(),
+        };
+        Some(Value::from(user.to_bytes(&actor).unwrap()))
+    };
+    // Order is [self_old (4), old (6), primary (9)]: self_old skips member, old joins primary.
+    let values = vec![merged(self_old, member), merged(old, primary), None];
+    let Ok(Next::Call(IoCall::Write(notices))) = operation.next(IoResult::Values(values)) else {
+        panic!("expected one notice write");
+    };
+    assert_eq!(notices.len(), 1);
+    let outbox = NotificationOutboxRecord::from_bytes(&notices[0].2).unwrap();
+    assert_eq!(outbox.record.recipient, primary);
 }
 
 #[test]

@@ -1281,6 +1281,81 @@ async fn permission_rechecks_creator() -> TestResult<()> {
     result
 }
 
+// A member links files into another bucket and leaves. The links are refused then, and somebody else
+// who may read the source makes the same sync again. The files keep their versions.
+#[tokio::test(flavor = "multi_thread")]
+async fn abandoned_links_return() -> TestResult<()> {
+    let harness = ReplicationHarness::new("abandoned-links-group").await?;
+
+    let result = async {
+        let (source_bucket, target_bucket) = ("abandoned-links-source", "abandoned-links-target");
+        let (key, body) = ("archive/linked.bin", b"read through the sync".to_vec());
+        let creator_id = UserId::local(Ulid::generate(), harness.seed.realm_id);
+        harness
+            .create_bucket_pair(source_bucket, target_bucket)
+            .await?;
+        let creator_token = harness.add_member(creator_id).await?;
+        let put = harness.seed_client.put_object();
+        let put = put.bucket(source_bucket).key(key);
+        put.body(ByteStream::from(body.clone())).send().await?;
+        let create = async |token: &str| {
+            let request = CreateSyncRequest {
+                source: SyncSourceRequest {
+                    bucket: source_bucket.to_string(),
+                    prefix: None,
+                },
+                target: SyncTargetRequest {
+                    node_id: harness.joiner.config.node_id.to_string(),
+                    bucket: target_bucket.to_string(),
+                    prefix: None,
+                },
+                mode: ApiSyncMode::Reference,
+                reference_handling: ApiReferenceHandling::Preserve,
+                replicate_deletes: true,
+                plaintext: false,
+            };
+            harness
+                .post_sync(&harness.seed.base_url, token, request)
+                .await
+        };
+        let read = async || {
+            let get = harness.joiner_client.get_object();
+            get.bucket(target_bucket).key(key).send().await
+        };
+
+        create(&creator_token).await?;
+        harness.wait_for_object(target_bucket, key).await?;
+        let version = read().await?.version_id().map(str::to_string);
+        assert!(version.is_some());
+        let working = create(&harness.seed_token).await;
+        assert!(working.is_err(), "a sync that works stays protected");
+
+        harness.remove_member(creator_id).await?;
+        let refused = read().await;
+        assert_eq!(error_status(&refused), Some(403));
+        let error = refused.err();
+        let text = (error.as_ref().and_then(|error| error.as_service_error()))
+            .and_then(|error| error.message())
+            .unwrap_or_default();
+        assert!(text.contains("make the same sync again"), "{text}");
+
+        create(&harness.seed_token).await?;
+        wait_until("links of the new sync", shared::WAIT_CAP, || async {
+            read().await.is_ok()
+        })
+        .await?;
+        let found = read().await?;
+        assert_eq!(found.version_id().map(str::to_string), version);
+        let bytes = found.body.collect().await?.into_bytes();
+        assert_eq!(bytes.as_ref(), body.as_slice());
+        Ok(())
+    }
+    .await;
+
+    harness.shutdown().await;
+    result
+}
+
 async fn row_exists(
     context: &DriverContext,
     keyspace: &'static str,

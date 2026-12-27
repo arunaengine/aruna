@@ -7,12 +7,12 @@ use aruna_core::errors::ConversionError;
 use aruna_core::keyspaces::{MIRROR_REPAIR_KEYSPACE, RELATIONSHIP_OUT_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{PrefixPages, read_row, values};
-use aruna_core::structs::sync_relationship::{SyncRelationship, SyncState};
+use aruna_core::structs::sync_relationship::SyncRelationship;
 use aruna_core::types::Value;
 use byteview::ByteView;
 
 use super::{
-    SyncRelationshipDirection, SyncRelationshipError, pages, parse_values, same_create_identity,
+    SyncRelationshipDirection, SyncRelationshipError, blocks_create, pages, parse_values,
     storage_key,
 };
 use crate::replication::mirror_repair::same_relationship;
@@ -66,11 +66,8 @@ impl CreateRelationshipOperation {
     fn scan(&mut self, result: IoResult) -> Result<Next<SyncRelationship>, SyncRelationshipError> {
         let rows = self.scan.take(result)?;
         let existing = parse_values(SyncRelationshipDirection::Outgoing, rows)?;
-        // Detached stubs keep retained references readable without blocking recreation.
-        if existing.iter().any(|existing| {
-            existing.state != SyncState::Detached
-                && same_create_identity(existing, &self.relationship)
-        }) {
+        let mut existing = existing.iter();
+        if existing.any(|existing| blocks_create(existing, &self.relationship)) {
             return Err(SyncRelationshipError::Duplicate);
         }
         Ok(match self.scan.done() {
@@ -149,7 +146,10 @@ mod tests {
     use super::*;
     use aruna_core::calls::IoError;
     use aruna_core::structs::storage::replication::ArunaArnType;
+    use aruna_core::structs::sync_relationship::SyncState;
     use aruna_core::types::Key;
+    use aruna_core::user::id::UserId;
+    use ulid::Ulid;
 
     fn subject() -> SyncRelationship {
         relationship(1, "source-a", "target-a")
@@ -249,6 +249,37 @@ mod tests {
             CreateRelationshipOperation::new(subject()).next(page(vec![row(&stub)], None)),
             Ok(claim_read())
         );
+    }
+
+    // A relationship whose creator lost the access makes room for one of somebody else. The same
+    // person resumes it instead, and one that works or failed for another reason stays protected.
+    #[test]
+    fn replaces_abandoned() {
+        let somebody = UserId::local(Ulid::from_bytes([77; 16]), subject().created_by.realm_id);
+        let failed = |reason: &str| SyncState::Failed {
+            reason: reason.to_string(),
+        };
+        for (created_by, state, replaced) in [
+            (somebody, failed("access_denied"), true),
+            (somebody, failed("account_deactivated"), true),
+            (somebody, failed("plaintext_required"), false),
+            (somebody, SyncState::Enabled, false),
+            (somebody, SyncState::Paused, false),
+            (subject().created_by, failed("access_denied"), false),
+        ] {
+            let existing = SyncRelationship {
+                created_by,
+                state,
+                ..relationship(2, "source-a", "target-a")
+            };
+            let answer = match replaced {
+                true => Ok(claim_read()),
+                false => Err(SyncRelationshipError::Duplicate),
+            };
+            let mut create = CreateRelationshipOperation::new(subject());
+            let next = create.next(page(vec![row(&existing)], None));
+            assert_eq!(next, answer, "{:?}", existing.state);
+        }
     }
 
     #[test]

@@ -62,6 +62,12 @@ impl User {
         self.is_deactivated() && !self.stopped_by_install()
     }
 
+    /// Whether the running work of this account stops: a person's account was switched off. A
+    /// merged account lives on in another one, a service account ends with what it belongs to.
+    pub fn stops_work(&self) -> bool {
+        self.off_by_hand() && self.merged_into().is_none() && self.service_group().is_none()
+    }
+
     /// The owning group when this account is a service account.
     pub fn service_group(&self) -> Option<GroupId> {
         self.attributes
@@ -106,12 +112,47 @@ impl User {
 
 #[cfg(test)]
 mod tests {
-    use super::User;
+    use super::{
+        DEACTIVATED_ATTRIBUTE, MERGED_INTO_ATTRIBUTE, SERVICE_GROUP_ATTRIBUTE, STOPPED_BY_INSTALL,
+        User,
+    };
     use crate::structs::identity::auth::Actor;
     use crate::structs::identity::realm::RealmId;
     use crate::user::id::UserId;
     use std::collections::HashMap;
     use ulid::Ulid;
+
+    // Only a person's account that was switched off stops its work: a merged one lives on in
+    // another account, and a service account ends with its automation, applet or plugin.
+    #[test]
+    fn person_stops_work() {
+        let realm_id = RealmId([2u8; 32]);
+        let user_id = UserId::new(Ulid::from_bytes([3; 16]), realm_id);
+        let primary = UserId::new(Ulid::from_bytes([4; 16]), realm_id).to_string();
+        let group = Ulid::from_bytes([5; 16]).to_string();
+        let off = (DEACTIVATED_ATTRIBUTE, "true");
+        let paused = (DEACTIVATED_ATTRIBUTE, STOPPED_BY_INSTALL);
+        let service = (SERVICE_GROUP_ATTRIBUTE, group.as_str());
+        for (marks, stops) in [
+            (vec![], false),
+            (vec![off], true),
+            (vec![off, (MERGED_INTO_ATTRIBUTE, primary.as_str())], false),
+            (vec![paused, service], false),
+            (vec![off, service], false),
+        ] {
+            let attributes = (marks.iter())
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
+            let user = User {
+                user_id,
+                name: "Ada".to_string(),
+                subject_ids: Vec::new(),
+                alias_user_ids: Default::default(),
+                attributes,
+            };
+            assert_eq!(user.stops_work(), stops, "{marks:?}");
+        }
+    }
 
     #[test]
     fn user_attributes_roundtrip() {

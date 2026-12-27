@@ -10,9 +10,9 @@ use std::sync::Arc;
 use aruna_api::routes::storage::nfs::{MountView, StagePage};
 use aruna_nfs::types::share;
 use aruna_nfs::{ArunaNfsBackend, Caller, IoState, NfsBackend, NfsStat4, ObjectRef, OwnerKey};
-use aruna_nfs::{ShareRequest, StableHow};
-use aruna_ops_data::vfs::SweepVfsOperation;
+use aruna_nfs::{AttributeChange, CreateMode, ShareRequest, StableHow};
 use aruna_ops_data::vfs::recovery::{ColdStart, ColdStartOperation};
+use aruna_ops_data::vfs::{BucketScopeOperation, DrainClosesOperation, SweepVfsOperation};
 use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aruna_smb::{ArunaSmbBackend, Disposition, ObjectKind, OpenRequest, Scope, SmbBackend};
 use aruna_smb::{WriteMode, WriteRequest, status};
@@ -1093,6 +1093,42 @@ pub(super) async fn nfs_writer(
     Ok((nfs, caller, object, owner))
 }
 
+/// The NFS backend, its caller and the open new file `name` of a writer, which wrote `data`.
+pub(super) async fn nfs_creator(
+    mounts: &Mounts,
+    mount: &MountView,
+    (name, data): (&str, &'static [u8]),
+) -> TestResult<(ArunaNfsBackend, Caller, ObjectRef, OwnerKey)> {
+    let context = mounts.seed.context.clone();
+    let (nfs, caller) = mounts.nfs_caller(context, mount).await?;
+    let failed = |status: NfsStat4| format!("the NFS call failed: {status:?}");
+    let root = ObjectRef {
+        mount_id: caller.export.mount_id,
+        object_id: caller.export.root,
+    };
+    let owner = OwnerKey {
+        client_id: 1,
+        owner: b"writer"[..].into(),
+    };
+    let request = ShareRequest {
+        owner: owner.clone(),
+        access: share::BOTH,
+        deny: 0,
+    };
+    let (mode, change) = (CreateMode::Guarded, AttributeChange::default());
+    let created = nfs.create_file(&caller, root, name, mode, &request, &change);
+    let object = created.await.map_err(failed)?.object;
+    let opened = nfs.open(&caller, object, &request).await;
+    opened.map_err(failed)?;
+    let state = IoState::Open {
+        owner: owner.clone(),
+        lock_owner: None,
+    };
+    let saved = nfs.write(&caller, object, &state, 0, data.into(), StableHow::Unstable);
+    saved.await.map_err(failed)?;
+    Ok((nfs, caller, object, owner))
+}
+
 /// The SMB backend and share scope of a user with a credential of its own, and that credential.
 async fn other_user(
     mounts: &Mounts,
@@ -1239,5 +1275,65 @@ async fn final_delete_steps(mounts: &Mounts) -> TestResult<()> {
     assert_eq!(checkpoints(&stage_dir)?.len(), 0, "the file is deleted");
     let (_, report) = cold_start(mounts, &stage_dir).await?;
     assert!(report.corrupt.is_empty(), "{report:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn saved_delete_survives() -> TestResult<()> {
+    for retried in [false, true] {
+        let mounts = Mounts::start(false, None).await?;
+        let result = saved_delete_steps(&mounts, retried).await;
+        mounts.shutdown().await;
+        result.map_err(|error| format!("retried {retried}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// An SMB user deletes a new file that an NFS program still writes. The program saves it and goes
+/// on reading, and the node restarts, also after it `retried` the waiting delete: the file goes.
+async fn saved_delete_steps(mounts: &Mounts, retried: bool) -> TestResult<()> {
+    let stage_dir = mounts.seed.vfs_stage.clone().ok_or("no stage folder")?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let draft = ("draft.txt", &b"draft"[..]);
+    let (nfs, caller, object, owner) = nfs_creator(mounts, &mount, draft).await?;
+    let (smb, scope) = mounts.smb_caller(mounts.seed.context.clone()).await?;
+    let request = OpenRequest {
+        path: "draft.txt".to_string(),
+        disposition: Disposition::Open,
+        kind: Some(ObjectKind::File),
+        granted: DELETE | READ_ATTRIBUTES,
+        share_access: 7,
+        delete_on_close: true,
+    };
+    let doomed = smb.open(&scope, request).await?.handle;
+    smb.close(&scope, doomed).await?;
+    let reading = ShareRequest {
+        owner,
+        access: share::READ,
+        deny: 0,
+    };
+    let saved = nfs.open(&caller, object, &reading).await;
+    saved.map_err(|status| format!("the NFS call failed: {status:?}"))?;
+    assert_eq!(mounts.get("draft.txt").await?, b"draft");
+
+    let bucket = drive(BucketScopeOperation::new(BUCKET), &mounts.seed.context).await?;
+    let serving = (mounts.seed.net.node_id(), mounts.seed.realm_id);
+    let drain = |context: &DriverContext| {
+        let (now_ms, routing) = (aruna_clock::unix_timestamp_millis(), node_routing(context));
+        DrainClosesOperation::for_scope(bucket.clone(), now_ms, serving, routing)
+    };
+    if retried {
+        drive(drain(&mounts.seed.context), &mounts.seed.context).await?;
+    }
+    let (context, _) = cold_start(mounts, &stage_dir).await?;
+    wait_until("the waiting delete ends", WAIT_CAP, || async {
+        let ended = drive(drain(&context), &context).await;
+        ended.is_ok_and(|ended| ended.next_after.is_none())
+    })
+    .await?;
+    assert!(
+        mounts.missing("draft.txt").await,
+        "the deleted file is back"
+    );
     Ok(())
 }

@@ -5,6 +5,7 @@
 
 use super::VfsError;
 use aruna_core::structs::storage::blob::{HIDDEN_BLOB_PREFIX, MULTIPART_PART_PREFIX};
+use aruna_core::structs::storage::group_backend::MAX_KEY_LEN;
 use aruna_core::structs::storage::vfs::NfsMountTarget;
 use aruna_core::vfs_effects::VfsProtocol;
 use std::collections::BTreeMap;
@@ -78,6 +79,14 @@ pub fn device_name(name: &str) -> bool {
 /// Whether a listed component can be shown at all; others stay reachable only through S3.
 pub fn representable(name: &str, protocol: VfsProtocol, at_root: bool) -> bool {
     check_component(name, protocol, NameUse::Lookup, at_root).is_ok()
+}
+
+/// Refuses a key longer than object storage accepts.
+pub fn check_key(key: &str) -> Result<(), VfsError> {
+    if key.len() > MAX_KEY_LEN {
+        return Err(VfsError::NameTooLong);
+    }
+    Ok(())
 }
 
 /// The key of `name` inside directory `directory`, which is empty for the bucket root.

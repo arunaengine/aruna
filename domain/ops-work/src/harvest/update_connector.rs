@@ -460,7 +460,7 @@ pub(crate) mod tests {
         assert_eq!(token(moved), None);
     }
 
-    async fn create_oai(
+    pub(crate) async fn create_oai(
         context: &DriverContext,
         group_id: GroupId,
         name: &str,
@@ -483,7 +483,7 @@ pub(crate) mod tests {
         .connector
     }
 
-    async fn add_source(context: &DriverContext, connector: &RepositoryConnector) {
+    pub(crate) async fn add_source(context: &DriverContext, connector: &RepositoryConnector) {
         use crate::harvest::create_source::{CreateSourceInput, CreateSourceOperation};
         use aruna_core::structs::execution::harvest::HarvestSelector;
         drive(

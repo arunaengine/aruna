@@ -365,6 +365,7 @@ async fn drives_workflow_lifecycle() -> TestResult<()> {
             HostRpcRequest::DeliverOutput {
                 source_ref: format!("aruna://results/in.txt?version={input_ver}"),
                 target_path: "said.txt".into(),
+                create_only: false,
             },
         ),
         &ctx,

@@ -5,7 +5,7 @@
 
 use super::super::handles::Held;
 use super::super::path::{
-    NameUse, check_component, creates_cycle, export_holds, marker_key, split_parent,
+    NameUse, check_component, check_key, creates_cycle, export_holds, marker_key, split_parent,
 };
 use super::super::policy::{
     VfsAccess, VfsAccessContext, VfsGrant, VfsRequest, authorize_call, grant_of,
@@ -91,6 +91,8 @@ pub struct VfsRenameOperation {
     probe_after: Option<Key>,
     /// What the directories that rested on the source or a replaced target rest on instead.
     updates: Vec<WitnessUpdate>,
+    /// The edit generation and size of an unpublished source pinned for its copy.
+    source_edit: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +115,9 @@ enum RenameStep {
     Emptied,
     Probe,
     Released,
+    Guard,
+    Wait,
+    Guarded,
     Copy,
     Change,
     Synced,
@@ -182,8 +187,19 @@ impl Operation for VfsRenameOperation {
             RenameStep::ShareFrom => {
                 let own_smb = self.input.context.protocol == VfsProtocol::Smb;
                 let found = share_checked(result, own_smb, VfsError::Conflict)?;
+                let copied = self
+                    .destination
+                    .as_ref()
+                    .is_some_and(|put| !put.unwritten());
                 // An open that came after the caller looked moves with the file.
                 if let Some(found) = found.filter(|found| found.identity == self.input.identity) {
+                    if copied
+                        && self.is_unpublished()
+                        && let Some((edit, size)) = self.source_edit
+                        && (found.edit_generation != edit || found.logical_size != size)
+                    {
+                        return Err(VfsError::Conflict);
+                    }
                     self.input.handle_id = found.handle_id.or(self.input.handle_id);
                     self.input.instance_id = Some(found.instance_id);
                 }
@@ -206,8 +222,29 @@ impl Operation for VfsRenameOperation {
             RenameStep::Emptied => self.emptied_read(result),
             RenameStep::Released => {
                 vfs_event(result)?;
-                self.copy(None)
+                if self.is_unpublished() && self.input.instance_id.is_some() {
+                    self.guard()
+                } else {
+                    self.copy(None)
+                }
             }
+            RenameStep::Guard => match self.held.guard_taken(result)? {
+                Some(attempt_id) => self.call(
+                    RenameStep::Wait,
+                    vfs_call(VfsEffect::WaitAttempt { attempt_id }),
+                ),
+                None => {
+                    let scope = self.scope()?;
+                    let instance_id = self.input.instance_id.ok_or(VfsError::Conflict)?;
+                    let effect = VfsEffect::LookupById { scope, instance_id };
+                    self.call(RenameStep::Guarded, vfs_call(effect))
+                }
+            },
+            RenameStep::Wait => {
+                vfs_event(result)?;
+                self.guard()
+            }
+            RenameStep::Guarded => self.guarded(result),
             RenameStep::Copy => self.copy(Some(result)),
             RenameStep::Change => self.changed(result),
             RenameStep::Synced => {
@@ -264,7 +301,21 @@ impl VfsRenameOperation {
             displaced: None,
             probe_after: None,
             updates: Vec::new(),
+            source_edit: None,
         }
+    }
+
+    /// Pins the edit generation and size of an unpublished source whose bytes are copied.
+    pub fn with_source_edit(mut self, edit: u64, size: u64) -> Self {
+        self.source_edit = Some((edit, size));
+        self
+    }
+
+    fn is_unpublished(&self) -> bool {
+        matches!(
+            self.input.identity,
+            HandleIdentity::File(FileIdentity::Unpublished { .. })
+        )
     }
 
     /// The write of a committed source's pinned version, a directory's empty marker, or an
@@ -320,6 +371,10 @@ impl VfsRenameOperation {
         }
         let (parent, name) = split_parent(to).ok_or(VfsError::InvalidName)?;
         check_component(name, context.protocol, NameUse::Create, parent.is_empty())?;
+        match self.input.kind {
+            HandleKind::File => check_key(to)?,
+            HandleKind::Directory => check_key(&marker_key(to))?,
+        }
         if self.input.kind == HandleKind::Directory && creates_cycle(from, to) {
             return Err(VfsError::InvalidName);
         }
@@ -650,6 +705,40 @@ impl VfsRenameOperation {
         self.call(RenameStep::Change, IoCall::child(put))
     }
 
+    /// Acquires the source file guard after releasing the permit, so writers wait across copy.
+    fn guard(&mut self) -> RenameTurn {
+        let scope = self.scope()?;
+        let instance_id = self.input.instance_id.ok_or(VfsError::Conflict)?;
+        let effect = VfsEffect::AcquireGuards {
+            scope,
+            instances: vec![instance_id],
+        };
+        self.call(RenameStep::Guard, vfs_call(effect))
+    }
+
+    /// Confirms under the file guard that an unpublished source still matches its copy size.
+    fn guarded(&mut self, result: IoResult) -> RenameTurn {
+        let instance_id = self.input.instance_id.ok_or(VfsError::Conflict)?;
+        let summary = match vfs_event(result)? {
+            VfsEvent::Instance(Some(summary))
+                if summary.instance_id == instance_id
+                    && summary.detached.is_none()
+                    && summary.identity == self.input.identity =>
+            {
+                summary
+            }
+            VfsEvent::Instance(_) => return Err(VfsError::Conflict),
+            other => return Err(unexpected(&other)),
+        };
+        if let Some((edit, size)) = self.source_edit
+            && (summary.edit_generation != edit || summary.logical_size != size)
+        {
+            return Err(VfsError::Conflict);
+        }
+        self.source_edit = Some((summary.edit_generation, summary.logical_size));
+        self.copy(None)
+    }
+
     /// Copies the bytes while the bucket is free, then checks everything again from the start.
     fn copy(&mut self, result: Option<IoResult>) -> RenameTurn {
         let put = self.destination.as_mut().ok_or(VfsError::Conflict)?;
@@ -669,7 +758,8 @@ impl VfsRenameOperation {
         if self.committed {
             // Every open of the bucket waits for the permit, so it goes before the copy.
             if (self.destination.as_ref()).is_some_and(PutObjectOperation::unwritten) {
-                let release = self.held.release().pop().ok_or(VfsError::Conflict)?;
+                let permit_id = self.held.permit.take().ok_or(VfsError::Conflict)?;
+                let release = vfs_call(VfsEffect::ReleasePermit { permit_id });
                 return self.call(RenameStep::Released, release);
             }
             return self.joint_change();
@@ -722,13 +812,20 @@ impl VfsRenameOperation {
     }
 
     fn finalize(&mut self) -> RenameTurn {
+        let (expected_edit, logical_size) = match self.committed && self.is_unpublished() {
+            true => (
+                self.source_edit.map(|(edit, _)| edit),
+                self.source_edit.map(|(_, size)| size),
+            ),
+            false => (None, None),
+        };
         let input = ReceiptInput {
             scope: self.scope()?,
             attempt_id: self.input.attempt_id,
             instance_id: self.input.instance_id,
             updates: std::mem::take(&mut self.updates),
-            logical_size: None,
-            expected_edit: None,
+            logical_size,
+            expected_edit,
         };
         self.call(
             RenameStep::Receipt,

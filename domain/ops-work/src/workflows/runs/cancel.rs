@@ -21,11 +21,13 @@ use aruna_core::structs::execution::workflow_run::{
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::types::{Key, KeySpace};
+use aruna_workflow_contract::HostRpcResult;
 use tracing::warn;
 use ulid::Ulid;
 
 use super::admit::{ReconcileRunOperation, ReconciledRun};
 use super::run::{FinalizeRunOperation, cancel_job_call, wake_call};
+use super::tasks::StopTasksOperation;
 use super::{
     RunAccessOperation, RunChange, RunTasksOperation, access_of, change_call, changed,
     creator_auth, tasks_answer,
@@ -43,6 +45,8 @@ const DELETE_ROWS: usize = 256;
 #[derive(Debug, PartialEq)]
 enum CancelStep {
     Access,
+    /// The stop of the jobs of a run that ended cancelled before.
+    Again(Box<WorkflowRunRecord>),
     Cancelling,
     Reconcile,
     Reread,
@@ -56,7 +60,8 @@ enum CancelStep {
 }
 
 /// Cancels an active run: the run turns `cancelling`, its job is cancelled, and every child job
-/// that has not ended is cancelled through its family as the run's creator.
+/// that has not ended is cancelled through its family as the run's creator. The jobs of a run that
+/// ended cancelled are stopped again, as their node may have missed the first stop.
 #[derive(Debug, PartialEq)]
 pub struct CancelRunOperation {
     auth: AuthContext,
@@ -97,11 +102,27 @@ impl CancelRunOperation {
         Some(Self::resume(run_id, record.job_id, serving))
     }
 
+    /// Cancels the run of the job `record` for its creator, whose account was switched off. No
+    /// right is checked: the creator may have lost those in the run's group as well.
+    pub fn switched_off(record: &JobRecord) -> Option<Self> {
+        let mut cancel = Self::for_job(record)?;
+        cancel.step = CancelStep::Cancelling;
+        Some(cancel)
+    }
+
     /// Finishes the cancel of a run that a stop left `cancelling` with its job `job_id`.
     pub fn resume(run_id: Ulid, job_id: JobId, serving: (NodeId, RealmId)) -> Self {
         let mut cancel = Self::new(&AuthContext::anonymous(serving.1), run_id, serving);
         cancel.job = Some(job_id);
         cancel
+    }
+
+    fn mark_cancelling(&self) -> CancelNext {
+        let change = RunChange::State {
+            state: RunState::Cancelling,
+            error: None,
+        };
+        Ok(Next::Call(change_call(self.run_id, vec![change])))
     }
 
     fn children(&mut self, record: Box<WorkflowRunRecord>) -> CancelNext {
@@ -125,9 +146,7 @@ impl CancelRunOperation {
         let Some(job_id) = jobs.pop() else {
             // The run stays cancelling, so a repeated cancel only stops the children again.
             if self.failed {
-                return Err(CatalogError::Unavailable(
-                    "a child job was not stopped; repeat the cancel".into(),
-                ));
+                return Err(not_stopped());
             }
             if std::mem::take(&mut self.ended) {
                 let change = RunChange::State {
@@ -168,6 +187,9 @@ impl Operation for CancelRunOperation {
     }
 
     fn first(&mut self) -> CancelNext {
+        if self.step == CancelStep::Cancelling {
+            return self.mark_cancelling();
+        }
         if self.job.is_some() {
             self.step = CancelStep::Reread;
             return Ok(Next::Call(super::read_run(self.run_id)));
@@ -186,18 +208,23 @@ impl Operation for CancelRunOperation {
                         record.node_id
                     )));
                 }
+                if record.state == RunState::Cancelled {
+                    let stop = StopTasksOperation::new(record.clone(), self.serving, None);
+                    self.step = CancelStep::Again(Box::new(record));
+                    return Ok(Next::Call(IoCall::child(stop)));
+                }
                 if record.state.is_terminal() {
                     return Err(CatalogError::Conflict(format!(
                         "the run already ended as {}",
                         record.state.as_str()
                     )));
                 }
-                let change = RunChange::State {
-                    state: RunState::Cancelling,
-                    error: None,
-                };
-                Ok(Next::Call(change_call(self.run_id, vec![change])))
+                self.mark_cancelling()
             }
+            CancelStep::Again(record) => match result.child::<HostRpcResult, CatalogError>()?? {
+                HostRpcResult::Failed(_) => Err(not_stopped()),
+                _ => Ok(Next::Done(*record)),
+            },
             // A run interrupted before its job was attached finds that job by its key first, or
             // ends cancelled when it never had one.
             CancelStep::Cancelling => {
@@ -541,6 +568,10 @@ impl Operation for DeleteRunOperation {
             CatalogError::NotFound | CatalogError::Forbidden | CatalogError::Conflict(_)
         )
     }
+}
+
+fn not_stopped() -> CatalogError {
+    CatalogError::Unavailable("a child job was not stopped; repeat the cancel".into())
 }
 
 /// The run a workflow run job drives, with the node that holds the job and the run's realm.

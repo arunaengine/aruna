@@ -139,6 +139,7 @@ pub struct KeyOperation {
     holder_next: Option<Key>,
     /// The role holders still to tell, in bounded chunks before the explicit holder pages.
     role_holders: std::collections::VecDeque<aruna_core::user::id::UserId>,
+    pending_holders: Vec<UserId>,
     explicit_started: bool,
     quiet: bool,
     /// A listing that runs in a write transaction to delete the stale rows it finds.
@@ -163,6 +164,7 @@ enum State {
     Issue,
     Count,
     Holders,
+    HolderUsers,
     HolderWrite,
     Cleanup,
     Write,
@@ -247,6 +249,7 @@ impl Operation for KeyOperation {
             State::Reuse => self.reuse_read(result.page()?.0),
             State::Count => self.count_read(result.page()?.0),
             State::Holders => self.holders_read(result.page()?),
+            State::HolderUsers => self.holder_users(result.values()?),
             State::HolderWrite => {
                 result.done()?;
                 self.holders_written()
@@ -300,6 +303,7 @@ impl KeyOperation {
             notified: Default::default(),
             holder_next: None,
             role_holders: Default::default(),
+            pending_holders: Vec::new(),
             explicit_started: false,
             quiet: false,
             sweep: false,

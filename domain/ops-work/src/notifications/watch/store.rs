@@ -3,10 +3,13 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::document::{DocumentChange, DocumentChangeKind};
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::WATCH_SUBSCRIPTIONS_KEYSPACE;
+use aruna_core::keyspaces::{SYNC_REVISION_KEYSPACE, WATCH_SUBSCRIPTIONS_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::storage_entries::{sync_revision_entry, watch_delete_entry, watch_write_entry};
+use aruna_core::storage_entries::{
+    sync_revision_entry, sync_revision_key, watch_delete_entry, watch_write_entry,
+};
 use aruna_core::structs::execution::notification_watch::{
     WATCH_USER_CAP, WatchAuthorizationBinding, WatchEventMask, WatchSubscription,
     dirty_marker_write, watch_subscription_prefix,
@@ -229,9 +232,13 @@ impl Operation for WatchRowsOperation {
                 }
             }
             Change::Delete { owner, watch_id } => {
-                let (key_space, key) = watch_delete_entry(*owner, *watch_id);
+                let mut reads = vec![watch_delete_entry(*owner, *watch_id)];
+                if self.replication.is_some() {
+                    let target = watch_subscription_target(*owner, *watch_id);
+                    reads.push((SYNC_REVISION_KEYSPACE, sync_revision_key(&target)));
+                }
                 self.state = RowsState::Read;
-                IoCall::Read(vec![(key_space, key)])
+                IoCall::Read(reads)
             }
         };
         Ok(Next::Call(call))
@@ -246,12 +253,27 @@ impl Operation for WatchRowsOperation {
                 self.write()
             }
             (RowsState::Read, IoResult::Values(values)) => {
-                if values.into_iter().flatten().next().is_none() {
-                    return Ok(Next::Done(false));
+                let mut values = values.into_iter();
+                let exists = values.next().flatten().is_some();
+                let revision = values.next().flatten();
+                if exists {
+                    let row = watch_delete_entry(self.change.owner(), self.change.watch_id());
+                    self.state = RowsState::Remove;
+                    return Ok(Next::Call(IoCall::Delete(vec![row])));
                 }
-                let row = watch_delete_entry(self.change.owner(), self.change.watch_id());
-                self.state = RowsState::Remove;
-                Ok(Next::Call(IoCall::Delete(vec![row])))
+                // A delete on a new holder before the watch replicated still fences a late upsert.
+                let tombstoned = revision
+                    .as_deref()
+                    .and_then(|bytes| postcard::from_bytes::<DocumentChange>(bytes).ok())
+                    .is_some_and(|change| change.kind == DocumentChangeKind::Delete);
+                let replicate = self.replication.is_some()
+                    && !self.change.owner().is_nil()
+                    && !self.change.watch_id().is_nil()
+                    && !tombstoned;
+                if replicate {
+                    return self.write();
+                }
+                Ok(Next::Done(false))
             }
             (RowsState::Remove, IoResult::Done) => self.write(),
             (RowsState::Write, IoResult::Done) => Ok(Next::Done(true)),
@@ -377,6 +399,60 @@ mod call_tests {
         );
         assert_eq!(
             rows.next(IoResult::Values(vec![None])),
+            Ok(Next::Done(false))
+        );
+    }
+
+    // A holder delete of a watch not yet replicated still writes its delete tombstone and outbox
+    // row, while an already tombstoned or nil watch id writes nothing.
+    #[test]
+    fn missing_delete_replicates() {
+        let owner = user(1, 2);
+        let watch_id = Ulid::from_parts(9, 9);
+        let replication = crate::notifications::watch::records::watch_delete_replication(
+            (crate::tests::locations::node_id(1), Ulid::from_parts(9, 8)),
+            owner,
+            watch_id,
+            1_000,
+        );
+        let target = watch_subscription_target(owner, watch_id);
+        let expected_reads = vec![
+            watch_delete_entry(owner, watch_id),
+            (SYNC_REVISION_KEYSPACE, sync_revision_key(&target)),
+        ];
+        let mut fresh = WatchRowsOperation {
+            replication: Some(replication.clone()),
+            ..rows(Change::Delete { owner, watch_id })
+        };
+        assert_eq!(fresh.first(), Ok(Next::Call(IoCall::Read(expected_reads))));
+        let Ok(Next::Call(IoCall::Write(writes))) = fresh.next(IoResult::Values(vec![None, None]))
+        else {
+            panic!("missing watch writes its delete tombstone and outbox row");
+        };
+        assert_eq!(writes.len(), 3);
+        assert_eq!(fresh.next(IoResult::Done), Ok(Next::Done(true)));
+
+        let tombstone = postcard::to_allocvec(&replication.revision).unwrap().into();
+        let mut repeat = WatchRowsOperation {
+            replication: Some(replication.clone()),
+            ..rows(Change::Delete { owner, watch_id })
+        };
+        repeat.first().unwrap();
+        assert_eq!(
+            repeat.next(IoResult::Values(vec![None, Some(tombstone)])),
+            Ok(Next::Done(false))
+        );
+
+        let mut nil = WatchRowsOperation {
+            replication: Some(replication),
+            ..rows(Change::Delete {
+                owner,
+                watch_id: Ulid::nil(),
+            })
+        };
+        nil.first().unwrap();
+        assert_eq!(
+            nil.next(IoResult::Values(vec![None, None])),
             Ok(Next::Done(false))
         );
     }

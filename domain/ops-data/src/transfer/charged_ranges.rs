@@ -13,11 +13,14 @@ use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::accounting::{
     Charge, CounterOverflow, RangeAccount, RangeCounters, account_key, generation_key, pending_key,
 };
+use aruna_core::structs::storage::distribution::fence::LocalFence;
 use aruna_core::structs::storage::distribution::snapshot::DistributionSnapshot;
 use aruna_core::types::Value;
 use thiserror::Error;
 use ulid::Ulid;
 
+use crate::distribution::guard::GuardError;
+use crate::distribution::routing::local_fence;
 use crate::replication::members::{BoundRecord, BoundRecordOperation, RecordError};
 use crate::s3::usage::UsageCompleteOperation;
 
@@ -77,6 +80,7 @@ pub struct HeldRangesOperation {
     step: HeldStep,
     bound: Option<BoundRecord>,
     charged: Option<ChargedRanges>,
+    fence: LocalFence,
 }
 
 /// What the pending child of [`HeldRangesOperation`] answers.
@@ -84,6 +88,7 @@ pub struct HeldRangesOperation {
 enum HeldStep {
     Record,
     Charged,
+    Fence,
     Complete,
 }
 
@@ -114,6 +119,13 @@ impl Operation for HeldRangesOperation {
             }
             HeldStep::Charged => {
                 self.charged = Some(result.child::<ChargedRanges, UsageError>()??);
+                let (binding, _) = self.bound.as_ref().ok_or(not_read())?;
+                self.step = HeldStep::Fence;
+                Ok(Next::Call(IoCall::child(local_fence(binding.set_id))))
+            }
+            HeldStep::Fence => {
+                let fence = result.child::<LocalFence, GuardError>()?;
+                self.fence = fence.map_err(|error| UsageError::Record(error.to_string()))?;
                 self.step = HeldStep::Complete;
                 Ok(Next::Call(IoCall::child(UsageCompleteOperation::new())))
             }
@@ -132,6 +144,7 @@ impl HeldRangesOperation {
             step: HeldStep::Record,
             bound: None,
             charged: None,
+            fence: LocalFence::default(),
         }
     }
 
@@ -144,8 +157,11 @@ impl HeldRangesOperation {
                 range_id: *range_id,
                 // A node-wide usage rebuild also leaves range counters unconfirmed.
                 complete: confirmed && account.is_complete(),
+                // A range fenced here may be written at its next coordinator already.
                 coordinated: (snapshot.config.ranges.iter()).any(|range| {
-                    range.range_id == *range_id && range.coordinator == binding.member_id
+                    range.range_id == *range_id
+                        && range.coordinator == binding.member_id
+                        && self.fence.check_read(&snapshot, range).is_ok()
                 }),
                 rows: charged_rows(set_id, &[(*range_id, account.clone())])
                     .into_iter()
@@ -297,6 +313,7 @@ fn not_read() -> UsageError {
 mod tests {
     use super::*;
     use crate::distribution::test_record::{binding, record};
+    use aruna_core::structs::storage::distribution::fence::RangeFence;
 
     fn set() -> Ulid {
         Ulid::from_bytes([1; 16])
@@ -372,8 +389,9 @@ mod tests {
         matches!(next, Ok(Next::Call(IoCall::Child(_))))
     }
 
-    /// Runs the read of member 1's ranges to its end, charging its lower range.
-    fn held_with(confirmed: bool) -> (Ulid, Vec<u8>, Option<HeldRanges>) {
+    /// Runs the read of member 1's ranges to its end, charging its lower range; `epoch` is the
+    /// epoch this node fenced that range at.
+    fn held_with(confirmed: bool, epoch: Option<u64>) -> (Ulid, Vec<u8>, Option<HeldRanges>) {
         let (snapshot, _) = record(true);
         let range_id = snapshot.config.ranges[0].range_id;
         let row = generation_key(snapshot.set_id(), range_id, 3);
@@ -391,6 +409,15 @@ mod tests {
             BTreeMap::from([(row.clone(), counters)]),
         );
         assert!(asks_child(held.next(child(Ok::<_, UsageError>(charged)))));
+        let mut fence = LocalFence::default();
+        fence.ranges.extend(epoch.map(|epoch| RangeFence {
+            range_id,
+            transfer_id: Ulid::from_bytes([8; 16]),
+            epoch,
+            since_ms: 1,
+            uploads_open: false,
+        }));
+        assert!(asks_child(held.next(child(Ok::<_, GuardError>(fence)))));
         let Ok(Next::Done(output)) = held.next(child(Ok::<_, StorageError>(confirmed))) else {
             panic!("expected the held ranges");
         };
@@ -400,7 +427,7 @@ mod tests {
     // Each held range carries its charged rows, and whether this member coordinates it.
     #[test]
     fn held_range_rows() {
-        let (range_id, row, output) = held_with(true);
+        let (range_id, row, output) = held_with(true, None);
         let (_, _, ranges) = output.unwrap();
         assert_eq!(ranges.len(), 1);
         assert_eq!(ranges[0].range_id, range_id);
@@ -413,8 +440,17 @@ mod tests {
     // Unconfirmed node usage leaves every range incomplete.
     #[test]
     fn unconfirmed_usage_incomplete() {
-        let (_, _, output) = held_with(false);
+        let (_, _, output) = held_with(false, None);
         assert!(!output.unwrap().2[0].complete);
+    }
+
+    // A range fenced at its epoch counts as a copy; the fence of an earlier epoch is over.
+    #[test]
+    fn fenced_range_copied() {
+        let coordinated = |epoch| held_with(true, Some(epoch)).2.unwrap().2[0].coordinated;
+        let epoch = record(true).0.config.ranges[0].epoch;
+        assert!(!coordinated(epoch));
+        assert!(coordinated(epoch - 1));
     }
 
     // An ordinary bucket holds nothing; a record failure fails the read.

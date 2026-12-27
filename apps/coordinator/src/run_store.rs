@@ -30,6 +30,70 @@ pub struct CoordinatorRunStore {
     sequence: Mutex<u64>,
     /// Where a file came from, by the path that a task sees or, without a task, of a delivery.
     places: Mutex<HashMap<(Option<u64>, String), String>>,
+    made: Mutex<Made>,
+}
+
+/// The deliveries that the engine made in a run, by their targets, in order.
+#[derive(Default)]
+struct Made {
+    targets: HashMap<String, Vec<Delivery>>,
+    count: usize,
+}
+
+struct Delivery {
+    place: usize,
+    location: String,
+    overwrite: bool,
+}
+
+impl Made {
+    /// Notes a change. `false` is for a delivery that the engine names and then leaves out, as a
+    /// file of this run lies at its target, which `there` tells.
+    fn note(&mut self, change: &Change<'_>, there: impl Fn(&Path) -> bool) -> bool {
+        let Change::Delivered {
+            target,
+            location,
+            overwrite,
+        } = change
+        else {
+            return true;
+        };
+        let target = target.trim_end_matches('/');
+        if !overwrite && there(Path::new(target)) {
+            return false;
+        }
+        self.count += 1;
+        let delivery = Delivery {
+            place: self.count,
+            location: (*location).to_owned(),
+            overwrite: *overwrite,
+        };
+        let made = self.targets.entry(target.to_owned()).or_default();
+        made.push(delivery);
+        true
+    }
+
+    /// Whether the last delivery that brought the file at a path replaces no file.
+    fn keeps(&self, path: &str, there: impl Fn(&Path) -> bool) -> bool {
+        let (path, there) = (Path::new(path), &there);
+        let brought = path.ancestors().flat_map(|folder| {
+            let inside = path.strip_prefix(folder).unwrap_or(path);
+            let made = folder.to_str().and_then(|at| self.targets.get(at));
+            (made.into_iter().flatten()).filter(move |delivery| {
+                folder == path || there(&Path::new(&delivery.location).join(inside))
+            })
+        });
+        let last = brought.max_by_key(|delivery| delivery.place);
+        last.is_some_and(|delivery| !delivery.overwrite)
+    }
+
+    /// Whether a later folder went over the target. What it left of it lies in that folder.
+    fn covered(&self, target: &str) -> bool {
+        let last = |at: &Path| Some(self.targets.get(at.to_str()?)?.last()?.place);
+        let mut folders = Path::new(target.trim_end_matches('/')).ancestors();
+        let own = folders.next().and_then(last);
+        folders.filter_map(last).any(|place| Some(place) > own)
+    }
 }
 
 impl CoordinatorRunStore {
@@ -39,7 +103,21 @@ impl CoordinatorRunStore {
             rpc,
             sequence: Mutex::new(0),
             places: Mutex::default(),
+            made: Mutex::default(),
         })
+    }
+
+    /// The deliveries that no later folder went over. What is left of the others lies in that folder.
+    pub fn counting(&self, mut deliveries: Vec<Delivered>) -> Vec<Delivered> {
+        let made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        deliveries.retain(|item| !made.covered(&item.target));
+        deliveries
+    }
+
+    /// Whether the file or folder at a path came from a delivery that replaces no file.
+    pub fn keeps(&self, path: &str) -> bool {
+        let made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        made.keeps(path, on_disk)
     }
 
     /// The name of the attempt that made the file at a path; `None` when no task made it. uwe
@@ -133,6 +211,10 @@ pub fn memory_store() -> Result<MemoryStore, ContractError> {
     MemoryStore::new().map_err(|error| ContractError::internal(format!("run database: {error}")))
 }
 
+fn on_disk(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
 fn host_error(message: String) -> DatabaseError {
     DatabaseError::Io(std::io::Error::other(format!(
         "the host did not keep the run log: {message}"
@@ -150,6 +232,11 @@ impl RunStore for CoordinatorRunStore {
 
     fn apply(&self, run: &str, change: Change<'_>) -> Result<(), DatabaseError> {
         let mut sequence = self.sequence.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        if !made.note(&change, on_disk) {
+            return Ok(());
+        }
+        drop(made);
         let logged = LoggedChange::of(&change);
         let time = now();
         let change_json = timed(serde_json::to_value(&logged)?, time);
@@ -167,7 +254,9 @@ impl RunStore for CoordinatorRunStore {
                 let path = input.path.trim_end_matches('/').to_owned();
                 ((Some(task.id.0), path), input.source.clone())
             })),
-            Change::Delivered { target, location } => {
+            Change::Delivered {
+                target, location, ..
+            } => {
                 places.insert((None, (*target).to_owned()), (*location).to_owned());
             }
             _ => {}
@@ -363,3 +452,64 @@ reader!(ReportReader, this => this.store, |read: LogRead| {
         })
     })
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The real files decide, as the engine delivers them: a later folder goes over what lies there,
+    // and a merge leaves the files that it does not bring.
+    #[test]
+    fn last_bringer_decides() {
+        let root = tempfile::tempdir().unwrap();
+        let mut made = Made::default();
+        let mut deliver = |target: &str, files: &[&str], overwrite: bool| {
+            let location = root.path().join(format!("task-{}", made.count));
+            for file in files {
+                let file = location.join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, "text").unwrap();
+            }
+            let change = Change::Delivered {
+                target,
+                location: location.to_str().unwrap(),
+                overwrite,
+            };
+            // Only `/out/there` is on the disk before its delivery.
+            made.note(&change, |target| target == Path::new("/out/there"))
+        };
+        assert!(deliver("/out/there", &[], true));
+        assert!(!deliver("/out/there", &[], false), "the first file stays");
+        assert!(deliver("/out/kept/", &["a", "b"], false));
+        assert!(deliver("/out/kept/b", &[], true));
+        assert!(deliver("/out/all/sub", &["old", "both"], false));
+        assert!(deliver("/out/all/again", &[], false));
+        assert!(deliver("/out/all-kept", &[], false));
+        assert!(deliver("/out/all", &["sub/both", "sub/new"], true));
+        assert!(deliver("/out/all/again", &[], true));
+
+        for (path, kept) in [
+            ("/out/there", false),
+            ("/out/kept/a", true),
+            ("/out/kept/b", false),
+            ("/out/all/sub/old", true),
+            ("/out/all/sub/both", false),
+            ("/out/all/sub/new", false),
+            ("/out/all/again", false),
+            ("/out/all-kept", true),
+            ("/elsewhere", false),
+        ] {
+            assert_eq!(made.keeps(path, on_disk), kept, "{path}");
+        }
+        for (target, covered) in [
+            ("/out/all/sub", true),
+            ("/out/all/again", false),
+            ("/out/all", false),
+            ("/out/all-kept", false),
+            ("/out/kept/b", false),
+            ("/out/kept", false),
+        ] {
+            assert_eq!(made.covered(target), covered, "{target}");
+        }
+    }
+}

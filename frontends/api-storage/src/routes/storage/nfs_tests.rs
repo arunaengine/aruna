@@ -72,6 +72,7 @@ fn parses_fingerprints() {
 fn maps_vfs_errors() {
     let status = |error| nfs_refusal(error).status_code();
     assert_eq!(status(VfsError::InvalidName), StatusCode::BAD_REQUEST);
+    assert_eq!(status(VfsError::NameTooLong), StatusCode::BAD_REQUEST);
     assert_eq!(status(VfsError::Denied), StatusCode::FORBIDDEN);
     assert_eq!(status(VfsError::VaultLocked), StatusCode::FORBIDDEN);
     assert_eq!(status(VfsError::StaleHandle), StatusCode::NOT_FOUND);

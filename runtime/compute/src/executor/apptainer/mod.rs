@@ -7,7 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io::SeekFrom;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use aruna_core::compute::backend::RuntimeDestination;
@@ -47,6 +47,9 @@ use state::{
     PayloadRecord, ProcessRecord, StateRoot, StatusRecord, read_json, read_optional, sync_dir,
     write_json,
 };
+
+/// How long the installed Apptainer may take to tell its version.
+const VERSION_DEADLINE: Duration = Duration::from_secs(30);
 
 pub struct ApptainerBackend {
     config: ApptainerConfig,
@@ -263,7 +266,7 @@ impl ApptainerBackend {
             .map_err(io_error)?;
         std::fs::rename(&temp, &sif).map_err(io_error)?;
         sync_dir(&self.config.sif_cache)?;
-        let metadata = inspect_metadata(&sif).await?;
+        let metadata = inspect_metadata(&sif, self.config.pull_deadline, cancel).await?;
         write_json(&metadata_path, &metadata)?;
         Ok((sif, metadata))
     }
@@ -316,10 +319,13 @@ impl ExecutorBackend for ApptainerBackend {
     }
 
     async fn health(&self) -> Result<(), BackendError> {
-        let output = TokioCommand::new("apptainer")
+        let version = TokioCommand::new("apptainer")
             .arg("version")
-            .output()
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(VERSION_DEADLINE, version)
             .await
+            .map_err(|_| BackendError::Unavailable("Apptainer does not answer".to_string()))?
             .map_err(io_error)?;
         if !output.status.success() || output.stdout.is_empty() {
             return Err(BackendError::Unavailable(
@@ -943,13 +949,14 @@ fn command_argv(spec: &TaskSpec, metadata: &OciMetadata) -> Result<Vec<String>, 
     Ok(argv)
 }
 
-async fn inspect_metadata(sif: &Path) -> Result<OciMetadata, BackendError> {
-    let output = TokioCommand::new("apptainer")
-        .args(["inspect", "--json"])
-        .arg(sif)
-        .output()
-        .await
-        .map_err(io_error)?;
+async fn inspect_metadata(
+    sif: &Path,
+    deadline: Duration,
+    cancel: &CancellationToken,
+) -> Result<OciMetadata, BackendError> {
+    let mut command = TokioCommand::new("apptainer");
+    command.args(["inspect", "--json"]).arg(sif);
+    let output = bounded_output(command, deadline, cancel).await?;
     if !output.status.success() {
         return Err(BackendError::Api(format!(
             "Apptainer inspect failed with {}",
@@ -957,6 +964,21 @@ async fn inspect_metadata(sif: &Path) -> Result<OciMetadata, BackendError> {
         )));
     }
     parse_metadata(&output.stdout)
+}
+
+/// Runs `command` until `deadline` or a cancel, which both kill it: its caller holds the image lock.
+async fn bounded_output(
+    mut command: TokioCommand,
+    deadline: Duration,
+    cancel: &CancellationToken,
+) -> Result<Output, BackendError> {
+    command.kill_on_drop(true);
+    tokio::select! {
+        _ = cancel.cancelled() => Err(BackendError::Cancelled),
+        result = tokio::time::timeout(deadline, command.output()) => result
+            .map_err(|_| BackendError::Timeout("Apptainer image inspect timed out".to_string()))?
+            .map_err(io_error),
+    }
 }
 
 fn parse_metadata(bytes: &[u8]) -> Result<OciMetadata, BackendError> {

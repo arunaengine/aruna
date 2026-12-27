@@ -65,7 +65,7 @@ pub const EQUAL_FILES: &str = r#"process EARLY {
 
 process LATE {
     container 'debian:stable-slim'
-    publishDir 'late'
+    publishDir 'late', overwrite: false
 
     input:
     path early

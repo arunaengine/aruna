@@ -333,7 +333,7 @@ pub async fn replace_repository(
     path = "/metadata/groups/{group_id}/repositories/{connector_id}",
     tag = "metadata/repositories",
     summary = "Delete a repository connector",
-    description = r#"Removes a repository connector and its stored token together.
+    description = r#"Removes a repository connector, its stored token and the positions of its harvests together.
 
 **Authentication**: realm bearer token with WRITE on the group's metadata path.
 

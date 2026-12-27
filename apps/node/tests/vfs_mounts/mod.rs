@@ -328,8 +328,19 @@ impl Mounts {
     }
 
     /// Whether S3 answers `NoSuchKey` for `key`.
+    /// A client with a key of its own, for a look after `revoke_key`.
+    pub(crate) async fn second_client(&self) -> TestResult<S3Client> {
+        let keys = create_s3_credentials(&self.seed.base_url, &self.token, &self.group_id).await?;
+        let endpoint = self.seed.s3.as_ref().ok_or("the seed runs no S3")?;
+        Ok(s3_client(endpoint, &keys))
+    }
+
     pub(crate) async fn missing(&self, key: &str) -> bool {
-        let read = self.s3.get_object().bucket(BUCKET).key(key).send().await;
+        Self::missing_for(&self.s3, key).await
+    }
+
+    pub(crate) async fn missing_for(s3: &S3Client, key: &str) -> bool {
+        let read = s3.get_object().bucket(BUCKET).key(key).send().await;
         read.is_err_and(|error| {
             error
                 .as_service_error()

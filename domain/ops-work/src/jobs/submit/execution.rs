@@ -12,8 +12,9 @@ use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::family::MAX_DECLARED_OUTPUTS;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::{
-    ExecutionSpec, InputSource, JobPayload, MAX_INLINE_BYTES, OutputDestination, WORKFLOW_RUN_TAG,
-    WORKFLOW_SECRETS_TAG, parse_workflow_secrets, plugin_tag,
+    ExecutionSpec, InputSource, JobPayload, MAX_INLINE_BYTES, OutputDestination,
+    WORKFLOW_RULES_TAG, WORKFLOW_RUN_TAG, WORKFLOW_SECRETS_TAG, parse_workflow_rules,
+    parse_workflow_secrets, plugin_tag,
 };
 use aruna_core::structs::execution::job::local::{LocalAdmission, WorkspaceMode, user_dedup_key};
 use aruna_core::structs::identity::auth::SessionRef;
@@ -90,6 +91,13 @@ pub(crate) fn validate_execution(
                 )));
             }
         }
+    }
+    if spec.tags.contains_key(WORKFLOW_RULES_TAG)
+        && (!spec.tags.contains_key(WORKFLOW_RUN_TAG) || parse_workflow_rules(&spec.tags).is_err())
+    {
+        return Err(SubmitJobError::InvalidWorkspace(
+            "workflow storage rules are malformed or not of a workflow task".to_string(),
+        ));
     }
     // The declared outputs stand in the spec record, which holds fewer than an output record.
     if spec.file_outputs.len() + spec.workspace_outputs.len() > MAX_DECLARED_OUTPUTS {

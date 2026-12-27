@@ -180,6 +180,7 @@ async fn workflow_crate_pending() {
         automation: None,
         applet: None,
         session: None,
+        storage_rules: Vec::new(),
     };
     let row = record.to_bytes().unwrap();
     write(

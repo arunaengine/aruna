@@ -349,17 +349,26 @@ fn missing_backend_named() {
         hashes: HashMap::new(),
     });
     operation.read_blob().unwrap();
-    let unencrypted = Event::Storage(StorageEvent::ReadResult {
-        key: b"s3test".to_vec().into(),
-        value: None,
-    });
-    step(&mut operation, unencrypted).unwrap();
+    let unencrypted = || {
+        Event::Storage(StorageEvent::ReadResult {
+            key: b"s3test".to_vec().into(),
+            value: None,
+        })
+    };
+    step(&mut operation, unencrypted()).unwrap();
     let unknown = BlobError::UnknownBackend("node:default".to_string());
     let turn = step(&mut operation, Event::blob(BlobEvent::Error(unknown)));
     let error = turn.unwrap_err();
     let missing = GetObjectError::BackendMissing(BackendRef::node_default());
     assert_eq!(error, missing);
     assert!(error.to_string().contains("node:default"));
+
+    // A storage that does not open the file may do so later, unlike an event out of order.
+    operation.read_blob().unwrap();
+    step(&mut operation, unencrypted()).unwrap();
+    let closed = BlobError::ReadError("timed out".to_string());
+    let turn = step(&mut operation, Event::blob(BlobEvent::Error(closed)));
+    assert_eq!(turn.unwrap_err(), GetObjectError::GetObjectFailed);
 }
 
 #[test]

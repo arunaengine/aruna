@@ -316,6 +316,7 @@ impl Env {
             automation: origin,
             applet: None,
             session: None,
+            storage_rules: Vec::new(),
         }
     }
 

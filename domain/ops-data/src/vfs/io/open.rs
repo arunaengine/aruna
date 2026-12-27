@@ -6,7 +6,7 @@ use super::super::handles::{
     ClaimHandleOperation, HandleAllocation, HandleClaim, Held, WitnessFacts, select_witness,
 };
 use super::super::path::{
-    NameFacts, NameUse, Projected, check_component, marker_key, project_name,
+    NameFacts, NameUse, Projected, check_component, check_key, marker_key, project_name,
 };
 use super::super::policy::{
     VfsAccess, VfsAccessContext, VfsGrant, VfsRequest, authorize_call, grant_of,
@@ -28,7 +28,7 @@ use aruna_core::structs::storage::vfs::{
 };
 use aruna_core::types::Key;
 use aruna_core::vfs_effects::{
-    InstanceSummary, OpenRequest, RebindRequest, ShareMode, VfsEffect, VfsEvent,
+    InstanceSummary, OpenRequest, RebindRequest, ShareMode, VfsEffect, VfsEvent, VfsProtocol,
 };
 use ulid::Ulid;
 
@@ -459,6 +459,7 @@ impl VfsOpenOperation {
         let (parent, name) =
             super::super::path::split_parent(&self.input.key).ok_or(VfsError::InvalidName)?;
         check_component(name, protocol, NameUse::Create, parent.is_empty())?;
+        check_key(&self.input.key)?;
         if !self.input.write {
             return Err(VfsError::Denied);
         }
@@ -488,7 +489,13 @@ impl VfsOpenOperation {
                 _ => None,
             });
         self.base_version = base_version;
-        let owner = (self.input.write || self.input.delete_on_close).then(|| StageOwner {
+        // A writable NFS file open may upgrade to write in place later, so it carries its owner.
+        let may_write = self.input.write
+            || (self.input.context.protocol == VfsProtocol::Nfs
+                && self.input.kind == HandleKind::File
+                && !self.input.context.read_only
+                && !self.input.mount_id.is_nil());
+        let owner = (may_write || self.input.delete_on_close).then(|| StageOwner {
             user: grant.owner,
             access_key: self.input.context.access_key.clone(),
             mount_id: self.input.mount_id,

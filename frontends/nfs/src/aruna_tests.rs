@@ -23,7 +23,9 @@ use aruna_runner::testing::{memory_context, write_value};
 
 use super::admit::host_allows;
 use super::exports::{holds, resume_after, root_key};
-use super::writes::{covers, lock_check, owner_number, replay_reads, replayed_create, stage_owner};
+use super::writes::{
+    covers, lock_check, must_flush, owner_number, replay_reads, replayed_create, stage_owner,
+};
 use super::*;
 use crate::backend::{ReadSource, ReplayAccess, ReplayCheck};
 use crate::rpc::RpcPrincipal;
@@ -147,6 +149,7 @@ fn vfs_errors_map() {
         (VfsError::NotFound, NfsStat4::NoEntry),
         (VfsError::Denied, NfsStat4::Access),
         (VfsError::InvalidName, NfsStat4::Invalid),
+        (VfsError::NameTooLong, NfsStat4::NameTooLong),
         (VfsError::IsDirectory, NfsStat4::IsDirectory),
         (VfsError::NotDirectory, NfsStat4::NotDirectory),
         (VfsError::NotEmpty, NfsStat4::NotEmpty),
@@ -1476,4 +1479,56 @@ async fn zero_read_eof() {
         .await
         .expect("zero read at eof");
     assert_eq!((at_end.data.len(), at_end.eof), (0, true));
+}
+
+#[test]
+fn flush_pending_delete() {
+    use aruna_core::structs::storage::vfs::{DetachReason, HandleKind};
+    use aruna_core::vfs_effects::InstanceSummary;
+
+    let base = InstanceSummary {
+        instance_id: 1,
+        key: "a".to_string(),
+        kind: HandleKind::File,
+        handle_id: Some(5),
+        identity: HandleIdentity::File(FileIdentity::Committed {
+            life_id: Ulid::from_parts(8, 2),
+        }),
+        logical_size: 4,
+        base_limit: 4,
+        dirty: true,
+        delete_pending: true,
+        disposition_owner: None,
+        open_count: 2,
+        writer_count: 1,
+        detached: None,
+        stage_id: None,
+        generation: 0,
+        change: 1,
+        base_version: Some(Ulid::from_parts(8, 3)),
+        edit_generation: 1,
+        allows_delete: true,
+        sealed_edit: None,
+        draft: None,
+        saving: false,
+    };
+    assert_eq!(must_flush(&base), Ok(true));
+
+    let clean = InstanceSummary {
+        dirty: false,
+        ..base.clone()
+    };
+    assert_eq!(must_flush(&clean), Ok(false));
+
+    let unlinked = InstanceSummary {
+        detached: Some(DetachReason::Unlinked),
+        ..base.clone()
+    };
+    assert_eq!(must_flush(&unlinked), Ok(false));
+
+    let lost = InstanceSummary {
+        detached: Some(DetachReason::LostLife),
+        ..base
+    };
+    assert_eq!(must_flush(&lost), Err(NfsStat4::Stale));
 }

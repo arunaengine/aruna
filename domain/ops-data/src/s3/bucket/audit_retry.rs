@@ -336,12 +336,17 @@ impl ResumeAuditOperation {
     }
 
     fn page_read(&mut self, values: Vec<(Key, Value)>, next: Option<Key>) -> ResumeTurn {
-        for (_, value) in values {
-            let Ok(timer) = postcard::from_bytes::<PersistedTaskTimer>(value.as_ref()) else {
-                continue;
-            };
-            if matches!(timer.key, TaskKey::RecordAudit { .. }) {
-                self.kept.push_back(timer.key);
+        for (key, value) in values {
+            let task = postcard::from_bytes::<PersistedTaskTimer>(value.as_ref())
+                .map(|timer| timer.key)
+                .or_else(|_| {
+                    postcard::from_bytes::<TaskKey>(key.as_ref())
+                        .ok()
+                        .filter(|task| task.storage_key().is_ok_and(|stored| stored == key))
+                        .ok_or(())
+                });
+            if let Ok(task @ TaskKey::RecordAudit { .. }) = task {
+                self.kept.push_back(task);
             }
         }
         self.next = next;
@@ -453,6 +458,40 @@ mod tests {
             drive(ResumeAuditOperation::default(), &context).await,
             Ok(0)
         );
+    }
+
+    // A damaged timer value still lets startup recover and store the audit record from its key.
+    #[tokio::test]
+    async fn damaged_value_resumes() {
+        let storage_handle = storage::memory::MemoryStorage::open();
+        let context = DriverContext {
+            storage_handle: storage_handle.clone(),
+            net_handle: None,
+            blob_handle: None,
+            graph_handle: None,
+            task_handle: None,
+            compute_handle: None,
+            outbound_handle: None,
+            vfs_handle: None,
+            jobs_runtime: None,
+            query_handle: None,
+        };
+        let audit = record();
+        let key = retry_timer(&audit).storage_key().unwrap();
+        let write = StorageEffect::Write {
+            key_space: TASK_TIMER_KEYSPACE,
+            key: key.clone(),
+            value: Value::from(vec![0xff, 0xff]),
+            txn_id: None,
+        };
+        storage_handle.send_storage_effect(write).await;
+
+        assert_eq!(
+            drive(ResumeAuditOperation::default(), &context).await,
+            Ok(1)
+        );
+        assert!(stored(&storage_handle, BUCKET_AUDIT_KEYSPACE, audit.key()).await);
+        assert!(!stored(&storage_handle, TASK_TIMER_KEYSPACE, key.to_vec()).await);
     }
 
     /// Whether `key` holds a row in `key_space`.

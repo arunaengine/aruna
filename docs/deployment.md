@@ -1527,6 +1527,10 @@ and retires the enrollment secrets those devices redeemed. When the user owns de
 also needs WRITE on `/{realm}/admin/onboarding`, and a management node removes them. Reactivating
 the account does not bring the devices back: the user must enroll each device again.
 
+Deactivating a user also stops their unfinished jobs, workflow runs and syncs, on each node by itself
+and within some minutes. Reactivating the account starts none of them again: the user starts jobs and
+runs anew and resumes each sync.
+
 ## Launch checklist
 
 Verify before inviting users:

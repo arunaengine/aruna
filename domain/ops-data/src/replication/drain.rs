@@ -55,6 +55,7 @@ use super::version_replication::{
 use crate::replication::mirror_repair::SyncMirrorError;
 use crate::replication::mirror_repair::kick::KickRepairOperation;
 use crate::replication::mirror_repair::status::StoreStatusOperation;
+use crate::replication::sync_relationship::{ACCESS_DENIED, ACCOUNT_DEACTIVATED};
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::structs::storage::replication_queue::MemberTarget;
 use aruna_core::structs::storage::replication_queue::ReplicateScopeTarget;
@@ -65,6 +66,7 @@ use aruna_core::structs::storage::replication_queue::{
 use aruna_ops_identity::groups::routing::{QuotaOperation, RoutingInputsError};
 use aruna_ops_identity::placement::policy::gate::{GateContext, GateContextError, GateOperation};
 use aruna_ops_identity::queue_backoff::{due_after, min_due_at, retry_delay_ms};
+use aruna_ops_identity::users::install_account::{read_user_call, read_user_result};
 
 const REPLICATION_BATCH_SIZE: usize = 64;
 
@@ -1041,6 +1043,8 @@ enum JobStep {
     Member,
     RelationAuth,
     WriterAuth,
+    /// The account the copy works for, before the plaintext check.
+    Account(Box<(SourceAuthorization, HolderCheckOperation)>),
     Plaintext(Box<SourceAuthorization>),
     Scope,
     Store(Option<(u64, Option<String>)>, Box<AfterStore>),
@@ -1101,6 +1105,15 @@ impl Operation for ProcessJobOperation {
                     .child::<Result<SourceAuthorization, SourceRefusal>, BlobQueueError>()??;
                 self.writer_auth(loaded)
             }
+            JobStep::Account(next) => match read_user_result(result) {
+                Ok(Some(user)) if user.stops_work() => self.denied(ACCOUNT_DEACTIVATED),
+                Ok(_) => {
+                    let (authorization, check) = *next;
+                    let step = JobStep::Plaintext(Box::new(authorization));
+                    self.call(step, IoCall::child(check))
+                }
+                Err(error) => self.finish(Err(error.to_string())),
+            },
             JobStep::Plaintext(authorization) => match result.child::<bool, PlaintextError>()? {
                 Ok(plaintext) => self.plaintext_known(*authorization, plaintext),
                 Err(error) => self.finish(Err(error.to_string())),
@@ -1277,7 +1290,7 @@ impl ProcessJobOperation {
                     return self.finish(Ok(BlobJobOutcome::Failed));
                 }
                 self.watch_group = group_id;
-                return self.access_denied();
+                return self.denied(ACCESS_DENIED);
             }
             Err((SourceAuthorizationError::Unavailable(error), group_id)) => {
                 self.watch_group = group_id;
@@ -1294,10 +1307,11 @@ impl ProcessJobOperation {
         };
         let bucket = relationship.source.bucket().unwrap_or_default();
         let realm_id = self.job.input.auth_context.realm_id;
-        let check = HolderCheckOperation::new(realm_id, bucket, relationship.created_by)
+        let creator = relationship.created_by;
+        let check = HolderCheckOperation::new(realm_id, bucket, creator)
             .with_consent(relationship_consent(relationship.id));
-        let step = JobStep::Plaintext(Box::new(authorization));
-        self.call(step, IoCall::child(check))
+        let step = JobStep::Account(Box::new((authorization, check)));
+        self.call(step, read_user_call(creator))
     }
 
     fn writer_auth(&mut self, loaded: Result<SourceAuthorization, SourceRefusal>) -> JobTurn {
@@ -1318,10 +1332,11 @@ impl ProcessJobOperation {
             Err(error) => return self.finish(Err(error.to_string())),
         };
         let realm_id = self.job.input.auth_context.realm_id;
+        let read = read_user_call(writer.user_id);
         let check = HolderCheckOperation::new(realm_id, &self.job.input.bucket, writer.user_id)
             .with_consent(consent);
-        let step = JobStep::Plaintext(Box::new(authorization));
-        self.call(step, IoCall::child(check))
+        let step = JobStep::Account(Box::new((authorization, check)));
+        self.call(step, read)
     }
 
     fn plaintext_known(&mut self, authorization: SourceAuthorization, plaintext: bool) -> JobTurn {
@@ -1427,14 +1442,15 @@ impl ProcessJobOperation {
         }
     }
 
-    fn access_denied(&mut self) -> JobTurn {
+    /// Fails the relationship for `reason` until its creator resumes it.
+    fn denied(&mut self, reason: &str) -> JobTurn {
         if let Some(relationship) = self.relationship.as_mut() {
             relationship.state = SyncState::Failed {
-                reason: "access_denied".to_string(),
+                reason: reason.to_string(),
             };
-            mark_failure(relationship, "access_denied");
+            mark_failure(relationship, reason);
         }
-        let watch = Some((0, Some("access_denied".to_string())));
+        let watch = Some((0, Some(reason.to_string())));
         self.store(watch, AfterStore::Finish(Ok(BlobJobOutcome::Failed)))
     }
 
@@ -1524,7 +1540,7 @@ impl ProcessJobOperation {
             None => counts,
         };
         if denied && self.relationship.is_some() {
-            return self.access_denied();
+            return self.denied(ACCESS_DENIED);
         }
         self.failure(failure, error)
     }

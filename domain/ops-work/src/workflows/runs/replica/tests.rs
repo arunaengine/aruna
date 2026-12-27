@@ -21,6 +21,7 @@ use aruna_core::structs::execution::workflow_run::{
 };
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
+use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::placement::transition::CandidatePlacementMap;
 use aruna_ops_identity::document_repository::GetConfigError;
 use aruna_runner::driver::drive;
@@ -417,6 +418,29 @@ async fn guards_replica_gaps() {
     .unwrap();
     assert_eq!(stored.record.state, RunState::Succeeded);
     assert_eq!(stored.record.last_event_seq, 5);
+
+    // Neither a delayed copy nor one that lacks a storage rule takes a rule from the stored run,
+    // and a run that goes on here holds them all.
+    let rule = |seed: u8| PlacementPolicyRef {
+        policy_id: Ulid::from_bytes([seed; 16]),
+        digest: [seed; 32],
+    };
+    let mut ruled = done_copy.clone();
+    ruled.storage_rules = vec![rule(1)];
+    drive(write(&ruled, 0, Vec::new()), context).await.unwrap();
+    stale.storage_rules = vec![rule(2)];
+    for older in [&done_copy, &stale] {
+        drive(write(older, 0, Vec::new()), context).await.unwrap();
+    }
+    let read = super::super::read_run(copy.run_id);
+    let IoCall::Read(rows) = read else {
+        panic!("a read of the run");
+    };
+    let (space, key) = rows[0].clone();
+    let row = aruna_runner::testing::read_value(&context.storage_handle, space, key.to_vec());
+    let kept = WorkflowRunRecord::from_bytes(&row.await.unwrap()).unwrap();
+    assert_eq!(kept.storage_rules, vec![rule(1), rule(2)]);
+    assert_eq!((kept.state, kept.last_event_seq), (RunState::Succeeded, 5));
 
     // Cross-node Repeat never silently rebinds an output pinned to the original coordinator.
     let mut pinned = done_copy.clone();

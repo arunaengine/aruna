@@ -38,11 +38,13 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, header};
 use axum::response::Response;
 use axum::{Extension, Json};
-use futures_util::StreamExt;
+use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::io::AsyncWriteExt;
+use futures_util::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use tokio::io::DuplexStream;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
@@ -178,9 +180,14 @@ fn start_export(caller: Caller, start: Start) -> ServerResult<Response> {
     let (writer, reader) = tokio::io::duplex(PIPE_BYTES);
     let gone = CancellationToken::new();
     let guard = gone.clone().drop_guard();
-    tokio::spawn(async move { walk(caller, start, state, writer, gone).await });
+    let (closed, ended) = oneshot::channel();
+    tokio::spawn(async move {
+        if walk(caller, start, state, writer, gone).await {
+            let _ = closed.send(());
+        }
+    });
     // Dropping the body, as a disconnect does, stops the walk.
-    let body = ReaderStream::new(reader).map(move |chunk| {
+    let body = crate_stream(reader, ended).map(move |chunk| {
         let _ = &guard;
         chunk
     });
@@ -192,6 +199,19 @@ fn start_export(caller: Caller, start: Start) -> ServerResult<Response> {
         )
         .body(Body::from_stream(body))
         .map_err(|error| ServerError::InternalError(error.into()))
+}
+
+/// The bytes of the ZIP, then an error unless `ended` says that it was closed: a cut archive must
+/// not end like a whole download.
+fn crate_stream(
+    reader: DuplexStream,
+    ended: oneshot::Receiver<()>,
+) -> impl Stream<Item = std::io::Result<Bytes>> {
+    let cut = stream::once(ended).filter_map(|ended| async move {
+        let error = std::io::Error::other("the export broke off");
+        ended.is_err().then_some(Err(error))
+    });
+    ReaderStream::new(reader).chain(cut)
 }
 
 enum Start {
@@ -225,13 +245,14 @@ impl Caller {
     }
 }
 
+/// Writes the crate; true once its ZIP is closed.
 async fn walk(
     caller: Caller,
     start: Start,
     state: ExportState,
     writer: DuplexStream,
     gone: CancellationToken,
-) {
+) -> bool {
     let context = caller.state.get_ctx();
     let _rows = SpoolRows::new(context.clone(), &state);
     let mut zip = ZipFileWriter::with_tokio(writer);
@@ -261,7 +282,7 @@ async fn walk(
         state = step.state;
         for file in step.files {
             if !write(&caller, &gone, &mut zip, file).await {
-                return;
+                return false;
             }
         }
         answer = match step.ask {
@@ -319,7 +340,7 @@ async fn finish(
     gone: &CancellationToken,
     mut zip: ZipFileWriter<DuplexStream>,
     state: ExportState,
-) {
+) -> bool {
     let context = caller.state.get_ctx();
     let written = async {
         let entry = ZipEntryBuilder::new(
@@ -341,9 +362,11 @@ async fn finish(
         }
         entry.close().await.map_err(std::io::Error::other)
     };
-    if matches!(until(caller.finish_by, gone, written).await, Some(Ok(()))) {
-        let _ = until(caller.finish_by, gone, zip.close()).await;
-    }
+    matches!(until(caller.finish_by, gone, written).await, Some(Ok(())))
+        && matches!(
+            until(caller.finish_by, gone, zip.close()).await,
+            Some(Ok(_))
+        )
 }
 
 /// Runs `read` until the walk's deadline or a disconnect; `None` when either came first.

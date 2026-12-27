@@ -221,6 +221,41 @@ fn finished_copy_counts() {
     assert_eq!(keys(&report), ["input/0001", "end"]);
 }
 
+// A copy whose record could not be read is asked for again, then named without its version.
+#[test]
+fn unread_copy_named() {
+    let mut done = record();
+    done.result = Some(JobResultPayload::CopyObject {
+        version_id: "v".to_string(),
+        bytes: 3,
+        blake3: "h".to_string(),
+    });
+    let copy = job().to_string();
+    let failed = || child(Err::<Option<JobRecord>, _>(JobMutationError::NotFound));
+    let versions = |report: &SessionReportOperation| {
+        let rows = report.rows.iter().map(|row| match &row.detail {
+            SessionReportDetail::Input { version_id, .. } => version_id.clone(),
+            other => panic!("expected an input, got {other:?}"),
+        });
+        rows.collect::<Vec<_>>()
+    };
+    let mut report = report(SessionLedger {
+        pending: vec![pending(&copy), pending(&copy)],
+        ..Default::default()
+    });
+    assert!(is_child(&report.first()));
+    assert!(is_child(&report.next(failed())));
+    let finished = child(Ok::<_, JobMutationError>(Some(done)));
+    assert!(is_child(&report.next(finished)));
+    assert_eq!(versions(&report), ["v"]);
+    for _ in 1..COPY_READS {
+        assert!(is_child(&report.next(failed())));
+    }
+    assert_eq!(versions(&report), ["v"]);
+    assert!(is_child(&report.next(failed())));
+    assert_eq!(keys(&report), ["input/0001", "end"]);
+}
+
 // A copy whose id does not parse is skipped without a read.
 #[test]
 fn bad_copy_skipped() {

@@ -223,8 +223,8 @@ async fn serves_runs() {
     let (status, cancelled) = send(&node, &owner, ("POST", &cancel), &[], None).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{cancelled}");
     assert_eq!(json_of(&cancelled)["state"], RunState::Cancelled.as_str());
-    let (status, _) = send(&node, &owner, ("POST", &cancel), &[], None).await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, again) = send(&node, &owner, ("POST", &cancel), &[], None).await;
+    assert_eq!((status, again), (StatusCode::ACCEPTED, cancelled));
 
     let events = format!("{path}/events");
     let (status, stream) = send(&node, &owner, ("GET", &events), &[], None).await;
@@ -876,6 +876,7 @@ fn frames_match_routes() {
         }),
         applet: None,
         session: None,
+        storage_rules: Vec::new(),
     };
     let body = serde_json::to_value(WorkflowRunBody::from(&record)).unwrap();
     assert_eq!(run_json(&record), body);

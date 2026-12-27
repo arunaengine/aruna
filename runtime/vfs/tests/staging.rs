@@ -589,7 +589,23 @@ async fn rebind_keeps_edits() {
         offset: 0,
         length: 3,
     };
-    assert_eq!(read(&handle, instance_id, 0, 8).await, vec![base]);
+    let effect = VfsEffect::ReadStage {
+        scope: scope(),
+        instance_id,
+        offset: 0,
+        length: 8,
+        lock_check: ReadLockCheck::Bypass,
+    };
+    assert_eq!(
+        handle.execute(effect).await,
+        VfsEvent::StageRead {
+            key: "h.txt".to_string(),
+            slices: vec![base],
+            logical_size: 3,
+            base_limit: 3,
+            base_version: Some(version),
+        }
+    );
 }
 
 // A saved file that nobody has open leaves neither its state nor its working file behind, also

@@ -328,7 +328,8 @@ impl Operation for RefreshReviewOperation {
     type Error = LinkError;
 
     fn first(&mut self) -> Turn<RepositoryLink> {
-        if self.link.remote.review != LinkReview::Pending {
+        // A running push writes the state itself, so an answer read now could not be stored.
+        if self.link.remote.review != LinkReview::Pending || self.link.active_job.is_some() {
             return Ok(Next::Done(self.link.clone()));
         }
         child(IoCall::child(ReviewStateOperation::new(

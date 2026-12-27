@@ -790,10 +790,13 @@ impl PurgeTurnOperation {
     }
 
     fn delete_listed(&mut self, result: IoResult) -> TurnNext {
-        let page = version_page(self.run()?.scope(), versions_of(result)?);
+        let mut page = version_page(self.run()?.scope(), versions_of(result)?);
         if page.items.is_empty() {
             self.set_phase(PurgePhase::DeleteRows { after: None })?;
             return self.end(PurgeTurn::Continue);
+        }
+        if page.is_truncated {
+            hold_newest(&mut page.items);
         }
         let entries: Vec<BulkDeleteEntry> = (page.items.iter())
             .map(|item| BulkDeleteEntry {
@@ -1314,6 +1317,20 @@ fn job_event(result: IoResult) -> Result<JobEvent, IoError> {
 }
 
 /// One listed page of versions, narrowed to the file a file purge names.
+/// Holds back what a page has of its last key, whose older versions may follow on the next page: a
+/// stop in between would bring one of them back. Of a key that fills the page only the newest stays.
+fn hold_newest(items: &mut Vec<ListVersionsItem>) {
+    let Some(last) = items.last().map(|item| item_key(item).to_string()) else {
+        return;
+    };
+    let first = items.iter().position(|item| item_key(item) == last);
+    match first {
+        Some(0) if items.len() > 1 => drop(items.remove(0)),
+        Some(0) | None => {}
+        Some(first) => items.truncate(first),
+    }
+}
+
 fn version_page(scope: &StoragePurgeScope, mut page: ListVersionsResult) -> ListVersionsResult {
     if let StoragePurgeScope::File { key, .. } = scope {
         page.items.retain(|item| item_key(item) == key.as_str());

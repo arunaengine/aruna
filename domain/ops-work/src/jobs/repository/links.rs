@@ -131,6 +131,8 @@ pub struct ChangeLinkOperation {
     deletes: Vec<(&'static str, Key)>,
     schedule: bool,
     route: Option<MappingRoute>,
+    /// The push count of the link that the remote state to accept was read for.
+    observed: Option<u64>,
     stored: Option<RepositoryLink>,
     queued: Option<LinkQueueEntry>,
     /// The link as the change leaves it, `None` once deleted.
@@ -205,6 +207,7 @@ impl ChangeLinkOperation {
             deletes: Vec::new(),
             schedule: false,
             route: None,
+            observed: None,
             stored: None,
             queued: None,
             changed: None,
@@ -215,6 +218,12 @@ impl ChangeLinkOperation {
     /// Replicates the change to the document's holders along `route`.
     pub fn routed(mut self, route: Option<MappingRoute>) -> Self {
         self.route = route;
+        self
+    }
+
+    /// Refuses to accept a remote state once a push began after `sequence` pushes.
+    pub fn observed(mut self, sequence: u64) -> Self {
+        self.observed = Some(sequence);
         self
     }
 
@@ -358,6 +367,10 @@ impl ChangeLinkOperation {
                 Some(link)
             }
             (LinkChange::Accept(state), Some(mut link)) => {
+                let begun = self.observed.is_some_and(|seen| seen != link.sequence);
+                if begun || link.active_job.is_some() {
+                    return Err(LinkError::Busy(LinkBusy));
+                }
                 link.accept(&state, self.now);
                 queue = Some(now_ms);
                 Some(link)

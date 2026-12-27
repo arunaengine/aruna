@@ -8,7 +8,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::StorageError;
 use aruna_core::keyspaces::{NOTIFICATION_CUTOFF_KEYSPACE, NOTIFICATION_INBOX_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::storage_entries::{inbox_delete_entries, inbox_write_entries};
+use aruna_core::storage_entries::{inbox_delete_entries, inbox_update_entry, inbox_write_entries};
 use aruna_core::structs::execution::notification::{
     InboxWriteOutcome, NotificationClass, NotificationKind, NotificationRecord, TRANSIENT_USER_CAP,
     notification_cutoff_key, notification_inbox_key, notification_inbox_prefix,
@@ -59,6 +59,7 @@ pub struct UpsertInboxOperation {
     purges: Vec<usize>,
     deletes: Vec<(KeySpace, Key)>,
     times: BTreeMap<Key, u64>,
+    pending: Vec<usize>,
     writes: Vec<(KeySpace, Key, Value)>,
     counts: Vec<(UserId, usize)>,
     outcome: InboxWriteOutcome,
@@ -155,6 +156,7 @@ impl UpsertInboxOperation {
             purges: Vec::new(),
             deletes: Vec::new(),
             times: BTreeMap::new(),
+            pending: Vec::new(),
             writes: Vec::new(),
             counts: Vec::new(),
             outcome: InboxWriteOutcome::default(),
@@ -317,17 +319,12 @@ impl UpsertInboxOperation {
         let kept = std::mem::take(&mut self.kept);
         for (at, existing) in kept.into_iter().zip(values) {
             let record = &self.records[at];
-            self.outcome.held.push(record.clone());
-            if existing.is_some() {
+            if let Some(bytes) = existing {
+                self.outcome.held.push(record.clone());
+                self.merge_read(at, &bytes)?;
                 continue;
             }
-            let entries = inbox_write_entries(record)
-                .map_err(|error| InboxError::Encode(error.to_string()))?;
-            self.writes.extend(entries);
-            self.outcome.written += 1;
-            if !self.outcome.recipients.contains(&record.recipient) {
-                self.outcome.recipients.push(record.recipient);
-            }
+            self.pending.push(at);
             if record.class == NotificationClass::Transient {
                 match self
                     .counts
@@ -341,6 +338,28 @@ impl UpsertInboxOperation {
         }
         self.counts.sort_by_key(|(user, _)| *user);
         self.next_count(0)
+    }
+
+    /// Keeps an existing read mark, or promotes an unread copy when a moved copy was read.
+    fn merge_read(&mut self, at: usize, bytes: &Value) -> Result<(), InboxError> {
+        let record = &self.records[at];
+        let (Some(read_at), recipient) = (record.read_at_ms, record.recipient) else {
+            return Ok(());
+        };
+        let Ok(mut stored) = NotificationRecord::from_bytes(bytes) else {
+            return Ok(());
+        };
+        if stored.read_at_ms.is_some() {
+            return Ok(());
+        }
+        stored.read_at_ms = Some(read_at);
+        let update =
+            inbox_update_entry(&stored).map_err(|error| InboxError::Encode(error.to_string()))?;
+        self.writes.push(update);
+        if !self.outcome.recipients.contains(&recipient) {
+            self.outcome.recipients.push(recipient);
+        }
+        Ok(())
     }
 
     fn next_count(&mut self, at: usize) -> Turn {
@@ -388,12 +407,36 @@ impl UpsertInboxOperation {
 
     /// Drops what the new notices push over the cap: the oldest read ones, then the oldest unread.
     fn make_room(&mut self, at: usize, stored: Vec<NotificationRecord>) -> Turn {
-        let (_, added) = self.counts[at];
+        let (recipient, added) = self.counts[at];
         let excess = (stored.len() + added).saturating_sub(TRANSIENT_USER_CAP);
-        let (read, unread): (Vec<_>, Vec<_>) =
-            (stored.iter().rev()).partition(|record| record.read_at_ms.is_some());
-        let oldest = read.into_iter().chain(unread).take(excess);
-        self.deletes.extend(oldest.flat_map(inbox_delete_entries));
+        if excess > 0 {
+            let mut ranked = Vec::with_capacity(stored.len() + added);
+            for (index, record) in stored.iter().enumerate() {
+                ranked.push((cap_rank(record), CapSlot::Stored(index)));
+            }
+            for &index in &self.pending {
+                let record = &self.records[index];
+                if record.recipient == recipient && record.class == NotificationClass::Transient {
+                    ranked.push((cap_rank(record), CapSlot::Added(index)));
+                }
+            }
+            ranked.sort_unstable();
+            let mut dropped = Vec::new();
+            for (_, slot) in ranked.into_iter().take(excess) {
+                match slot {
+                    CapSlot::Stored(index) => {
+                        let gone = inbox_delete_entries(&stored[index]);
+                        self.writes
+                            .retain(|(s, k, _)| !gone.iter().any(|(gs, gk)| gs == s && gk == k));
+                        self.deletes.extend(gone);
+                    }
+                    CapSlot::Added(index) => dropped.push(index),
+                }
+            }
+            if !dropped.is_empty() {
+                self.pending.retain(|index| !dropped.contains(index));
+            }
+        }
         self.next_count(at + 1)
     }
 
@@ -403,6 +446,17 @@ impl UpsertInboxOperation {
             self.state = UpsertState::MakeRoom;
             return Ok(Next::Call(IoCall::Delete(deletes)));
         }
+        for at in std::mem::take(&mut self.pending) {
+            let record = &self.records[at];
+            let entries = inbox_write_entries(record)
+                .map_err(|error| InboxError::Encode(error.to_string()))?;
+            self.writes.extend(entries);
+            self.outcome.written += 1;
+            self.outcome.held.push(record.clone());
+            if !self.outcome.recipients.contains(&record.recipient) {
+                self.outcome.recipients.push(record.recipient);
+            }
+        }
         let writes = std::mem::take(&mut self.writes);
         if writes.is_empty() {
             return Ok(Next::Done(std::mem::take(&mut self.outcome)));
@@ -410,6 +464,21 @@ impl UpsertInboxOperation {
         self.state = UpsertState::WriteRows;
         Ok(Next::Call(IoCall::Write(writes)))
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CapSlot {
+    Stored(usize),
+    Added(usize),
+}
+
+/// Eviction order: read before unread, oldest first, then larger id first.
+fn cap_rank(record: &NotificationRecord) -> (bool, u64, std::cmp::Reverse<ulid::Ulid>) {
+    (
+        record.read_at_ms.is_none(),
+        record.created_at_ms,
+        std::cmp::Reverse(record.notification_id),
+    )
 }
 
 /// The deletion cutoff row of the bucket a notice names, if it names one.

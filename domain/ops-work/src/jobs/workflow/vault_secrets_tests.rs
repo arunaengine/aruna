@@ -3,12 +3,17 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use aruna_core::keyspaces::USER_KEYSPACE;
 use aruna_core::node::vault::NodeVaultKey;
 use aruna_core::realm_vault::RealmKeys;
 use aruna_core::secrets::{ResponseExposure, SecretName, UseRule};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::JobErrorKind;
+use aruna_core::structs::identity::user::User;
 use aruna_core::user::id::UserId;
+use aruna_core::user::validation::{
+    DEACTIVATED_ATTRIBUTE, MERGED_INTO_ATTRIBUTE, SERVICE_GROUP_ATTRIBUTE,
+};
 use aruna_ops_identity::secrets::SecretChange;
 use aruna_ops_identity::secrets::node::{NodeChange, NodeSecretOperation};
 use aruna_ops_identity::secrets::owner::{OwnerChange, OwnerSecretOperation};
@@ -228,6 +233,7 @@ async fn releases_workflow_secrets() {
         automation: None,
         applet: None,
         session: None,
+        storage_rules: Vec::new(),
     };
     ctx.storage_handle
         .send_storage_effect(StorageEffect::Write {
@@ -269,6 +275,44 @@ async fn releases_workflow_secrets() {
     }
     let (key, row) = (run_key(run_id).to_vec(), valid_record.to_bytes().unwrap());
     fixture.write_row(WORKFLOW_RUN_KEYSPACE, key, row).await;
+
+    // A creator whose account is switched off gets none either, though the role is still there.
+    let mark = (DEACTIVATED_ATTRIBUTE.to_string(), "true".to_string());
+    let mut user = User {
+        user_id,
+        name: "member".into(),
+        subject_ids: Vec::new(),
+        alias_user_ids: Default::default(),
+        attributes: [mark].into(),
+    };
+    let row = user.to_bytes(&fixture.actor).unwrap();
+    fixture
+        .write_row(USER_KEYSPACE, user_id.to_bytes().to_vec(), row)
+        .await;
+    let release = ReleaseVaultSecrets::new(run, run_id, bound.clone());
+    let err = drive(release, ctx).await.expect_err("no secret");
+    assert_eq!(err.kind, JobErrorKind::Permanent, "{err:?}");
+    assert!(err.message.contains("is switched off"), "{err:?}");
+    // The runs of a merged account and of a paused automation go on, so they still get theirs.
+    for (key, value) in [
+        (MERGED_INTO_ATTRIBUTE, left.to_string()),
+        (SERVICE_GROUP_ATTRIBUTE, group_id.to_string()),
+    ] {
+        let mut kept = user.clone();
+        kept.attributes.insert(key.to_string(), value);
+        let row = kept.to_bytes(&fixture.actor).unwrap();
+        fixture
+            .write_row(USER_KEYSPACE, user_id.to_bytes().to_vec(), row)
+            .await;
+        let release = ReleaseVaultSecrets::new(run, run_id, bound.clone());
+        let released = drive(release, ctx).await.unwrap();
+        assert_eq!(released["NODE_TOKEN"].expose(), "node-secret-val", "{key}");
+    }
+    user.attributes.clear();
+    let row = user.to_bytes(&fixture.actor).unwrap();
+    fixture
+        .write_row(USER_KEYSPACE, user_id.to_bytes().to_vec(), row)
+        .await;
 
     let denied = BTreeMap::from([(
         "LOCKED".to_string(),

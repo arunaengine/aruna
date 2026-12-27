@@ -174,6 +174,7 @@ impl Operation for FollowRunOperation {
                 | CatalogError::Conflict(_)
                 | CatalogError::Invalid(_)
                 | CatalogError::TableBucket(_)
+                | CatalogError::StorageRules(_)
         )
     }
 }
@@ -356,6 +357,7 @@ impl FollowRunOperation {
                 cache_scope: source.cache_scope,
                 protected: source.protected,
                 used_tools: source.used_tools.clone(),
+                storage_rules: source.storage_rules.clone(),
             },
             Follow::Repeat => Lineage {
                 first: Some(source.lineage),
@@ -364,6 +366,7 @@ impl FollowRunOperation {
                 cache_scope: CacheScope::Run,
                 protected: source.protected,
                 used_tools: Vec::new(),
+                storage_rules: Vec::new(),
             },
         };
         if outside_input {

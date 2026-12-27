@@ -991,6 +991,7 @@ impl AnswerCallOperation {
             HostRpcRequest::DeliverOutput {
                 source_ref,
                 target_path,
+                create_only,
             } => {
                 if target_path.ends_with('/') && source_ref.is_empty() {
                     let target = match delivery_target(&run, &target_path) {
@@ -1003,7 +1004,8 @@ impl AnswerCallOperation {
                         target,
                         WriteBody::Bytes(Vec::new()),
                     )
-                    .delivery(target_path);
+                    .delivery(target_path)
+                    .create_only(create_only);
                     return self.child(write);
                 }
                 let targets = resolve(&run, &source_ref)
@@ -1018,7 +1020,8 @@ impl AnswerCallOperation {
                     target,
                     WriteBody::Copy(source),
                 )
-                .delivery(target_path);
+                .delivery(target_path)
+                .create_only(create_only);
                 self.child(write)
             }
             HostRpcRequest::RunLogBegin { run_start_json } => {
@@ -1088,6 +1091,7 @@ pub fn call_failure(error: CatalogError) -> ContractError {
             ContractError::invalid(message)
         }
         CatalogError::Unsupported(message) => ContractError::unsupported(message),
+        CatalogError::StorageRules(message) => ContractError::Denied { message },
         other => ContractError::internal(other.to_string()),
     }
 }
@@ -1378,7 +1382,7 @@ impl FinalizeRunOperation {
     /// The engine stops the tasks beside a failed one itself, and is not told when that did not
     /// reach their node.
     fn stops_all(&self, run: &WorkflowRunRecord) -> bool {
-        self.stops == Stops::All || run.state == RunState::Failed
+        self.stops == Stops::All || matches!(run.state, RunState::Failed | RunState::Unknown)
     }
 
     fn restore(&mut self) -> Result<Next<()>, CatalogError> {

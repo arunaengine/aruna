@@ -225,7 +225,7 @@ impl Operation for PublishInterestOperation {
                 let table = result.child::<WatchInterestTable, InterestError>()?;
                 let table = table.unwrap_or_else(|error| {
                     warn!(%error, "Failed to scan watch interest digests");
-                    WatchInterestTable::default()
+                    WatchInterestTable::unknown()
                 });
                 let replace = NetEffect::ReplaceInterest(Box::new(table));
                 Ok(Next::Then {
@@ -492,10 +492,10 @@ impl Operation for RefreshInterestOperation {
             }
             RefreshState::Table => {
                 let nodes = match result.child::<WatchInterestTable, InterestError>()? {
-                    Ok(mut table) => table.take_realm(realm_id),
+                    Ok(mut table) => Some(table.take_realm(realm_id)),
                     Err(error) => {
                         warn!(%realm_id, %error, "Cleared watch interest after failed realm refresh");
-                        Default::default()
+                        None
                     }
                 };
                 let update = NetEffect::UpdateRealmInterest { realm_id, nodes };
