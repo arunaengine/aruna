@@ -76,7 +76,8 @@ impl InstallGraphOperation {
     fn join(&mut self, graph: GraphState) -> Result<Next<bool>, InstallError> {
         let replica = &mut self.replica;
         let clock = graph.snapshot.clock.clone();
-        if !local_is_ahead(&replica.local_clock, &clock) {
+        let ahead = local_is_ahead(&replica.local_clock, &clock);
+        if !ahead {
             replica.displayed_jsonld = graph.displayed_jsonld;
             replica.dataset_digest = graph.dataset_digest;
             replica.render_behind = false;
@@ -87,7 +88,10 @@ impl InstallGraphOperation {
         replica.group_id = graph.record.group_id;
         replica.document_path = graph.record.document_path.clone();
         replica.graph_iri = graph.record.graph_iri.clone();
-        replica.record = Some(Box::new(graph.record));
+        let mut record = graph.record;
+        // An older public record does not open the newer text that is kept from a private one.
+        record.public &= !ahead || replica.record.as_ref().is_none_or(|held| held.public);
+        replica.record = Some(Box::new(record));
         replica.last_error = None;
         replica.findings = graph.findings;
         replica.state = match graph.findings {
@@ -288,6 +292,26 @@ mod tests {
         install.first().unwrap();
         assert_eq!(install.next(kept(None)), Ok(Next::Done(false)));
         assert!(begun().next(IoResult::Done).is_err());
+    }
+
+    // A holder that lags behind does not open a private text, one that knows it does.
+    #[test]
+    fn private_text_kept() {
+        let mut held = replica();
+        held.record = Some(Box::new(crate::tests::device::record()));
+        held.record.as_mut().unwrap().public = false;
+        held.local_clock.advance(ActorId::from_bytes([1u8; 32]), 2);
+        let public_after = |held: &ReplicaRecord, counter| {
+            let mut incoming = graph(counter);
+            incoming.record.public = true;
+            let mut install = InstallGraphOperation::new(held.clone(), graph(1), 9);
+            install.join(incoming).unwrap();
+            install.replica.record.unwrap().public
+        };
+        assert!(!public_after(&held, 1));
+        assert!(public_after(&held, 2));
+        held.record.as_mut().unwrap().public = true;
+        assert!(public_after(&held, 1));
     }
 
     #[test]
