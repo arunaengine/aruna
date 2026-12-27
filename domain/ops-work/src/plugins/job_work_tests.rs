@@ -275,17 +275,18 @@ mod operations {
         assert!(is_child(&settle.next(scanned(&[row()]))));
         assert_eq!(settle.next(reconciled(None)), Ok(Next::Done(0)));
         // One that no call waits for any more goes, so it does not show as queued for good.
-        let late = row().work_id.timestamp_ms() + RESERVED_LEFT_MS;
+        let old = [row()];
+        let late = old[0].work_id.timestamp_ms() + RESERVED_LEFT_MS;
         let mut settle = SettleWork::new(late);
         settle.first().unwrap();
-        assert!(is_child(&settle.next(scanned(&[row()]))));
+        assert!(is_child(&settle.next(scanned(&old))));
         assert!(is_child(&settle.next(reconciled(None))));
         let dropped = child_result(Ok::<_, StoreError>(true));
         assert_eq!(settle.next(dropped), Ok(Next::Done(0)));
         // A run that is at work may have taken it up again just now.
         let mut settle = SettleWork::new(late).beside([fixtures::install().install_id]);
         settle.first().unwrap();
-        assert!(is_child(&settle.next(scanned(&[row()]))));
+        assert!(is_child(&settle.next(scanned(&old))));
         assert_eq!(settle.next(reconciled(None)), Ok(Next::Done(0)));
     }
 
