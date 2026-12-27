@@ -83,6 +83,9 @@ fn catalog_error(error: CatalogError) -> ServerError {
         error @ CatalogError::TableBucket(_) => {
             ServerError::Refused(StatusCode::CONFLICT, "table_bucket", error.to_string())
         }
+        CatalogError::Refused(message) => {
+            ServerError::Refused(StatusCode::FORBIDDEN, "Forbidden", message)
+        }
         CatalogError::StorageRules(message) => {
             ServerError::Refused(StatusCode::CONFLICT, "storage_rules", message)
         }

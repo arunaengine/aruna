@@ -170,6 +170,7 @@ impl Operation for FollowRunOperation {
             error,
             CatalogError::NotFound
                 | CatalogError::Forbidden
+                | CatalogError::Refused(_)
                 | CatalogError::FeatureOff(..)
                 | CatalogError::Conflict(_)
                 | CatalogError::Invalid(_)

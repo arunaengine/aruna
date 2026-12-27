@@ -316,7 +316,7 @@ impl Operation for VisitorRunsOperation {
 pub(crate) fn catalog_error(error: CatalogError) -> AppletError {
     match error {
         CatalogError::NotFound => AppletError::NotFound,
-        CatalogError::Forbidden => AppletError::Forbidden,
+        CatalogError::Forbidden | CatalogError::Refused(_) => AppletError::Forbidden,
         CatalogError::FeatureOff(feature, resolved) => AppletError::FeatureOff(feature, resolved),
         CatalogError::Invalid(reason) | CatalogError::Unsupported(reason) => {
             AppletError::Invalid(reason)

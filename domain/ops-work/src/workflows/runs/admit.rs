@@ -576,6 +576,7 @@ impl Operation for StartRunOperation {
             error,
             CatalogError::NotFound
                 | CatalogError::Forbidden
+                | CatalogError::Refused(_)
                 | CatalogError::FeatureOff(..)
                 | CatalogError::Invalid(_)
                 | CatalogError::Unsupported(_)
@@ -783,7 +784,13 @@ impl StartRunOperation {
             PartAnswer::Refused(ContractError::Internal { message }) => {
                 return Err(CatalogError::Unavailable(message));
             }
-            // As for a file of this node, a missing right gives no reason.
+            // The same text for each reason, so it does not tell whether the file is there.
+            PartAnswer::Refused(ContractError::Denied { message }) => {
+                return Err(CatalogError::Refused(format!(
+                    "{}/{}: {message}",
+                    name.0, name.1
+                )));
+            }
             PartAnswer::Refused(_) => return Err(CatalogError::Forbidden),
         }
         self.value_heads.retain(|head| *head != name);

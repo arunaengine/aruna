@@ -723,6 +723,25 @@ impl SplitRun {
         }
     }
 
+    /// Encrypts the bucket on the node of the file, or no longer.
+    async fn encrypt(&self, on: bool) -> TestResult<()> {
+        let sealed = BucketEncryption {
+            mode: EncryptionMode::VaultLocked,
+            bucket_id: Some(Ulid::generate()),
+            key_generation: 1,
+            ..BucketEncryption::default()
+        };
+        let row = if on {
+            sealed
+        } else {
+            BucketEncryption::default()
+        }
+        .to_bytes()?;
+        let storage = &self.there().context.storage_handle;
+        write_value(storage, BUCKET_ENCRYPTION_KEYSPACE, b"split".to_vec(), row).await;
+        Ok(())
+    }
+
     /// Switches the person's account off or on, which only the second node knows yet.
     async fn switch_off(&self, off: bool) -> TestResult<()> {
         let mark = off.then(|| (DEACTIVATED_ATTRIBUTE.to_owned(), "admin".to_owned()));
@@ -904,19 +923,10 @@ async fn reads_other_part() -> TestResult<()> {
     let missing = split.refusal("s3://split/z/none.txt").await;
     assert!(missing.contains("does not exist as a file"), "{missing}");
 
-    let storage = &split.there().context.storage_handle;
-    let sealed = BucketEncryption {
-        mode: EncryptionMode::VaultLocked,
-        bucket_id: Some(Ulid::generate()),
-        key_generation: 1,
-        ..BucketEncryption::default()
-    };
-    let space = BUCKET_ENCRYPTION_KEYSPACE;
-    write_value(storage, space, b"split".to_vec(), sealed.to_bytes()?).await;
+    split.encrypt(true).await?;
     let encrypted = split.refusal(&exact).await;
     assert!(encrypted.contains("the file is encrypted"), "{encrypted}");
-    let plain = BucketEncryption::default().to_bytes()?;
-    write_value(storage, space, b"split".to_vec(), plain).await;
+    split.encrypt(false).await?;
     split.current().await;
 
     split.switch_off(true).await?;
@@ -1122,26 +1132,36 @@ async fn starts_other_part() -> TestResult<()> {
     Ok(())
 }
 
-/// The node of the file decides about the person at the start too. A missing right is refused as for
-/// a file of the own node, with the same answer for a name that has no file.
+/// The node of the file decides about the person at the start too. The refusal names all reasons that
+/// it may have, with the same text for a name that has no file.
 #[tokio::test]
 async fn start_asks_owner() -> TestResult<()> {
     let split = SplitRun::start(2).await?;
     let first = split.put(b"first").await?;
     let exact = format!("s3://split/{FAR_KEY}?version={first}");
     let named = ["s3://split/z/two.txt", &exact, "s3://split/z/none.txt"];
+    let refused = async |address: &str| match split.begin(address).await {
+        Err(CatalogError::Refused(text)) => text,
+        other => panic!("{address}: {other:?}"),
+    };
     split.switch_off(true).await?;
-    for address in &named[..2] {
-        let off = split.begin(address).await;
-        assert!(matches!(off, Err(CatalogError::Forbidden)), "{off:?}");
-    }
+    let off = [refused(named[0]).await, refused(named[1]).await];
     split.switch_off(false).await?;
     split.begin(&exact).await?;
+    split.encrypt(true).await?;
+    let encrypted = [refused(named[0]).await, refused(named[1]).await];
+    split.encrypt(false).await?;
     split.take_right().await?;
-    for address in named {
-        let denied = split.begin(address).await;
-        assert!(matches!(denied, Err(CatalogError::Forbidden)), "{denied:?}");
+    let denied = [refused(named[0]).await, refused(named[1]).await];
+    assert!(
+        off == denied && encrypted == denied,
+        "{off:?} {encrypted:?} {denied:?}"
+    );
+    for reason in ["split/z/two.txt", "may not read it", "is encrypted"] {
+        assert!(denied[0].contains(reason), "{}", denied[0]);
     }
+    let missing = refused(named[2]).await;
+    assert_eq!(missing.replace("none.txt", "two.txt"), denied[0]);
 
     split.realm.limit_dials(split.there().node_id()).await;
     stop_node(split.there()).await;
