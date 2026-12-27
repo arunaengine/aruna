@@ -84,7 +84,7 @@ fn waiting(since: Vec<u64>, next: Option<Key>) -> IoResult {
 }
 
 fn asks(gap: StartGap, peer: u8) -> HoldTurn {
-    let topic = StartHoldOperation::new(node(1), REALM).topic(gap);
+    let topic = StartHoldOperation::new(node(1), REALM, 0).topic(gap);
     let peer = node(peer);
     let round = CatchUpEffect::Round { topic, peer };
     let effect = Effect::Net(NetEffect::ConfigCatchUp(Box::new(round)));
@@ -97,7 +97,7 @@ fn opens() -> HoldTurn {
 
 /// A held node 1 after it read the settings of a realm with `nodes`.
 fn held(nodes: &[(u8, RealmNodeKind)]) -> (StartHoldOperation, HoldTurn) {
-    let mut hold = StartHoldOperation::new(node(1), REALM);
+    let mut hold = StartHoldOperation::new(node(1), REALM, 0);
     hold.first().unwrap();
     let mark = IoResult::Values(vec![Some(Value::from([1u8].as_slice()))]);
     hold.next(mark).unwrap();
@@ -109,7 +109,7 @@ fn held(nodes: &[(u8, RealmNodeKind)]) -> (StartHoldOperation, HoldTurn) {
 // nobody: the only node of a realm and a device.
 #[test]
 fn alone_opens_directly() {
-    let mut started = StartHoldOperation::new(node(1), REALM);
+    let mut started = StartHoldOperation::new(node(1), REALM, 0);
     let mark = IoCall::Read(vec![hold_row()]);
     assert_eq!(started.first(), Ok(Next::Call(mark)));
     let none = IoResult::Values(vec![None]);
@@ -240,6 +240,11 @@ fn waiting_changes_hold() {
     assert_eq!(turn, Ok(Next::Done(Some(StartGap::Changes))));
     hold.step = HoldStep::Waiting;
     assert_eq!(hold.next(waiting(vec![LONGEST_WAIT_MS], None)), opens());
+    // The time before the start does not count.
+    hold.started_ms = LONGEST_WAIT_MS + 1;
+    hold.step = HoldStep::Waiting;
+    let turn = hold.next(waiting(vec![1], None));
+    assert_eq!(turn, Ok(Next::Done(Some(StartGap::Changes))));
 }
 
 // A round that stopped at its page limit goes on with the same node.
