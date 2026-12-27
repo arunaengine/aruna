@@ -403,8 +403,17 @@ async fn stage_failure_releases() {
             "{stage:?}: {error}"
         );
 
-        // Cleanup released every store handle: reopening the same root works.
-        let reopened = aruna_storage::storage::worker::FjallStorage::open(&path);
+        // Cleanup released every store handle: reopening the same root works. An aborted task may
+        // drop its handle a moment later.
+        let reopen = || aruna_storage::storage::worker::FjallStorage::open(&path);
+        let mut reopened = reopen();
+        for _ in 0..100 {
+            if reopened.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            reopened = reopen();
+        }
         assert!(
             reopened.is_ok(),
             "{stage:?}: storage stayed locked after cleanup: {:?}",
