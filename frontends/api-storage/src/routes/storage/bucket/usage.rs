@@ -7,10 +7,10 @@ use std::sync::Arc;
 use aruna_core::id::NodeId;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::bucket_permission_path;
-use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::accounting::RangeCounters;
 use aruna_core::structs::storage::distribution::capacity::RangeSize;
 use aruna_core::structs::storage::distribution::snapshot::DistributionSnapshot;
+use aruna_core::structs::storage::distribution::{DistributionBinding, KeyRange};
 use aruna_core::structs::storage::usage::BucketCounters;
 use aruna_ops_data::s3::row_reads::BucketCountersOperation;
 use aruna_ops_data::s3::usage::UsageCompleteOperation;
@@ -261,7 +261,8 @@ objects. Without a token, READ granted by public roles applies, and a refusal an
   16, with the caller's token. Only where a coordinator does not answer is a copy counted, this
   node's own or another holder's, which may lag behind by the replication delay. `ranges` and
   `ranges_counted` say how many ranges the set has and how many were summed; `complete` is false
-  while a range had no answering holder or its counters are being rebuilt.
+  while a range had no answering holder or its counters are being rebuilt, and while this node
+  has not received the bucket's record yet, whose own numbers it then answers without `ranges`.
 - `complete` is counter completeness only. Replication freshness is reported apart:
   `range_sources` names, per range, the coordinator, its epoch, the record revision, the node
   whose counters were summed and whether they are the coordinator's (`source`); `current` is
@@ -364,6 +365,8 @@ pub async fn get_bucket_usage(
             let complete = drive(UsageCompleteOperation::new(), state.get_ctx().as_ref())
                 .await
                 .map_err(|error| ServerError::InternalError(error.into()))?;
+            // A bound bucket whose record has not arrived counts only what this node holds.
+            let complete = complete && info.distribution.is_none();
             Ok(Json(BucketUsageResponse::new(bucket, counters, complete)))
         }
     }
@@ -477,7 +480,6 @@ async fn holder_ranges(
     }
     let mut asked = BTreeSet::new();
     let path = format!("/data/buckets/{bucket}/usage?held=true");
-    let set_id = snapshot.set_id();
     // Each range's coordinator first, so a lagging copy is never summed where it can be avoided.
     for range in &snapshot.config.ranges {
         let coordinator = snapshot.member(range.coordinator);
@@ -492,33 +494,21 @@ async fn holder_ranges(
             continue;
         }
         asked.insert(node_id);
-        let range_id = range.range_id;
-        let forward = RestForward {
-            set_id,
-            range_id,
-            node_id,
-        };
-        let answer = relay_get(state, &forward, &path, bearer, HeaderMap::new()).await?;
-        merge_answer(answer, node_id, &mut ranges, &mut copies);
+        let answer = ask_holder(state, (snapshot, range, node_id), &path, bearer).await?;
+        merge_answer(answer, (snapshot, node_id), &mut ranges, &mut copies);
     }
     for range in &snapshot.config.ranges {
         if ranges.contains_key(&range.range_id) {
             continue;
         }
-        if !copies.contains_key(&range.range_id) {
-            let holders = snapshot.record_holders(range).into_iter();
-            let holder = holders
-                .filter(|holder| Some(holder.member_id) != member)
-                .find(|holder| !asked.contains(&holder.node_id));
-            if let Some(holder) = holder.filter(|_| asked.len() < MAX_HOLDERS_ASKED) {
-                asked.insert(holder.node_id);
-                let forward = RestForward {
-                    set_id,
-                    range_id: range.range_id,
-                    node_id: holder.node_id,
-                };
-                let answer = relay_get(state, &forward, &path, bearer, HeaderMap::new()).await?;
-                merge_answer(answer, holder.node_id, &mut ranges, &mut copies);
+        for holder in snapshot.record_holders(range) {
+            if copies.contains_key(&range.range_id) || asked.len() >= MAX_HOLDERS_ASKED {
+                break;
+            }
+            let node_id = holder.node_id;
+            if Some(holder.member_id) != member && asked.insert(node_id) {
+                let answer = ask_holder(state, (snapshot, range, node_id), &path, bearer).await?;
+                merge_answer(answer, (snapshot, node_id), &mut ranges, &mut copies);
             }
         }
         if let Some(copy) = copies.remove(&range.range_id) {
@@ -528,19 +518,43 @@ async fn holder_ranges(
     Ok(ranges)
 }
 
+/// The counter rows `node_id` holds; `None` when it is silent or cannot answer now, so another
+/// holder is asked. A refusal of the caller ends the request.
+async fn ask_holder(
+    state: &ServerState,
+    (snapshot, range, node_id): (&DistributionSnapshot, &KeyRange, NodeId),
+    path: &str,
+    bearer: Option<&ValidatedBearer>,
+) -> ServerResult<Option<BucketUsageResponse>> {
+    let forward = RestForward {
+        set_id: snapshot.set_id(),
+        range_id: range.range_id,
+        node_id,
+    };
+    match relay_get(state, &forward, path, bearer, HeaderMap::new()).await {
+        Err(error) if error.status_code().is_server_error() => Ok(None),
+        answer => answer,
+    }
+}
+
 /// Adds a holder's answer: a coordinator's rows count as they are, a copy's only as fallback.
+/// A node this record does not name as the range's coordinator answers as a copy.
 fn merge_answer(
     answer: Option<BucketUsageResponse>,
-    node: NodeId,
+    (snapshot, node): (&DistributionSnapshot, NodeId),
     ranges: &mut BTreeMap<Ulid, CountedRange>,
     copies: &mut BTreeMap<Ulid, CountedRange>,
 ) {
     let held = answer.and_then(|answer| answer.held_ranges);
-    for range in held
+    for mut range in held
         .unwrap_or_default()
         .iter()
         .filter_map(HeldRangeResponse::held)
     {
+        range.coordinated &= (snapshot.config.ranges.iter())
+            .find(|known| known.range_id == range.range_id)
+            .and_then(|known| snapshot.member(known.coordinator))
+            .is_some_and(|coordinator| coordinator.node_id == node);
         let target = match range.coordinated {
             true => &mut *ranges,
             false => &mut *copies,
