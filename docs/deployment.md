@@ -954,11 +954,11 @@ Desktop send its edits before you stop the nodes.
 If a node is gone for good, the others would wait for it forever. Stop each node whose log names it
 and run the command from that line, `aruna-doctor migrate --without <node id>`. It is no node of the
 realm any more then. What only it knew cannot be compared: a right that it had taken back can count
-again. It can only join again as a new node with an empty folder. Name only nodes that will never
-run again: a management node that is cut off from all others and gets their names opens a second
-realm with the old rights. A node that is lost for good in the first minutes after the start keeps
-the others from taking in new data. Then go back to the old release on all others, and migrate them
-again without it.
+again. It can only join again as a new node with an empty folder. Name only a node that is switched
+off and will never run again. One that only lost its network can be serving already and goes on with
+the old rights, and a management node that gets the names of all others opens a second realm. A node
+that is lost for good in the first minutes after the start keeps the others from taking in new data.
+Then go back to the old release on all others, and migrate them again without it.
 
 The old node stays in the folder `before-migration` below `DATABASE_DIR`, with a report. Delete it
 when you are satisfied. The file `way-back.txt` in it says how to go back to the old release, which

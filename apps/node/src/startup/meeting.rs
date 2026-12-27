@@ -186,7 +186,7 @@ fn missing_line(missing: &[Missing]) -> String {
         .collect();
     if !options.is_empty() {
         line.push_str(&format!(
-            ". Start it. Only if it is gone for good, stop this node and run \
+            ". Start it. Only if it is switched off for good, stop this node and run \
              `aruna-doctor migrate{options}` here"
         ));
     }

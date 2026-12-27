@@ -201,8 +201,8 @@ pub enum Commands {
         /// that never started completely.
         #[arg(long)]
         release: Option<Release>,
-        /// Go on without this server, which is gone for good, also on a migrated node that still waits.
-        /// What only it knew cannot be compared, such as a right that it had taken back. It can only
+        /// Go on without this server, also on a migrated node that still waits. Only for one that is
+        /// switched off for good: if it runs on, its users keep rights that end elsewhere. It can only
         /// join again as a new server. Repeat the option for more.
         #[arg(long, value_name = "NODE_ID")]
         without: Vec<NodeId>,
