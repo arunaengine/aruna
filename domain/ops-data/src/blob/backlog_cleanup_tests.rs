@@ -14,6 +14,7 @@ use aruna_core::keyspaces::{
     BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, CLAIM_INDEX_KEYSPACE, DELETE_CLAIM_KEYSPACE,
     RENAMED_ROW_KEYSPACE, UPLOAD_KEYSPACE,
 };
+use aruna_core::rows::{SettleRowsOperation, SettledRow};
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::storage::blob::{
     BackendLocation, BackendRef, BlobCleanupWork, BlobLocationKey, WriteOwner,
@@ -1042,7 +1043,14 @@ fn deletion_awaits_servers() {
         assert_eq!(left, Ok(Next::Call(IoCall::child(leave))));
         let freed = Ok::<_, MigrationError>(true);
         let dropped = drain.next(IoResult::Child(ChildOutcome::new(freed)));
-        assert!(matches!(dropped, Ok(Next::Call(IoCall::Delete(rows))) if rows.len() == 1));
+        let row = SettledRow {
+            space: BLOB_CLEANUP_KEYSPACE,
+            key: vec![1u8].into(),
+            seen: work.to_bytes().unwrap().into(),
+            write: None,
+        };
+        let delete = SettleRowsOperation::new(vec![row]).into_call();
+        assert_eq!(dropped, Ok(Next::Call(delete)));
     }
     // The row waits for the next pass and is no failure, unless the provider itself failed.
     let confirmed = PlaceState {
