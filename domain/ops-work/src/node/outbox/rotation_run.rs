@@ -154,10 +154,20 @@ impl Operation for RotationRunOperation {
 impl RotationRunOperation {
     pub fn new(input: &TimerInput) -> Self {
         Self {
-            serving: input.serving,
             limits: input.outbox,
             rotation: input.memory.rotation.clone(),
             published: input.memory.published.clone(),
+            ..Self::once(input.serving)
+        }
+    }
+
+    /// One run of the node and realm in `serving` that begins at the oldest record.
+    pub fn once(serving: Option<(NodeId, RealmId)>) -> Self {
+        Self {
+            serving,
+            limits: OutboxLimits::default(),
+            rotation: OutboxRotation::default(),
+            published: Arc::default(),
             config: None,
             invocation: None,
             before: None,
