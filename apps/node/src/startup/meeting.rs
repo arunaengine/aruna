@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,9 @@ use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, MigratedValue};
 use aruna_core::types::Key;
 use aruna_ops_identity::migrated::DecisionError;
 use aruna_ops_identity::migrated::decide::{NextStep, RealmDecision, next_step};
-use aruna_ops_identity::migrated::meet::{DroppedRowsOperation, ReadValueOperation, take_plan};
+use aruna_ops_identity::migrated::meet::{
+    DroppedRowsOperation, ReadValueOperation, gone_nodes, take_plan,
+};
 use aruna_ops_identity::migrated::part::NodePart;
 use aruna_p2p::InboundEventHandler;
 use aruna_p2p::streams::BiStream;
@@ -37,8 +40,15 @@ const REPEAT_AFTER: Duration = Duration::from_secs(60);
 /// What one try to meet came to.
 enum Meeting {
     Decided(Box<Signed<RealmDecision>>),
-    /// These nodes are missing, each with the reason.
-    Waits(Vec<(NodeId, String)>),
+    Waits(Vec<Missing>),
+}
+
+/// A node that this one waits for.
+struct Missing {
+    node_id: NodeId,
+    reason: String,
+    /// Whether it gave no answer at all.
+    is_silent: bool,
 }
 
 /// Returns once this node holds what its realm decided, or once `stop` was requested. A node that
@@ -49,9 +59,9 @@ pub async fn meet_realm(
     readiness: &Readiness,
     stop: &CancellationToken,
 ) -> Result<(), DecisionError> {
-    if !is_open(driver_ctx).await? {
+    let Some(without) = open_meeting(driver_ctx).await? else {
         return Ok(());
-    }
+    };
     let own = match read_value(driver_ctx, None, MigratedValue::Part).await {
         Ok(Some(bytes)) => NodePart::from_bytes(&bytes)?,
         Ok(None) => {
@@ -63,7 +73,8 @@ pub async fn meet_realm(
         }
         Err(reason) => return Err(DecisionError(reason)),
     };
-    readiness.set_waiting(Some(StartWait::Migrated));
+    let waits = |reason: &str| Some(StartWait::Migrated(reason.to_string()));
+    readiness.set_waiting(waits("it asks the other nodes"));
     if let Some(net) = &driver_ctx.net_handle {
         let context = driver_ctx.clone();
         net.set_inbound_handler(Arc::new(MeetingHandler { context }));
@@ -73,17 +84,14 @@ pub async fn meet_realm(
     let decision = loop {
         let tried = tokio::select! {
             _ = stop.cancelled() => return Ok(()),
-            tried = try_meeting(driver_ctx, &own, capabilities) => tried,
+            tried = try_meeting(driver_ctx, &own, &without, capabilities) => tried,
         };
         let (line, is_fault) = match tried {
             Ok(Meeting::Decided(decision)) => break decision,
-            Ok(Meeting::Waits(missing)) => {
-                let missing = missing.iter();
-                let missing = missing.map(|(node, reason)| format!("node {node}: {reason}"));
-                (missing.collect::<Vec<_>>().join("; "), false)
-            }
+            Ok(Meeting::Waits(missing)) => (missing_line(&missing), false),
             Err(error) => (error.to_string(), true),
         };
+        readiness.set_waiting(waits(&line));
         let is_known = (told.as_ref())
             .is_some_and(|(known, at)| *known == line && at.elapsed() < REPEAT_AFTER);
         if !is_known {
@@ -114,15 +122,45 @@ pub async fn meet_realm(
     Ok(())
 }
 
-/// Asks the other nodes for what is missing, and decides if that is up to this node.
+/// What the log and `/readyz` say about these nodes, with the way out if one never comes back.
+fn missing_line(missing: &[Missing]) -> String {
+    let told = |one: &Missing| format!("node {} {}", one.node_id, one.reason);
+    let mut line = missing.iter().map(told).collect::<Vec<_>>().join("; ");
+    let silent = missing.iter().filter(|one| one.is_silent);
+    let options: String = silent
+        .map(|one| format!(" --without {}", one.node_id))
+        .collect();
+    if !options.is_empty() {
+        line.push_str(&format!(
+            ". Start it. Only if it is gone for good, stop this node and run \
+             `aruna-doctor migrate{options}` here"
+        ));
+    }
+    line
+}
+
+/// Asks the other nodes for what is missing, and decides if that is up to this node. It goes on
+/// without a node of `without` that does not answer.
 async fn try_meeting(
     driver_ctx: &Arc<DriverContext>,
     own: &NodePart,
+    without: &BTreeSet<NodeId>,
     capabilities: &NodeCapabilities,
 ) -> Result<Meeting, DecisionError> {
     let mut parts = vec![own.clone()];
+    let mut gone = BTreeSet::new();
+    let silent = |node_id, reason: String| Missing {
+        node_id,
+        reason: format!("does not answer ({reason})"),
+        is_silent: true,
+    };
+    let answers = |node_id, reason: &str| Missing {
+        node_id,
+        reason: reason.to_string(),
+        is_silent: false,
+    };
     loop {
-        let missing = match next_step(&parts, own.node_id)? {
+        let missing = match next_step(&parts, &gone, own.node_id)? {
             NextStep::Ask(first) => {
                 let answer = read_value(driver_ctx, Some(first), MigratedValue::Decision).await;
                 return Ok(match answer {
@@ -131,17 +169,21 @@ async fn try_meeting(
                             .map_err(|error| DecisionError(error.to_string()))?,
                     )),
                     Ok(None) => {
-                        let reason = "has not decided for the realm yet".to_string();
-                        Meeting::Waits(vec![(first, reason)])
+                        let reason = "has not decided for the realm yet, see its log";
+                        Meeting::Waits(vec![answers(first, reason)])
                     }
-                    Err(reason) => Meeting::Waits(vec![(first, reason)]),
+                    Err(_) if without.contains(&first) => {
+                        gone.insert(first);
+                        continue;
+                    }
+                    Err(reason) => Meeting::Waits(vec![silent(first, reason)]),
                 });
             }
             NextStep::Gather(missing) => missing,
             NextStep::Decide => {
                 // It takes a while in a large realm, but this node does nothing else yet.
                 let decided =
-                    RealmDecision::of(parts, (own.node_id, capabilities), Ulid::generate)?;
+                    RealmDecision::of(parts, &gone, (own.node_id, capabilities), Ulid::generate)?;
                 return Ok(Meeting::Decided(Box::new(decided)));
             }
         };
@@ -149,7 +191,7 @@ async fn try_meeting(
             let answer = read_value(driver_ctx, Some(peer), MigratedValue::Part).await;
             (peer, answer)
         });
-        let mut silent = Vec::new();
+        let mut waits = Vec::new();
         for (peer, answer) in join_all(asked).await {
             match answer {
                 Ok(Some(bytes)) => {
@@ -161,12 +203,15 @@ async fn try_meeting(
                     }
                     parts.push(part);
                 }
-                Ok(None) => silent.push((peer, "is not migrated yet".to_string())),
-                Err(reason) => silent.push((peer, reason)),
+                Ok(None) => waits.push(answers(peer, "is not migrated yet")),
+                Err(_) if without.contains(&peer) => {
+                    gone.insert(peer);
+                }
+                Err(reason) => waits.push(silent(peer, reason)),
             }
         }
-        if !silent.is_empty() {
-            return Ok(Meeting::Waits(silent));
+        if !waits.is_empty() {
+            return Ok(Meeting::Waits(waits));
         }
     }
 }
@@ -186,14 +231,19 @@ async fn take_decision(
     taken.map_err(|error| failed(&error))
 }
 
-async fn is_open(driver_ctx: &DriverContext) -> Result<bool, DecisionError> {
+/// The nodes that somebody named as gone for good, or nothing if this node has met its realm.
+async fn open_meeting(
+    driver_ctx: &DriverContext,
+) -> Result<Option<BTreeSet<NodeId>>, DecisionError> {
     let read = StorageEffect::Read {
         key_space: NODE_STATE_KEYSPACE,
         key: Key::from(MIGRATION_ROW),
         txn_id: None,
     };
     match driver_ctx.storage_handle.send_storage_effect(read).await {
-        Event::Storage(StorageEvent::ReadResult { value, .. }) => Ok(value.is_some()),
+        Event::Storage(StorageEvent::ReadResult { value, .. }) => {
+            value.map(|row| gone_nodes(&row)).transpose()
+        }
         other => Err(DecisionError(format!(
             "the node state is unreadable: {other:?}"
         ))),

@@ -76,19 +76,19 @@ pub struct Readiness {
 }
 
 /// Why a node waits for others before it serves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StartWait {
     /// It was restored from a backup and has to catch up.
     Restored,
-    /// It was migrated, and its realm has to decide first.
-    Migrated,
+    /// It was migrated, and its realm has to decide first. It names what is missing.
+    Migrated(String),
 }
 
-impl StartWait {
-    fn reason(self) -> &'static str {
+impl std::fmt::Display for StartWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Restored => "restored node has not caught up with the other nodes",
-            Self::Migrated => "migrated node has not met all other nodes of its realm",
+            Self::Restored => f.write_str("restored node has not caught up with the other nodes"),
+            Self::Migrated(missing) => write!(f, "migrated node waits for its realm: {missing}"),
         }
     }
 }
@@ -108,7 +108,8 @@ impl Readiness {
     }
 
     pub fn waiting(&self) -> Option<StartWait> {
-        *self.waiting.lock().unwrap_or_else(|lock| lock.into_inner())
+        let waiting = self.waiting.lock().unwrap_or_else(|lock| lock.into_inner());
+        waiting.clone()
     }
 
     pub fn is_waiting(&self) -> bool {
@@ -353,7 +354,7 @@ struct ReadinessReport {
 async fn check_readiness(ctx: &DriverContext, readiness: &Readiness) -> ReadinessReport {
     let draining = readiness.is_draining();
     let startup = if let Some(wait) = readiness.waiting() {
-        CheckOutcome::failed(wait.reason())
+        CheckOutcome::failed(wait)
     } else if !readiness.is_started() {
         CheckOutcome::failed("node has not finished startup")
     } else if draining {
