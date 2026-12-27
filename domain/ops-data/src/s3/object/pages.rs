@@ -1091,10 +1091,10 @@ impl ListingKeys for AccessKeys {
         self.0.allows(Some(key), &Permission::READ)
     }
 
-    fn groups(&self, _prefix: &str) -> bool {
+    fn groups(&self, prefix: &str) -> bool {
         // The probe checks `allows` on actual keys below the prefix, so a grant on a deeper
         // path still shows its parent folders.
-        true
+        self.0.reads_some(prefix)
     }
 }
 
@@ -1438,5 +1438,6 @@ mod tests {
         assert!(!keys.allows("results/"));
         assert!(keys.allows("results/sub/file.csv"));
         assert!(keys.groups("results/"));
+        assert!(!keys.groups("raw/"), "no grant reaches the folder");
     }
 }

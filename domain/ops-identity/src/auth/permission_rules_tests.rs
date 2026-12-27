@@ -303,6 +303,45 @@ fn node_glob_covers() {
 }
 
 #[test]
+fn reads_some_folder() {
+    let bucket = "/realm/g/group/data/node/bucket";
+    let folder = |name: &str| format!("{bucket}/{name}/");
+    let deep = direct_rules(HashMap::from([(
+        format!("{bucket}/results/sub/**"),
+        Permission::READ,
+    )]));
+    assert!(deep.reads_some(&folder("results")));
+    assert!(!deep.reads_some(&folder("raw")));
+    let denied = direct_rules(HashMap::from([
+        (format!("{bucket}/**"), Permission::READ),
+        (format!("{bucket}/raw/**"), Permission::DENY),
+        (format!("{bucket}/results/secret/**"), Permission::DENY),
+    ]));
+    assert!(!denied.reads_some(&folder("raw")));
+    assert!(!denied.reads_some(&folder("raw/deep")));
+    assert!(
+        denied.reads_some(&folder("results")),
+        "only a part is denied"
+    );
+    assert!(denied.reads_some(&folder("rawer")));
+
+    // A scoped token that names any node narrows what the role grants.
+    let everywhere = HashMap::from([(format!("{bucket}/**"), Permission::READ)]);
+    let role = CollectedRole {
+        role: role(everywhere, HashSet::new()),
+        direct: true,
+        public: false,
+    };
+    let token = PathRestriction {
+        pattern: "/realm/g/group/data/*/bucket/results/**".to_string(),
+        permission: Permission::READ,
+    };
+    let scoped = PermissionRules::from_roles(vec![role], Some(&[token])).unwrap();
+    assert!(scoped.reads_some(&folder("results")));
+    assert!(!scoped.reads_some(&folder("raw")));
+}
+
+#[test]
 fn write_below_subtree() {
     let meta = "/realm/g/group/meta";
     let write = direct_rules(HashMap::from([(format!("{meta}/**"), Permission::WRITE)]));

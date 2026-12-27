@@ -486,6 +486,7 @@ impl ListingKeys for ListedKeys {
         // The probe checks `allows` on actual keys below `prefix`; checking the
         // folder name itself hides folders when access only matches deeper paths.
         (self.scope.as_ref()).is_none_or(|scope| scope.allows_prefix(prefix))
+            && (self.access.as_ref()).is_none_or(|access| access.reads_some(prefix))
     }
 }
 
@@ -566,5 +567,6 @@ mod tests {
         assert!(!keys.allows("results/"));
         assert!(keys.allows("results/sub/file.csv"));
         assert!(keys.groups("results/"));
+        assert!(!keys.groups("raw/"), "no grant reaches the folder");
     }
 }

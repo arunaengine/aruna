@@ -11,7 +11,8 @@ use aruna_core::errors::AuthorizationError;
 use aruna_core::keyspaces::AUTH_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::permission_path::{
-    compile_permission_matcher, restrictions_cover_subtree, validate_restriction_limits,
+    bind_wildcards, compile_permission_matcher, restrictions_cover_subtree,
+    validate_restriction_limits,
 };
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission, Role};
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
@@ -157,22 +158,33 @@ impl PermissionRules {
     /// Whether every path that starts with `path` is readable: a role grant and, for a scoped
     /// token, a restriction cover all of them, and no deny of either could reach one.
     pub fn reads_below(&self, path: &str) -> bool {
-        let patterns: Vec<_> = (self.inner.rules.iter())
+        (self.read_patterns()).all(|patterns| covers_below(&patterns, path))
+    }
+
+    /// Whether some path that starts with `path` may be readable, judged by the patterns: a role
+    /// and, for a scoped token, a restriction may reach one, and no deny covers all of them.
+    pub fn reads_some(&self, path: &str) -> bool {
+        let denied = |permission: &Permission| *permission == Permission::DENY;
+        (self.read_patterns()).all(|patterns| {
+            (patterns.iter()).any(|(pattern, held)| !denied(held) && may_reach(pattern, path))
+                && !(patterns.iter()).any(|(pattern, held)| {
+                    denied(held) && covers_below(&[(*pattern, &Permission::READ)], path)
+                })
+        })
+    }
+
+    /// The patterns that decide a READ: those of the roles, then those of a scoped token.
+    fn read_patterns(&self) -> impl Iterator<Item = Vec<(&str, &Permission)>> {
+        let roles = (self.inner.rules.iter())
             .filter(|rule| rule.direct || rule.public && rule.permission == Permission::READ)
             .map(|rule| (rule.matcher.glob().glob(), &rule.permission))
             .collect();
-        if !covers_below(&patterns, path) {
-            return false;
-        }
-        match &self.inner.restrictions {
-            None => true,
-            Some(rules) => covers_below(
-                &(rules.iter())
-                    .map(|rule| (rule.matcher.glob().glob(), &rule.permission))
-                    .collect::<Vec<_>>(),
-                path,
-            ),
-        }
+        let restrictions = (self.inner.restrictions.iter()).map(|rules| {
+            (rules.iter())
+                .map(|rule| (rule.matcher.glob().glob(), &rule.permission))
+                .collect()
+        });
+        std::iter::once(roles).chain(restrictions)
     }
 
     /// Like [`Self::reads_below`] for `required` access: a WRITE needs WRITE grants on the whole
@@ -455,6 +467,13 @@ fn covers_below(patterns: &[(&str, &Permission)], path: &str) -> bool {
         }
     }
     allowed
+}
+
+/// Whether `pattern` may match a path that starts with `path`, as far as its literal start tells.
+fn may_reach(pattern: &str, path: &str) -> bool {
+    let bound = bind_wildcards(pattern, path);
+    let literal = (bound.split(['*', '?', '[', ']', '{', '}', '\\']).next()).unwrap_or_default();
+    literal.starts_with(path) || path.starts_with(literal)
 }
 
 /// Whether the glob `base`, whole segments that end in `/`, matches as many leading segments
