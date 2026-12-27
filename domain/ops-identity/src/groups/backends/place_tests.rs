@@ -466,7 +466,7 @@ async fn unknown_server_counts() {
         realm.pass(0).await;
         let restored = realm.get(0, &restored).await.unwrap();
         assert_eq!(restored.may_delete("a"), None, "{silent}");
-        assert!(restored.place_notice().unwrap().contains("one of the two"));
+        assert!(restored.place_notice().unwrap().starts_with("Same folder"));
     }
 }
 
@@ -568,7 +568,7 @@ async fn older_one_stays() {
         assert!(!kept.disabled && kept.may_delete("a").is_none());
         let young = realm.get(1, &young).await.unwrap();
         assert!(young.disabled && young.may_delete("a").is_none());
-        assert!(young.place_notice().unwrap().contains("switched off"));
+        assert!(young.place_notice().unwrap().contains("already in use"));
         realm.take(1, &young).await;
         realm.pass(0).await;
         let kept = realm.get(0, &old).await.unwrap();
@@ -620,7 +620,7 @@ async fn old_pair_works() {
         }
         let kept = realm.get(at, &young).await.unwrap();
         assert!(!kept.disabled && kept.may_delete("a").is_none());
-        assert!(kept.place_notice().unwrap().contains("one of the two"));
+        assert!(kept.place_notice().unwrap().starts_with("Same folder"));
         let first = realm.get(0, &old).await.unwrap();
         assert!(!first.disabled && first.may_delete("a").is_none());
         realm.take(0, &old).await;
