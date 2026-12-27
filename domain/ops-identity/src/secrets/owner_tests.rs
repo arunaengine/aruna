@@ -353,3 +353,71 @@ async fn group_widening_notified() {
     };
     assert_eq!(rows, 1, "the one group admin is told");
 }
+
+#[tokio::test]
+async fn removed_node_refused() {
+    // A node outside the realm's open writer intervals refuses every secret change instead of
+    // writing ignored documents and reporting success.
+    let ctx = seeded().await;
+    let created = run(&ctx, group(), create(), false, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    let outside = iroh::SecretKey::from_bytes(&[8; 32]).public();
+    let attempt = |change, seed: u8| {
+        let actor = actor();
+        let input = OwnerChange {
+            realm_id: actor.realm_id,
+            node_id: outside,
+            owner: group(),
+            actor: actor.user_id,
+            change,
+            readable: false,
+            now_ms: u64::from(seed),
+            write_ids: [1, 2, 3].map(|part| {
+                Ulid::from_bytes([seed, part, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            }),
+        };
+        drive(OwnerSecretOperation::new(input), &ctx)
+    };
+    let replace = SecretChange::Replace {
+        name: name(),
+        description: "Changed".to_string(),
+        settings: Default::default(),
+        uses: Vec::new(),
+        expected: None,
+    };
+    let rotate = SecretChange::Rotate {
+        name: name(),
+        fields: token("canary-5b79"),
+        expected: None,
+    };
+    let delete = SecretChange::Delete {
+        name: name(),
+        expected: None,
+    };
+    for (change, seed) in [
+        (named("second"), 11),
+        (replace, 12),
+        (rotate, 13),
+        (delete, 14),
+    ] {
+        assert_eq!(
+            attempt(change, seed).await,
+            Err(OwnerSecretError::NotMember)
+        );
+    }
+    assert_eq!(listed(&ctx, group()).await, [created]);
+    let audit = StorageEffect::Iter {
+        key_space: ADMIN_AUDIT_KEYSPACE,
+        prefix: Some(audit_prefix(AuditIndex::Realm).into()),
+        start: None,
+        limit: 10,
+        txn_id: None,
+    };
+    let rows = match ctx.storage_handle.send_storage_effect(audit).await {
+        Event::Storage(StorageEvent::IterResult { values, .. }) => values.len(),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(rows, 1, "refused writes add no audit row");
+}
