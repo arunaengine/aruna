@@ -214,3 +214,7 @@ impl StartHoldOperation {
         Next::Call(IoCall::Delete(vec![hold_row()]))
     }
 }
+
+#[cfg(test)]
+#[path = "start_hold_tests.rs"]
+mod tests;
