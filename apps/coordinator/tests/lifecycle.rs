@@ -347,7 +347,7 @@ async fn applies_step_settings() {
         .iter()
         .map(|input| &input.address)
         .collect();
-    assert_eq!(direct, [INPUT]);
+    assert_eq!(direct, [&format!("{INPUT}?version=v1")]);
     assert_eq!(
         first.direct_inputs[0].aruna_id.as_deref(),
         Some("input-text")
@@ -939,11 +939,11 @@ outputs:
         .map(|d| d.address.as_str())
         .collect();
     assert!(
-        addrs.contains(&"s3://results/folder/a.txt?node=node-remote"),
+        addrs.contains(&"s3://results/folder/a.txt?node=node-remote&version=v1"),
         "{addrs:?}"
     );
     assert!(
-        addrs.contains(&"s3://results/folder/sub/b.txt?node=node-remote"),
+        addrs.contains(&"s3://results/folder/sub/b.txt?node=node-remote&version=v1"),
         "{addrs:?}"
     );
 
@@ -1083,23 +1083,25 @@ outputs:
     assert!(
         addrs
             .iter()
-            .any(|(a, _)| *a == "s3://results/folder/a%2520b"),
+            .any(|(a, _)| *a == "s3://results/folder/a%2520b?version=v1"),
         "expected encoded percent child in direct inputs: {addrs:?}"
     );
     assert!(
-        addrs.iter().any(|(a, _)| *a == "s3://results/folder/a b"),
+        addrs
+            .iter()
+            .any(|(a, _)| *a == "s3://results/folder/a b?version=v1"),
         "expected space child in direct inputs: {addrs:?}"
     );
     assert!(
         addrs
             .iter()
-            .any(|(a, d)| *a == "s3://results/folder/a%3Fb" && *d == q_digest),
+            .any(|(a, d)| *a == "s3://results/folder/a%3Fb?version=v1" && *d == q_digest),
         "expected distinct digest for a?b: {addrs:?}"
     );
     assert!(
         addrs
             .iter()
-            .any(|(a, d)| *a == "s3://results/folder/a%253Fb" && *d == e_digest),
+            .any(|(a, d)| *a == "s3://results/folder/a%253Fb?version=v1" && *d == e_digest),
         "expected distinct digest for a%3Fb: {addrs:?}"
     );
 
@@ -1123,7 +1125,7 @@ outputs:
         fetch_node
             .downloads
             .iter()
-            .any(|addr| addr == "s3://results/folder/a%2520b"),
+            .any(|addr| addr == "s3://results/folder/a%2520b?version=v1"),
         "must hash encoded percent child: {:?}",
         fetch_node.downloads
     );
@@ -1131,7 +1133,7 @@ outputs:
         fetch_node
             .downloads
             .iter()
-            .any(|addr| addr == "s3://results/folder/a%3Fb"),
+            .any(|addr| addr == "s3://results/folder/a%3Fb?version=v1"),
         "must hash encoded question child: {:?}",
         fetch_node.downloads
     );
@@ -1139,7 +1141,7 @@ outputs:
         fetch_node
             .downloads
             .iter()
-            .any(|addr| addr == "s3://results/folder/a%253Fb"),
+            .any(|addr| addr == "s3://results/folder/a%253Fb?version=v1"),
         "must hash double-encoded escaped child: {:?}",
         fetch_node.downloads
     );
