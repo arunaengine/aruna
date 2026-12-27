@@ -679,6 +679,8 @@ pub(super) enum PartAnswer {
     There(NodeId, Target),
     /// The exact version as a task input, admitted by the node that coordinates its name.
     Described(Box<CapturedInput>),
+    /// The storage rules of the file keep it from this node.
+    Ruled(CatalogError),
     Refused(ContractError),
 }
 
@@ -811,7 +813,11 @@ impl FindPartOperation {
     /// The version as an input without a grant, which only the node that told it may serve.
     fn capture(&self, (node, version): (NodeId, Ulid), result: IoResult) -> PartNext {
         let name = address_of(&self.target.bucket, &self.target.key, None);
-        let (size, blake3, policies) = match file_answer(result, self.local, &name)? {
+        let answer = match ruled_answer(result.child()?, self.local, &name) {
+            Ok(answer) => answer,
+            Err(error) => return Ok(Next::Done(PartAnswer::Ruled(error))),
+        };
+        let (size, blake3, policies) = match answer {
             Ok(BaoReadOutput::Metadata {
                 size,
                 blake3,
@@ -1189,7 +1195,17 @@ pub(super) fn file_answer(
     node: NodeId,
     address: &str,
 ) -> Result<Result<BaoReadOutput, ContractError>, CatalogError> {
-    let error = match result.child::<BaoReadOutput, BaoReadError>()? {
+    let answer = ruled_answer(result.child()?, node, address);
+    Ok(answer.unwrap_or_else(|error| Err(call_failure(error))))
+}
+
+/// The answer, or as an error which storage rule of the file keeps it from `node`.
+fn ruled_answer(
+    answer: Result<BaoReadOutput, BaoReadError>,
+    node: NodeId,
+    address: &str,
+) -> Result<Result<BaoReadOutput, ContractError>, CatalogError> {
+    let error = match answer {
         Err(BaoReadError::Gate(error)) => error,
         Err(BaoReadError::PolicyDenied { policy_ids }) => PolicyGateError::Denied { policy_ids },
         Err(BaoReadError::NoDestination | BaoReadError::GovernedUnavailable) => {
@@ -1198,7 +1214,7 @@ pub(super) fn file_answer(
         answer => return Ok(read_outcome(answer)),
     };
     let name = format!("the file {address}");
-    Ok(Err(call_failure(refusal(node, |_| name.as_str(), error))))
+    Err(refusal(node, |_| name.as_str(), error))
 }
 
 fn read_outcome(

@@ -863,6 +863,10 @@ impl RunTaskOperation {
                     captured: *captured,
                 });
             }
+            PartAnswer::Ruled(error) => {
+                let retryable = matches!(error, CatalogError::Unavailable(_));
+                return self.refuse(error.to_string(), retryable);
+            }
             PartAnswer::Refused(error) => {
                 let retryable = matches!(error, ContractError::Internal { .. });
                 return self.refuse(error.to_string(), retryable);

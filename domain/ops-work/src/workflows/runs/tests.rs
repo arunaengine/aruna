@@ -3879,6 +3879,7 @@ pub(super) fn runs_left_out(run: &WorkflowRunRecord) -> [WorkflowRunRecord; 4] {
 async fn refuses_split_folders() {
     use super::data::{DataCall, ReadDataOperation};
     use aruna_core::keyspaces::{DISTRIBUTION_KEYSPACE, S3_BUCKET_KEYSPACE};
+    use aruna_core::structs::identity::auth::Permission;
     use aruna_core::structs::storage::blob::BucketInfo;
     use aruna_core::structs::storage::distribution::snapshot::{DistributionView, SignedSnapshot};
     use aruna_ops_data::distribution::test_record::{binding, realm, replicated, secret};
@@ -3939,7 +3940,7 @@ async fn refuses_split_folders() {
     join(2, 0, "a/").await;
     let started = start(json!({ "reads": "s3://results/a" }), "hello").await;
     assert!(
-        matches!(started, Err(CatalogError::Unsupported(_))),
+        matches!(started, Err(CatalogError::Unavailable(_))),
         "{started:?}"
     );
 
@@ -3982,7 +3983,13 @@ async fn refuses_split_folders() {
     start(json!({ "reads": "s3://results/a/" }), "hello")
         .await
         .unwrap();
-    for reads in ["s3://results/", "s3://results/z/", "s3://results/z/two.txt"] {
+    let far = json!({ "reads": "s3://results/z/two.txt" });
+    let asked = start(far.clone(), "hello").await;
+    assert!(
+        matches!(&asked, Err(CatalogError::Unavailable(text)) if text.contains("does not answer")),
+        "{asked:?}"
+    );
+    for reads in ["s3://results/", "s3://results/z/"] {
         let started = start(json!({ "reads": reads }), "hello").await;
         assert!(
             matches!(&started, Err(CatalogError::Unsupported(text)) if text.contains("on other nodes")),
@@ -4011,6 +4018,34 @@ async fn refuses_split_folders() {
     // A copy takes no writes.
     let started = start(json!({}), "hello").await;
     assert!(matches!(started, Err(CatalogError::Invalid(_))));
+
+    join(1, 0, "m").await;
+    let [limited, applet, automation, _] = left_out;
+    let mut narrow = runs.fixture.alice.clone();
+    narrow.path_restrictions = limited.path_restrictions.map(|mut paths| {
+        paths[0].permission = Permission::WRITE;
+        paths
+    });
+    let begin =
+        |auth| StartRunOperation::new(auth, runs.serving(), runs.request(None, far.clone()));
+    let alice = &runs.fixture.alice;
+    let mut starts = vec![
+        begin(&narrow),
+        begin(alice).with_applet(applet.applet.unwrap()),
+        begin(alice).with_automation(automation.automation.unwrap()),
+    ];
+    // The last one is protected by its output bucket.
+    starts.push(begin(alice));
+    for (index, start) in starts.into_iter().enumerate() {
+        if index == 3 {
+            encrypt(&runs, "results").await;
+        }
+        let refused = drive(start, context).await;
+        assert!(
+            matches!(&refused, Err(CatalogError::Unsupported(text)) if text.contains("on other nodes")),
+            "{index}: {refused:?}"
+        );
+    }
 }
 
 // Delivering an empty output directory persists a folder marker visible to stat and list.

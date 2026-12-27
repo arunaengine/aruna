@@ -1591,12 +1591,11 @@ fn describes_task_input() {
     assert_eq!(captured.source_group_id, Ulid::from_parts(2, 2));
     assert!(captured.grant.is_none());
 
-    let refusal = |error| match told(Err(error)) {
-        Ok(Next::Done(PartAnswer::Refused(error))) => error,
-        other => panic!("{other:?}"),
-    };
     let policy_ids = vec![rule.policy_id];
-    let forbidden = refusal(BaoReadError::PolicyDenied { policy_ids }).to_string();
+    let ruled = told(Err(BaoReadError::PolicyDenied { policy_ids }));
+    let Ok(Next::Done(PartAnswer::Ruled(CatalogError::StorageRules(forbidden)))) = ruled else {
+        panic!("{ruled:?}");
+    };
     assert!(
         forbidden.contains("which does not allow node"),
         "{forbidden}"
@@ -1605,6 +1604,12 @@ fn describes_task_input() {
         forbidden.contains(&rule.policy_id.to_string()),
         "{forbidden}"
     );
-    let gone = refusal(BaoReadError::Refused(BaoReadRefusal::NotFound));
-    assert!(matches!(gone, ContractError::Internal { .. }), "{gone:?}");
+    let gone = told(Err(BaoReadError::Refused(BaoReadRefusal::NotFound)));
+    let kept = matches!(
+        gone,
+        Ok(Next::Done(PartAnswer::Refused(
+            ContractError::Internal { .. }
+        )))
+    );
+    assert!(kept, "{gone:?}");
 }

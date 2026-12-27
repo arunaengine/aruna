@@ -651,7 +651,7 @@ impl Operation for ReadDataOperation {
                     Ok(Next::Call(IoCall::child(read)))
                 }
                 PartAnswer::Refused(error) => Self::failed(error),
-                PartAnswer::Described(_) => Err(IoError::Unfinished.into()),
+                PartAnswer::Described(_) | PartAnswer::Ruled(_) => Err(IoError::Unfinished.into()),
             },
             ReadStep::Elsewhere => match result.child::<HostRpcResult, CatalogError>()?? {
                 HostRpcResult::Failed(error) => {
