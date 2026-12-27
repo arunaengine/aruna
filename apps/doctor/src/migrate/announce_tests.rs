@@ -3,7 +3,6 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::admin_events::OpenChange;
 use super::super::compare::Comparison;
 use super::super::events::tests::{OldEdit, add_edit, first_create};
 use super::super::kinds::{Kind, kind_of};
@@ -34,6 +33,7 @@ use aruna_core::structs::placement::transition::{
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
 use aruna_core::user::id::UserId;
+use aruna_ops_identity::migrated::part::{OpenCause, OpenChange};
 use aruna_ops_identity::shard::verify::ShardVerifiedOperation;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::{scan_prefix, test_context, write_entries};
