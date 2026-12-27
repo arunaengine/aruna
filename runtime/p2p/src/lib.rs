@@ -322,6 +322,11 @@ impl NetHandle {
             .await
     }
 
+    /// Whether this node applied all that it stored of `topics`.
+    pub async fn applied_stored(&self, topics: &[::irokle::TopicId]) -> Result<bool> {
+        self.inner.document_sync.applied_stored(topics).await
+    }
+
     pub async fn allow_topic_peers(
         &self,
         topics: &[::irokle::TopicId],

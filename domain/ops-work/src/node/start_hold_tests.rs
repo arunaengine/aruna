@@ -130,10 +130,22 @@ fn opens_after_everything() {
     assert_eq!(hold.next(covered(true)), asks(StartGap::Rights, 2));
     assert_eq!(hold.next(silent()), Ok(Next::Done(Some(StartGap::Rights))));
 
-    for (open, last) in [
-        (3usize, Ok(Next::Done(Some(StartGap::Shards(3))))),
-        (0, opens()),
-    ] {
+    // A pass that could not read its plan compared nothing.
+    let (mut hold, _) = held(&nodes);
+    for step in [counted(), covered(true), counted(), covered(true)] {
+        hold.next(step).unwrap();
+    }
+    let blind = (ShardRestorePass::default(), ShardRestoreCursor::default());
+    let blind = IoResult::Child(ChildOutcome::new(Ok::<RestoredPass, IoError>(blind)));
+    let gap = Ok(Next::Done(Some(StartGap::Settings)));
+    assert_eq!(hold.next(blind), gap);
+
+    let topics = held_topics(&settings(&nodes), node(1), REALM);
+    let stored = CatchUpEffect::Stored { topics };
+    let stored = Effect::Net(NetEffect::ConfigCatchUp(Box::new(stored)));
+    let stored = Ok(Next::Call(IoCall::Effect(Box::new(stored))));
+    let shards = Ok(Next::Done(Some(StartGap::Shards(3))));
+    for (open, last) in [(3usize, shards), (0, stored)] {
         let (mut hold, _) = held(&nodes);
         for step in [counted(), covered(true), counted(), covered(true)] {
             hold.next(step).unwrap();
@@ -142,6 +154,7 @@ fn opens_after_everything() {
         for wrapped in [false, true] {
             let pass = ShardRestorePass {
                 wrapped,
+                enumerated: true,
                 ..ShardRestorePass::default()
             };
             let pass: RestoredPass = (pass, ShardRestoreCursor::default());
@@ -152,5 +165,23 @@ fn opens_after_everything() {
         hold.next(read(settings(&nodes))).unwrap();
         let count = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(open)));
         assert_eq!(hold.next(count), last);
+        if open == 0 {
+            // What arrived has to be applied as well.
+            assert_eq!(hold.next(covered(true)), opens());
+            hold.step = HoldStep::Stored;
+            let waits = hold.next(covered(false));
+            assert_eq!(waits, Ok(Next::Done(Some(StartGap::Changes))));
+        }
     }
+}
+
+// A round that stopped at its page limit goes on with the same node.
+#[test]
+fn partial_round_continues() {
+    let nodes = [(1, RealmNodeKind::Server), (2, RealmNodeKind::Management)];
+    let (mut hold, _) = held(&nodes);
+    let partial = hold.next(answer(CatchUpEvent::Partial));
+    assert_eq!(partial, asks(StartGap::Settings, 2));
+    hold.next(counted()).unwrap();
+    assert_eq!(hold.step, HoldStep::Applied(StartGap::Settings));
 }

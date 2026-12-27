@@ -400,6 +400,17 @@ impl OpenShardsOperation {
     }
 }
 
+/// The sync topics of the shards that `config` gives to `node_id`.
+pub fn held_topics(
+    config: &RealmConfigDocument,
+    node_id: NodeId,
+    realm_id: RealmId,
+) -> Vec<irokle::TopicId> {
+    let shards = held_shards(config, node_id).into_iter();
+    let topics = shards.map(|(placement, _)| shard_topic_id(realm_id, &placement));
+    topics.collect()
+}
+
 /// Deletes a shard's verification marker (e.g. when the local node leaves the
 /// shard's holder set), so a later re-entry re-verifies from scratch.
 pub fn forget_verification(realm_id: RealmId, placement: &PlacementRef) -> IoCall {

@@ -167,6 +167,22 @@ impl DocumentSyncService {
         Ok(targets.iter().all(|target| cursor.dominates(target)))
     }
 
+    /// Whether this node applied all that it stored of `topics`. One without a genesis has nothing.
+    pub async fn applied_stored(&self, topics: &[::irokle::TopicId]) -> Result<bool> {
+        for topic_id in topics {
+            if self.topic_genesis(*topic_id)?.is_none() {
+                continue;
+            }
+            let stored = (self.node.storage())
+                .actor_clock(topic_id)
+                .map_err(|error| NetError::Bootstrap(error.to_string()))?;
+            if !self.applied_covers(*topic_id, &[stored]).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(in crate::document_sync) fn topic_genesis(
         &self,
         topic_id: ::irokle::TopicId,

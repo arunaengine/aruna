@@ -19,7 +19,7 @@ use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation
 use aruna_ops_identity::shard::recovery::RecoveryStop;
 use aruna_ops_identity::shard::restore::plan::{ShardRestoreCursor, shared_topic_peers};
 use aruna_ops_identity::shard::restore::{RestorePassOperation, RestoredPass};
-use aruna_ops_identity::shard::verify::OpenShardsOperation;
+use aruna_ops_identity::shard::verify::{OpenShardsOperation, held_topics};
 
 /// What a restored node still lacks before it may serve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -30,6 +30,8 @@ pub enum StartGap {
     Rights,
     #[error("a comparison with another holder for {0} shards")]
     Shards(usize),
+    #[error("changes that arrived and are not applied yet")]
+    Changes,
 }
 
 /// Lets a restored node serve once it caught up, by deleting its hold. Answers what it lacks
@@ -44,6 +46,8 @@ pub struct StartHoldOperation {
     management: usize,
     asked: usize,
     targets: Vec<irokle::ActorClock>,
+    /// The topics of the held shards, whose stored changes all have to be applied.
+    topics: Vec<irokle::TopicId>,
     step: HoldStep,
 }
 
@@ -57,6 +61,7 @@ enum HoldStep {
     /// The exchange can have changed which shards this node holds.
     Renewed,
     Count,
+    Stored,
     Release,
 }
 
@@ -91,6 +96,8 @@ impl Operation for StartHoldOperation {
                         self.targets.push(target);
                         self.asked += 1;
                     }
+                    // The round stopped at its page limit, so the next one brings the rest.
+                    CatchUpEvent::Partial => {}
                     // A silent node takes half a minute, so this try does not ask it again.
                     _ => {
                         self.peers.remove(self.asked);
@@ -110,6 +117,9 @@ impl Operation for StartHoldOperation {
             },
             HoldStep::Compare => {
                 let (pass, cursor) = result.child::<RestoredPass, IoError>()??;
+                if !pass.enumerated {
+                    return Ok(Next::Done(Some(StartGap::Settings)));
+                }
                 match pass.wrapped {
                     true => self.read_config(HoldStep::Renewed),
                     false => Ok(self.compare(cursor)),
@@ -118,14 +128,22 @@ impl Operation for StartHoldOperation {
             HoldStep::Renewed => match result.child::<RealmConfigDocument, GetConfigError>()? {
                 Ok(config) => {
                     self.step = HoldStep::Count;
+                    self.topics = held_topics(&config, self.local, self.realm_id);
                     let count = OpenShardsOperation::new(self.local, self.realm_id, &config);
                     Ok(Next::Call(IoCall::child(count)))
                 }
                 Err(_) => Ok(Next::Done(Some(StartGap::Settings))),
             },
             HoldStep::Count => match result.child::<usize, IoError>()?? {
-                0 => Ok(self.release()),
+                0 => {
+                    let topics = std::mem::take(&mut self.topics);
+                    self.ask(HoldStep::Stored, CatchUpEffect::Stored { topics })
+                }
                 open => Ok(Next::Done(Some(StartGap::Shards(open)))),
+            },
+            HoldStep::Stored => match catch_up_answer(result)? {
+                CatchUpEvent::Applied { covered: true } => Ok(self.release()),
+                _ => Ok(Next::Done(Some(StartGap::Changes))),
             },
             HoldStep::Release => {
                 result.done()?;
@@ -144,6 +162,7 @@ impl StartHoldOperation {
             management: 0,
             asked: 0,
             targets: Vec::new(),
+            topics: Vec::new(),
             step: HoldStep::Hold,
         }
     }
@@ -197,7 +216,7 @@ impl StartHoldOperation {
         let realm_id = self.realm_id;
         let target = match gap {
             StartGap::Rights => DocumentTarget::RealmAuthorization { realm_id },
-            StartGap::Settings | StartGap::Shards(_) => DocumentTarget::RealmConfig { realm_id },
+            _ => DocumentTarget::RealmConfig { realm_id },
         };
         target.sync_topic_id(realm_id, &PlacementRef::NIL)
     }
