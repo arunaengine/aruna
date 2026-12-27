@@ -109,6 +109,7 @@ fn drained(limit: Option<DrainLimit>) -> StepPlan {
         bucket: 0,
         reported_by: node(1),
         limit: limit.map(|limit| postcard::to_allocvec(&limit).unwrap()),
+        generation: None,
     })
 }
 

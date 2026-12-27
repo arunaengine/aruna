@@ -556,6 +556,7 @@ impl DrainStepOperation {
             bucket: self.placement.shard,
             reported_by: self.local,
             limit,
+            generation: self.present,
         })
     }
 

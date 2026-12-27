@@ -48,6 +48,7 @@ use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
 };
 use crate::sync::shard_placement::schedule_revalidation;
+use aruna_core::placement::fence::write_generation;
 use aruna_core::placement::target_placement_ref;
 use aruna_core::placement::transition::{TransitionRequest, expansion_buckets, plan_transition};
 
@@ -296,10 +297,35 @@ pub enum RealmPlacementMutation {
         reported_by: NodeId,
         /// The encoded `DrainLimit`; `None` from a node without the topic.
         limit: Option<Vec<u8>>,
+        /// The write generation of the bucket that the node closed for documents before it read
+        /// `limit`. It stays on the node.
+        generation: Option<u64>,
     },
 }
 
 impl RealmPlacementMutation {
+    /// Whether the bucket of a drain report was activated again since its node closed it. A change
+    /// accepted after that may lie behind the reported limit.
+    fn is_outrun(&self, document: &RealmConfigDocument) -> bool {
+        let Self::ReportDrained {
+            transition_id,
+            bucket,
+            generation,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let transition = document.transition(transition_id);
+        transition.is_some_and(|transition| {
+            let placement = PlacementRef {
+                strategy_id: transition.plan.strategy_id,
+                shard: *bucket,
+            };
+            write_generation(document, &placement) != *generation
+        })
+    }
+
     /// The replicated operation this mutation reduces to. An attribute edit is
     /// resolved against the current entry here, so peers replay the whole entry
     /// rather than a partial change against their own copy.
@@ -415,6 +441,7 @@ impl RealmPlacementMutation {
                 bucket,
                 reported_by,
                 limit: Some(limit),
+                ..
             } => AdminDocumentOperation::TransitionDrainCounted {
                 transition_id: *transition_id,
                 bucket: *bucket,
@@ -426,6 +453,7 @@ impl RealmPlacementMutation {
                 bucket,
                 reported_by,
                 limit: None,
+                ..
             } => AdminDocumentOperation::TransitionDrainReported {
                 transition_id: *transition_id,
                 bucket: *bucket,
@@ -913,6 +941,12 @@ impl PlacementWrite {
             ));
         }
         let mut document = RealmConfigDocument::from_bytes(&document_value)?;
+        // Checked before the batch applies, since nothing can be written between its steps.
+        if (self.mutations.iter()).any(|mutation| mutation.is_outrun(&document)) {
+            return Err(MutatePlacementError::InvalidInput(
+                "a bucket was activated again since its former holder closed it".to_string(),
+            ));
+        }
 
         let target = self.admin_target();
         let previous_reducer_state = reducer_state_value
