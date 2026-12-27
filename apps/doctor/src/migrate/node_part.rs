@@ -80,13 +80,8 @@ pub(super) fn leave_out(main: &Path, gone: &BTreeSet<NodeId>) -> Result<(), Back
             "this node does not wait for others any more, so it leaves nobody out".to_string(),
         ));
     };
-    let state = node_state(&node)?.ok_or_else(|| refused("the node has no realm".to_string()))?;
-    let configs = node.keyspace(REALM_CONFIG_KEYSPACE, KeyspaceOptions::default())?;
-    let config = configs.get(state.realm_id.as_bytes())?;
-    let config = config.ok_or_else(|| refused("the realm has no settings".to_string()))?;
-    let config: RealmConfigDocument = decode(&config).map_err(unreadable)?;
     let node_id = NodeId::from_bytes(&node_id(&node)?).map_err(std::io::Error::other)?;
-    check_gone(&config, node_id, gone)?;
+    check_gone(node_id, gone)?;
     let mut all = gone_nodes(&row).map_err(std::io::Error::other)?;
     all.extend(gone);
     rows.insert(MIGRATION_ROW, gone_row(&all))?;
@@ -94,17 +89,12 @@ pub(super) fn leave_out(main: &Path, gone: &BTreeSet<NodeId>) -> Result<(), Back
     Ok(())
 }
 
-/// Refuses a name in `gone` that is no other node of the realm, such as a mistyped one.
-pub(super) fn check_gone(
-    config: &RealmConfigDocument,
-    own: NodeId,
-    gone: &BTreeSet<NodeId>,
-) -> Result<(), BackupError> {
-    match gone.difference(&other_nodes(config, own)?).next() {
-        None => Ok(()),
-        Some(node_id) => Err(refused(format!(
-            "{node_id} is no other server of this realm, so it cannot be left out"
-        ))),
+/// Refuses to leave out the node itself. Any other name can be right, since the settings of this node
+/// may lack a server that others know, and a wrong one is never asked.
+pub(super) fn check_gone(own: NodeId, gone: &BTreeSet<NodeId>) -> Result<(), BackupError> {
+    match gone.contains(&own) {
+        false => Ok(()),
+        true => Err(refused(format!("{own} is this node itself"))),
     }
 }
 

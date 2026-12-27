@@ -9,7 +9,7 @@ use crate::migrate::refused;
 use crate::repair::node_layout::open_stopped;
 use crate::repair::node_state;
 use crate::tests::fixtures::named_kind;
-use aruna::startup::meeting::meet_realm;
+use aruna::startup::meeting::{MeetingHandler, meet_realm};
 use aruna_api::monitoring::{Readiness, StartWait};
 use aruna_clock::testing::poll_until;
 use aruna_core::admin_documents::AdminDocumentTarget;
@@ -20,6 +20,7 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::node::state::hold_row;
 use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
+use aruna_core::placement::resolve_shard_holders;
 use aruna_core::reducer::AdminDocumentState;
 use aruna_core::row_plan::PlanOperation;
 use aruna_core::state_event::verify_state;
@@ -27,8 +28,12 @@ use aruna_core::storage_entries::{reducer_state_entry, reducer_state_key};
 use aruna_core::structs::identity::auth::NodeCapabilities;
 use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, MigratedValue};
 use aruna_core::structs::identity::node_state::PersistedNodeIdentity;
+use aruna_core::structs::placement::record::PlacementRef;
+use aruna_core::types::{Key, KeySpace};
 use aruna_ops_identity::migrated::DecisionError;
-use aruna_ops_identity::migrated::decide::{Decision, NextStep, RealmDecision, next_step};
+use aruna_ops_identity::migrated::decide::{
+    Decision, NextStep, RealmDecision, next_step, whole_config,
+};
 use aruna_ops_identity::migrated::meet::{DroppedRowsOperation, ReadValueOperation, take_plan};
 use aruna_ops_identity::migrated::part::NodePart;
 use aruna_p2p::NetHandle;
@@ -124,7 +129,7 @@ pub(super) async fn take(
     let context = DriverContext::storage_and_tasks(storage.clone());
     let dropped = DroppedRowsOperation::new(&decision.payload.dropped);
     let found = drive(dropped, &context).await.unwrap();
-    let taken = match take_plan(decision, &own, found, 0, Ulid::generate) {
+    let taken = match take_plan(decision, &own, found, false, Ulid::generate) {
         Ok(plan) => {
             let taken = drive(PlanOperation::new(plan), &context).await;
             taken.map_err(|error| refused(error.to_string()))
@@ -171,23 +176,6 @@ fn decides_packed_realm() {
             .iter()
             .any(|line| line.contains("which gets it"))
     );
-}
-
-// A node that takes the decision long after the others lacks what they closed since, so it has to
-// catch up first. All that take it together go on at once.
-#[test]
-fn latecomer_catches_up() {
-    let (nodes, decision) = decided([1, 2, 3]);
-    let own = part_of(&nodes[0].to);
-    let made = decision.payload.events[0].payload.event_id.timestamp_ms();
-    let holds = |now_ms| {
-        let plan = take_plan(&decision, &own, Vec::new(), now_ms, Ulid::generate).unwrap();
-        let (space, key) = hold_row();
-        let mut writes = plan.writes.iter();
-        writes.any(|write| (write.0, &write.1) == (space, &key))
-    };
-    assert!(!holds(made) && !holds(made + 60_000));
-    assert!(holds(made + 60_001));
 }
 
 // Only a node that has the whole realm behind it goes on, and it keeps the decision for others.
@@ -270,6 +258,13 @@ impl Server {
         }
     }
 
+    /// Answers the others as after its own start.
+    fn serve(&self) {
+        let context = self.context.clone();
+        self.net
+            .set_inbound_handler(Arc::new(MeetingHandler { context }));
+    }
+
     async fn stop(self) {
         self.net.shutdown().await;
         self.context.storage_handle.clone().close().await;
@@ -283,11 +278,17 @@ impl Server {
     }
 
     async fn is_open(&self) -> bool {
-        let rows = scan_prefix(
-            &self.context.storage_handle,
-            NODE_STATE_KEYSPACE,
-            MIGRATION_ROW,
-        );
+        self.holds((NODE_STATE_KEYSPACE, Key::from(MIGRATION_ROW)))
+            .await
+    }
+
+    /// Whether it catches up with the others before it serves.
+    async fn catches_up(&self) -> bool {
+        self.holds(hold_row()).await
+    }
+
+    async fn holds(&self, (space, key): (KeySpace, Key)) -> bool {
+        let rows = scan_prefix(&self.context.storage_handle, space, &key);
         !rows.await.is_empty()
     }
 }
@@ -322,6 +323,7 @@ async fn servers_meet_themselves() {
     let mut decisions = Vec::new();
     for server in [&one, &two, &three] {
         assert!(!server.is_open().await && !server.readiness.is_waiting());
+        assert!(!server.catches_up().await);
         let read = ReadValueOperation::new(None, MigratedValue::Decision);
         let decision = drive(read, &server.context).await.unwrap().unwrap();
         decisions.push(decision.unwrap());
@@ -332,6 +334,27 @@ async fn servers_meet_themselves() {
     for server in [one, two, three] {
         server.net.shutdown().await;
     }
+}
+
+// A server that gave its part, was off when the others went on and comes back lacks what they closed
+// since. So it catches up before it serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn latecomer_catches_up() {
+    let (folders, decision) = decided([1, 2, 3]);
+    let parts = folders.each_ref().map(|folder| part_of(&folder.to));
+    let ids = parts.each_ref().map(|part| part.node_id);
+    let decides = |id: &NodeId| next_step(&parts, &BTreeSet::new(), *id) == Ok(NextStep::Decide);
+    let one = ids.iter().position(decides).unwrap();
+    take(&folders[one].to, &decision).await.unwrap();
+    let first = Server::start(&folders[one].to).await;
+    first.serve();
+    let late = Server::start(&folders[(one + 1) % 3].to).await;
+    late.learn(&[&first]).await;
+    let ended = tokio::time::timeout(CAP, late.meet()).await;
+    ended.unwrap().unwrap().unwrap();
+    assert!(!late.is_open().await && late.catches_up().await);
+    late.stop().await;
+    first.stop().await;
 }
 
 // The third server burnt down. The two others name it, wait until somebody says so on each server
@@ -360,14 +383,8 @@ async fn gone_server_ends() {
 
     let folder = &folders[one].to;
     let leave = |node| leave_out(folder, &BTreeSet::from([node]));
-    let stranger = iroh::SecretKey::from_bytes(&[77; 32]).public();
-    for wrong in [stranger, ids[one]] {
-        let refused = leave(wrong).unwrap_err().to_string();
-        assert!(
-            refused.contains("no other server of this realm"),
-            "{refused}"
-        );
-    }
+    let refused = leave(ids[one]).unwrap_err().to_string();
+    assert!(refused.contains("is this node itself"), "{refused}");
     leave(ids[gone]).unwrap();
     let first = Server::start(folder).await;
     first.learn(&[&second]).await;
@@ -382,6 +399,17 @@ async fn gone_server_ends() {
     assert_eq!(decided.members.len(), 2);
     let line = format!("Node {} was left out", ids[gone]);
     assert!(decided.report.iter().any(|told| told.starts_with(&line)));
+    // It holds nothing any more, or no new history could begin without it.
+    let mut states = decided.events.iter().map(|event| &event.payload.state);
+    let config = states.find_map(whole_config).unwrap();
+    assert_eq!(config.sync_eligible_nodes().unwrap().len(), 2);
+    for strategy in &config.strategies {
+        for shard in 0..strategy.shard_count {
+            let strategy_id = strategy.strategy_id;
+            let holders = resolve_shard_holders(&config, &PlacementRef { strategy_id, shard });
+            assert!(!holders.is_empty() && !holders.contains(&ids[gone]));
+        }
+    }
     let refused = take(&folders[gone].to, &decision).await.unwrap_err();
     assert!(refused.to_string().contains("decided without this node"));
     first.stop().await;
