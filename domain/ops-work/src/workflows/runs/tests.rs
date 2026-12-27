@@ -3839,7 +3839,8 @@ async fn refuses_split_folders() {
     use super::data::{DataCall, ReadDataOperation};
     use aruna_core::keyspaces::{DISTRIBUTION_KEYSPACE, S3_BUCKET_KEYSPACE};
     use aruna_core::structs::storage::blob::BucketInfo;
-    use aruna_ops_data::distribution::test_record::{binding, replicated};
+    use aruna_core::structs::storage::distribution::snapshot::{DistributionView, SignedSnapshot};
+    use aruna_ops_data::distribution::test_record::{binding, realm, replicated, secret};
     use aruna_runner::testing::read_value;
 
     let runs = runs().await;
@@ -3849,9 +3850,14 @@ async fn refuses_split_folders() {
     let name = b"results".to_vec();
     let row = read_value(&context.storage_handle, S3_BUCKET_KEYSPACE, name.clone()).await;
     let mut bucket = BucketInfo::from_bytes(&row.unwrap()).unwrap();
-    // Split at "m". With a copy on the other member, both know every file.
-    let mut join = async |member, copies| {
-        let (snapshot, set) = replicated(true, copies);
+    // With a copy on the other member, both know every file.
+    let mut join = async |member, copies, cut: &str| {
+        let (mut snapshot, _) = replicated(true, copies);
+        snapshot.config.ranges[0].upper = Some(cut.to_string());
+        snapshot.config.ranges[1].lower = cut.to_string();
+        let head = SignedSnapshot::sign(snapshot.clone(), realm(), &secret(1)).unwrap();
+        let conflict = None;
+        let set = DistributionView { head, conflict }.to_bytes().unwrap();
         let id = snapshot.set_id().to_bytes().to_vec();
         write(context, DISTRIBUTION_KEYSPACE, id, set).await;
         bucket.distribution = Some(binding(&snapshot, member, 5));
@@ -3878,7 +3884,18 @@ async fn refuses_split_folders() {
         other => panic!("{other:?}"),
     };
 
-    join(1, 0).await;
+    // The other part begins with a longer name, which is no reason to refuse the shorter one.
+    join(1, 0, "a2").await;
+    let folder = ask(stat("s3://results/a")).await;
+    assert!(
+        matches!(folder, HostRpcResult::StorageStat { entry: Some(_) }),
+        "{folder:?}"
+    );
+    // The cut lies between a file and the folder of its name.
+    join(1, 0, "a/").await;
+    refused(ask(stat("s3://results/a")).await);
+
+    join(1, 0, "m").await;
     let HostRpcResult::StorageList { entries } = ask(list("s3://results/a/")).await else {
         panic!("the own part is listed");
     };
@@ -3915,7 +3932,7 @@ async fn refuses_split_folders() {
         );
     }
 
-    join(2, 1).await;
+    join(2, 1, "m").await;
     for folder in ["s3://results/", "s3://results/a/", "s3://results/z/"] {
         let answer = ask(list(folder)).await;
         assert!(

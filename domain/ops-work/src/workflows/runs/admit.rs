@@ -470,7 +470,7 @@ impl Operation for StartRunOperation {
             AdmitStep::DirBucket { view, bucket, key } => self.open_dir(view, bucket, key, result),
             AdmitStep::DirWhole { view, scan } => {
                 let address = format!("{}/{}", scan.bucket, scan.prefix.trim_end_matches('/'));
-                super::data::whole_folder(result, &address)?;
+                super::data::whole_folder(result.child()?, &address)?;
                 self.list_dir(*view, *scan)
             }
             AdmitStep::DirList { view, scan } => self.queue_listed(view, *scan, result),

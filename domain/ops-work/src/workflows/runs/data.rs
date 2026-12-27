@@ -26,13 +26,14 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::hint::mint_version;
-use aruna_core::structs::storage::distribution::route::ReadRoute;
+use aruna_core::structs::storage::distribution::route::{ReadRoute, RouteError};
+use aruna_core::structs::storage::distribution::snapshot::DistributionView;
 use aruna_core::structs::storage::link::LinkTarget;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
 use aruna_core::structs::storage::origin::VersionOrigin;
 use aruna_core::structs::storage::routing::{NodeRouting, RoutingSnapshot};
 use aruna_ops_data::distribution::guard::GuardError;
-use aruna_ops_data::distribution::routing::route_read;
+use aruna_ops_data::distribution::routing::bound_view;
 use aruna_ops_data::replication::bao_read::BaoReadOutput;
 use aruna_ops_data::s3::object::get::{
     GetObjectError, GetObjectInput, GetObjectOperation, GetObjectResult, LinkedVersion,
@@ -415,8 +416,11 @@ pub(crate) fn refusal(error: CatalogError, address: &str) -> Result<ContractErro
 
 /// Refuses a folder of a distributed bucket unless this node knows every file below it, so that
 /// a run never goes on with a part of them.
-pub(super) fn whole_folder(result: IoResult, address: &str) -> Result<(), CatalogError> {
-    match result.child::<ReadRoute, GuardError>()? {
+pub(super) fn whole_folder(
+    route: Result<ReadRoute, GuardError>,
+    address: &str,
+) -> Result<(), CatalogError> {
+    match route {
         Ok(ReadRoute::Local { catching_up: false }) => Ok(()),
         Ok(ReadRoute::Local { catching_up: true }) => Err(CatalogError::Unavailable(format!(
             "This node still copies the list of {address}. Try again later."
@@ -627,16 +631,21 @@ impl Operation for ReadDataOperation {
                 self.accessed(target, *info)
             }
             ReadStep::Head(target, info) => self.headed(target, *info, result),
-            ReadStep::Whole(target, info) => match whole_folder(result, self.call.address()) {
-                Ok(()) => {
-                    self.whole = true;
-                    self.accessed(target, *info)
+            ReadStep::Whole(target, info) => {
+                let route = result
+                    .child::<DistributionView, GuardError>()?
+                    .and_then(|view| Ok(self.known_part(&view, &target, &info)?));
+                match whole_folder(route, self.call.address()) {
+                    Ok(()) => {
+                        self.whole = true;
+                        self.accessed(target, *info)
+                    }
+                    Err(CatalogError::Unsupported(text)) => {
+                        Self::failed(ContractError::unsupported(text))
+                    }
+                    Err(error) => Err(error),
                 }
-                Err(CatalogError::Unsupported(text)) => {
-                    Self::failed(ContractError::unsupported(text))
-                }
-                Err(error) => Err(error),
-            },
+            }
             ReadStep::Folder(target, info) => self.listed(target, *info, true, result),
             ReadStep::List(target, info) => self.listed(target, *info, false, result),
             ReadStep::Filter(state) => self.filtered(*state, result),
@@ -678,16 +687,32 @@ impl ReadDataOperation {
     }
 
     /// Asks once whether this node knows what lies at the target and below it, which a distributed
-    /// bucket may keep on other nodes. An exact version has nothing below it.
+    /// bucket may keep on other nodes.
     fn ask_whole(&mut self, target: &Target, info: &BucketInfo) -> Option<IoCall> {
         let binding = info.distribution.as_ref();
         let binding = binding.filter(|_| !target.owned && !self.whole)?;
-        let ask = match &self.call {
-            DataCall::List { .. } => route_read(binding, &folder(&target.key), true),
-            _ => route_read(binding, &target.key, target.version.is_none()),
-        };
         self.step = Some(ReadStep::Whole(target.clone(), Box::new(info.clone())));
-        Some(IoCall::child(ask))
+        Some(IoCall::child(bound_view(binding)))
+    }
+
+    /// Who knows the file of the target and the folder of its name. A cut may lie between the two,
+    /// a listing asks only for the folder, and an exact version is no folder.
+    fn known_part(
+        &self,
+        view: &DistributionView,
+        target: &Target,
+        info: &BucketInfo,
+    ) -> Result<ReadRoute, RouteError> {
+        let binding = info.distribution.as_ref();
+        let member = binding.map(|binding| binding.member_id).unwrap_or_default();
+        let snapshot = view.snapshot();
+        if !matches!(self.call, DataCall::List { .. }) {
+            let file = snapshot.read_route(member, &target.key, false)?;
+            if target.version.is_some() || matches!(file, ReadRoute::Holder { .. }) {
+                return Ok(file);
+            }
+        }
+        snapshot.read_route(member, &folder(&target.key), true)
     }
 
     fn failed(error: ContractError) -> ReadNext {
