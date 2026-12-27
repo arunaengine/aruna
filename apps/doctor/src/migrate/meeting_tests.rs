@@ -40,6 +40,7 @@ use aruna_p2p::NetHandle;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::scan_prefix;
+use aruna_storage::storage::memory::MemoryStorage;
 use aruna_storage::storage::worker::FjallStorage;
 use commonstorage::backup::BackupError;
 use commonstorage::{Database, KeyspaceOptions, OpenOptions};
@@ -129,7 +130,7 @@ pub(super) async fn take(
     let context = DriverContext::storage_and_tasks(storage.clone());
     let dropped = DroppedRowsOperation::new(&decision.payload.dropped);
     let found = drive(dropped, &context).await.unwrap();
-    let taken = match take_plan(decision, &own, found, false, Ulid::generate) {
+    let taken = match take_plan(decision, &own, found, (0, 0), Ulid::generate) {
         Ok(plan) => {
             let taken = drive(PlanOperation::new(plan), &context).await;
             taken.map_err(|error| refused(error.to_string()))
@@ -264,9 +265,12 @@ impl Server {
             .set_inbound_handler(Arc::new(MeetingHandler { context }));
     }
 
+    /// Ends the server. Its database is free once its tasks are gone too.
     async fn stop(self) {
+        let context = Arc::new(DriverContext::storage_only(MemoryStorage::open()));
+        self.net
+            .set_inbound_handler(Arc::new(MeetingHandler { context }));
         self.net.shutdown().await;
-        self.context.storage_handle.clone().close().await;
     }
 
     /// Starts the meeting, which ends once all nodes of the realm came.
@@ -382,9 +386,13 @@ async fn gone_server_ends() {
 
     let folder = &folders[one].to;
     let leave = |node| leave_out(folder, &BTreeSet::from([node]));
+    let left = poll_until(CAP, async || leave(ids[gone]).ok()).await;
+    assert!(
+        left.is_some(),
+        "the stopped server has released its database"
+    );
     let refused = leave(ids[one]).unwrap_err().to_string();
     assert!(refused.contains("is this node itself"), "{refused}");
-    leave(ids[gone]).unwrap();
     let first = Server::start(folder).await;
     first.learn(&[&second]).await;
     for meeting in [first.meet(), other] {
@@ -393,7 +401,7 @@ async fn gone_server_ends() {
     }
     let read = ReadValueOperation::new(None, MigratedValue::Decision);
     let decision = drive(read, &second.context).await.unwrap().unwrap();
-    let decision: Signed<RealmDecision> = postcard::from_bytes(&decision.unwrap()).unwrap();
+    let decision: Signed<RealmDecision> = postcard::from_bytes(&decision.unwrap().bytes).unwrap();
     let decided = &decision.payload;
     assert_eq!(decided.members.len(), 2);
     let line = format!("Node {} was left out", ids[gone]);
@@ -413,7 +421,11 @@ async fn gone_server_ends() {
     assert!(refused.to_string().contains("decided without this node"));
     first.stop().await;
     second.stop().await;
-    assert!(leave(ids[gone]).is_err(), "nobody is waited for any more");
+    let ended = poll_until(CAP, async || {
+        let refused = leave(ids[gone]).unwrap_err().to_string();
+        refused.contains("does not wait for others").then_some(())
+    });
+    assert!(ended.await.is_some(), "nobody is waited for any more");
 }
 
 #[test]
