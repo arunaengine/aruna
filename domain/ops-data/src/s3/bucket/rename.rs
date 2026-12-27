@@ -16,10 +16,11 @@ use aruna_core::keyspaces::{
     BROKEN_VERSION_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, BUCKET_RELEASE_KEYSPACE,
     COMPRESSION_MIGRATION_KEYSPACE, IMPORTED_OBJECT_KEYSPACE, JOB_KEYSPACE, LINKED_JOB_KEYSPACE,
     MANAGED_COPY_KEYSPACE, OBJECT_METADATA_KEYSPACE, PATHS_INDEX_KEYSPACE, PURGE_FENCE_KEYSPACE,
-    RELATIONSHIP_IN_KEYSPACE, RELATIONSHIP_OUT_KEYSPACE, RENAMED_ROW_KEYSPACE, S3_BUCKET_KEYSPACE,
-    TRANSITION_KEYSPACE, UPLOAD_KEYSPACE,
+    RELATIONSHIP_IN_KEYSPACE, RELATIONSHIP_OUT_KEYSPACE, RENAMED_ROW_KEYSPACE,
+    RESULT_EXPIRY_KEYSPACE, S3_BUCKET_KEYSPACE, TRANSITION_KEYSPACE, UPLOAD_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::query::{IntentState, ResultIntent};
 use aruna_core::rows::values;
 use aruna_core::structs::execution::job::local::{JobRecord, job_record_key};
 use aruna_core::structs::identity::realm::RealmId;
@@ -28,7 +29,9 @@ use aruna_core::structs::storage::blob::{
     BackendLocation, BackendRef, BlobHeadKey, BlobVersion, BlobVersionState, BucketInfo,
     CurrentVersionPointer, HashIndex, ManagedCopyRecord, VersionKey, ensure_confined_path,
 };
-use aruna_core::structs::storage::bucket_metadata::{RELEASE_TAG, release_marker};
+use aruna_core::structs::storage::bucket_metadata::{
+    RELEASE_TAG, ReleasePointer, release_marker, release_prefix,
+};
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::format::{CompressionMigration, EncodingClass};
 use aruna_core::structs::storage::group_backend::MAX_KEY_LEN;
@@ -139,6 +142,8 @@ pub struct RenameKeysOperation {
     info: Option<BucketInfo>,
     /// Release rows verified by the caller and the versions covered, else checked as empty.
     release_fence: Option<RenameReleaseFence>,
+    /// The releases whose folders keep their keys, once a caller asked for that.
+    releases: Option<Vec<(Ulid, ReleasePointer)>>,
     scans: VecDeque<Scan>,
     scan: Option<Scan>,
     rules: Vec<BackendImport>,
@@ -146,6 +151,10 @@ pub struct RenameKeysOperation {
     targets: HashMap<String, String>,
     /// Keys of the bucket with an open multipart upload, which would write the old key.
     uploads: HashSet<String>,
+    /// The expiry rows of published query results by version; they name the key and move along.
+    expiring: HashMap<Ulid, (Key, ResultIntent)>,
+    /// The last expiry row read, whose published row comes right after it.
+    intent: Option<(Key, ResultIntent)>,
     items: Vec<RenameItem>,
     found: Vec<Found>,
     /// The rows the transaction reads for the linked files of the keys: item, rule and path.
@@ -269,10 +278,13 @@ impl RenameKeysOperation {
             state: RenameState::Bucket,
             info: None,
             release_fence: None,
+            releases: None,
             scans: VecDeque::new(),
             scan: None,
             rules: Vec::new(),
             uploads: HashSet::new(),
+            expiring: HashMap::new(),
+            intent: None,
             items: Vec::new(),
             found: Vec::new(),
             row_reads: None,
@@ -290,6 +302,12 @@ impl RenameKeysOperation {
     /// Applies with release guards already verified by the caller for every moved version.
     pub fn with_release_fence(mut self, fence: RenameReleaseFence) -> Self {
         self.release_fence = Some(fence);
+        self
+    }
+
+    /// Lets every key stay that a published release covers, instead of refusing the bucket.
+    pub fn sparing_releases(mut self) -> Self {
+        self.releases = Some(Vec::new());
         self
     }
 
@@ -432,7 +450,12 @@ impl RenameKeysOperation {
             ),
             Scan::new(ScanKind::Rules, BACKEND_IMPORT_KEYSPACE, group, PAGE),
             Scan::new(ScanKind::Uploads, UPLOAD_KEYSPACE, Vec::new(), PAGE),
+            Scan::new(ScanKind::Expiring, RESULT_EXPIRY_KEYSPACE, Vec::new(), PAGE),
         ]);
+        if self.releases.is_some() {
+            let (space, rows) = (BUCKET_RELEASE_KEYSPACE, release_prefix(bucket));
+            scans.push_back(Scan::new(ScanKind::Releases, space, rows, PAGE));
+        }
         let queued = queued_prefixes(bucket)?;
         scans.extend(queued.map(|(space, prefix)| Scan::new(ScanKind::Queued, space, prefix, 1)));
         if self.input.keys.is_none() && self.input.pairs.is_empty() {
@@ -506,6 +529,33 @@ impl RenameKeysOperation {
                     if upload.bucket == self.input.bucket {
                         self.uploads.insert(upload.key);
                     }
+                }
+                Ok(true)
+            }
+            ScanKind::Expiring => {
+                for (key, value) in values {
+                    if ResultIntent::is_intent(&key) {
+                        let intent = ResultIntent::from_bytes(&value)?;
+                        self.intent = Some((key, intent));
+                    } else if let Some((row, intent)) = self.intent.take()
+                        && ResultIntent::published_key(&row) == key.as_ref()
+                        && intent.bucket == self.input.bucket
+                    {
+                        let id = value.as_ref().try_into().map_err(ConversionError::from)?;
+                        self.expiring.insert(Ulid::from_bytes(id), (row, intent));
+                    }
+                }
+                Ok(true)
+            }
+            ScanKind::Releases => {
+                let prefix = release_prefix(&self.input.bucket);
+                // The marker row is the prefix itself and names no release.
+                for (key, value) in values.iter().filter(|(key, _)| key.len() > prefix.len()) {
+                    let id = key[prefix.len()..]
+                        .try_into()
+                        .map_err(ConversionError::from)?;
+                    let release = (Ulid::from_bytes(id), ReleasePointer::from_bytes(value)?);
+                    self.releases.get_or_insert_default().push(release);
                 }
                 Ok(true)
             }
@@ -739,12 +789,22 @@ impl RenameKeysOperation {
             reads.push(crate::s3::watch_entry(bucket, &item.from)?);
             reads.push(crate::s3::watch_entry(bucket, &item.to)?);
         }
+        for (version_id, release) in self.releases.iter().flatten() {
+            let key = VersionKey::new(bucket.clone(), &release.key, *version_id).to_bytes()?;
+            reads.push((BLOB_VERSIONS_KEYSPACE, key.into()));
+        }
         self.call(RenameState::Heads, IoCall::Read(reads))
     }
 
-    fn heads_read(&mut self, values: Vec<Option<Value>>) -> RenameTurn {
-        if values.len() != self.items.len() * 4 {
+    fn heads_read(&mut self, mut values: Vec<Option<Value>>) -> RenameTurn {
+        let releases = self.releases.as_ref().map_or(0, Vec::len);
+        if values.len() != self.items.len() * 4 + releases {
             return Err(RenameError::Unexpected("Heads"));
+        }
+        // A release whose crate is gone, or of an earlier bucket of the name, holds nothing.
+        let mut crates = values.split_off(self.items.len() * 4).into_iter();
+        if let Some(releases) = self.releases.as_mut() {
+            releases.retain(|_| crates.next().flatten().is_some());
         }
         let mut values = values.into_iter();
         while let (Some(head), Some(target), Some(from_watch), Some(target_watch)) =
@@ -878,6 +938,16 @@ impl RenameKeysOperation {
         let sources: HashSet<String> = self.items.iter().map(|item| item.from.clone()).collect();
         for (item, found) in self.items.iter_mut().zip(&self.found) {
             describe(item, found, (&sources, &self.uploads), self.input.cutoff_ms)?;
+            let mut expiring = item.versions.iter().filter_map(|id| self.expiring.get(id));
+            let ending = expiring.any(|(_, intent)| intent.state != IntentState::Open);
+            if item.conflict.is_none() && ending {
+                item.conflict = Some("an expired query result is being removed".to_string());
+            }
+            let mut releases = self.releases.iter().flatten();
+            let covered = releases.any(|(_, release)| item.from.starts_with(&release.prefix));
+            if item.conflict.is_none() && covered {
+                item.conflict = Some("a published release covers the key".to_string());
+            }
         }
         let plan = RenamePlan {
             items: self.items.clone(),
@@ -923,7 +993,8 @@ impl RenameKeysOperation {
         }
         let empty = self.found.iter().all(|found| found.versions.is_empty());
         let distributed = (self.info.as_ref()).is_some_and(|info| info.distribution.is_some());
-        if empty || distributed {
+        // The releases of this transaction already keep the keys they cover.
+        if empty || distributed || self.releases.is_some() {
             return self.start_moves();
         }
         let marker = release_marker(&self.input.bucket).into();
@@ -985,6 +1056,15 @@ impl RenameKeysOperation {
                 deletes.push((BLOB_VERSIONS_KEYSPACE, key.to_bytes()?.into()));
                 let new = moved(key).to_bytes()?;
                 writes.push((BLOB_VERSIONS_KEYSPACE, new.into(), value.clone()));
+                if let Some((row, intent)) = self.expiring.get(&key.version_id) {
+                    let mut intent = intent.clone();
+                    intent.key.clone_from(&item.to);
+                    writes.push((
+                        RESULT_EXPIRY_KEYSPACE,
+                        row.clone(),
+                        intent.to_bytes()?.into(),
+                    ));
+                }
             }
             for (key, record) in &found.copies {
                 deletes.push((MANAGED_COPY_KEYSPACE, key.clone()));
@@ -1070,6 +1150,8 @@ enum ScanKind {
     Queued,
     Rules,
     Uploads,
+    Expiring,
+    Releases,
     Select,
     Versions(usize),
     Target(usize),

@@ -335,7 +335,10 @@ impl ListBucketOperation {
             .as_deref()
             .and_then(prefix_upper_bound)
         {
-            Some(seek) => Some(IterStart::At(seek.into())),
+            Some(seek) => {
+                self.first_key = None;
+                Some(IterStart::At(seek.into()))
+            }
             None => match self.first_key.take() {
                 Some(first) => Some(IterStart::At(first.into())),
                 None => self

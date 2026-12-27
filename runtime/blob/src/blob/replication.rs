@@ -162,6 +162,11 @@ impl BlobHandler {
                 "bao read location hash mismatch".to_string(),
             ));
         }
+        // An eviction leaves a kept copy that is being sent.
+        let _pin = match self.hold_kept(&location) {
+            Ok(pin) => pin,
+            Err(error) => return BlobEvent::Error(error),
+        };
         // Framed copies are decoded, so the peer always receives original bytes.
         let reader = match self.slice_reader(&location).await {
             Ok(reader) => reader,
@@ -185,6 +190,11 @@ impl BlobHandler {
                 "bao read location hash mismatch".to_string(),
             ));
         }
+        // An eviction leaves a kept copy that is being sent.
+        let _pin = match self.hold_kept(&location) {
+            Ok(pin) => pin,
+            Err(error) => return BlobEvent::Error(error),
+        };
         // A plain copy of an encrypting bucket keeps its bucket lease until the transfer ends.
         let (reader, _lease) = match location.format.layout {
             StoredLayout::Pithos(_) => match self.sealed_reader(&location, lease).await {

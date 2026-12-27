@@ -440,6 +440,63 @@ async fn deleted_marker_resumes() {
     }
 }
 
+// The deleted version was made first and stored last, so its id does not tell which ones follow.
+#[tokio::test]
+async fn unordered_versions_follow() {
+    let storage_handle = storage::memory::MemoryStorage::open();
+    let driver_ctx = test_context(storage_handle.clone());
+    let ids = ordered_ulids(3);
+    for (version_id, generation) in [(ids[1], 2), (ids[2], 1)] {
+        let version = BlobVersion::deleted(UNIX_EPOCH, created_by()).with_generation(generation);
+        seed_version(&storage_handle, "obj", version_id, version).await;
+    }
+    seed_head(&storage_handle, "obj", ids[1]).await;
+    let next = ListVersionsInput {
+        key_marker: Some("obj".to_string()),
+        version_id_marker: Some(ids[0]),
+        ..input(1)
+    };
+    let page = drive(ListVersionsOperation::new(next), &driver_ctx)
+        .await
+        .unwrap();
+    assert_eq!(page.next_version_marker, Some(ids[1]));
+}
+
+// A page that only met versions without a stored location names the last key it passed.
+#[tokio::test]
+async fn skipped_keys_advance() {
+    let storage_handle = storage::memory::MemoryStorage::open();
+    let driver_ctx = test_context(storage_handle.clone());
+    for (index, key) in ["a", "b", "c"].iter().enumerate() {
+        let version_id = Ulid::generate();
+        seed_materialized(&storage_handle, key, version_id, [index as u8 / 2; 32]).await;
+        seed_head(&storage_handle, key, version_id).await;
+    }
+    let lost = BlobLocationKey::new([0; 32], EncodingClass::Raw, BackendRef::node_default());
+    let _ = storage_handle
+        .send_storage_effect(StorageEffect::Delete {
+            key_space: BLOB_LOCATIONS_KEYSPACE,
+            key: lost.to_bytes().into(),
+            txn_id: None,
+        })
+        .await;
+    let list = |marker| {
+        let input = ListVersionsInput {
+            key_marker: marker,
+            ..input(1)
+        };
+        drive(
+            limited_rounds(ListVersionsOperation::new(input), 1),
+            &driver_ctx,
+        )
+    };
+    let page = list(None).await.unwrap();
+    assert!(page.items.is_empty() && page.is_truncated);
+    assert_eq!(page.next_key_marker.as_deref(), Some("b"));
+    let page = list(page.next_key_marker).await.unwrap();
+    assert!(matches!(&page.items[..], [ListVersionsItem::Version { key, .. }] if key == "c"));
+}
+
 #[tokio::test]
 async fn delimiter_groups() {
     let storage_handle = storage::memory::MemoryStorage::open();

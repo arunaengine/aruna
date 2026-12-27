@@ -29,6 +29,7 @@ use ulid::Ulid;
 
 use crate::distribution::guard::GuardError;
 use crate::distribution::routing::{bound_view, local_fence};
+use crate::s3::listing::skip_group;
 use crate::s3::object::link::{LinkCaller, LinkError, LinkNode};
 use crate::s3::object::list::{
     ListBucketError, ListBucketInput, ListBucketOperation, ListBucketResult, ListContinuationToken,
@@ -548,9 +549,17 @@ impl<O: PageObject> MergedPageOperation<O> {
     }
 
     fn next_range(&mut self) -> PageTurn<O> {
+        let (last, request) = (self.last_group.as_deref(), &self.request);
+        let filter = (request.prefix.as_deref(), request.delimiter.as_deref());
+        let inside = self.resumed.is_none() && skip_group(&mut self.ranges, last, filter);
         let Some(range) = self.ranges.pop_front() else {
             return self.finish();
         };
+        if inside {
+            // The range starts within the prefix listed last, so it is listed from past it.
+            self.after = Some((range.lower.clone(), self.last_group.clone()));
+            self.first = true;
+        }
         let visited = self.visited;
         self.visited += 1;
         let listed = self.page.objects.len() + self.page.prefixes.len();
@@ -1354,6 +1363,36 @@ mod tests {
         let mut page =
             ObjectPageOperation::<Key>::new(step_node(), access, &step_info(), None, request);
         assert_eq!(page.first(), Err(PageError::Cursor));
+    }
+
+    // The next range that holds more of a listed folder starts past it and lists it no second time.
+    #[test]
+    fn group_crosses_ranges() {
+        use crate::distribution::test_record::{binding, split_lower};
+
+        let (snapshot, record) = split_lower(0, "d/m");
+        let resume = Resume::After {
+            key: "d/".to_string(),
+            group: Some("d/".to_string()),
+        };
+        let request = ListRequest {
+            delimiter: Some("/".to_string()),
+            ..step_request(Some(&encode_resume(&resume).unwrap()))
+        };
+        let mut page = MergedPageOperation::<Key>::new(
+            step_node(),
+            MemberAccess::Bearer(None),
+            (step_info(), binding(&snapshot, 1, 5)),
+            None,
+            request,
+        );
+        page.view = Some(DistributionView::from_bytes(&record).unwrap());
+        page.fence = Some(LocalFence::default());
+        page.plan().unwrap();
+        let node = step_node().node_id;
+        page.apply(ObjectPage::default(), node, false).unwrap();
+        let start = page.current.unwrap().start;
+        assert_eq!(start, Some(("d/m".to_string(), Some("d/".to_string()))));
     }
 
     #[test]
