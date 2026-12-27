@@ -1046,6 +1046,48 @@ async fn bulk_skips_covered() {
     assert_eq!(report.status, PolicyStatus::Completed);
 }
 
+// A run over several pages completes once every page of one scan found nothing to do; a page
+// with a gap keeps the run open to its end.
+#[tokio::test]
+async fn paged_scan_completes() {
+    let (_temp, context, fixture) = full_context().await;
+    write_bucket(&context, &fixture).await;
+    let policy = policy(fixture.node_id);
+    set_default(&context, &fixture, vec![policy.policy_ref()]).await;
+    for key in ["a", "b", "c"] {
+        put_object(&context, &fixture, key).await;
+    }
+    let run = Ulid::generate();
+    let pass = async |start_after| {
+        let config = BulkConfig {
+            start_after,
+            limit: 1,
+            ..config(&fixture, run)
+        };
+        let report = drive(PolicyBulkOperation::new(config), &context).await;
+        report.expect("pass runs")
+    };
+    let first = pass(None).await;
+    let gap = first.cursor.as_ref().map(|cursor| cursor.as_ref());
+    let gap = gap.and_then(|cursor| cursor.strip_suffix(&[super::CLEAN_MARK]));
+    let gap = gap.expect("a clean page marks its cursor").to_vec();
+    for (mut cursor, status) in [
+        (Some(gap.into()), PolicyStatus::Active),
+        (first.cursor, PolicyStatus::Completed),
+    ] {
+        let mut keys = 1;
+        let last = loop {
+            let report = pass(cursor).await;
+            keys += report.observed;
+            if report.cursor.is_none() {
+                break report;
+            }
+            cursor = report.cursor;
+        };
+        assert_eq!((keys, last.status), (3, status));
+    }
+}
+
 #[test]
 fn mint_slices_resolutions() {
     // A bucket whose heads reference more policies than one evaluation may
