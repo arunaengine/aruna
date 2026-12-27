@@ -30,7 +30,7 @@ use aruna_core::structs::storage::origin::VersionOrigin;
 use aruna_core::structs::storage::routing::{NodeRouting, RoutingSnapshot};
 use aruna_ops_data::replication::bao_read::BaoReadOutput;
 use aruna_ops_data::s3::object::get::{
-    GetObjectError, GetObjectInput, GetObjectOperation, GetObjectResult,
+    GetObjectError, GetObjectInput, GetObjectOperation, GetObjectResult, LinkedVersion,
 };
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
@@ -449,6 +449,8 @@ enum ReadStep {
     List(Target, Box<BucketInfo>),
     Filter(Box<ListState>),
     Get(Target),
+    /// The storage rules of a link, before its target is read.
+    Link(Target),
     Rules(Box<GetObjectResult>),
     Collect(Box<GetObjectResult>),
     Remote,
@@ -595,12 +597,25 @@ impl Operation for ReadDataOperation {
             ReadStep::List(target, info) => self.listed(target, *info, false, result),
             ReadStep::Filter(state) => self.filtered(*state, result),
             ReadStep::Get(target) => self.got(target, result),
+            ReadStep::Link(target) => {
+                rules_answer(result)?;
+                self.read_linked(target)
+            }
             ReadStep::Rules(object) => {
                 rules_answer(result)?;
                 self.collect(object)
             }
             ReadStep::Collect(object) => self.collected(*object, result),
-            ReadStep::Remote => Ok(Next::Done(result.child::<HostRpcResult, CatalogError>()??)),
+            ReadStep::Remote => {
+                let mut answer = result.child::<HostRpcResult, CatalogError>()??;
+                // The next chunk is asked by the version of the link, which its target lacks.
+                if let HostRpcResult::StorageChunk { version, .. } = &mut answer
+                    && let Some(link) = self.reported_version
+                {
+                    *version = Some(link.to_string());
+                }
+                Ok(Next::Done(answer))
+            }
         }
     }
 }
@@ -948,6 +963,7 @@ impl ReadDataOperation {
             Err(GetObjectError::EncryptedDisallowed) => {
                 return Self::failed(denied("encrypted inputs require a protected workflow run"));
             }
+            Err(GetObjectError::Link(linked)) => return self.follow_link(&linked),
             Err(error) => return Err(CatalogError::Storage(error.to_string())),
         };
         // The run holds the storage rules of the file before it sees any of its content.
@@ -961,6 +977,36 @@ impl ReadDataOperation {
             }
             None => self.collect(object),
         }
+    }
+
+    /// Goes on at the target of a link, once, and keeps answering with the version of the link.
+    fn follow_link(&mut self, linked: &LinkedVersion) -> ReadNext {
+        let address = self.call.address();
+        if self.reported_version.is_some() {
+            return Self::failed(link_chain(address));
+        }
+        let link = (
+            format!("the link {address}"),
+            linked.source_policies.clone(),
+        );
+        self.reported_version = Some(linked.version_id);
+        let target = link_target(linked, &self.run)?;
+        match AddRulesOperation::before(&self.run, vec![link]) {
+            Some(add) => {
+                self.step = Some(ReadStep::Link(target));
+                Ok(Next::Call(add))
+            }
+            None => self.read_linked(target),
+        }
+    }
+
+    fn read_linked(&mut self, target: Target) -> ReadNext {
+        let Some(node) = target.remote(self.node_id) else {
+            return self.access_target(target);
+        };
+        let read = RemoteReadOperation::new(self.run.clone(), target, node, self.call.clone());
+        self.step = Some(ReadStep::Remote);
+        Ok(Next::Call(IoCall::child(read)))
     }
 
     fn collect(&mut self, mut object: Box<GetObjectResult>) -> ReadNext {
@@ -1102,6 +1148,8 @@ pub struct WriteObjectOperation {
     link_pin: Option<Target>,
     /// The path a delivery names, recorded with the run's outputs.
     delivered: Option<String>,
+    /// A file that lies at the target already stays and is the one delivered.
+    create_only: bool,
     source: Option<BucketInfo>,
     stream: Option<(
         BackendStream<Result<Bytes, aruna_core::stream::StreamError>>,
@@ -1109,6 +1157,8 @@ pub struct WriteObjectOperation {
     )>,
     /// The placement policies of the copied source, then all that the run holds with them.
     policies: Vec<PlacementPolicyRef>,
+    /// The address of the link whose target is copied; a link is followed only once.
+    linked: Option<String>,
     ids: IdMint,
     now_ms: u64,
     step: WriteStep,
@@ -1117,6 +1167,8 @@ pub struct WriteObjectOperation {
 #[derive(Debug, PartialEq)]
 enum WriteStep {
     Target,
+    /// What lies at the target; with the bucket when nothing was written yet.
+    Existing(Option<Box<BucketInfo>>),
     PinRemote(Box<BucketInfo>),
     PinAccess(Box<(BucketInfo, Target)>),
     PinEncrypt(Box<(BucketInfo, Target)>),
@@ -1148,8 +1200,6 @@ impl Operation for WriteObjectOperation {
     type Error = CatalogError;
 
     fn stamp(&mut self, now_ms: u64) {
-    /// A file that lies at the target already stays and is the one delivered.
-    create_only: bool,
         self.now_ms = now_ms;
     }
 
@@ -1167,8 +1217,6 @@ impl Operation for WriteObjectOperation {
         Ok(Next::Call(self.access(&self.target, Permission::WRITE)))
     }
 
-    /// What lies at the target; with the bucket when nothing was written yet.
-    Existing(Option<Box<BucketInfo>>),
     fn next(&mut self, result: IoResult) -> WriteNext {
         match std::mem::replace(&mut self.step, WriteStep::Put) {
             WriteStep::Target => {
@@ -1248,7 +1296,8 @@ impl Operation for WriteObjectOperation {
                 let Some(WriteBody::Copy(source)) = &self.body else {
                     return Err(IoError::Unfinished.into());
                 };
-                let address = address_of(&source.bucket, &source.key, source.version);
+                let address = (self.linked.clone())
+                    .unwrap_or_else(|| address_of(&source.bucket, &source.key, source.version));
                 match bucket_answer(result) {
                     Ok(source_info) => self.source = Some(source_info),
                     Err(error) => return Self::failed(refusal(error, &address)?),
@@ -1349,10 +1398,20 @@ impl Operation for WriteObjectOperation {
                             "an unprotected run cannot copy from an encrypted bucket",
                         ));
                     }
+                    Err(GetObjectError::Link(_)) if self.linked.is_some() => {
+                        return Self::failed(link_chain(&self.source_name()));
+                    }
+                    // The target is checked like a source that the copy names itself.
+                    Err(GetObjectError::Link(linked)) => {
+                        self.linked = Some(self.source_name());
+                        self.body = Some(WriteBody::Copy(link_target(&linked, &self.run)?));
+                        self.policies = linked.source_policies;
+                        return self.check_source(parts.0);
+                    }
                     Err(error) => return Err(CatalogError::Storage(error.to_string())),
                 };
                 self.stream = Some((object.blob, object.info.size));
-                self.policies = object.source_policies;
+                self.policies.extend(object.source_policies);
                 self.read_rules(*parts)
             }
             WriteStep::Rules(parts) => match rules_answer(result) {
@@ -1370,7 +1429,7 @@ impl Operation for WriteObjectOperation {
                     ..
                 }) => {
                     self.stream = Some((blob, size));
-                    self.policies = policies;
+                    self.policies.extend(policies);
                     self.read_rules(*parts)
                 }
                 Ok(BaoReadOutput::Metadata { .. } | BaoReadOutput::Authorized) => {
@@ -1382,6 +1441,7 @@ impl Operation for WriteObjectOperation {
                 let put = result.child::<PutObjectResult, PutObjectError>()?;
                 match put {
                     Ok(put) => self.written(put),
+                    Err(PutObjectError::ObjectExists) if self.create_only => self.head_target(None),
                     Err(error @ PutObjectError::QuotaExceeded { .. }) => {
                         Self::failed(ContractError::unsupported(error.to_string()))
                     }
@@ -1424,9 +1484,11 @@ impl WriteObjectOperation {
             body: Some(body),
             link_pin,
             delivered: None,
+            create_only: false,
             source: None,
             stream: None,
             policies: Vec::new(),
+            linked: None,
             ids: IdMint::default(),
             now_ms: 0,
             step: WriteStep::Target,
@@ -1439,9 +1501,31 @@ impl WriteObjectOperation {
         self
     }
 
+    /// Keeps a file that lies at the target already, instead of a new version over it.
+    pub fn create_only(mut self, create_only: bool) -> Self {
+        self.create_only = create_only;
+        self
+    }
+
     fn failed(error: ContractError) -> WriteNext {
         Ok(Next::Done(HostRpcResult::Failed(error)))
-                    Err(PutObjectError::ObjectExists) if self.create_only => self.head_target(None),
+    }
+
+    fn start(&mut self, info: BucketInfo) -> WriteNext {
+        match self.link_pin.take() {
+            Some(pin) => self.check_pin(info, pin),
+            None => self.check_source(info),
+        }
+    }
+
+    fn head_target(&mut self, info: Option<Box<BucketInfo>>) -> WriteNext {
+        let head = HeadObjectOperation::new(HeadObjectInput {
+            bucket: self.target.bucket.clone(),
+            key: self.target.key.clone(),
+            version_id: None,
+        });
+        self.step = WriteStep::Existing(info);
+        Ok(Next::Call(IoCall::child(head)))
     }
 
     fn check_pin(&mut self, info: BucketInfo, pin: Target) -> WriteNext {
@@ -1484,7 +1568,6 @@ impl WriteObjectOperation {
         }
     }
 
-            create_only: false,
     /// A restricted creator's write is checked also in the run's own area, which its paths may
     /// not cover, like the staging folder below an output prefix granted exactly.
     fn access(&self, target: &Target, permission: Permission) -> IoCall {
@@ -1501,38 +1584,16 @@ impl WriteObjectOperation {
     }
 
     fn config(&mut self, info: BucketInfo) -> WriteNext {
-    /// Keeps a file that lies at the target already, instead of a new version over it.
-    pub fn create_only(mut self, create_only: bool) -> Self {
-        self.create_only = create_only;
-        self
-    }
-
         self.step = WriteStep::Config(Box::new(info));
         let read = GetConfigOperation::new(self.run.realm_id);
         Ok(Next::Call(IoCall::child(read)))
     }
-    fn start(&mut self, info: BucketInfo) -> WriteNext {
-        match self.link_pin.take() {
-            Some(pin) => self.check_pin(info, pin),
-            None => self.check_source(info),
-        }
-    }
 
-    fn head_target(&mut self, info: Option<Box<BucketInfo>>) -> WriteNext {
-        let head = HeadObjectOperation::new(HeadObjectInput {
-            bucket: self.target.bucket.clone(),
-            key: self.target.key.clone(),
-            version_id: None,
-        });
-        self.step = WriteStep::Existing(info);
-        Ok(Next::Call(IoCall::child(head)))
-    }
-
-
-    /// The address of the object a copy reads; empty for other bytes.
+    /// The address of the object or link a copy reads; empty for other bytes.
     fn source_name(&self) -> String {
-        match &self.body {
-            Some(WriteBody::Copy(source)) => address_of(&source.bucket, &source.key, None),
+        match (&self.linked, &self.body) {
+            (Some(link), _) => link.clone(),
+            (None, Some(WriteBody::Copy(source))) => address_of(&source.bucket, &source.key, None),
             _ => String::new(),
         }
     }
@@ -1598,6 +1659,9 @@ impl WriteObjectOperation {
         if let Some(gate) = gate {
             put = put.with_gate(gate);
         }
+        if self.create_only {
+            put = put.create_only();
+        }
         self.step = WriteStep::Put;
         Ok(Next::Call(IoCall::child(put)))
     }
@@ -1651,6 +1715,7 @@ impl WriteObjectOperation {
                 .and_then(BackendLocation::get_blake3)
                 .map(hex::encode),
         };
+        let change = RunChange::Delivered { file, origin };
         self.step = WriteStep::Record(Box::new(receipt));
         Ok(Next::Call(start_call(
             self.run.run_id,
@@ -1658,6 +1723,23 @@ impl WriteObjectOperation {
             vec![change],
         )))
     }
+}
+
+/// The file a link leads to, which its reader needs rights for as for any other file.
+fn link_target(linked: &LinkedVersion, run: &WorkflowRunRecord) -> Result<Target, CatalogError> {
+    let LinkTarget { arn, .. } = LinkTarget::of(&linked.source, run.realm_id)
+        .ok_or_else(|| CatalogError::Storage("the link record is malformed".into()))?;
+    Ok(Target {
+        bucket: arn.bucket,
+        key: arn.key,
+        version: Some(arn.version),
+        owned: false,
+        node: Some(arn.node_id),
+    })
+}
+
+fn link_chain(address: &str) -> ContractError {
+    ContractError::unsupported(format!("{address} is a link to another link"))
 }
 
 fn denied(message: impl Into<String>) -> ContractError {
@@ -1675,9 +1757,6 @@ fn not_found(message: impl Into<String>) -> ContractError {
 fn no_area() -> ContractError {
     ContractError::unsupported("the run names no output bucket to keep its task files in")
 }
-        if self.create_only {
-            put = put.create_only();
-        }
 
 /// A key as a folder prefix: empty, or ending in `/`.
 fn folder(key: &str) -> String {
@@ -1690,4 +1769,3 @@ fn folder(key: &str) -> String {
 fn sha256_of(location: &BackendLocation) -> Option<String> {
     location.hashes.get(HASH_SHA256).map(hex::encode)
 }
-        let change = RunChange::Delivered { file, origin };

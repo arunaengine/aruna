@@ -293,6 +293,7 @@ fn link_dates_target() {
         },
         last_refresh: modified + std::time::Duration::from_secs(60),
         metadata: HashMap::new(),
+        source_policies: Vec::new(),
     };
     let read = service.link_fields(&linked);
     assert_eq!(read.last_modified, Some(modified.into()));

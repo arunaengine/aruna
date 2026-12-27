@@ -308,6 +308,7 @@ pub struct LinkedVersion {
     pub recorded: SourceMetadata,
     pub last_refresh: SystemTime,
     pub metadata: HashMap<String, String>,
+    pub source_policies: Vec<PlacementPolicyRef>,
 }
 
 impl From<IoError> for GetObjectError {
@@ -716,6 +717,7 @@ impl GetObjectOperation {
                         recorded: cached_metadata,
                         last_refresh,
                         metadata: version.metadata,
+                        source_policies: version.placement_policies,
                     };
                     return Err(GetObjectError::Link(Box::new(linked)));
                 }
