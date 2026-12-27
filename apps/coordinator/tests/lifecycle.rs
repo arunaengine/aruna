@@ -16,8 +16,8 @@ use serde_json::{Map, Value, json};
 
 use crate::host::{FakeHost, MockNode, TaskMode, drive_run};
 use crate::workflows::{
-    ARGO, COMPOSED, COMPOSED_NEXTFLOW, CWL, EQUAL_FILES, FIXTURES, REVERSE_TOOL, SHOUT_PROCESS,
-    SHOUT_TOOL, SNAKEMAKE, source,
+    ARGO, COMPOSED, COMPOSED_NEXTFLOW, CWL, EQUAL_FILES, FIXTURES, FOLDER_INPUT, REVERSE_TOOL,
+    SHOUT_PROCESS, SHOUT_TOOL, SNAKEMAKE, source,
 };
 
 pub fn snakemake_start() -> RunStartPayload {
@@ -1023,6 +1023,39 @@ outputs:
         "deep loadListing leaked onto local coordinator: {:?}",
         deep_node.listed
     );
+}
+
+// A `path` of Nextflow does not say whether it is a file or a folder, so the storage decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stages_nextflow_folder() {
+    let mut start = snakemake_start();
+    start.source = source(&[("main.nf", FOLDER_INPUT)]);
+    start.entrypoint = "main.nf".into();
+    start.language = Some(WorkflowLanguage::Nextflow);
+    start.inputs = json!({"index": "s3://results/index"});
+    let mut node = MockNode::new(TaskMode::Succeed);
+    for name in ["genome.fa", "parts/a%b.txt"] {
+        let address = format!("s3://results/index/{name}");
+        node.files.insert(address, name.as_bytes().to_vec());
+    }
+    let node = finished_run("run-folder", start, node).await;
+    let inputs = node.tasks[0].direct_inputs.iter();
+    let staged: BTreeMap<&str, u64> = inputs
+        .map(|input| (input.path.as_str(), input.size))
+        .collect();
+    let expected = BTreeMap::from([("index/genome.fa", 9), ("index/parts/a%b.txt", 13)]);
+    assert_eq!(staged, expected);
+}
+
+// The node learns the engine from the constant, and the build takes it from the manifest.
+#[test]
+fn names_linked_engine() {
+    let manifest = include_str!("../Cargo.toml");
+    let engine = manifest.lines().filter(|line| line.contains("uwe-rs\""));
+    let wrong: Vec<&str> = engine
+        .filter(|line| !line.contains(aruna_coordinator::UWE_REVISION))
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
