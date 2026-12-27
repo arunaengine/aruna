@@ -14,12 +14,17 @@ use serde_json::{Value, json};
 use shared::{
     TestResult, WAIT_CAP, as_credentials, create_account, create_bearer_token, create_group_http,
     create_onboarding_secret, create_s3_credentials, get_group_http, get_user_access, issue,
-    s3_client, s3_client_once, shutdown_pair, sign_token, spawn_complete_joiner,
-    spawn_complete_seed, wait_group_member, wait_realm_nodes, wait_until,
+    s3_client, shutdown_pair, sign_token, spawn_complete_joiner, spawn_complete_seed,
+    wait_group_member, wait_realm_nodes, wait_until,
 };
 use std::time::{Duration, SystemTime};
 
 const YEAR_SECS: u64 = 365 * 24 * 60 * 60;
+
+/// The S3 code of a refusal, or the whole error when no answer came.
+fn error_code<E: ProvideErrorMetadata + std::fmt::Debug>(error: E) -> String {
+    (error.code()).map_or_else(|| format!("{error:?}"), str::to_string)
+}
 
 async fn put(client: &S3Client, bucket: &str, key: &str) -> Result<(), String> {
     client
@@ -30,7 +35,7 @@ async fn put(client: &S3Client, bucket: &str, key: &str) -> Result<(), String> {
         .send()
         .await
         .map(|_| ())
-        .map_err(|error| error.code().unwrap_or("unknown").to_string())
+        .map_err(error_code)
 }
 
 async fn get(client: &S3Client, bucket: &str, key: &str) -> Result<(), String> {
@@ -41,7 +46,7 @@ async fn get(client: &S3Client, bucket: &str, key: &str) -> Result<(), String> {
         .send()
         .await
         .map(|_| ())
-        .map_err(|error| error.code().unwrap_or("unknown").to_string())
+        .map_err(error_code)
 }
 
 async fn audit_actions(base_url: &str, token: &str, group_id: &str) -> TestResult<Vec<Value>> {
@@ -142,7 +147,7 @@ async fn joiner_issues_credential() -> TestResult<()> {
     .await?;
 
     let keys = as_credentials(created);
-    let service = s3_client_once(&joiner_s3, &keys);
+    let service = s3_client(&joiner_s3, &keys);
     put(&service, "shared-bucket", "elabftw/entry.txt").await?;
     let denied = Err("AccessDenied".to_string());
     assert_eq!(
@@ -154,12 +159,7 @@ async fn joiner_issues_credential() -> TestResult<()> {
         denied
     );
     let seed_s3 = seed.s3.clone().ok_or("seed has no S3 endpoint")?;
-    let elsewhere = put(
-        &s3_client_once(&seed_s3, &keys),
-        "shared-bucket",
-        "elabftw/a",
-    )
-    .await;
+    let elsewhere = put(&s3_client(&seed_s3, &keys), "shared-bucket", "elabftw/a").await;
     assert_eq!(elsewhere, Err("InvalidAccessKeyId".to_string()));
 
     let response = reqwest::Client::new()
@@ -200,7 +200,7 @@ async fn account_changes_apply() -> TestResult<()> {
     let response = issue(&seed.base_url, &admin, &group_id, &account, &body).await?;
     assert_eq!(response.status(), StatusCode::CREATED);
     let keys = as_credentials(response.json().await?);
-    let service = s3_client_once(&seed_s3, &keys);
+    let service = s3_client(&seed_s3, &keys);
     put(&service, "shared-bucket", "entry.txt").await?;
 
     let roles = get_group_http(&seed.base_url, &admin, &group_id)
