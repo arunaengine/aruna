@@ -3648,30 +3648,58 @@ async fn keeps_published_file() {
     assert_ne!(deliver(&second, "a.txt", (source(), false)).await, kept);
 }
 
-// A member of a distributed bucket may hold an old version, so the write decides there, not a look
-// at the copy at hand, and it reaches the question which member holds the key.
+// A workflow delivers into a distributed bucket on the member that holds the key, and nowhere else.
+// Such a member may hold an old version, so the write decides about a file that lies there, not a
+// look at the copy at hand.
 #[tokio::test]
-async fn distributed_delivery_writes() {
+async fn delivers_to_distributed() {
     use super::data::{WriteBody, WriteObjectOperation};
-    use aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
+    use aruna_core::keyspaces::{DISTRIBUTION_KEYSPACE, S3_BUCKET_KEYSPACE};
     use aruna_core::structs::storage::blob::BucketInfo;
-    use aruna_core::structs::storage::distribution::{DistributionBinding, DistributionRevision};
-    use aruna_runner::testing::read_value;
+    use aruna_ops_data::distribution::inventory::open_ranges;
+    use aruna_ops_data::distribution::test_record::{binding, record};
+    use aruna_runner::testing::{read_value, write_entries};
 
     let runs = runs().await;
     let run = runs.started().await;
-    let binding = DistributionBinding {
-        set_id: Ulid::from_parts(3, 3),
-        member_id: Ulid::from_parts(4, 4),
-        incarnation: 1,
-        revision: DistributionRevision::default(),
-    };
     let root = tempfile::tempdir().unwrap();
     let context = &aruna_runner::testing::with_blob(&runs.fixture.context, root.path()).await;
-    let (space, name) = (S3_BUCKET_KEYSPACE, b"results".to_vec());
-    let row = read_value(&context.storage_handle, space, name.clone()).await;
+    let handle = &context.storage_handle;
+    let (snapshot, set) = record(true);
+    let id = snapshot.set_id().to_bytes().to_vec();
+    write(context, DISTRIBUTION_KEYSPACE, id, set).await;
+    let ranges = open_ranges(snapshot.set_id(), &snapshot.config.ranges).unwrap();
+    write_entries(handle, ranges).await;
+    let name = b"results".to_vec();
+    let row = read_value(handle, S3_BUCKET_KEYSPACE, name.clone()).await;
     let mut bucket = BucketInfo::from_bytes(&row.unwrap()).unwrap();
-    for distribution in [None, Some(binding)] {
+
+    let deliver = async |create_only| {
+        let request = HostRpcRequest::DeliverOutput {
+            source_ref: String::new(),
+            target_path: "made/".into(),
+            create_only,
+        };
+        let call = AnswerCallOperation::new(run.clone(), runs.call_node(), 1, request);
+        drive(call, context).await.unwrap()
+    };
+    // The first member holds the keys before "m", the second one those after it.
+    for (member, holds) in [(1, true), (2, false)] {
+        bucket.distribution = Some(binding(&snapshot, member, 5));
+        let row = bucket.to_bytes().unwrap();
+        write(context, S3_BUCKET_KEYSPACE, name.clone(), row).await;
+        let first = deliver(false).await;
+        assert_eq!(
+            matches!(first, HostRpcResult::Delivered { .. }),
+            holds,
+            "{first:?}"
+        );
+        if holds {
+            assert_eq!(deliver(true).await, first);
+        }
+    }
+
+    for distribution in [None, bucket.distribution.clone()] {
         bucket.distribution = distribution;
         let mut write = WriteObjectOperation::new(
             (run.clone(), runs.fixture.node),
@@ -3685,17 +3713,6 @@ async fn distributed_delivery_writes() {
         write.next(IoResult::Child(answer)).unwrap();
         assert_eq!(write.looks_first(), bucket.distribution.is_none());
     }
-
-    // The version of the write carries the mark of the set, so only the holder of the key is asked.
-    write(context, space, name, bucket.to_bytes().unwrap()).await;
-    let request = HostRpcRequest::DeliverOutput {
-        source_ref: String::new(),
-        target_path: "made/".into(),
-        create_only: false,
-    };
-    let call = AnswerCallOperation::new(run.clone(), runs.call_node(), 1, request);
-    let answer = format!("{:?}", drive(call, context).await);
-    assert!(answer.contains("has not reached this node yet"), "{answer}");
 }
 
 // Delivering an empty output directory persists a folder marker visible to stat and list.
