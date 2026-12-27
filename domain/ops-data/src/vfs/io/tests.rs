@@ -166,7 +166,7 @@ fn empty_write_unchanged() {
         let turn = operation.first();
         assert!(matches!(asked(&turn), VfsEffect::AcquireGuards { .. }));
         let turn = operation.next(vfs(VfsEvent::GuardAcquired { guard_id: id(10) }));
-        assert!(matches!(asked(&turn), VfsEffect::LookupInstance { .. }));
+        assert!(matches!(asked(&turn), VfsEffect::LookupById { .. }));
         let turn = operation.next(vfs(VfsEvent::Instance(Some(instance()))));
         assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
         let turn = operation.next(granted());
@@ -601,12 +601,14 @@ fn staged_read_version() {
     };
     assert_eq!(lock_check, ReadLockCheck::Owner(5));
     let read = VfsEvent::StageRead {
+        key: "p/a".to_string(),
         slices: vec![StageSlice::Written {
             offset: 0,
             data: vec![1, 2, 3],
         }],
         logical_size: 3,
         base_limit: 3,
+        base_version: Some(id(2)),
     };
     let Ok(Next::Done(output)) = operation.next(vfs(read)) else {
         panic!("expected the read");
@@ -616,8 +618,8 @@ fn staged_read_version() {
     assert!(output.eof);
 }
 
-/// A served exact-version read of version 2, whose bytes the collect step answers.
-fn served_base() -> IoResult {
+/// A served exact-version read of `version`, whose bytes the collect step answers.
+fn served_version(version: Ulid) -> IoResult {
     let info = aruna_core::structs::storage::object_read::ObjectInfo {
         size: 5,
         version_created_at: None,
@@ -636,8 +638,8 @@ fn served_base() -> IoResult {
         source_metadata: None,
         source_binding: None,
         last_refresh: None,
-        version_id: Some(id(2)),
-        resolved_version_id: Some(id(2)),
+        version_id: Some(version),
+        resolved_version_id: Some(version),
         resolved_range: None,
         source_policies: Vec::new(),
         served_source: None,
@@ -647,6 +649,11 @@ fn served_base() -> IoResult {
     IoResult::Child(ChildOutcome::new(Ok::<GetObjectResult, GetObjectError>(
         read,
     )))
+}
+
+/// A served exact-version read of version 2, whose bytes the collect step answers.
+fn served_base() -> IoResult {
+    served_version(id(2))
 }
 
 #[test]
@@ -665,6 +672,7 @@ fn base_ranges_read() {
     operation.first().unwrap();
     operation.next(granted()).unwrap();
     let read = VfsEvent::StageRead {
+        key: "p/a".to_string(),
         slices: vec![
             StageSlice::Written {
                 offset: 0,
@@ -677,6 +685,7 @@ fn base_ranges_read() {
         ],
         logical_size: 8,
         base_limit: 8,
+        base_version: Some(id(2)),
     };
     let turn = operation.next(vfs(read));
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
@@ -1038,4 +1047,278 @@ fn dir_open_admitted() {
         dispose.first(),
         Ok(Next::Call(authorize_call(&context(), delete)))
     );
+}
+
+#[test]
+fn nfs_read_owner() {
+    // A read-only NFS file open on a writable mount keeps its stage owner for an in-place
+    // upgrade; read-only mounts and SMB read opens leave no owner.
+    let open = |ctx, mount_id| {
+        let mut operation = VfsOpenOperation::new(OpenInput {
+            context: ctx,
+            key: "p/only".to_string(),
+            kind: HandleKind::File,
+            create: false,
+            exclusive: false,
+            write: false,
+            share: ShareMode::default(),
+            delete_on_close: false,
+            open_id: id(22),
+            stable: false,
+            mode: 0,
+            mount_id,
+            stage_scope: StageScope::User,
+        });
+        operation.first().unwrap();
+        operation.next(granted()).unwrap();
+        operation
+            .next(vfs(VfsEvent::PermitAcquired { permit_id: id(9) }))
+            .unwrap();
+        operation
+            .next(IoResult::Values(vec![Some(head(2, Some(4))), None, None]))
+            .unwrap();
+        operation
+            .next(IoResult::Page {
+                rows: Vec::new(),
+                next: None,
+            })
+            .unwrap();
+        operation
+            .next(vfs(VfsEvent::StagedList {
+                entries: Vec::new(),
+                sequence: 1,
+                truncated: false,
+            }))
+            .unwrap();
+        let existing = InstanceSummary {
+            key: "p/only".to_string(),
+            ..instance()
+        };
+        let turn = operation.next(vfs(VfsEvent::Instance(Some(existing))));
+        let VfsEffect::OpenInstance(request) = asked(&turn) else {
+            panic!("expected instance open");
+        };
+        request.owner
+    };
+
+    let owner = open(context(), id(13)).expect("writable NFS read open keeps its owner");
+    assert_eq!(
+        (owner.access_key.as_str(), owner.mount_id),
+        ("KEY1", id(13))
+    );
+
+    let mut read_only = context();
+    read_only.read_only = true;
+    assert_eq!(open(read_only, id(13)), None);
+
+    let mut smb = context();
+    smb.protocol = aruna_core::vfs_effects::VfsProtocol::Smb;
+    assert_eq!(open(smb, Ulid::nil()), None);
+}
+
+#[test]
+fn long_key_refused() {
+    // Creating a file whose full key exceeds the storage limit fails before watch installation.
+    let prefix = format!(
+        "{}/{}/{}/{}",
+        "a".repeat(250),
+        "b".repeat(250),
+        "c".repeat(250),
+        "d".repeat(250)
+    );
+    let create = |key: String| {
+        let mut op = VfsOpenOperation::new(OpenInput {
+            context: context(),
+            key,
+            kind: HandleKind::File,
+            create: true,
+            exclusive: false,
+            write: true,
+            share: ShareMode::default(),
+            delete_on_close: false,
+            open_id: id(23),
+            stable: false,
+            mode: 0,
+            mount_id: id(13),
+            stage_scope: StageScope::User,
+        });
+        op.first().unwrap();
+        op.next(granted()).unwrap();
+        op.next(vfs(VfsEvent::PermitAcquired { permit_id: id(9) }))
+            .unwrap();
+        op.next(IoResult::Values(vec![None, None, None])).unwrap();
+        op.next(IoResult::Page {
+            rows: Vec::new(),
+            next: None,
+        })
+        .unwrap();
+        let turn = op.next(vfs(VfsEvent::StagedList {
+            entries: Vec::new(),
+            sequence: 1,
+            truncated: false,
+        }));
+        (turn, op.abort().len())
+    };
+    let too_long = format!("{prefix}/{}", "e".repeat(21));
+    assert_eq!(too_long.len(), 1025);
+    let (turn, released) = create(too_long);
+    assert_eq!(turn, Err(VfsError::NameTooLong));
+    assert_eq!(released, 1);
+
+    let at_limit = format!("{prefix}/{}", "e".repeat(20));
+    assert_eq!(at_limit.len(), 1024);
+    let (turn, _) = create(at_limit);
+    assert!(matches!(turn, Ok(Next::Call(_))));
+}
+
+#[test]
+fn read_follows_save() {
+    // When a save clears the stage and advances the base version, a concurrent reader
+    // re-authorizes and reads the saved version instead of old bytes from its stale base.
+    let mut operation = VfsReadOperation::new(ReadInput {
+        context: context(),
+        key: "p/a".to_string(),
+        instance_id: Some(1),
+        version_id: Some(id(2)),
+        offset: 0,
+        length: 3,
+        lock_check: ReadLockCheck::Owner(5),
+    });
+    operation.first().unwrap();
+    operation.next(granted()).unwrap();
+    let read = VfsEvent::StageRead {
+        key: "p/a".to_string(),
+        slices: vec![StageSlice::Base {
+            offset: 0,
+            length: 3,
+        }],
+        logical_size: 3,
+        base_limit: 3,
+        base_version: Some(id(9)),
+    };
+    let turn = operation.next(vfs(read));
+    let mut expected = VfsRequest::new(VfsAccess::Get, "bucket", Some("p/a"));
+    expected.version_id = Some(id(9));
+    expected.range = Some((0, 2));
+    assert_eq!(turn, Ok(Next::Call(authorize_call(&context(), expected))));
+    let turn = operation.next(granted());
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    let turn = operation.next(served_version(id(9)));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
+    let bytes = BlobEvent::StreamCollected {
+        bytes: Ok(b"new".to_vec()),
+    };
+    let collected = IoResult::Event(Box::new(aruna_core::events::Event::blob(bytes)));
+    let Ok(Next::Done(output)) = operation.next(collected) else {
+        panic!("expected the read");
+    };
+    assert_eq!(output.data, b"new");
+    assert_eq!(output.version_id, Some(id(9)));
+
+    // Opposite case: when all bytes come from staged slices, no re-authorization runs.
+    let mut staged = VfsReadOperation::new(ReadInput {
+        context: context(),
+        key: "p/a".to_string(),
+        instance_id: Some(1),
+        version_id: Some(id(2)),
+        offset: 0,
+        length: 3,
+        lock_check: ReadLockCheck::Owner(5),
+    });
+    staged.first().unwrap();
+    staged.next(granted()).unwrap();
+    let written = VfsEvent::StageRead {
+        key: "p/a".to_string(),
+        slices: vec![StageSlice::Written {
+            offset: 0,
+            data: b"cur".to_vec(),
+        }],
+        logical_size: 3,
+        base_limit: 3,
+        base_version: Some(id(9)),
+    };
+    let Ok(Next::Done(output)) = staged.next(vfs(written)) else {
+        panic!("expected staged bytes without base read");
+    };
+    assert_eq!(output.data, b"cur");
+}
+
+#[test]
+fn write_follows_rename() {
+    // A write that waited for a rename goes on under the new name with the right for that name;
+    // a file that lost its name takes no write.
+    let write = |found: InstanceSummary| {
+        let mut operation = VfsWriteOperation::new(WriteInput {
+            context: context(),
+            key: "p/a".to_string(),
+            instance_id: 1,
+            owner_id: 1,
+            change: StageChange::Write {
+                offset: 0,
+                data: b"later".to_vec(),
+                append: false,
+            },
+            stable: WriteStable::Unstable,
+            anonymous: false,
+            checkpoint: None,
+        });
+        operation.first().unwrap();
+        operation
+            .next(vfs(VfsEvent::GuardAcquired { guard_id: id(10) }))
+            .unwrap();
+        operation.next(vfs(VfsEvent::Instance(Some(found))))
+    };
+    let renamed = InstanceSummary {
+        key: "p/b".to_string(),
+        ..instance()
+    };
+    let mut expected = VfsRequest::new(VfsAccess::Put, "bucket", Some("p/b"));
+    expected.length = Some(5);
+    let allowed = authorize_call(&context(), expected);
+    assert_eq!(write(renamed), Ok(Next::Call(allowed)));
+    let lost = InstanceSummary {
+        detached: Some(DetachReason::LostLife),
+        ..instance()
+    };
+    assert_eq!(write(lost), Err(VfsError::StaleHandle));
+}
+
+#[test]
+fn read_follows_rename() {
+    // A file is renamed after a reader looked its name up: the right for the new name is checked,
+    // the bytes come from the new name, and the answer names it for a replay.
+    let mut operation = VfsReadOperation::new(ReadInput {
+        context: context(),
+        key: "p/a".to_string(),
+        instance_id: Some(1),
+        version_id: Some(id(2)),
+        offset: 0,
+        length: 3,
+        lock_check: ReadLockCheck::Owner(5),
+    });
+    operation.first().unwrap();
+    operation.next(granted()).unwrap();
+    let read = VfsEvent::StageRead {
+        key: "p/b".to_string(),
+        slices: vec![StageSlice::Written {
+            offset: 0,
+            data: b"new".to_vec(),
+        }],
+        logical_size: 3,
+        base_limit: 3,
+        base_version: Some(id(9)),
+    };
+    let turn = operation.next(vfs(read));
+    let mut expected = VfsRequest::new(VfsAccess::Get, "bucket", Some("p/b"));
+    expected.version_id = Some(id(9));
+    expected.range = Some((0, 2));
+    assert_eq!(turn, Ok(Next::Call(authorize_call(&context(), expected))));
+    let Ok(Next::Done(output)) = operation.next(granted()) else {
+        panic!("expected the read");
+    };
+    assert_eq!(
+        (output.key.as_str(), &output.data[..]),
+        ("p/b", &b"new"[..])
+    );
+    assert_eq!(output.version_id, Some(id(9)));
 }

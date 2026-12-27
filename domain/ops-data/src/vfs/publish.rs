@@ -21,7 +21,7 @@ use crate::s3::object::put::{
     PutObjectConfig, PutObjectError, PutObjectOperation, PutObjectResult, RowFence,
 };
 use aruna_core::calls::{IoCall, IoResult, Next};
-use aruna_core::errors::StorageError;
+use aruna_core::errors::{BlobError, StorageError};
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{NFS_STATE_KEYSPACE, VFS_WATCH_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
@@ -463,7 +463,7 @@ impl VfsPublishOperation {
     fn receipt(&self, version_id: Ulid, fresh: Option<Ulid>) -> Result<VfsReceipt, VfsError> {
         let life_id = match self.input.base {
             StageBase::Committed { life_id, .. } => life_id,
-            // A new name takes the life minted for its publishing transaction.
+            // A new name takes the life of its publishing transaction.
             StageBase::Unpublished { .. } => fresh.unwrap_or_default(),
         };
         Ok(VfsReceipt {
@@ -483,8 +483,9 @@ impl VfsPublishOperation {
     fn dispatch(&mut self) -> PublishTurn {
         let put = self.put.take().ok_or(VfsError::Conflict)?;
         let version_id = self.version_id.ok_or(VfsError::Conflict)?;
+        // The token stays the life of a new file, so a delete that waits for it still finds it.
         let fresh = match self.input.base {
-            StageBase::Unpublished { .. } => Some(self.ids.mint(self.now_ms)),
+            StageBase::Unpublished { token, .. } => Some(token),
             StageBase::Committed { .. } => None,
         };
         let receipt = self.receipt(version_id, fresh)?;
@@ -615,6 +616,7 @@ pub(crate) fn refusal(error: &PutObjectError) -> Option<VfsError> {
         PutObjectError::QuotaExceeded { .. } | PutObjectError::QuotaGateError(_) => {
             Some(VfsError::QuotaExceeded)
         }
+        PutObjectError::BlobWriteFailed(BlobError::KeyTooLong) => Some(VfsError::NameTooLong),
         PutObjectError::StorageError(_) => None,
         other => match other.to_string() {
             text if text.to_ascii_lowercase().contains("quarantin") => Some(VfsError::Quarantined),
@@ -1493,7 +1495,8 @@ impl VfsCloseOperation {
                 | VfsError::Conflict
                 | VfsError::Quarantined
                 | VfsError::ReadOnly
-                | VfsError::VaultLocked,
+                | VfsError::VaultLocked
+                | VfsError::NameTooLong,
             ) => self.check_seal(),
             // A transient failure keeps the operation and the last stable bytes.
             Err(error) => Err(error),

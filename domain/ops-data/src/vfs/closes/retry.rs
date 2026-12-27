@@ -12,9 +12,10 @@ use aruna_core::stream::{BackendStream, ByteStream};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::structs::storage::vfs::{
-    BucketScope, DetachReason, EnrolledHostRecord, NfsMountBinding, NfsMountTarget, NfsStageRecord,
-    PendingCloseRecord, PublishAttempt, ReceiptChange, SealedClose, StageBase, StageDisposition,
-    StageOwner, StageScope, VfsBootState, VfsKey, VfsReceipt, encode_token,
+    BucketScope, DetachReason, EnrolledHostRecord, FileIdentity, HandleIdentity, NfsMountBinding,
+    NfsMountTarget, NfsStageRecord, PendingCloseRecord, PublishAttempt, ReceiptChange, SealedClose,
+    StageBase, StageDisposition, StageOwner, StageScope, VfsBootState, VfsKey, VfsReceipt,
+    encode_token,
 };
 use aruna_core::types::Value;
 use aruna_core::vfs_effects::{ByteRange, InstanceSummary, VfsEffect, VfsEvent, VfsProtocol};
@@ -294,11 +295,14 @@ impl RetryCloseOperation {
     fn check_instance(&mut self, result: IoResult) -> RetryCloseTurn {
         match result.child::<Option<InstanceSummary>, VfsError>()? {
             Ok(found) => {
+                let saved = saved_identity(&self.record).filter(|_| self.record.wants_delete());
                 let found = found.filter(|summary| {
                     summary.instance_id == self.record.instance_id
-                        && summary.identity == self.record.identity
+                        && (summary.identity == self.record.identity
+                            || Some(&summary.identity) == saved.as_ref())
                 });
                 if let Some(summary) = found {
+                    self.record.identity = summary.identity.clone();
                     self.record.delete_pending = summary.delete_pending;
                     self.record.disposition_owner = summary
                         .delete_pending
@@ -762,7 +766,8 @@ impl RetryCloseOperation {
                     | VfsError::Exists
                     | VfsError::StaleHandle
                     | VfsError::Denied
-                    | VfsError::ReadOnly,
+                    | VfsError::ReadOnly
+                    | VfsError::NameTooLong,
                 ) => self.retain_sealed(),
                 Some(refused) => self.end_or_cleanup(Err(refused)),
                 None => self.end_or_cleanup(Err(VfsError::Unavailable(error.to_string()))),
@@ -846,7 +851,14 @@ impl RetryCloseOperation {
 
     /// Ends the restored delete; a name that is already gone counts as deleted.
     fn end_remove(&mut self, result: IoResult) -> RetryCloseTurn {
-        match result.child::<(), VfsError>()? {
+        let removed = result.child::<(), VfsError>()?;
+        if matches!(removed, Err(VfsError::NotFound | VfsError::StaleHandle))
+            && let Some(saved) = saved_identity(&self.record)
+        {
+            self.record.identity = saved;
+            return self.start_restored_delete();
+        }
+        match removed {
             Ok(()) | Err(VfsError::NotFound | VfsError::StaleHandle) => {
                 self.end_or_cleanup(Ok(CloseOutcome::Deleted))
             }
@@ -1255,7 +1267,7 @@ impl RetryCloseOperation {
             .preassigned_version_id
             .get_or_insert(prior.attempt_id);
         let fresh = match sealed.base {
-            StageBase::Unpublished { .. } => Some(self.ids.mint(self.now_ms)),
+            StageBase::Unpublished { token, .. } => Some(token),
             StageBase::Committed { .. } => None,
         };
         let life_id = match sealed.base {
@@ -1424,6 +1436,17 @@ enum RetryCloseStep {
 
 type RetryCloseTurn = Result<Next<RetryCloseOutcome>, VfsError>;
 
+/// The identity of a new file once it is saved, which happens also after its close was queued.
+fn saved_identity(record: &PendingCloseRecord) -> Option<HandleIdentity> {
+    match record.identity {
+        HandleIdentity::File(FileIdentity::Unpublished { token, .. }) => {
+            let life_id = token;
+            Some(HandleIdentity::File(FileIdentity::Committed { life_id }))
+        }
+        _ => None,
+    }
+}
+
 /// True when a same-boot publication refusal is lasting and its sealed checkpoint must move to
 /// retained recovery instead of being reclaimed.
 fn is_sealed_refusal(error: &VfsError) -> bool {
@@ -1436,5 +1459,6 @@ fn is_sealed_refusal(error: &VfsError) -> bool {
             | VfsError::StaleHandle
             | VfsError::ExpiredHandle
             | VfsError::Distributed
+            | VfsError::NameTooLong
     )
 }

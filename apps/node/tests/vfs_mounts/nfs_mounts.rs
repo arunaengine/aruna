@@ -13,6 +13,7 @@ use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
 use super::nfs_client::{self, CREATOR, NfsClient, UNSTABLE};
+use super::slow_mounts::set_group_quota;
 use super::{HostKey, Mounts, drop_publishing, loopback_tls, server_tls, start_nfs};
 use crate::shared::{TestResult, WAIT_CAP, wait_until};
 
@@ -394,5 +395,184 @@ async fn overwrite_steps(mounts: &Mounts) -> TestResult<()> {
     client.close(&file, &stateid).await?;
     let published = mounts.version_time("x.txt").await?;
     assert_eq!(client.modified(&file).await?, published);
+    Ok(())
+}
+
+#[tokio::test]
+async fn nfs_downgrade_refusal() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = downgrade_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// Downgrading a dirty NFS open propagates quota and permission refusals without losing bytes,
+/// and a refused upgrade keeps the existing open and its deny bits intact.
+async fn downgrade_steps(mounts: &Mounts) -> TestResult<()> {
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let (backend, caller) = mounts
+        .nfs_caller(mounts.seed.context.clone(), &mount)
+        .await?;
+    let root = ObjectRef {
+        mount_id: caller.export.mount_id,
+        object_id: caller.export.root,
+    };
+    let failed = |status: NfsStat4| format!("the NFS call failed: {status:?}");
+    let owner_of = |name: &'static [u8]| OwnerKey {
+        client_id: 1,
+        owner: Bytes::from_static(name),
+    };
+    let share_of = |owner: &OwnerKey, access, deny| ShareRequest {
+        owner: owner.clone(),
+        access,
+        deny,
+    };
+    let owner = owner_of(b"writer");
+    let both = share_of(&owner, share::BOTH, 0);
+    let read_only = share_of(&owner, share::READ, 0);
+    let state = IoState::Open {
+        owner: owner.clone(),
+        lock_owner: None,
+    };
+    let change = AttributeChange::default();
+
+    // Downgrade under full quota refuses with QuotaExceeded and keeps dirty bytes for retry.
+    let created = backend
+        .create_file(
+            &caller,
+            root,
+            "quota.txt",
+            CreateMode::Guarded,
+            &both,
+            &change,
+        )
+        .await;
+    let quota_file = created.map_err(failed)?.object;
+    backend
+        .open(&caller, quota_file, &both)
+        .await
+        .map_err(failed)?;
+    let write = backend.write(
+        &caller,
+        quota_file,
+        &state,
+        0,
+        Bytes::from_static(b"saved"),
+        StableHow::Unstable,
+    );
+    write.await.map_err(failed)?;
+    set_group_quota(mounts, Some(1)).await?;
+    assert_eq!(
+        backend.open(&caller, quota_file, &read_only).await,
+        Err(NfsStat4::QuotaExceeded)
+    );
+    assert!(mounts.missing("quota.txt").await);
+    set_group_quota(mounts, None).await?;
+    backend
+        .open(&caller, quota_file, &read_only)
+        .await
+        .map_err(failed)?;
+    assert_eq!(mounts.get("quota.txt").await?, b"saved");
+    backend
+        .close(&caller, quota_file, &owner)
+        .await
+        .map_err(failed)?;
+
+    // A refused upgrade keeps the open and its deny bits; an allowed upgrade succeeds in place.
+    mounts.put("share.txt", b"original").await?;
+    let shared = backend
+        .lookup(&caller, root, "share.txt")
+        .await
+        .map_err(failed)?;
+    let other = owner_of(b"other");
+    let third = owner_of(b"third");
+    let deny_write = share_of(&owner, share::READ, share::WRITE);
+    backend
+        .open(
+            &caller,
+            shared,
+            &share_of(&other, share::READ, share::WRITE),
+        )
+        .await
+        .map_err(failed)?;
+    backend
+        .open(&caller, shared, &deny_write)
+        .await
+        .map_err(failed)?;
+    let upgrade = share_of(&owner, share::BOTH, share::WRITE);
+    assert_eq!(
+        backend.open(&caller, shared, &upgrade).await,
+        Err(NfsStat4::ShareDenied)
+    );
+    backend
+        .close(&caller, shared, &other)
+        .await
+        .map_err(failed)?;
+    assert_eq!(
+        backend
+            .open(&caller, shared, &share_of(&third, share::WRITE, 0))
+            .await,
+        Err(NfsStat4::ShareDenied)
+    );
+    backend
+        .open(&caller, shared, &upgrade)
+        .await
+        .map_err(failed)?;
+    let write = backend.write(
+        &caller,
+        shared,
+        &state,
+        0,
+        Bytes::from_static(b"updated!"),
+        StableHow::Unstable,
+    );
+    write.await.map_err(failed)?;
+    backend
+        .open(&caller, shared, &read_only)
+        .await
+        .map_err(failed)?;
+    assert_eq!(mounts.get("share.txt").await?, b"updated!");
+    backend
+        .close(&caller, shared, &owner)
+        .await
+        .map_err(failed)?;
+
+    // Without the right to write, the downgrade and the following close are refused.
+    let created = backend
+        .create_file(
+            &caller,
+            root,
+            "revoked.txt",
+            CreateMode::Guarded,
+            &both,
+            &change,
+        )
+        .await;
+    let revoked_file = created.map_err(failed)?.object;
+    backend
+        .open(&caller, revoked_file, &both)
+        .await
+        .map_err(failed)?;
+    let write = backend.write(
+        &caller,
+        revoked_file,
+        &state,
+        0,
+        Bytes::from_static(b"secret"),
+        StableHow::Unstable,
+    );
+    write.await.map_err(failed)?;
+    mounts.revoke_key().await?;
+    assert_eq!(
+        backend.open(&caller, revoked_file, &read_only).await,
+        Err(NfsStat4::Access)
+    );
+    // The close keeps the bytes for recovery and says that the name did not get them.
+    assert_eq!(
+        backend.close(&caller, revoked_file, &owner).await,
+        Err(NfsStat4::Io)
+    );
+    let second = mounts.second_client().await?;
+    assert!(Mounts::missing_for(&second, "revoked.txt").await);
     Ok(())
 }

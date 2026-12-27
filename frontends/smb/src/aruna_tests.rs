@@ -83,6 +83,7 @@ fn vfs_errors_map() {
         (VfsError::Quarantined, BackendError::Denied),
         (VfsError::Distributed, BackendError::Denied),
         (VfsError::InvalidName, BackendError::Invalid),
+        (VfsError::NameTooLong, BackendError::NameTooLong),
         (VfsError::IsDirectory, BackendError::IsDirectory),
         (VfsError::NotDirectory, BackendError::NotDirectory),
         (VfsError::NotEmpty, BackendError::NotEmpty),
@@ -111,6 +112,10 @@ fn vfs_errors_map() {
     assert_eq!(
         vfs_failure(VfsError::ReadOnly).status(),
         crate::status::MEDIA_WRITE_PROTECTED
+    );
+    assert_eq!(
+        vfs_failure(VfsError::NameTooLong).status(),
+        crate::status::NAME_TOO_LONG
     );
 }
 
@@ -1108,4 +1113,161 @@ async fn stale_tree_stays() {
     );
     // The new tree serves incarnation 2.
     assert!(server.open(&scope_new, root_req()).await.is_ok());
+}
+
+#[tokio::test]
+async fn view_case_siblings() {
+    use aruna_core::keyspaces::JOB_KEYSPACE;
+    use aruna_core::structs::execution::job::input::{
+        CapturedInput, CollisionPolicy, ComputeResources, ExecutionSpec, InputContent, InputMode,
+        InputSelection, InputSource, JobPayload,
+    };
+    use aruna_core::structs::execution::job::local::{
+        JobRecord, job_record_key, workspace_credential_id,
+    };
+
+    let storage = MemoryStorage::open();
+    let server = backend(storage.clone());
+    let (user, group_id, _) = seed_bucket(&storage, &server, "src", 1, None).await;
+    let item = |name: &str, bytes: u64, local: bool| {
+        let input = InputSelection {
+            source: InputSource::S3 {
+                bucket: "src".to_string(),
+                key: name.to_string(),
+                version_id: None,
+            },
+            source_node_id: Some(node()),
+            dest_key: name.to_string(),
+            mode: InputMode::Mount,
+            container_path: Some(format!("/{name}")),
+            name: None,
+            description: None,
+        };
+        let content = match local {
+            true => InputContent::Blake3([1; 32]),
+            false => InputContent::Reference {
+                etag: None,
+                range_bound: true,
+            },
+        };
+        let captured = CapturedInput {
+            destination_key: name.to_string(),
+            source_node_id: node(),
+            version_id: Ulid::from_parts(2, bytes as u128),
+            content,
+            bytes,
+            policies: Vec::new(),
+            source_group_id: group_id,
+            public: false,
+            link: None,
+            source_pin: None,
+            served_by: None,
+            database: None,
+            releases: Vec::new(),
+            releases_complete: false,
+            grant: None,
+        };
+        (input, captured)
+    };
+    let save_job = |job_id: JobId, pairs: Vec<(InputSelection, CapturedInput)>| {
+        let (inputs, captured): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+        let spec = ExecutionSpec {
+            group_id,
+            name: None,
+            description: None,
+            tags: Default::default(),
+            image: "img".to_string(),
+            entrypoint: None,
+            command: Vec::new(),
+            workdir: None,
+            env: Default::default(),
+            resources: ComputeResources::default(),
+            executor_constraint: None,
+            inputs,
+            file_outputs: Vec::new(),
+            workspace_outputs: Vec::new(),
+            output_prefixes: Vec::new(),
+            collision_policy: CollisionPolicy::default(),
+            backend: None,
+            target_node_id: None,
+            table_job: None,
+        };
+        let mut record = JobRecord::new(
+            job_id,
+            JobPayload::Execution(spec),
+            user,
+            node(),
+            10,
+            10,
+            None,
+        );
+        record.captured_inputs = captured;
+        (job_record_key(job_id), record.to_bytes().expect("encodes"))
+    };
+    let open_req = |path: &str| OpenRequest {
+        path: path.to_string(),
+        disposition: crate::backend::Disposition::Open,
+        kind: Some(ObjectKind::File),
+        granted: crate::access::FILE_READ_DATA,
+        share_access: 7,
+        delete_on_close: false,
+    };
+
+    // A hidden non-local sibling must not block opening the one visible file by folded case.
+    let job_hidden = JobId::from_bytes([11; 16]);
+    let (key, row) = save_job(
+        job_hidden,
+        vec![item("Notes.txt", 16, true), item("NOTES.TXT", 32, false)],
+    );
+    write_row(&storage, JOB_KEYSPACE, key.as_ref(), row).await;
+    let scope = Scope {
+        credential: Credential {
+            access_key: workspace_credential_id(job_hidden),
+            principal: user,
+        },
+        share: ShareTarget::JobView(job_hidden.as_ulid()),
+        incarnation: None,
+    };
+    for wanted in ["Notes.txt", "NOTES.TXT", "notes.txt"] {
+        let opened = server.open(&scope, open_req(wanted)).await.expect(wanted);
+        assert_eq!(opened.info.size, 16, "{wanted}");
+    }
+
+    // Opposite case: two visible siblings open by exact spelling and stay ambiguous folded.
+    let job_both = JobId::from_bytes([12; 16]);
+    let (key, row) = save_job(
+        job_both,
+        vec![item("Notes.txt", 16, true), item("NOTES.TXT", 32, true)],
+    );
+    write_row(&storage, JOB_KEYSPACE, key.as_ref(), row).await;
+    let scope = Scope {
+        credential: Credential {
+            access_key: workspace_credential_id(job_both),
+            principal: user,
+        },
+        share: ShareTarget::JobView(job_both.as_ulid()),
+        incarnation: None,
+    };
+    assert_eq!(
+        server
+            .open(&scope, open_req("Notes.txt"))
+            .await
+            .unwrap()
+            .info
+            .size,
+        16
+    );
+    assert_eq!(
+        server
+            .open(&scope, open_req("NOTES.TXT"))
+            .await
+            .unwrap()
+            .info
+            .size,
+        32
+    );
+    assert_eq!(
+        server.open(&scope, open_req("notes.txt")).await,
+        Err(BackendError::NotFound)
+    );
 }
