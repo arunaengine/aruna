@@ -34,7 +34,7 @@ use ulid::Ulid;
 /// Rows of the outbox and of the shard manifest read at once.
 const PAGE_ROWS: usize = 1_024;
 /// After this time the realm has gone on, so a node that takes the decision only now lacks changes.
-const LATE_AFTER_MS: u64 = 30_000;
+const LATE_AFTER_MS: u64 = 10_000;
 /// The bytes of a node id in [`MIGRATION_ROW`].
 const ID_BYTES: usize = 32;
 
