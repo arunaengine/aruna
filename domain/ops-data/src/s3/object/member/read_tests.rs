@@ -590,12 +590,20 @@ fn rest_retries_outage() {
 
 #[test]
 fn catching_up_forwards() {
-    // A catching-up member asks the coordinator instead of serving a stale local copy.
+    // A catching-up member asks the coordinator for the current version, as its own copy may be
+    // behind, and reads a named version here.
+    let catching = || child::<_, GuardError>(Ok(ReadRoute::Local { catching_up: true }));
+    let mut read = rest_read(false);
+    read.object.version = Some(Ulid::from_bytes([5; 16]));
+    read.first().unwrap();
+    assert_eq!(
+        read.next(catching()),
+        Ok(Next::Done(MemberRead::Local(None)))
+    );
     let mut read = rest_read(false);
     read.first().unwrap();
-    let catching = ReadRoute::Local { catching_up: true };
     assert!(matches!(
-        read.next(child::<_, GuardError>(Ok(catching))),
+        read.next(catching()),
         Ok(Next::Call(IoCall::Child(_)))
     ));
     assert_eq!(read.step, ReadStep::Coordinator);

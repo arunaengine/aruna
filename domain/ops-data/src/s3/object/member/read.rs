@@ -672,10 +672,11 @@ impl Operation for MemberReadOperation {
                     };
                     Ok(Next::Call(IoCall::child(holders)))
                 }
-                Ok(ReadRoute::Local { catching_up: false }) => {
+                // A named version never changes, so only the current one may be behind here.
+                Ok(ReadRoute::Local { catching_up }) if !catching_up || self.pinned() => {
                     Ok(Next::Done(MemberRead::Local(None)))
                 }
-                Ok(ReadRoute::Local { catching_up: true }) => {
+                Ok(ReadRoute::Local { .. }) => {
                     self.step = ReadStep::Coordinator;
                     let read = read_coordinator(&self.binding, &self.object.key);
                     Ok(Next::Call(IoCall::child(read)))
