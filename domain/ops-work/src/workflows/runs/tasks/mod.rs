@@ -28,6 +28,7 @@ use super::data::{
     ObjectAccessOperation, STAGING_SCHEME, Target, WriteBody, WriteObjectOperation, address_of,
     address_on, area_of, bucket_answer, file_address, resolve,
 };
+use super::remote::{FindPartOperation, PartAnswer, reads_parts};
 use super::rules::{AddRulesOperation, Carrier, rules_answer};
 use super::{RunChange, changed, creator_auth, start_call};
 use crate::jobs::lifecycle::admit::here::AcceptedSubmission;
@@ -65,8 +66,8 @@ use aruna_core::structs::execution::job::local::{
     JobRecord, JobResultPayload, OutputObject, WorkspaceMode,
 };
 use aruna_core::structs::execution::workflow_run::{
-    CacheScope, RunFile, RunState, WorkflowRunRecord, WorkflowTaskRecord, dir_page_key, run_key,
-    task_key, waiting_key,
+    CacheScope, PrecapturedInput, RunFile, RunState, WorkflowRunRecord, WorkflowTaskRecord,
+    dir_page_key, run_key, task_key, waiting_key,
 };
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::identity::features::Feature;
@@ -124,6 +125,8 @@ pub struct RunTaskOperation {
     prior_times: Option<(Option<u64>, Option<u64>)>,
     /// The storage rules that the files of the ended child were written with.
     written: Vec<PlacementPolicyRef>,
+    /// The inputs that lie in other nodes' parts of split buckets, as those nodes admitted them.
+    parts: Vec<PrecapturedInput>,
     waits: u32,
     /// How often the files of the ended child could not be read.
     rereads: u32,
@@ -154,6 +157,8 @@ enum TaskStep {
     Gather(usize),
     CheckAccess(Box<ExecutionSpec>, Vec<(String, String)>),
     CheckWrite(Box<ExecutionSpec>, Vec<(String, String)>),
+    /// Who coordinates the input of this place in the spec.
+    Part(Box<ExecutionSpec>, usize),
     CheckEncryption(Box<ExecutionSpec>),
     Submit,
     Adopted(JobId),
@@ -306,6 +311,7 @@ impl Operation for RunTaskOperation {
                 Err(error) => Err(error),
             },
             TaskStep::CheckWrite(spec, pending) => self.write_checked(spec, pending, result),
+            TaskStep::Part(spec, index) => self.part_found(spec, index, result),
             TaskStep::CheckEncryption(spec) => {
                 for row in result.values()? {
                     let settings = BucketEncryption::from_row(row.as_deref())
@@ -408,6 +414,7 @@ impl RunTaskOperation {
             key_origin: None,
             prior_times: None,
             written: Vec::new(),
+            parts: Vec::new(),
             waits: 0,
             rereads: 0,
             pulls: 0,
@@ -793,7 +800,75 @@ impl RunTaskOperation {
             }
             return self.check_access(Box::new(spec), checks);
         }
-        self.check_encryption(Box::new(spec))
+        self.parts.clear();
+        self.find_part(Box::new(spec), 0)
+    }
+
+    /// Asks who coordinates the next input from the one at `from` on.
+    fn find_part(&mut self, spec: Box<ExecutionSpec>, from: usize) -> TaskNext {
+        let local = self.run.node_id;
+        let mut inputs = spec.inputs.iter().enumerate().skip(from);
+        let next = inputs.find_map(|(index, input)| match &input.source {
+            InputSource::S3 {
+                bucket,
+                key,
+                version_id,
+            } if input.source_node_id.is_none_or(|node| node == local) => {
+                let version = version_id.as_deref().and_then(|text| text.parse().ok());
+                Some((index, resolve(&self.run, &address_of(bucket, key, version))))
+            }
+            _ => None,
+        });
+        let Some((index, target)) = next.filter(|_| reads_parts(&self.run)) else {
+            return self.check_encryption(spec);
+        };
+        let target = target.map_err(|error| CatalogError::Invalid(error.to_string()))?;
+        self.step = TaskStep::Part(spec, index);
+        let find = FindPartOperation::new(creator_auth(&self.run), local, target);
+        Ok(Next::Call(IoCall::child(find.described())))
+    }
+
+    /// Lets the child read the input only at the node that coordinates it, at the version found.
+    fn part_found(
+        &mut self,
+        mut spec: Box<ExecutionSpec>,
+        index: usize,
+        result: IoResult,
+    ) -> TaskNext {
+        let input = &mut spec.inputs[index];
+        let InputSource::S3 {
+            bucket,
+            key,
+            version_id,
+        } = &mut input.source
+        else {
+            return Err(IoError::Unfinished.into());
+        };
+        let (pin_bucket, pin_key) = (bucket.clone(), key.clone());
+        match result.child::<PartAnswer, CatalogError>()?? {
+            PartAnswer::Here | PartAnswer::There(..) => {}
+            PartAnswer::Missing => {
+                let address = address_of(bucket, key, None);
+                return self.refuse(format!("the file {address} does not exist"), false);
+            }
+            PartAnswer::Described(captured) => {
+                *version_id = Some(captured.version_id.to_string());
+                input.source_node_id = Some(captured.source_node_id);
+                self.parts.push(PrecapturedInput {
+                    pin_node_id: captured.source_node_id,
+                    pin_bucket,
+                    pin_key,
+                    pin_version_id: captured.version_id,
+                    resolved: input.clone(),
+                    captured: *captured,
+                });
+            }
+            PartAnswer::Refused(error) => {
+                let retryable = matches!(error, ContractError::Internal { .. });
+                return self.refuse(error.to_string(), retryable);
+            }
+        }
+        self.find_part(spec, index + 1)
     }
 
     fn check_access(
@@ -916,10 +991,11 @@ impl RunTaskOperation {
         node.now_ms = self.now_ms.max(node.now_ms);
         // The run's creator, session included, is the submitter whose session the child keeps.
         let writer = Some(OutputWriter::submitter(creator_auth(&self.run)));
+        let parts = self.parts.iter().chain(&self.run.captured_remote);
         // Without a caller's token only a holder admits the child, so it takes a family this node
         // holds, if any, and this node admits, polls and cancels it itself.
         let submit = SubmitExternalOperation::new(submission, Some(node))
-            .with_precaptured(self.run.captured_remote.clone())
+            .with_precaptured(parts.cloned().collect())
             .with_path_restrictions(self.run.path_restrictions.clone())
             .with_disabled(self.disabled.clone())
             .disallow_encrypted(!self.run.protected)

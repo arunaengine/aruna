@@ -419,11 +419,16 @@ pub(crate) fn refusal(error: CatalogError, address: &str) -> Result<ContractErro
 pub(super) fn whole_folder(
     route: Result<ReadRoute, GuardError>,
     address: &str,
+    missing: bool,
 ) -> Result<(), CatalogError> {
     match route {
         Ok(ReadRoute::Local { catching_up: false }) => Ok(()),
         Ok(ReadRoute::Local { catching_up: true }) => Err(CatalogError::Unavailable(format!(
             "This node still copies the list of {address}. Try again later."
+        ))),
+        Ok(ReadRoute::Holder { .. }) if missing => Err(CatalogError::Unsupported(format!(
+            "{address} does not exist as a file, and a run cannot read folders or patterns of \
+             other nodes yet."
         ))),
         Ok(ReadRoute::Holder { .. }) => Err(CatalogError::Unsupported(format!(
             "Files of {address} lie on other nodes. A run cannot read them yet."
@@ -635,9 +640,6 @@ impl Operation for ReadDataOperation {
             },
             ReadStep::Part(target, info) => match result.child::<PartAnswer, CatalogError>()?? {
                 PartAnswer::Here => self.check_encryption(target, info),
-                PartAnswer::Missing if matches!(self.call, DataCall::Download { .. }) => {
-                    Self::failed(not_found(format!("{} does not exist", target.key)))
-                }
                 PartAnswer::Missing => {
                     self.missing = true;
                     self.check_encryption(target, info)
@@ -649,14 +651,11 @@ impl Operation for ReadDataOperation {
                     Ok(Next::Call(IoCall::child(read)))
                 }
                 PartAnswer::Refused(error) => Self::failed(error),
+                PartAnswer::Described(_) => Err(IoError::Unfinished.into()),
             },
             ReadStep::Elsewhere => match result.child::<HostRpcResult, CatalogError>()?? {
-                // A file that moves is not taken as missing.
-                HostRpcResult::Failed(ContractError::NotFound { .. }) => {
-                    Self::failed(ContractError::internal(format!(
-                        "{} is deleted, a link, or moving to another node; try again later",
-                        self.call.address()
-                    )))
+                HostRpcResult::Failed(error) => {
+                    Self::failed(remote::not_missing(error, self.call.address()))
                 }
                 // Such a file would be copied to where all readers of the results can read it.
                 HostRpcResult::StorageStat { entry: Some(entry) } if entry.sha256.is_none() => {
@@ -694,7 +693,7 @@ impl Operation for ReadDataOperation {
                     .and_then(|view| {
                         known_part(&view, member.unwrap_or_default(), &target.key, asked)
                     });
-                match whole_folder(route, self.call.address()) {
+                match whole_folder(route, self.call.address(), self.missing) {
                     Ok(()) => {
                         self.whole = true;
                         self.accessed(target, *info)
@@ -752,7 +751,8 @@ impl ReadDataOperation {
         if listed || info.distribution.is_none() || !remote::reads_parts(&self.run) {
             return self.check_encryption(target, Box::new(info));
         }
-        let find = FindPartOperation::new(creator_auth(&self.run), target.clone());
+        let auth = creator_auth(&self.run);
+        let find = FindPartOperation::new(auth, self.node_id, target.clone());
         self.step = Some(ReadStep::Part(target, Box::new(info)));
         Ok(Next::Call(IoCall::child(find)))
     }
@@ -1775,7 +1775,7 @@ impl WriteObjectOperation {
         &self,
         result: IoResult,
     ) -> Result<Result<BaoReadOutput, ContractError>, CatalogError> {
-        remote::file_answer(result, &self.run, &self.source_name())
+        remote::file_answer(result, self.run.node_id, &self.source_name())
     }
 
     /// Adds the rules of a copied source to the run and reads all the run holds, which every

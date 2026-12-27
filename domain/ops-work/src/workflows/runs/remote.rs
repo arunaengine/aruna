@@ -19,14 +19,14 @@ use aruna_core::replication_protocol::{
 };
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::checksum::HASH_SHA256;
-use aruna_core::structs::execution::job::input::InputSource;
+use aruna_core::structs::execution::job::input::{CapturedInput, InputContent, InputSource};
 use aruna_core::structs::execution::workflow_run::WorkflowRunRecord;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
-use aruna_core::types::Key;
+use aruna_core::types::{GroupId, Key};
 use aruna_ops_data::distribution::guard::GuardError;
 use aruna_ops_data::distribution::routing::read_coordinator;
 use aruna_ops_data::replication::bao_read::{BaoReadError, BaoReadOutput};
@@ -184,14 +184,8 @@ impl Operation for RemoteReadOperation {
             RemoteStep::PinCheck(PinPhase::LocalAccess(pin)) => self.pin_access(pin, result),
             RemoteStep::PinCheck(PinPhase::LocalEncrypt(pin)) => self.pin_encryption(pin, result),
             RemoteStep::PinCheck(PinPhase::LocalHead) => self.pin_exists(result),
-            RemoteStep::Head => match file_answer(result, &self.run, self.call.address())? {
+            RemoteStep::Head => match file_answer(result, self.run.node_id, self.call.address())? {
                 Ok(BaoReadOutput::Metadata {
-                    size,
-                    hashes,
-                    policies,
-                    ..
-                })
-                | Ok(BaoReadOutput::Stream {
                     size,
                     hashes,
                     policies,
@@ -199,15 +193,13 @@ impl Operation for RemoteReadOperation {
                 }) => {
                     // The rules of a file choose the saved results that a task may take.
                     let file = (format!("the file {}", self.call.address()), policies);
-                    match AddRulesOperation::before(&self.run, vec![file]) {
-                        Some(add) => {
-                            self.step = RemoteStep::Stated(size, hashes);
-                            Ok(Next::Call(add))
-                        }
-                        None => self.headed(size, &hashes),
-                    }
+                    let Some(add) = AddRulesOperation::before(&self.run, vec![file]) else {
+                        return self.headed(size, &hashes);
+                    };
+                    self.step = RemoteStep::Stated(size, hashes);
+                    Ok(Next::Call(add))
                 }
-                Ok(BaoReadOutput::Authorized) => Err(IoError::Unfinished.into()),
+                Ok(_) => Err(IoError::Unfinished.into()),
                 Err(error) => Self::failed(error),
             },
             RemoteStep::Stated(size, hashes) => {
@@ -227,7 +219,7 @@ impl Operation for RemoteReadOperation {
 
 impl RemoteReadOperation {
     fn start_head(&mut self) -> RemoteNext {
-        let Some(head) = exact_read(&self.run, self.node, self.target.clone(), (true, None)) else {
+        let Some(head) = run_read(&self.run, self.node, self.target.clone(), (true, None)) else {
             return Self::failed(ContractError::invalid(
                 "an object on another node is read by its exact version",
             ));
@@ -370,7 +362,7 @@ impl RemoteReadOperation {
     /// Takes the chunk the holder streams back once the run holds the storage rules of the file.
     fn receive_chunk(&mut self, result: IoResult) -> RemoteNext {
         let address = self.call.address();
-        match file_answer(result, &self.run, address)? {
+        match file_answer(result, self.run.node_id, address)? {
             Ok(BaoReadOutput::Stream { blob, policies, .. }) => {
                 let file = (format!("the file {address}"), policies);
                 let Some(add) = AddRulesOperation::before(&self.run, vec![file]) else {
@@ -432,7 +424,7 @@ impl RemoteReadOperation {
                     CheckPhase::LinkPin,
                 ),
                 false => (
-                    exact_read(&self.run, state.holder, pin, (true, None))
+                    run_read(&self.run, state.holder, pin, (true, None))
                         .ok_or(IoError::Unfinished)?,
                     CheckPhase::Remote,
                 ),
@@ -598,8 +590,7 @@ impl RemoteReadOperation {
             self.step = RemoteStep::AuthList(Box::new(state));
             return Ok(Next::Call(IoCall::child(access)));
         }
-        let call =
-            exact_read(&self.run, holder, target, (true, None)).ok_or(IoError::Unfinished)?;
+        let call = run_read(&self.run, holder, target, (true, None)).ok_or(IoError::Unfinished)?;
         state.checking = Some(DirCheck {
             entry,
             follow_up: None,
@@ -686,6 +677,8 @@ pub(super) enum PartAnswer {
     Missing,
     /// The exact version to read, with the node that coordinates its name.
     There(NodeId, Target),
+    /// The exact version as a task input, admitted by the node that coordinates its name.
+    Described(Box<CapturedInput>),
     Refused(ContractError),
 }
 
@@ -694,10 +687,15 @@ pub(super) enum PartAnswer {
 #[derive(Debug, PartialEq)]
 pub(super) struct FindPartOperation {
     auth: AuthContext,
+    local: NodeId,
     target: Target,
     binding: Option<DistributionBinding>,
+    group_id: GroupId,
     asked: Option<NodeId>,
     refused: bool,
+    /// Ends with what the node tells about the exact version.
+    describe: bool,
+    described: Option<(NodeId, Ulid)>,
 }
 
 type PartNext = Result<Next<PartAnswer>, CatalogError>;
@@ -715,11 +713,14 @@ impl Operation for FindPartOperation {
         if let Some(node) = self.asked.take() {
             return self.answered(node, result.child()?);
         }
+        if let Some(file) = self.described {
+            return self.capture(file, result);
+        }
         if self.binding.is_some() {
             return self.routed(result.child()?);
         }
         match result.child::<BucketInfo, GetBucketError>()? {
-            Ok(info) => self.binding = info.distribution,
+            Ok(info) => (self.binding, self.group_id) = (info.distribution, info.group_id),
             Err(GetBucketError::NotFound) => {}
             Err(error) => return Err(CatalogError::Storage(error.to_string())),
         }
@@ -728,14 +729,24 @@ impl Operation for FindPartOperation {
 }
 
 impl FindPartOperation {
-    pub(super) fn new(auth: AuthContext, target: Target) -> Self {
+    pub(super) fn new(auth: AuthContext, local: NodeId, target: Target) -> Self {
         Self {
             auth,
+            local,
             target,
             binding: None,
+            group_id: GroupId::nil(),
             asked: None,
             refused: false,
+            describe: false,
+            described: None,
         }
+    }
+
+    /// Asks the node for the exact version too, which checks the person's rights and account.
+    pub(super) fn described(mut self) -> Self {
+        self.describe = true;
+        self
     }
 
     fn find_node(&self) -> PartNext {
@@ -751,8 +762,8 @@ impl FindPartOperation {
             return Ok(Next::Done(PartAnswer::Here));
         };
         self.target.node = Some(node);
-        if self.target.version.is_some() {
-            return Ok(Next::Done(PartAnswer::There(node, self.target.clone())));
+        if let Some(version) = self.target.version {
+            return self.found(node, version);
         }
         self.asked = Some(node);
         let request = LocationSummaryRequest {
@@ -771,27 +782,76 @@ impl FindPartOperation {
         node: NodeId,
         answer: Result<LocationSummary, LocationSummaryError>,
     ) -> PartNext {
-        self.target.version = match answer {
+        let current = match answer {
             Ok(summary) => summary.version_id,
             Err(LocationSummaryError::Denied) if !self.refused => {
                 self.refused = true;
                 return self.find_node();
             }
             Err(LocationSummaryError::Denied) => {
-                let message = format!(
-                    "node {node} does not show the file {} to the run's creator, or the file moves \
-                     to another node",
-                    address_of(&self.target.bucket, &self.target.key, None)
-                );
-                let refusal = ContractError::Denied { message };
+                let refusal = refusal_error(BaoReadRefusal::ReadDenied);
                 return Ok(Next::Done(PartAnswer::Refused(refusal)));
             }
             Err(error) => return Ok(Next::Done(PartAnswer::Refused(no_answer(&error)))),
         };
-        Ok(Next::Done(match self.target.version {
-            Some(_) => PartAnswer::There(node, self.target.clone()),
-            None => PartAnswer::Missing,
-        }))
+        match current {
+            Some(version) => self.found(node, version),
+            None => Ok(Next::Done(PartAnswer::Missing)),
+        }
+    }
+
+    fn found(&mut self, node: NodeId, version: Ulid) -> PartNext {
+        self.target.version = Some(version);
+        let target = self.target.clone();
+        if !self.describe {
+            return Ok(Next::Done(PartAnswer::There(node, target)));
+        }
+        self.described = Some((node, version));
+        let read = exact_read((self.auth.clone(), true), node, target, (true, None));
+        Ok(Next::Call(read.ok_or(IoError::Unfinished)?))
+    }
+
+    /// The version as an input without a grant, which only the node that told it may serve.
+    fn capture(&self, (node, version): (NodeId, Ulid), result: IoResult) -> PartNext {
+        let name = address_of(&self.target.bucket, &self.target.key, None);
+        let (size, blake3, policies) = match file_answer(result, self.local, &name)? {
+            Ok(BaoReadOutput::Metadata {
+                size,
+                blake3,
+                policies,
+                ..
+            }) => (size, blake3, policies),
+            Ok(_) => return Err(IoError::Unfinished.into()),
+            Err(error) => return Ok(Next::Done(PartAnswer::Refused(not_missing(error, &name)))),
+        };
+        let captured = CapturedInput {
+            destination_key: String::new(),
+            source_node_id: node,
+            version_id: version,
+            content: InputContent::Blake3(blake3),
+            bytes: size,
+            policies,
+            source_group_id: self.group_id,
+            public: false,
+            link: None,
+            source_pin: None,
+            served_by: None,
+            database: None,
+            releases: Vec::new(),
+            releases_complete: false,
+            grant: None,
+        };
+        Ok(Next::Done(PartAnswer::Described(Box::new(captured))))
+    }
+}
+
+/// A refused read of a file that is there: one that its node no longer has may only be moving.
+pub(super) fn not_missing(error: ContractError, address: &str) -> ContractError {
+    match error {
+        ContractError::NotFound { .. } => ContractError::internal(format!(
+            "{address} is deleted, a link, or moving to another node; try again later"
+        )),
+        error => error,
     }
 }
 
@@ -1031,16 +1091,17 @@ fn remote_dir_checks(
 
 /// Builds a holder read for the exact `(bucket, key, version)` without resolving precaptured links.
 fn exact_read(
-    run: &WorkflowRunRecord,
+    (auth, disallow_encrypted): (AuthContext, bool),
     holder: NodeId,
     target: Target,
     (metadata_only, range): (bool, Option<Range<u64>>),
 ) -> Option<IoCall> {
+    let realm_id = auth.realm_id;
     let request = BaoReadRequest {
-        auth_context: creator_auth(run),
-        realm_id: run.realm_id,
+        auth_context: auth,
+        realm_id,
         target: BaoReadTarget::ExactVersion(VersionedObjectArn {
-            realm_id: run.realm_id,
+            realm_id,
             node_id: holder,
             bucket: target.bucket,
             key: target.key,
@@ -1051,9 +1112,18 @@ fn exact_read(
         destination: None,
         known_refs: Vec::new(),
         range,
-        disallow_encrypted: !run.protected,
+        disallow_encrypted,
     };
     Some(IoCall::child(ManagedReadOperation::new(holder, request)))
+}
+
+fn run_read(
+    run: &WorkflowRunRecord,
+    holder: NodeId,
+    target: Target,
+    part: (bool, Option<Range<u64>>),
+) -> Option<IoCall> {
+    exact_read((creator_auth(run), !run.protected), holder, target, part)
 }
 
 /// Checks READ on an exact link version at `holder` via `BaoReadTarget::LinkAccess`.
@@ -1087,7 +1157,7 @@ pub fn read_call(
 ) -> Option<IoCall> {
     let target = resolve_precaptured(run, target.clone(), node);
     let holder = target.node.unwrap_or(node);
-    exact_read(run, holder, target, (metadata_only, range))
+    run_read(run, holder, target, (metadata_only, range))
 }
 
 /// Maps a holder refusal onto the coordinator error class without hiding backend faults.
@@ -1097,7 +1167,8 @@ pub(super) fn refusal_error(refusal: BaoReadRefusal) -> ContractError {
         BaoReadRefusal::ReadDenied => ContractError::Denied {
             message:
                 "the node that keeps the file does not give it to this run: the run's creator \
-                      may not read it, the account is switched off, or the file is encrypted"
+                      may not read it, the account is switched off, the file is encrypted, or it \
+                      is moving to another node"
                     .into(),
         },
         BaoReadRefusal::BucketLocked(_) => ContractError::Denied { message },
@@ -1118,7 +1189,7 @@ pub fn read_answer(result: IoResult) -> Result<Result<BaoReadOutput, ContractErr
 /// As [`read_answer`], and says which storage rule of the file keeps it from the run's node.
 pub(super) fn file_answer(
     result: IoResult,
-    run: &WorkflowRunRecord,
+    node: NodeId,
     address: &str,
 ) -> Result<Result<BaoReadOutput, ContractError>, CatalogError> {
     let error = match result.child::<BaoReadOutput, BaoReadError>()? {
@@ -1130,11 +1201,7 @@ pub(super) fn file_answer(
         answer => return Ok(read_outcome(answer)),
     };
     let name = format!("the file {address}");
-    Ok(Err(call_failure(refusal(
-        run.node_id,
-        |_| name.as_str(),
-        error,
-    ))))
+    Ok(Err(call_failure(refusal(node, |_| name.as_str(), error))))
 }
 
 fn read_outcome(

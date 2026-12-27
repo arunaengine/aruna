@@ -1416,7 +1416,7 @@ where
 }
 
 /// The search for the node of a name that starts with "z", up to the node that coordinates it.
-fn finding(version: Option<Ulid>) -> (FindPartOperation, PartNext) {
+fn finding(version: Option<Ulid>, describe: bool) -> (FindPartOperation, PartNext) {
     use aruna_ops_data::distribution::test_record::{binding, record};
 
     let mut bucket = aruna_test_harness::s3::bucket_info(Ulid::from_parts(2, 2), user());
@@ -1428,7 +1428,10 @@ fn finding(version: Option<Ulid>) -> (FindPartOperation, PartNext) {
         owned: false,
         node: None,
     };
-    let mut find = FindPartOperation::new(creator_auth(&base_run()), target);
+    let mut find = FindPartOperation::new(creator_auth(&base_run()), node(1), target);
+    if describe {
+        find = find.described();
+    }
     find.first().unwrap();
     find.next(child(Ok::<_, GetBucketError>(bucket))).unwrap();
     let routed = find.next(there(2));
@@ -1444,7 +1447,7 @@ fn there(seed: u8) -> IoResult {
 #[test]
 fn finds_coordinating_node() {
     let version = Some(Ulid::from_parts(3, 1));
-    let (_, exact) = finding(version);
+    let (_, exact) = finding(version, false);
     let Ok(Next::Done(PartAnswer::There(holder, target))) = exact else {
         panic!("{exact:?}");
     };
@@ -1457,26 +1460,26 @@ fn finds_coordinating_node() {
         version_id,
         ..LocationSummary::absent()
     };
-    let (mut gone, asked) = finding(None);
+    let (mut gone, asked) = finding(None, false);
     assert!(matches!(asked, Ok(Next::Call(IoCall::Child(_)))));
     let missing = gone.next(child(Ok::<_, LocationSummaryError>(told(None))));
     assert_eq!(missing, Ok(Next::Done(PartAnswer::Missing)));
 
     let denied = || child(Err::<LocationSummary, _>(LocationSummaryError::Denied));
-    let (mut moved, _) = finding(None);
+    let (mut moved, _) = finding(None, false);
     assert!(matches!(moved.next(denied()), Ok(Next::Call(_))));
     moved.next(there(4)).unwrap();
     let found = moved.next(child(Ok::<_, LocationSummaryError>(told(version))));
     assert!(matches!(found, Ok(Next::Done(PartAnswer::There(holder, _))) if holder == node(4)));
 
-    let (mut refused, _) = finding(None);
+    let (mut refused, _) = finding(None, false);
     refused.next(denied()).unwrap();
     refused.next(there(2)).unwrap();
     let Ok(Next::Done(PartAnswer::Refused(error))) = refused.next(denied()) else {
         panic!("a second refusal stands");
     };
     assert!(
-        error.to_string().contains("does not show the file"),
+        error.to_string().contains("moving to another node"),
         "{error}"
     );
 }
@@ -1485,7 +1488,7 @@ fn finds_coordinating_node() {
 // they choose the saved results that its tasks may take.
 #[test]
 fn stat_adds_rules() {
-    let (_, exact) = finding(Some(Ulid::from_parts(3, 1)));
+    let (_, exact) = finding(Some(Ulid::from_parts(3, 1)), false);
     let Ok(Next::Done(PartAnswer::There(holder, target))) = exact else {
         panic!("{exact:?}");
     };
@@ -1531,7 +1534,7 @@ fn moved_file_fails() {
         let mut read = ReadDataOperation::new(base_run(), node(1), DataCall::Stat { address });
         read.first().unwrap();
         read.next(child(Ok::<_, CatalogError>(bucket))).unwrap();
-        let (_, exact) = finding(Some(Ulid::from_parts(3, 1)));
+        let (_, exact) = finding(Some(Ulid::from_parts(3, 1)), false);
         let Ok(Next::Done(found)) = exact else {
             panic!("{exact:?}");
         };
@@ -1554,4 +1557,54 @@ fn moved_file_fails() {
         let refused = matches!(told, Next::Done(HostRpcResult::Failed(_)));
         assert_eq!(refused, !passed, "{told:?}");
     }
+}
+
+// A task input takes over the storage rules of the file and has no grant. A rule that forbids the
+// node of the run is named, and a file that is gone is not taken as missing.
+#[test]
+fn describes_task_input() {
+    let version = Ulid::from_parts(3, 1);
+    let rule = aruna_core::structs::placement::policy::PlacementPolicyRef {
+        policy_id: Ulid::from_parts(5, 5),
+        digest: [5; 32],
+    };
+    let told = |answer: Result<BaoReadOutput, BaoReadError>| {
+        let (mut find, asked) = finding(Some(version), true);
+        assert!(matches!(asked, Ok(Next::Call(IoCall::Child(_)))));
+        find.next(child(answer))
+    };
+    let governed = told(Ok(BaoReadOutput::Metadata {
+        size: 4,
+        blake3: [7; 32],
+        etag: None,
+        hashes: Default::default(),
+        policies: vec![rule],
+    }));
+    let Ok(Next::Done(PartAnswer::Described(captured))) = governed else {
+        panic!("{governed:?}");
+    };
+    assert_eq!(captured.policies, vec![rule]);
+    assert_eq!(
+        (captured.source_node_id, captured.version_id),
+        (node(2), version)
+    );
+    assert_eq!(captured.source_group_id, Ulid::from_parts(2, 2));
+    assert!(captured.grant.is_none());
+
+    let refusal = |error| match told(Err(error)) {
+        Ok(Next::Done(PartAnswer::Refused(error))) => error,
+        other => panic!("{other:?}"),
+    };
+    let policy_ids = vec![rule.policy_id];
+    let forbidden = refusal(BaoReadError::PolicyDenied { policy_ids }).to_string();
+    assert!(
+        forbidden.contains("which does not allow node"),
+        "{forbidden}"
+    );
+    assert!(
+        forbidden.contains(&rule.policy_id.to_string()),
+        "{forbidden}"
+    );
+    let gone = refusal(BaoReadError::Refused(BaoReadRefusal::NotFound));
+    assert!(matches!(gone, ContractError::Internal { .. }), "{gone:?}");
 }

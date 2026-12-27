@@ -1499,12 +1499,38 @@ fn refreshes_peer_demand() {
     let holders = HeartbeatEvent::Holders(Box::new(facts));
     let event = Event::Net(NetEvent::Heartbeat(holders));
     let resent = task.next(IoResult::Event(Box::new(event)));
+    let resent = keep_parts(&mut task, resent);
     assert!(
         matches!(resent, Ok(Next::Call(IoCall::Read(_)))),
         "{resent:?}"
     );
     assert_eq!(task.node.fresh, BTreeMap::from([(peer, idle)]));
     assert_eq!(judge(&task.node.fresh), Ok(()));
+}
+
+/// Answers for each input that this node coordinates it, up to the call after them.
+fn keep_parts(task: &mut RunTaskOperation, mut turn: TaskNext) -> TaskNext {
+    while matches!(task.step, TaskStep::Part(..)) {
+        turn = task.next(child(Ok::<_, CatalogError>(PartAnswer::Here)));
+    }
+    turn
+}
+
+// Only a run that reads the parts of other nodes asks who coordinates the inputs of its tasks.
+#[test]
+fn left_out_asks_none() {
+    use super::super::tests::runs_left_out;
+
+    let run = sample_run();
+    let asks = |run: &WorkflowRunRecord| {
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start_task()));
+        task.submit().expect("the child is prepared");
+        matches!(task.step, TaskStep::Part(..))
+    };
+    assert!(asks(&run));
+    for run in runs_left_out(&run) {
+        assert!(!asks(&run), "{run:?}");
+    }
 }
 
 // A task submits its child into a family this coordinator holds, whatever family the child's own
@@ -1518,7 +1544,9 @@ fn follows_child_here() {
     let (run, start) = (sample_run(), start_task());
     let key = task_key_of(&start.task_key_seed);
     let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start.clone()));
-    assert!(matches!(task.submit(), Ok(Next::Call(IoCall::Read(_)))));
+    let asked = task.submit();
+    let checking = keep_parts(&mut task, asked);
+    assert!(matches!(checking, Ok(Next::Call(IoCall::Read(_)))));
     let occurrence = task_number(&start);
     let submission = ExternalSubmission {
         spec: task_spec(&run, &start, &key).expect("child spec"),

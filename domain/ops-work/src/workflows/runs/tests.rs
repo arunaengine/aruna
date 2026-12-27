@@ -1878,6 +1878,15 @@ fn retry_drops_child() {
     assert_eq!(next, Ok(Next::Call(IoCall::child(lookup))));
 }
 
+/// Answers for each input of a task that this node coordinates it, up to the encryption check.
+fn inputs_here(task: &mut RunTaskOperation, mut next: Next<HostRpcResult>) -> Next<HostRpcResult> {
+    while matches!(next, Next::Call(IoCall::Child(_))) {
+        let here = child(Ok::<_, CatalogError>(super::remote::PartAnswer::Here));
+        next = task.next(here).unwrap();
+    }
+    next
+}
+
 // A child refused for quota waits and is sent again, with its view as it was when the members
 // cannot be read; a plan conflict names the child to adopt.
 #[test]
@@ -1893,9 +1902,8 @@ fn waits_for_quota() {
     let miss = Ok::<Option<super::cache::CacheHit>, CatalogError>(None);
     let queued = task.next(child(miss)).unwrap();
     assert!(matches!(queued, Next::Call(IoCall::Child(_))));
-    let check = task
-        .next(child(Ok::<_, CatalogError>(run.clone())))
-        .unwrap();
+    let check = task.next(child(Ok::<_, CatalogError>(run.clone())));
+    let check = inputs_here(&mut task, check.unwrap());
     assert!(matches!(check, Next::Call(IoCall::Read(_))));
     let submit = task.next(IoResult::Values(vec![None])).unwrap();
     assert!(matches!(submit, Next::Call(IoCall::Child(_))));
@@ -1912,7 +1920,8 @@ fn waits_for_quota() {
     let members = task.next(IoResult::Woke).unwrap();
     assert!(matches!(members, Next::Call(IoCall::Child(_))));
     let unread = Err::<RealmConfigDocument, _>(GetConfigError::DocumentNotFound);
-    let recheck = task.next(child(unread)).unwrap();
+    let recheck = task.next(child(unread));
+    let recheck = inputs_here(&mut task, recheck.unwrap());
     assert!(matches!(recheck, Next::Call(IoCall::Read(_))));
     let again = task.next(IoResult::Values(vec![None])).unwrap();
     assert!(matches!(again, Next::Call(IoCall::Child(_))));
@@ -3837,7 +3846,7 @@ async fn delivers_to_distributed() {
 
 /// The run as one that never asks another node for a file: with path limits, of an applet, of an
 /// automation, protected.
-fn runs_left_out(run: &WorkflowRunRecord) -> [WorkflowRunRecord; 4] {
+pub(super) fn runs_left_out(run: &WorkflowRunRecord) -> [WorkflowRunRecord; 4] {
     use aruna_core::structs::execution::workflow_run::AutomationOrigin;
     use aruna_core::structs::identity::auth::PathRestriction;
 

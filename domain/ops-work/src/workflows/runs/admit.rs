@@ -478,7 +478,7 @@ impl Operation for StartRunOperation {
                 let route = result
                     .child::<DistributionView, GuardError>()?
                     .and_then(|split| known_part(&split, member, name, (true, true)));
-                whole_folder(route, &format!("{}/{name}", scan.bucket))?;
+                whole_folder(route, &format!("{}/{name}", scan.bucket), false)?;
                 self.list_dir(*view, *scan)
             }
             AdmitStep::DirList { view, scan } => self.queue_listed(view, *scan, result),
