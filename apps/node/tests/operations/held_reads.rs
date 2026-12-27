@@ -629,6 +629,13 @@ async fn later_holder_hides() -> TestResult<()> {
     }
     model.documents.get_mut(&id).expect("known").alive = false;
     settle(&realm, &nodes, &users, &model).await?;
+    // Each holder hides the dataset after its own deletion, so only equal rows hold both.
+    wait_until("the holders know both deletions", first[2], || async {
+        let [one, other, third] = [0, 1, 2].map(|index| realm.find(first[index]));
+        let union = deletion_row(third, id).await;
+        deletion_row(one, id).await == union && deletion_row(other, id).await == union
+    })
+    .await?;
     let union = deletion_row(realm.find(first[2]), id).await;
     assert!(!union.is_empty());
 
