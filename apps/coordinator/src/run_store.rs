@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -33,16 +33,23 @@ pub struct CoordinatorRunStore {
     replaced: Mutex<Replaced>,
 }
 
-/// Whether the delivery that counts at each target may replace a file there.
+/// Which deliveries of a run count at the end, and what each may replace at its target.
 #[derive(Default)]
-struct Replaced(BTreeMap<String, bool>);
+struct Replaced {
+    /// Whether the delivery that counts at each target may replace a file there.
+    targets: BTreeMap<String, bool>,
+    /// The targets that a later folder covers, whose files count as part of that folder.
+    covered: BTreeSet<String>,
+}
 
 impl Replaced {
     /// Notes a change. `false` is for a delivery that the engine names and then leaves out, as a
     /// file of this run lies at its target, which `there` tells.
     fn note(&mut self, change: &Change<'_>, there: impl Fn(&Path) -> bool) -> bool {
         let Change::Delivered {
-            target, overwrite, ..
+            target,
+            location,
+            overwrite,
         } = change
         else {
             return true;
@@ -51,16 +58,26 @@ impl Replaced {
         if !overwrite && there(Path::new(target)) {
             return false;
         }
-        // A folder takes the place of all that lay in it.
-        self.0.retain(|at, _| !Path::new(at).starts_with(target));
-        self.0.insert(target.to_owned(), *overwrite);
+        let mut covered = Vec::new();
+        self.targets.retain(|at, _| {
+            let inside = Path::new(at).strip_prefix(target);
+            let Some(inside) = inside.ok().filter(|inside| inside.iter().next().is_some()) else {
+                return true;
+            };
+            covered.push(at.clone());
+            // A file that the folder brings along follows the folder from now on.
+            !there(&Path::new(location).join(inside))
+        });
+        self.covered.extend(covered);
+        self.covered.remove(target);
+        self.targets.insert(target.to_owned(), *overwrite);
         true
     }
 
     /// Whether the nearest delivery at or above a path replaces no file.
     fn keeps(&self, path: &str) -> bool {
         let mut folders = Path::new(path).ancestors();
-        folders.find_map(|folder| self.0.get(folder.to_str()?)) == Some(&false)
+        folders.find_map(|folder| self.targets.get(folder.to_str()?)) == Some(&false)
     }
 }
 
@@ -73,6 +90,15 @@ impl CoordinatorRunStore {
             places: Mutex::default(),
             replaced: Mutex::default(),
         })
+    }
+
+    /// The deliveries whose targets no later folder covers. The files of a covered one lie in that
+    /// folder, or are gone with the content that it had before.
+    pub fn counting(&self, mut deliveries: Vec<Delivered>) -> Vec<Delivered> {
+        let replaced = self.replaced.lock();
+        let covered = &replaced.unwrap_or_else(PoisonError::into_inner).covered;
+        deliveries.retain(|item| !covered.contains(item.target.trim_end_matches('/')));
+        deliveries
     }
 
     /// Whether the file or folder at a path came from a delivery that replaces no file.
@@ -414,7 +440,8 @@ reader!(ReportReader, this => this.store, |read: LogRead| {
 mod tests {
     use super::*;
 
-    /// Notes a delivery to a place where a file of the run lies already or not.
+    /// Notes a delivery to a place where a file of the run lies already or not. A folder brings its
+    /// file `new.txt` along.
     fn deliver(rules: &mut Replaced, (target, there): (&str, bool), overwrite: bool) -> bool {
         let location = &format!("/runs/1{target}");
         let change = Change::Delivered {
@@ -422,7 +449,10 @@ mod tests {
             location,
             overwrite,
         };
-        rules.note(&change, |_| there)
+        rules.note(&change, |path| {
+            path.starts_with("/runs") && path.ends_with("new.txt")
+                || path == Path::new(target) && there
+        })
     }
 
     // The delivery that the engine really makes decides, and for a file inside a folder the nearest.
@@ -441,11 +471,20 @@ mod tests {
         assert!(rules.keeps("/out/kept/c.txt"));
         assert!(!rules.keeps("/elsewhere"));
 
-        // A folder that is replaced as a whole takes its files along, and no neighbour.
-        assert!(deliver(&mut rules, ("/out/all/d.txt", false), false));
-        assert!(deliver(&mut rules, ("/out/all-kept", false), false));
+        // A later folder covers what lay in it, and no neighbour. A file that it brings along follows
+        // it, any other one is gone or, in a merged folder, keeps what was said of it.
+        for target in ["/out/all/new.txt", "/out/all/old.txt", "/out/all-kept"] {
+            assert!(deliver(&mut rules, (target, false), false));
+        }
         assert!(deliver(&mut rules, ("/out/all", true), true));
-        assert!(!rules.keeps("/out/all/d.txt"));
+        assert!(!rules.keeps("/out/all/new.txt"));
+        assert!(rules.keeps("/out/all/old.txt"));
         assert!(rules.keeps("/out/all-kept"));
+        let covered = ["/out/all/new.txt", "/out/all/old.txt", "/out/kept/b.txt"];
+        let covered = |rules: &Replaced| covered.map(|at| rules.covered.contains(at));
+        assert_eq!(covered(&rules), [true, true, false]);
+        // A file that is delivered once more counts again.
+        assert!(deliver(&mut rules, ("/out/all/old.txt", false), true));
+        assert_eq!(covered(&rules), [true, false, false]);
     }
 }

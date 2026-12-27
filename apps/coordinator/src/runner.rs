@@ -692,6 +692,7 @@ async fn deliver_outputs(
     let deliveries = store
         .deliveries(run_id)
         .map_err(|error| ContractError::internal(format!("read deliveries: {error}")))?;
+    let deliveries = store.counting(deliveries);
     let plan = plan_outputs(root, &canonical_root, &deliveries, outputs.as_deref())?;
     let mut receipts = Receipts::default();
     let mut dir_sample: HashMap<String, (String, String)> = HashMap::new();
