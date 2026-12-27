@@ -6,12 +6,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+use aruna::inbound::initialize_held_holder;
+use aruna_api::monitoring::Readiness;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::DOCUMENT_LIFECYCLE_KEYSPACE;
 use aruna_core::metadata::api::UpdateDocumentMutation;
 use aruna_core::metadata::{AuthToken, MetadataSearchHit};
 use aruna_core::placement::cover::document_shard;
 use aruna_core::storage_entries::document_lifecycle_key;
+use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::path_claim::{PathClaimRecord, resolve_path_claim};
@@ -38,7 +41,9 @@ use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
 use aruna_ops_data::metadata::shard_sweep::{ShardSweep, ShardSweepOperation};
 use aruna_ops_identity::realm::mutate_placement::RealmPlacementMutation;
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::jobs::runtime::JobsRuntime;
 use aruna_runner::testing::scan_prefix;
+use aruna_scheduler::shutdown::Shutdown;
 use futures_util::future::try_join_all;
 use ulid::Ulid;
 
@@ -668,6 +673,45 @@ async fn later_holder_hides() -> TestResult<()> {
         }
         settle(&realm, &nodes, &users, &model).await?;
     }
+    realm.shutdown().await;
+    Ok(())
+}
+
+// Holders that were restored and wait for the others answer no read of another node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_holders_refuse() -> TestResult<()> {
+    let realm = Topology::spawn_sharded(NODES, 0, COPIES, SHARDS).await?;
+    let group_id = realm.seed_group().await?;
+    let record = create(&realm, realm.node(0), group_id, "datasets/waits").await?;
+    let holders = realm.holders(&record.placement);
+    let nodes = node_targets(&realm.nodes);
+    let mut others = nodes.iter().filter(|(node, _)| !holders.contains(node));
+    let outside = others.next().expect("a node without the dataset");
+    let reads = || async {
+        let auth = caller(&realm, Some(realm.user_id));
+        read(outside, realm.realm_id, auth, record.document_id).await
+    };
+    let answers = || async { reads().await.is_ok() };
+    wait_until("the dataset is read", outside.0, answers).await?;
+
+    let (readiness, shutdown) = (Readiness::new(), Shutdown::new());
+    readiness.set_waiting(true);
+    for holder in &holders {
+        initialize_held_holder(
+            realm.find(*holder).context.clone(),
+            RoCrateLimits::default(),
+            BTreeSet::new(),
+            JobsRuntime::new(),
+            &shutdown,
+            readiness.clone(),
+        );
+    }
+    assert_eq!(reads().await, Err(MetadataApiError::ServiceUnavailable));
+    readiness.set_waiting(false);
+    wait_until("the dataset is read again", outside.0, answers).await?;
+    shutdown
+        .drain(crate::convergence::NO_PROGRESS_TIMEOUT)
+        .await;
     realm.shutdown().await;
     Ok(())
 }
