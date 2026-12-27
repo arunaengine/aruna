@@ -264,12 +264,11 @@ impl ApplyEditOperation {
     /// Stores the replica with the merged graph this device displays from now on. The edit was
     /// counted when it was queued.
     fn store(&mut self, jsonld: String) -> EditTurn {
-        let record = self.record()?.clone();
         let batch = self.batch.as_ref().ok_or(IoError::Unfinished)?;
         let mut local_clock = batch.base_clock.clone();
         local_clock.advance(ActorId::from_bytes(batch.actor), batch.counter);
+        // It keeps the readers of its own record, as a refresh may have brought a private text.
         let mut edited = self.replica.clone();
-        edited.record = Some(Box::new(record));
         edited.local_clock = local_clock;
         edited.dataset_digest = craqle::canonicalize_jsonld(&jsonld)
             .ok()
