@@ -153,7 +153,7 @@ async fn places_settle_once() {
         let record = drive(GetBackendOperation::new(id), context).await;
         let record = record.unwrap().unwrap();
         assert_eq!(record.disabled, !stays);
-        assert_eq!(record.may_delete("a.csv"), stays.then_some(false));
+        assert_eq!(record.may_delete("a.csv"), None);
     }
     assert!(first_handler.stop(Duration::from_secs(60)).await);
     assert!(second_handler.stop(Duration::from_secs(60)).await);

@@ -337,29 +337,33 @@ impl GroupStorage {
     }
 
     /// Whether the file at `path` may be deleted for good at the provider; `None` when it stays
-    /// there, as another connection has the place and this one is switched off or left it.
+    /// there, as another connection has the place too, this one left it, or it is a computer's.
     pub fn may_delete(&self, path: &str) -> Option<bool> {
         let bucket = path_bucket(path).filter(|_| self.splits());
         if bucket.is_some_and(|bucket| !self.places().contains_key(bucket)) {
             return None;
         }
         let state = self.place_state(bucket.unwrap_or_default());
-        let taken = !state.taken.is_empty();
-        let deletes = self.kind == GroupBackendKind::Fs || (state.confirmed() && !taken);
-        (!taken || !self.disabled).then_some(deletes)
+        let settled = state.confirmed() && state.taken.is_empty();
+        let stays = state.device || state.met();
+        (!stays).then_some(settled || self.kind == GroupBackendKind::Fs)
     }
 
     /// Why files are not deleted for good at the provider for now, in words for the group.
     pub fn place_notice(&self) -> Option<String> {
         let open = self.places().into_values().map(|(_, state)| state);
         let open: Vec<PlaceState> = open
-            .filter(|state| !state.confirmed() || !state.taken.is_empty())
+            .filter(|state| state.device || !state.confirmed() || !state.taken.is_empty())
             .collect();
-        let taken = open.iter().any(|state| !state.taken.is_empty());
+        let taken = open.iter().any(PlaceState::met);
+        let device = open.iter().any(|state| state.device);
         let mut lost = self.places();
-        lost.retain(|name, (_, state)| !name.is_empty() && !state.taken.is_empty());
+        lost.retain(|name, (_, state)| !name.is_empty() && state.met());
         let lost = lost.into_keys().map(|name| format!(" Bucket: {name}."));
-        let nodes = open.iter().flat_map(|state| state.waiting.iter().flatten());
+        let nodes = open.iter().flat_map(|state| {
+            let waiting = state.waiting.iter().flatten();
+            waiting.chain(state.taken.keys())
+        });
         let nodes: BTreeSet<String> = nodes.map(NodeId::to_string).collect();
         let nodes = match nodes.is_empty() {
             true => "all of them".to_string(),
@@ -377,6 +381,9 @@ impl GroupStorage {
                     .to_string()
                     + &String::from_iter(lost)
             }
+            _ if device => "A personal computer deletes no files for good at the provider, as no \
+                            server of the realm can ask it which folders it uses."
+                .to_string(),
             (false, _) => format!(
                 "Files are deleted for good at the provider only after every server of the realm \
                  has said that no other connection uses the same folder. Still missing: {nodes}."
@@ -759,14 +766,14 @@ mod tests {
         assert_eq!(record.may_delete("lab-left/a.csv"), None);
         let node = iroh::SecretKey::from_bytes(&[1; 32]).public();
         let taken = PlaceState {
-            taken: [node].into(),
+            taken: [(node, true)].into(),
             waiting: Some(BTreeSet::new()),
             ..PlaceState::default()
         };
         record.set_place("lab-raw", &taken);
         let notice = record.place_notice().unwrap();
         assert!(notice.contains("Bucket: lab-raw.") && !notice.contains("lab-new"));
-        assert_eq!(record.may_delete("lab-raw/a.csv"), Some(false));
+        assert_eq!(record.may_delete("lab-raw/a.csv"), None);
         let confirmed = PlaceState {
             waiting: Some(BTreeSet::new()),
             ..PlaceState::default()

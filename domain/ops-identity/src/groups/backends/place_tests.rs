@@ -38,6 +38,8 @@ struct Server {
     storage: StorageHandle,
     /// It gives no answer, as when it is off or runs an older version.
     silent: bool,
+    /// Its answers get lost on their way.
+    lost: bool,
 }
 
 /// The servers of a realm, each with a store of its own.
@@ -104,6 +106,7 @@ impl Realm {
                 node: node(seed),
                 storage,
                 silent: false,
+                lost: false,
             }
         });
         let realm = Self {
@@ -381,6 +384,9 @@ impl Realm {
                 .any(|part| part == word.as_bytes());
             assert!(!found, "{word}");
         }
+        if self.servers[to].lost {
+            return Err(PeerRequestError::TimedOut);
+        }
         Ok(bytes)
     }
 }
@@ -445,18 +451,47 @@ async fn removed_server_ignored() {
 #[tokio::test]
 async fn unknown_server_counts() {
     // Server 0 comes from a backup and does not know server 2 yet, which has the folder by now.
-    let mut realm = Realm::new(3).await;
-    realm.configure_one(0, &[2]).await;
-    let (restored, newer) = (storage(1, "raw"), fresh(2, "raw"));
-    realm.put(0, &restored).await;
-    realm.put(2, &newer).await;
+    // Server 1 says so, or is off until server 0 has heard of it itself.
+    for silent in [false, true] {
+        let mut realm = Realm::new(3).await;
+        realm.configure_one(0, &[2]).await;
+        let (restored, newer) = (storage(1, "raw"), fresh(2, "raw"));
+        realm.put(0, &restored).await;
+        realm.put(2, &newer).await;
+        realm.servers[1].silent = silent;
+        realm.pass(0).await;
+        assert!(!realm.state(0, &restored).await.confirmed());
+        realm.servers[1].silent = false;
+        realm.configure(&[]).await;
+        realm.pass(0).await;
+        let restored = realm.get(0, &restored).await.unwrap();
+        assert_eq!(restored.may_delete("a"), None, "{silent}");
+        assert!(restored.place_notice().unwrap().contains("one of the two"));
+    }
+}
+
+#[tokio::test]
+async fn lost_refusal_holds() {
+    // The refusal of server 0 gets lost, so server 1 connects the folder. Server 0 deletes nothing
+    // from that moment until the other connection is gone.
+    let mut realm = Realm::new(2).await;
+    let first = realm.connect(0, "raw").await.unwrap();
+    realm.servers[0].lost = true;
+    let second = realm.connect(1, "raw").await.unwrap();
+    let held = realm.get(0, &first).await.unwrap();
+    assert_eq!(held.may_delete("a"), Some(false));
+    realm.servers[0].lost = false;
+    realm.pass(1).await;
+    assert!(realm.get(1, &second).await.unwrap().disabled);
+    realm.take(1, &second).await;
     realm.pass(0).await;
-    assert!(!realm.state(0, &restored).await.confirmed());
-    realm.configure(&[]).await;
+    let held = realm.get(0, &first).await.unwrap();
+    assert!(!held.disabled && held.may_delete("a") == Some(true));
+    // One that was refused is forgotten the same way.
+    assert!(realm.connect(1, "raw").await.is_err());
     realm.pass(0).await;
-    let restored = realm.get(0, &restored).await.unwrap();
-    assert_eq!(restored.may_delete("a"), Some(false));
-    assert!(restored.place_notice().unwrap().contains("one of the two"));
+    let held = realm.get(0, &first).await.unwrap();
+    assert_eq!(held.may_delete("a"), Some(true));
 }
 
 #[tokio::test]
@@ -509,9 +544,9 @@ async fn confirmed_one_stays() {
     realm.pass(0).await;
     assert!(realm.get(0, &old).await.unwrap().disabled);
     // Links of the older one still show files there, so nothing is deleted until it is gone.
-    for deletes in [false, true] {
+    for deletes in [None, Some(true)] {
         let young = realm.get(1, &young).await.unwrap();
-        assert!(!young.disabled && young.may_delete("a") == Some(deletes));
+        assert!(!young.disabled && young.may_delete("a") == deletes);
         realm.take(0, &old).await;
         realm.pass(1).await;
     }
@@ -530,7 +565,7 @@ async fn older_one_stays() {
         realm.pass(1 - first).await;
         realm.pass(first).await;
         let kept = realm.get(0, &old).await.unwrap();
-        assert!(!kept.disabled && kept.may_delete("a") == Some(false));
+        assert!(!kept.disabled && kept.may_delete("a").is_none());
         let young = realm.get(1, &young).await.unwrap();
         assert!(young.disabled && young.may_delete("a").is_none());
         assert!(young.place_notice().unwrap().contains("switched off"));
@@ -584,10 +619,10 @@ async fn old_pair_works() {
             realm.pass(0).await;
         }
         let kept = realm.get(at, &young).await.unwrap();
-        assert!(!kept.disabled && kept.may_delete("a") == Some(false));
+        assert!(!kept.disabled && kept.may_delete("a").is_none());
         assert!(kept.place_notice().unwrap().contains("one of the two"));
         let first = realm.get(0, &old).await.unwrap();
-        assert!(!first.disabled && first.may_delete("a") == Some(false));
+        assert!(!first.disabled && first.may_delete("a").is_none());
         realm.take(0, &old).await;
         realm.pass(at).await;
         assert!(realm.state(at, &young).await.confirmed());
@@ -693,10 +728,12 @@ async fn computers_ask_too() {
         node: node(99),
         storage: storage_handle,
         silent: false,
+        lost: false,
     });
     realm.configure(&[]).await;
     let own = realm.connect(2, "own").await.unwrap();
-    assert_eq!(own.may_delete("a.csv"), Some(false));
+    assert_eq!(own.may_delete("a.csv"), None);
+    assert!(own.place_notice().unwrap().contains("personal computer"));
     assert!(realm.connect(2, "own/2026").await.is_err());
     let (old, younger) = (storage(1, "raw"), fresh(2, "raw"));
     realm.put(2, &old).await;
@@ -705,7 +742,7 @@ async fn computers_ask_too() {
     realm.pass(1).await;
     realm.pass(2).await;
     let old = realm.get(2, &old).await.unwrap();
-    assert!(!old.disabled && old.may_delete("a.csv") == Some(false));
+    assert!(!old.disabled && old.may_delete("a.csv").is_none());
     assert!(realm.state(1, &younger).await.confirmed());
     assert!(realm.connect(2, "raw/2026").await.is_err());
 }

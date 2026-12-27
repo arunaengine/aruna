@@ -5,7 +5,7 @@
 use crate::id::NodeId;
 use crate::structs::storage::group_backend::GroupBackendKind;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use ulid::Ulid;
 
 /// Where a storage keeps its files at the provider, in one normal form.
@@ -56,8 +56,13 @@ pub struct PlaceState {
     pub round: u32,
     /// Made before this check or restored from a backup, so it is never switched off.
     pub kept: bool,
-    /// The servers with another connection to the place. Nobody deletes there until it is gone.
-    pub taken: BTreeSet<NodeId>,
+    /// On a personal computer. No server can ask it, so it leaves all files at the provider.
+    pub device: bool,
+    /// The servers with another connection to the place, `false` for one that only tried it. Its
+    /// refusal may have been lost, so it is asked again.
+    pub taken: BTreeMap<NodeId, bool>,
+    /// The servers known when they were asked last.
+    pub asked: BTreeSet<NodeId>,
     /// The servers that still have to answer; `None` before the first question.
     pub waiting: Option<BTreeSet<NodeId>>,
 }
@@ -65,5 +70,10 @@ pub struct PlaceState {
 impl PlaceState {
     pub fn confirmed(&self) -> bool {
         self.waiting.as_ref().is_some_and(BTreeSet::is_empty)
+    }
+
+    /// Whether another connection to the place is known. Then both leave the files there.
+    pub fn met(&self) -> bool {
+        self.taken.values().any(|met| *met)
     }
 }

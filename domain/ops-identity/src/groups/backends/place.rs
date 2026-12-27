@@ -44,7 +44,7 @@ pub struct AskPlacesOperation {
     step: AskStep,
     local: Option<(NodeId, RealmId)>,
     servers: BTreeSet<NodeId>,
-    /// This is a personal computer. No server asks it, so it never counts as confirmed.
+    /// This is a personal computer, which no server asks.
     device: bool,
     pages: PrefixPages,
     rules: Vec<BackendImport>,
@@ -99,7 +99,6 @@ impl Operation for AskPlacesOperation {
                 };
                 let servers = config.sync_eligible_nodes().map_err(codec)?;
                 self.servers = servers.into_iter().collect();
-                // It waits for itself, for good.
                 let local = self.local.map(|(node, _)| node);
                 self.device = local.is_some_and(|node| self.servers.insert(node));
                 self.read(STORAGE_BACKEND_KEYSPACE)
@@ -197,14 +196,22 @@ impl AskPlacesOperation {
                     record.forget_place(&bucket);
                     continue;
                 }
-                if self.connecting.is_some() && state != PlaceState::default() {
+                // Another server may have noted its own try here, which answers no question.
+                if self.connecting.is_some() && (state.kept || state.waiting.is_some()) {
                     continue;
                 }
                 let waiting = state.waiting.get_or_insert_with(|| self.servers.clone());
+                // A server this one learned of since it began to ask is asked as well.
+                if !waiting.is_empty() {
+                    waiting.extend(self.servers.difference(&state.asked));
+                }
+                state.asked = self.servers.clone();
+                state.device = self.device;
                 // A server that left the realm is not asked any more.
                 waiting.retain(|node| self.servers.contains(node));
-                state.taken.retain(|node| self.servers.contains(node));
-                for node in waiting.union(&state.taken) {
+                state.taken.retain(|node, _| self.servers.contains(node));
+                let nodes: BTreeSet<_> = waiting.iter().chain(state.taken.keys()).collect();
+                for node in nodes {
                     let own = self.local.is_some_and(|(local, _)| local == *node);
                     if self.device && own && self.connecting.is_none() {
                         continue;
@@ -287,11 +294,10 @@ impl AskPlacesOperation {
             return;
         };
         match found {
-            PlaceFound::Unsure => false,
+            PlaceFound::Unsure => None,
             PlaceFound::Free => state.taken.remove(&node),
-            _ => state.taken.insert(node),
+            _ => state.taken.insert(node, true),
         };
-        let own = self.local.is_some_and(|(local, _)| local == node);
         if found == PlaceFound::Stays {
             // One bucket of several cannot be switched off alone.
             record.disabled |= !state.kept && !state.confirmed() && !record.splits();
@@ -299,7 +305,7 @@ impl AskPlacesOperation {
             if found == PlaceFound::Unsure {
                 // This pass did not know every server, so a later one asks all of them again.
                 state.waiting = None;
-            } else if !(self.device && own) {
+            } else {
                 waiting.remove(&node);
             }
         }
@@ -465,13 +471,13 @@ impl AnswerPlacesOperation {
         }
     }
 
-    /// Notes the overlaps of `record`, which then deletes nothing until the other one is gone. One
-    /// that loses asks the peer again, as the peer may have answered it before it had the asked
+    /// Notes the overlaps of `record`, which then deletes nothing until the peer says it is gone.
+    /// One that loses asks the peer again, as the peer may have answered it before it had the asked
     /// connection. Outputs whether the record changed.
     fn compare(&mut self, record: &mut GroupStorage) -> bool {
         let mut changed = false;
         for (bucket, (place, mut state)) in record.places() {
-            let (mut meets, mut loses) = (false, false);
+            let (mut met, mut loses) = (None, false);
             for (ask, found) in self.asks.iter().zip(&mut self.found) {
                 if ask.backend_id == record.backend_id || !place.overlaps(&ask.place) {
                     continue;
@@ -483,10 +489,15 @@ impl AnswerPlacesOperation {
                     false => PlaceFound::Yields,
                 };
                 *found = own.max(*found);
-                meets |= !ask.connecting && !self.device;
+                met = met.max(Some(!ask.connecting));
                 loses |= !ask.connecting && !stays;
             }
-            let mut new = meets && state.taken.insert(self.peer);
+            // A personal computer gives way, and nobody can ask it whether it has left.
+            let known = state.taken.get(&self.peer).copied();
+            let mut new = !self.device && known < met;
+            if let Some(met) = met.filter(|_| new) {
+                state.taken.insert(self.peer, met);
+            }
             if let Some(waiting) = state.waiting.as_mut().filter(|_| loses) {
                 new |= waiting.insert(self.peer);
             }

@@ -971,14 +971,22 @@ fn deletion_awaits_servers() {
     };
     assert_eq!(after(confirmed, false).1, run(true));
     assert_eq!(after(PlaceState::default(), false).1, run(false));
-    let taken = PlaceState {
-        taken: [iroh::SecretKey::from_bytes(&[1; 32]).public()].into(),
+    // One that only tried the place is asked again first; a known one shows the files as well.
+    let peer = iroh::SecretKey::from_bytes(&[1; 32]).public();
+    let taken = |met| PlaceState {
+        waiting: Some(Default::default()),
+        taken: [(peer, met)].into(),
         ..PlaceState::default()
     };
-    assert_eq!(after(taken.clone(), false).1, run(false));
-    assert!(
-        matches!(after(taken, true).1, Ok(Next::Call(IoCall::Delete(rows))) if rows.len() == 1)
-    );
+    assert_eq!(after(taken(false), false).1, run(false));
+    let computer = PlaceState {
+        device: true,
+        ..PlaceState::default()
+    };
+    for (state, disabled) in [(taken(true), false), (taken(true), true), (computer, false)] {
+        let dropped = after(state, disabled).1;
+        assert!(matches!(dropped, Ok(Next::Call(IoCall::Delete(rows))) if rows.len() == 1));
+    }
     // The row waits for the next pass and is no failure, unless the provider itself failed.
     let confirmed = PlaceState {
         waiting: Some(Default::default()),
