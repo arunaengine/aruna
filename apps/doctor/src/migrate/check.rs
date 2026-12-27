@@ -3,7 +3,6 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::check_form;
 use super::compare::{
     AUTHOR, Entry, FLOOR, Finding, Form, GRAPH_STATE, KindSum, Line, NEWEST, NodeLine, Place,
     REPLACED, RUNS, SETTLE_PLACEMENT, ShardSum, Weight, short,
@@ -14,10 +13,12 @@ use super::kinds::{Kind, kind_in};
 use super::later_rows::{Told, tell_row};
 use super::registers::{REGISTER_SPACES, RegisterWrite, counting_writes, writer_view};
 use super::release::{Release, TAKEN};
-use super::rows::{OldNode, RowError, decode};
+use super::rows::{OldFolders, OldNode, RowError, decode};
 use super::sync_store::is_left;
+use super::{check_space, first, free_space, parent_folder};
 use crate::bundle::{check_target_path, node_id};
 use crate::error::CliError;
+use crate::explorer::ExplorerError;
 use crate::migrate::refused;
 use crate::repair::cursor_repair::{GraphMeta, GraphRow, graph_clock, graph_meta};
 use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
@@ -66,10 +67,9 @@ use aruna_storage::storage::sealing::row_aad;
 use blake3::Hasher;
 use byteview::ByteView;
 use commonstorage::backup::BackupError;
-use commonstorage::{Database, OpenOptions, Readable, Snapshot};
+use commonstorage::{Database, DatabaseKind, OpenOptions, Readable, Snapshot};
 use craqle::{Dot, GraphReplicaSnapshot, VectorClock};
 use serde::Serialize;
-use serde::de::DeserializeOwned;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
@@ -132,11 +132,7 @@ pub async fn check_node(request: CheckRequest) -> Result<(), CliError> {
 
 fn write_result(request: CheckRequest) -> Result<(), BackupError> {
     let Some(output) = request.output.clone() else {
-        let check = Check::read(request)?;
-        if check.is_first() {
-            eprintln!("{FIRST_STEP}");
-        }
-        return check.write(std::io::stdout().lock());
+        return Check::read(request)?.write(std::io::stdout().lock());
     };
     // Told before the node is read, which may take long.
     if output.try_exists()? {
@@ -149,7 +145,6 @@ fn write_result(request: CheckRequest) -> Result<(), BackupError> {
     check_target_path(&folders, &output)?;
     let check = Check::read(request)?;
     let findings = check.findings();
-    let is_first = check.is_first();
     let file = File::create_new(&output)?;
     check.write(BufWriter::new(&file))?;
     file.sync_all()?;
@@ -161,9 +156,6 @@ fn write_result(request: CheckRequest) -> Result<(), BackupError> {
     }
     if findings.iter().any(|finding| finding.what == OPEN_CHANGES) {
         println!("{SETTLE_PLACEMENT}");
-    }
-    if is_first {
-        println!("{FIRST_STEP}");
     }
     println!(
         "{} holds the result. Put it beside the others with `compare`.",
@@ -224,13 +216,15 @@ impl Check {
         if (check.node.get(names::NODE_INFO_KEYSPACE, &own)?).is_none() {
             check.find(Weight::Left, NO_FACTS, "this node", &hex::encode(own));
         }
+        if let StoppedNode::Old(old, _, Some(first)) = &*check.node.clone() {
+            let told = old.told_first.iter().flatten();
+            told.for_each(|told| check.find_told(told));
+            for attempt in &first.abandoned_attempts {
+                check.find(Weight::Lost, LEFT_ATTEMPTS, "this node", attempt);
+            }
+        }
         check.find_gaps();
         Ok(check)
-    }
-
-    /// Whether the first step of the migration has yet to change the folder of a later release.
-    fn is_first(&self) -> bool {
-        self.node.is_untouched() && self.node.release() == Release::Alpha232
     }
 
     /// Writes the result line by line, as [`Line`] describes it.
@@ -247,7 +241,6 @@ impl Check {
             realm: self.config.realm_id.to_string(),
             node: node.to_string(),
             form: self.node.form(),
-            untouched: self.node.is_untouched(),
             waits: (self.node.get(names::NODE_STATE_KEYSPACE, MIGRATION_ROW)?).is_some(),
             realm_nodes: others.map(|other| other.node_id.clone()).collect(),
             holders: self.holders,
@@ -295,12 +288,15 @@ impl Check {
                 "the node holds no settings of its realm".to_string(),
             ));
         };
-        let config: RealmConfigDocument =
-            decode_short(&config, 6, node.is_untouched()).map_err(|error| {
-                refused(format!(
-                    "the settings of the realm have an unknown form: {error}"
-                ))
-            })?;
+        let problems = match &node {
+            StoppedNode::Old(_, _, Some(first)) => first.problems(),
+            _ => Vec::new(),
+        };
+        let config: RealmConfigDocument = decode(&config).map_err(|error| {
+            refused(format!(
+                "the settings of the realm have an unknown form: {error}"
+            ))
+        })?;
         let shards = config.strategies.iter().flat_map(|strategy| {
             (0..strategy.shard_count).map(|shard| PlacementRef {
                 strategy_id: strategy.strategy_id,
@@ -329,7 +325,7 @@ impl Check {
             versions: Vec::new(),
             registers: Vec::new(),
             folders: BTreeMap::new(),
-            problems: Vec::new(),
+            problems,
         })
     }
 
@@ -338,10 +334,6 @@ impl Check {
         let is_own = self.node.form() == Form::New && name.starts_with(names::GRAPH_SPACE_PREFIX);
         let known = kind_in(self.node.release(), name);
         let Some(kind) = known.or(is_own.then_some(Kind::Absent)) else {
-            if self.node.is_untouched() {
-                self.find(Weight::Unchecked, OTHER_ROWS, name, "any of them");
-                return Ok(());
-            }
             let problem = format!("this command does not know the keyspace {name}");
             self.problems.push(problem);
             return Ok(());
@@ -372,12 +364,7 @@ impl Check {
                 )),
             }
         }
-        // A secret or a setting that cannot be read would leave an older one in the result.
-        let is_loose = self.node.is_untouched() && !REGISTER_SPACES.contains(&name);
-        if let Some(first) = first.as_ref().filter(|_| is_loose) {
-            let found = self.find(Weight::Unchecked, OTHER_ROWS, name, first);
-            found.number = unreadable;
-        } else if let Some(first) = first {
+        if let Some(first) = first {
             self.problems.push(format!(
                 "{unreadable} rows of the keyspace {name} have an unknown form, the first one is \
                  {first}"
@@ -525,8 +512,8 @@ impl Check {
             }
             // Only the migrated node has it.
             names::NODE_STATE_KEYSPACE if key == SOURCE_ROW => {}
-            // Before the first step they have an even older form. Those of others stay behind.
-            names::NODE_INFO_KEYSPACE if !self.node.is_untouched() && key == self.node.id() => {
+            // Those of others stay behind.
+            names::NODE_INFO_KEYSPACE if key == self.node.id() => {
                 let facts = match self.node.form() {
                     Form::Old => read_facts(value)?,
                     Form::New => decode(value)?,
@@ -567,7 +554,7 @@ impl Check {
             }
             names::BLOB_VERSIONS_KEYSPACE => return self.add_version(key, &decode(value)?),
             names::BLOB_HEAD_KEYSPACE => {
-                let head = decode_short(value, 1, self.node.is_untouched())?;
+                let head = decode(value)?;
                 return self.add_head(key, &head);
             }
             _ if REGISTER_SPACES.contains(&name) => {
@@ -773,8 +760,7 @@ impl Check {
                 ("shown text", encoded(&shown)?)
             }
             names::ID_MAPPING_KEYSPACE => {
-                let mapping: PersistentIdMapping =
-                    decode_short(value, 1, self.node.is_untouched())?;
+                let mapping: PersistentIdMapping = decode(value)?;
                 let place = self.document_place(document);
                 let id = Ulid::from_bytes(document).to_string();
                 let held = self.entry("persistent id", &id, place);
@@ -1301,13 +1287,11 @@ pub(super) const NOT_READY: &str = "not ready to start, since the realm has not 
 /// The first step deletes the facts of a node that name executors or open jobs.
 pub(super) const NO_FACTS: &str = "no facts about the node itself (addresses, executors, labels), \
                                    which its next start makes anew";
-/// Rows of a node without the first step, which brings them up to date.
-pub(super) const OTHER_ROWS: &str = "rows of an unknown form, which were not compared";
+/// Attempts that nobody would clean up, since the migration deletes their jobs.
+const LEFT_ATTEMPTS: &str =
+    "job attempts on outside executors, which stop the migration without `--abandon-attempts`";
 pub(super) const ODD_HISTORY: &str =
     "rows of the old history have an unknown form, which stops the migration";
-const FIRST_STEP: &str = "The first step changes this folder, and the old release cannot read all of it \
-     afterwards. Only a copy from before that step is a way back.\nThe step gives some rows \
-     another form. Only `migrate --dry-run` after it names every row that still stops the migration.";
 /// The finding that only the old release can solve.
 pub(super) const OPEN_CHANGES: &str = "unfinished move of shards";
 /// Without it nobody can announce the write to a node that joins later.
@@ -1318,8 +1302,8 @@ pub(super) const NO_FOLDER: &str = "stored copies whose folder is not there, so 
 
 /// The databases of a stopped node, open only for reads and locked meanwhile.
 enum StoppedNode {
-    /// A node before its migration, and whether the first step never ran.
-    Old(Box<OldNode>, [u8; 32], bool),
+    /// A copy of a node before its migration, with what the first steps changed there.
+    Old(Box<OldNode>, [u8; 32], Option<Box<first::MigrateOutput>>),
     /// A migrated node, and the release it comes from.
     New(Database, Snapshot, [u8; 32], Release),
 }
@@ -1329,6 +1313,18 @@ type NodeRows<'a> = Box<dyn Iterator<Item = Result<(ByteView, ByteView), BackupE
 impl StoppedNode {
     fn open(request: &CheckRequest) -> Result<Self, BackupError> {
         let root = &request.database_path;
+        let (craqle, sync) = (request.craqle_path.as_ref(), request.sync_path.as_ref());
+        let folders = OldFolders::new(root, craqle, sync);
+        // A migrated node has its graphs in its own database.
+        if DatabaseKind::detect(&folders.graph)?.is_some() {
+            let beside = parent_folder(root);
+            let named = (request.release, true);
+            let (old, first) = OldNode::copied(&folders, beside, named, |copy, _| {
+                check_space(copy, beside, free_space)
+            })?;
+            let node = *old.node.as_bytes();
+            return Ok(Self::Old(Box::new(old), node, first.map(Box::new)));
+        }
         let main = open_stopped(root, OpenOptions::new().read_only(true))?;
         refuse_newer(stored_layout(&main)?)?;
         let names = main.keyspace_names()?;
@@ -1341,16 +1337,8 @@ impl StoppedNode {
             let release = Release::noted(source.flatten().as_deref())?;
             return Ok(Self::New(main, snapshot, node, release));
         }
-        let is_untouched = stored_layout(&main)?.is_none();
-        if !is_untouched {
-            check_form(&main, root)?;
-        }
-        let node = node_id(&main)?;
-        let craqle = (request.craqle_path.clone()).unwrap_or_else(|| root.join("craqle"));
-        let sync = (request.sync_path.clone()).unwrap_or_else(|| root.join("document-sync"));
-        let mut old = OldNode::open(main, &sync, &craqle.join("store"))?;
-        old.release = Release::of(&old, request.release)?;
-        Ok(Self::Old(Box::new(old), node, is_untouched))
+        let graph = folders.graph.display().to_string();
+        Err(refused(ExplorerError::MissingDatabase(graph).to_string()))
     }
 
     fn form(&self) -> Form {
@@ -1389,10 +1377,6 @@ impl StoppedNode {
             }
             Self::New(..) => Ok(Vec::new()),
         }
-    }
-
-    fn is_untouched(&self) -> bool {
-        matches!(self, Self::Old(_, _, true))
     }
 
     fn names(&self) -> Result<Vec<String>, BackupError> {
@@ -1577,19 +1561,6 @@ fn read_event(form: Form, key: &[u8], value: &[u8]) -> Result<ReadEvent, RowErro
         }
     };
     Ok((revision, content, state))
-}
-
-/// Reads a row that the first step of the migration makes longer by `added` empty fields, if that
-/// step never ran.
-fn decode_short<T: DeserializeOwned>(
-    value: &[u8],
-    added: usize,
-    is_untouched: bool,
-) -> Result<T, RowError> {
-    decode(value).or_else(|error| match is_untouched {
-        true => decode(&[value, &vec![0; added]].concat()).map_err(|_| error),
-        false => Err(error),
-    })
 }
 
 /// The settings without the ended moves of shards and the maps that only those name, since each node
