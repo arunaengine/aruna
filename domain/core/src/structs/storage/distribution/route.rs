@@ -94,10 +94,11 @@ impl DistributionSnapshot {
         if reached.is_empty() {
             return Err(RouteError::NoRange(set_id));
         }
-        match reached
-            .into_iter()
-            .find(|range| !keeps_records(range, member) || self.filling(range.range_id, member_id))
-        {
+        match reached.into_iter().find(|range| {
+            !keeps_records(range, member)
+                || self.filling(range.range_id, member_id)
+                || (member.state != MemberState::Ready && range.coordinator != member_id)
+        }) {
             None => Ok(ReadRoute::Local {
                 catching_up: member.state != MemberState::Ready,
             }),
@@ -361,6 +362,19 @@ mod tests {
             created.read_route(member(1), "a/b", false),
             Ok(ReadRoute::Local { catching_up: true }),
             "a created member has not received the range yet"
+        );
+        // A catching-up replica or all-coverage member routes to the range's coordinator.
+        let mut joining = head.clone();
+        joining.config.members[1].coverage =
+            crate::structs::storage::distribution::MetadataCoverage::All;
+        joining.config.members[1].state =
+            crate::structs::storage::distribution::MemberState::Created;
+        assert_eq!(
+            joining.read_route(member(2), "a/b", false),
+            Ok(ReadRoute::Holder {
+                range_id: head.config.ranges[0].range_id,
+                node_id: secret(1).public(),
+            })
         );
     }
 

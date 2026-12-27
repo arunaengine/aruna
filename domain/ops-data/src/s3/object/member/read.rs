@@ -672,7 +672,14 @@ impl Operation for MemberReadOperation {
                     };
                     Ok(Next::Call(IoCall::child(holders)))
                 }
-                Ok(ReadRoute::Local { .. }) => Ok(Next::Done(MemberRead::Local(None))),
+                Ok(ReadRoute::Local { catching_up: false }) => {
+                    Ok(Next::Done(MemberRead::Local(None)))
+                }
+                Ok(ReadRoute::Local { catching_up: true }) => {
+                    self.step = ReadStep::Coordinator;
+                    let read = read_coordinator(&self.binding, &self.object.key);
+                    Ok(Next::Call(IoCall::child(read)))
+                }
                 Err(error) => self.failed(MemberRefusal::Route(error)),
             },
             ReadStep::RestHolders => {

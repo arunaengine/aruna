@@ -587,3 +587,19 @@ fn rest_retries_outage() {
     stream.next(rest_answer(RestAnswer::Body(busy))).unwrap();
     assert_eq!(stream.holder, Some(node(2)));
 }
+
+#[test]
+fn catching_up_forwards() {
+    // A catching-up member asks the coordinator instead of serving a stale local copy.
+    let mut read = rest_read(false);
+    read.first().unwrap();
+    let catching = ReadRoute::Local { catching_up: true };
+    assert!(matches!(
+        read.next(child::<_, GuardError>(Ok(catching))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert_eq!(read.step, ReadStep::Coordinator);
+    read.next(at_coordinator(Some((range(), node(2))))).unwrap();
+    assert_eq!(read.holder, Some(node(2)));
+    assert_eq!(read.step, ReadStep::RestAnswer);
+}
