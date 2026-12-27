@@ -223,6 +223,8 @@ pub struct MockNode {
     pub stopped_runs: Vec<String>,
     pub pinned: Vec<String>,
     pub delivered: Vec<(String, String)>,
+    /// The targets of deliveries that keep a file that lies there.
+    pub kept: Vec<String>,
     pub downloads: Vec<String>,
     pub listed: Vec<String>,
     /// The answer to every output delivery, in place of a delivered location.
@@ -253,6 +255,7 @@ impl MockNode {
             stopped_runs: Vec::new(),
             pinned: Vec::new(),
             delivered: Vec::new(),
+            kept: Vec::new(),
             downloads: Vec::new(),
             listed: Vec::new(),
             fail_delivery: None,
@@ -449,9 +452,13 @@ impl MockNode {
             HostRpcRequest::DeliverOutput {
                 source_ref,
                 target_path,
+                create_only,
             } => {
                 if let Some(error) = &self.fail_delivery {
                     return Some(HostRpcResult::Failed(error.clone()));
+                }
+                if create_only {
+                    self.kept.push(target_path.clone());
                 }
                 self.delivered.push((source_ref, target_path.clone()));
                 HostRpcResult::Delivered {

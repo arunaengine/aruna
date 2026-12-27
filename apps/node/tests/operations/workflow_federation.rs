@@ -713,6 +713,7 @@ async fn stages_earlier_outputs() -> TestResult<()> {
     let deliver = HostRpcRequest::DeliverOutput {
         source_ref: staged,
         target_path: "out.bam".into(),
+        create_only: false,
     };
     let call = AnswerCallOperation::new(run.clone(), call_node(), 3, deliver);
     let HostRpcResult::Delivered { location } = drive(call, &ctx).await? else {

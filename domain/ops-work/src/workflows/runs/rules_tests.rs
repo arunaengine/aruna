@@ -5,18 +5,21 @@
 
 use std::time::SystemTime;
 
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     BLOB_VERSIONS_KEYSPACE, JOB_KEYSPACE, NODE_SUBJECT_KEYSPACE, POLICY_CACHE_KEYSPACE,
     RUN_EVENT_KEYSPACE, S3_BUCKET_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
 };
 use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::execution::workflow_run::{RunState, WorkflowRunRecord, run_key};
+use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::placement::node_subject::{NODE_SUBJECT_KEY, NodeSubjectRecord};
 use aruna_core::structs::placement::policy::{PlacementPolicyRef, VerifiedPolicy};
 use aruna_core::structs::storage::blob::{BlobVersion, BucketInfo, VersionKey};
 use aruna_core::structs::storage::link::LinkTarget;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_core::structs::storage::routing::NodeRouting;
+use aruna_ops_data::s3::object::link::{CreateLinkOperation, LinkCaller, LinkNode, LinkSource};
 use aruna_ops_identity::placement::policy::cache::{PolicyCacheEntry, cache_key};
 use aruna_ops_identity::tests::policy::{residency, signed_document, subject};
 use aruna_runner::driver::{DriverContext, drive};
@@ -466,6 +469,7 @@ async fn reads_add_rules() {
     let deliver = HostRpcRequest::DeliverOutput {
         source_ref: file,
         target_path: "sheet.csv".into(),
+        create_only: false,
     };
     let copied = ask(&runs, context, &run, deliver).await;
     let HostRpcResult::Delivered { location } = copied else {
@@ -495,6 +499,7 @@ async fn refuses_later_read() {
     let copy = HostRpcRequest::DeliverOutput {
         source_ref: file,
         target_path: "sheet.csv".into(),
+        create_only: false,
     };
     for request in [read, copy] {
         let answer = ask(&runs, context, &run, request).await;
@@ -507,4 +512,123 @@ async fn refuses_later_read() {
         }
     }
     assert_eq!(held(context, &run).await, Vec::new());
+}
+
+/// Writes a link to a stored file of this node as `auth`, and answers its address.
+async fn write_link(
+    context: &DriverContext,
+    auth: &AuthContext,
+    (bucket, key, group_id): (&str, &str, Ulid),
+    source: &Target,
+    local: NodeId,
+) -> (String, Ulid) {
+    let caller = LinkCaller {
+        auth: auth.clone(),
+        credential: (String::new(), group_id, 0),
+        session_narrows: false,
+    };
+    let source = LinkSource {
+        node_id: local,
+        bucket: source.bucket.clone(),
+        key: source.key.clone(),
+        version: source.version,
+    };
+    let node = LinkNode { local, ids: None };
+    let link = CreateLinkOperation::new(&caller, (bucket, key, group_id), node, source);
+    let version = drive(link, context).await.unwrap();
+    (address_of(bucket, key, None), version)
+}
+
+// A run reads and copies a link at its target, as its creator may read it there, and holds the
+// rules of both. The answer names the version of the link, by which the next chunk is asked.
+#[tokio::test]
+async fn reads_through_link() {
+    let runs = runs().await;
+    let root = tempfile::tempdir().unwrap();
+    let context = &with_blob(&runs.fixture.context, root.path()).await;
+    let (alice, group) = (&runs.fixture.alice, runs.fixture.group_a);
+    let (rule, file) = strict(&runs, context).await;
+    let near = residency(45, HERE);
+    govern(&runs, HERE, std::slice::from_ref(&near)).await;
+    seed_bucket(
+        context,
+        "links",
+        group,
+        alice.user_id,
+        vec![near.policy_ref()],
+    )
+    .await;
+    let run = runs.started().await;
+    let (file, local) = (resolve(&run, &file).unwrap(), run.node_id);
+    let (link, version) =
+        write_link(context, alice, ("links", "sheet.csv", group), &file, local).await;
+    let both = vec![rule, near.policy_ref()];
+
+    let pinned = format!("{link}?version={version}");
+    let text = b"some text".to_vec();
+    for (address, offset) in [(link.clone(), 0), (pinned, 5)] {
+        let read = HostRpcRequest::StorageDownload { address, offset };
+        let chunk = HostRpcResult::StorageChunk {
+            bytes: text[offset as usize..].to_vec(),
+            eof: true,
+            version: Some(version.to_string()),
+        };
+        assert_eq!(ask(&runs, context, &run, read).await, chunk);
+    }
+    assert_eq!(held(context, &run).await, both);
+
+    let run = runs.started().await;
+    let copy = |source_ref: &str| HostRpcRequest::DeliverOutput {
+        source_ref: source_ref.into(),
+        target_path: "sheet.csv".into(),
+        create_only: false,
+    };
+    let copied = ask(&runs, context, &run, copy(&link)).await;
+    let HostRpcResult::Delivered { location } = copied else {
+        panic!("the target is copied: {copied:?}");
+    };
+    let copied = resolve(&run, &location).unwrap();
+    assert_eq!(stored_rules(context, &copied).await, both);
+
+    // Bob may link to a file of another group, which the creator of the run still cannot read.
+    let (bob, other) = (&runs.fixture.bob, runs.fixture.group_b);
+    seed_bucket(context, "secret", other, bob.user_id, Vec::new()).await;
+    let secret = Ulid::from_bytes([5; 16]);
+    seed_object(&runs, "secret", "plan.txt", secret).await;
+    let secret = resolve(&run, &address_of("secret", "plan.txt", Some(secret))).unwrap();
+    let (closed, _) = write_link(
+        context,
+        bob,
+        ("results", "closed.txt", group),
+        &secret,
+        local,
+    )
+    .await;
+    // A link to a link is followed once and then named as what it is.
+    let first = resolve(&run, &format!("{link}?version={version}")).unwrap();
+    let (twice, _) = write_link(
+        context,
+        alice,
+        ("results", "twice.txt", group),
+        &first,
+        local,
+    )
+    .await;
+    for (address, denied) in [(closed, true), (twice, false)] {
+        let read = HostRpcRequest::StorageDownload {
+            address: address.clone(),
+            offset: 0,
+        };
+        for request in [read, copy(&address)] {
+            let answer = ask(&runs, context, &run, request).await;
+            let HostRpcResult::Failed(error) = answer else {
+                panic!("{address} is refused: {answer:?}");
+            };
+            let refused = match denied {
+                true => matches!(error, ContractError::Denied { .. }),
+                false => matches!(error, ContractError::Unsupported { .. }),
+            };
+            assert!(refused, "{address}: {error:?}");
+        }
+    }
 }

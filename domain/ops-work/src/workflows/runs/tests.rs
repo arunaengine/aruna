@@ -1107,7 +1107,7 @@ async fn rows(context: &DriverContext, space: &'static str, prefix: Vec<u8>) -> 
     }
 }
 
-// Cancel ends a run whose job never started, refuses an ended run, and delete waits for the end.
+// Cancel ends a run whose job never started, another one leaves it so, and delete waits for the end.
 #[tokio::test]
 async fn cancels_and_deletes() {
     let runs = runs().await;
@@ -1127,10 +1127,7 @@ async fn cancels_and_deletes() {
     let cancelled = drive(cancel, context).await.unwrap();
     assert_eq!(cancelled.state, RunState::Cancelled);
     let again = CancelRunOperation::new(&alice, queued.run_id, serving);
-    assert!(matches!(
-        drive(again, context).await,
-        Err(CatalogError::Conflict(_))
-    ));
+    assert_eq!(drive(again, context).await, Ok(cancelled));
 
     let delete = DeleteRunOperation::new(&alice, queued.run_id);
     assert_eq!(drive(delete, context).await, Ok(()));
@@ -3607,6 +3604,121 @@ async fn retains_local_pins() {
     }
 }
 
+// A delivery that must not overwrite keeps the file of an earlier run, and the run that goes on
+// names that file as delivered, but not as made by itself. Where nothing lies it writes as always.
+#[tokio::test]
+async fn keeps_published_file() {
+    let runs = runs().await;
+    let root = tempfile::tempdir().unwrap();
+    let context = &aruna_runner::testing::with_blob(&runs.fixture.context, root.path()).await;
+    let first = runs.started().await;
+    let deliver = async |run: &WorkflowRunRecord, target: &str, (source, create_only)| {
+        let request = HostRpcRequest::DeliverOutput {
+            source_ref: source,
+            target_path: target.into(),
+            create_only,
+        };
+        let call = AnswerCallOperation::new(run.clone(), runs.call_node(), 1, request);
+        match drive(call, context).await.unwrap() {
+            HostRpcResult::Delivered { location } => location,
+            other => panic!("{target} is delivered: {other:?}"),
+        }
+    };
+    let folder = deliver(&first, "made/", (String::new(), false)).await;
+    let source = || folder.clone();
+    let kept = deliver(&first, "a.txt", (source(), false)).await;
+
+    let second = runs.started().await;
+    assert_ne!(second.run_id, first.run_id);
+    for target in ["a.txt", "a.txt", "made/"] {
+        let named = deliver(&second, target, (source(), true)).await;
+        let there = if target == "a.txt" { &kept } else { &folder };
+        assert_eq!(&named, there, "{target}");
+    }
+    let made = stored_run(&runs, first.run_id).await;
+    let listed = stored_run(&runs, second.run_id).await;
+    let mut outputs = made.outputs.clone();
+    outputs.sort_by(|one, other| one.name.cmp(&other.name));
+    assert_eq!(listed.outputs, outputs);
+    assert!(made.origin.is_some() && listed.origin.is_none());
+
+    let fresh = deliver(&second, "b.txt", (source(), true)).await;
+    assert!(fresh.contains("hello/b.txt?version="), "{fresh}");
+    assert!(stored_run(&runs, second.run_id).await.origin.is_some());
+    assert_ne!(deliver(&second, "a.txt", (source(), false)).await, kept);
+}
+
+// A workflow delivers into a distributed bucket on the member that holds the key, and nowhere else.
+// Such a member may hold an old version, so the write decides about a file that lies there, not a
+// look at the copy at hand.
+#[tokio::test]
+async fn delivers_to_distributed() {
+    use super::data::{WriteBody, WriteObjectOperation};
+    use aruna_core::keyspaces::{DISTRIBUTION_KEYSPACE, S3_BUCKET_KEYSPACE};
+    use aruna_core::structs::storage::blob::BucketInfo;
+    use aruna_ops_data::distribution::inventory::open_ranges;
+    use aruna_ops_data::distribution::test_record::{binding, record};
+    use aruna_runner::testing::{read_value, write_entries};
+
+    let runs = runs().await;
+    let run = runs.started().await;
+    let root = tempfile::tempdir().unwrap();
+    let context = &aruna_runner::testing::with_blob(&runs.fixture.context, root.path()).await;
+    let handle = &context.storage_handle;
+    let (snapshot, set) = record(true);
+    let id = snapshot.set_id().to_bytes().to_vec();
+    write(context, DISTRIBUTION_KEYSPACE, id, set).await;
+    let ranges = open_ranges(snapshot.set_id(), &snapshot.config.ranges).unwrap();
+    write_entries(handle, ranges).await;
+    let name = b"results".to_vec();
+    let row = read_value(handle, S3_BUCKET_KEYSPACE, name.clone()).await;
+    let mut bucket = BucketInfo::from_bytes(&row.unwrap()).unwrap();
+
+    let deliver = async |source_ref: &str, target: &str, create_only| {
+        let request = HostRpcRequest::DeliverOutput {
+            source_ref: source_ref.into(),
+            target_path: target.into(),
+            create_only,
+        };
+        let call = AnswerCallOperation::new(run.clone(), runs.call_node(), 1, request);
+        drive(call, context).await.unwrap()
+    };
+    // The first member holds the keys before "m", the second one those after it.
+    for (member, holds) in [(1, true), (2, false)] {
+        bucket.distribution = Some(binding(&snapshot, member, 5));
+        let row = bucket.to_bytes().unwrap();
+        write(context, S3_BUCKET_KEYSPACE, name.clone(), row).await;
+        let folder = match deliver("", "made/", false).await {
+            HostRpcResult::Delivered { location } => location,
+            other => {
+                assert!(!holds, "{other:?}");
+                continue;
+            }
+        };
+        assert!(holds, "{folder}");
+        // The address of a file names its version, which stays when the file must not be replaced.
+        let first = deliver(&folder, "a.txt", false).await;
+        assert!(format!("{first:?}").contains("a.txt?version="), "{first:?}");
+        assert_eq!(deliver(&folder, "a.txt", true).await, first);
+        assert_ne!(deliver(&folder, "a.txt", false).await, first);
+    }
+
+    for distribution in [None, bucket.distribution.clone()] {
+        bucket.distribution = distribution;
+        let mut write = WriteObjectOperation::new(
+            (run.clone(), runs.fixture.node),
+            NodeRouting::default(),
+            resolve(&run, "aruna://results/a.txt").unwrap(),
+            WriteBody::Bytes(b"new".to_vec()),
+        )
+        .create_only(true);
+        write.first().unwrap();
+        let answer = ChildOutcome::new(Ok::<_, CatalogError>(bucket.clone()));
+        write.next(IoResult::Child(answer)).unwrap();
+        assert_eq!(write.looks_first(), bucket.distribution.is_none());
+    }
+}
+
 // Delivering an empty output directory persists a folder marker visible to stat and list.
 #[tokio::test]
 async fn delivers_empty_dir() {
@@ -5103,6 +5215,55 @@ async fn cancel_stops_lost() {
     assert_eq!(cancelled.state, RunState::Cancelled);
     let job = drive(read_job_record(job_id), context).await.unwrap();
     assert_eq!(job.expect("the job").state, JobState::Cancelled);
+}
+
+// The node of a job may have missed the cancel of its run. Another cancel of the ended run sends
+// the stop again, while a run that ended otherwise has nothing to cancel.
+#[tokio::test]
+async fn cancels_again() {
+    use crate::jobs::store::row_calls::{insert_job, read_job_record};
+    use aruna_core::structs::execution::job::identity::JobState;
+    use aruna_core::structs::execution::job::input::JobPayload;
+    use aruna_core::structs::execution::job::local::JobRecord;
+
+    let runs = runs().await;
+    let (context, alice) = (&runs.fixture.context, runs.fixture.alice.clone());
+    let run_id = runs.started().await.run_id;
+    let probe = JobPayload::Probe {
+        steps: 1,
+        step_sleep_ms: 0,
+        fail_at: None,
+        panic_at: None,
+        cleanup_marker: None,
+    };
+    let job_id = JobId::from_bytes([12; 16]);
+    let job = JobRecord::new(job_id, probe, alice.user_id, runs.fixture.node, 1, 1, None);
+    drive(insert_job(&job), context).await.unwrap();
+    let mut record = stored_run(&runs, run_id).await;
+    let mut task = changed_task(&record, RunState::Cancelled);
+    (task.task_id, task.child_job_id) = (1, Some(job_id));
+    let change = ChangeRunOperation::new(run_id, vec![RunChange::Task(Box::new(task))]);
+    drive(change, context).await.unwrap();
+
+    (record.local_only, record.attempts) = (true, 1);
+    for (state, stopped) in [
+        (RunState::Failed, false),
+        (RunState::Cancelled, true),
+        (RunState::Cancelled, true),
+    ] {
+        record.state = state;
+        let (key, row) = (run_key(run_id).to_vec(), record.to_bytes().unwrap());
+        write(context, WORKFLOW_RUN_KEYSPACE, key, row).await;
+        let cancel = CancelRunOperation::new(&alice, run_id, runs.serving());
+        match drive(cancel, context).await {
+            Ok(run) => assert!(stopped && run.state == RunState::Cancelled, "{state:?}"),
+            Err(CatalogError::Conflict(_)) => assert!(!stopped, "{state:?} is refused"),
+            Err(error) => panic!("{state:?}: {error}"),
+        }
+        let job = drive(read_job_record(job_id), context).await.unwrap();
+        let ended = job.expect("the job").state == JobState::Cancelled;
+        assert_eq!(ended, stopped, "{state:?}");
+    }
 }
 
 // Cancelling a continued run stops both current tasks and leftover side tasks (including a

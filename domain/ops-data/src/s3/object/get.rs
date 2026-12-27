@@ -308,6 +308,7 @@ pub struct LinkedVersion {
     pub recorded: SourceMetadata,
     pub last_refresh: SystemTime,
     pub metadata: HashMap<String, String>,
+    pub source_policies: Vec<PlacementPolicyRef>,
 }
 
 impl From<IoError> for GetObjectError {
@@ -716,6 +717,7 @@ impl GetObjectOperation {
                         recorded: cached_metadata,
                         last_refresh,
                         metadata: version.metadata,
+                        source_policies: version.placement_policies,
                     };
                     return Err(GetObjectError::Link(Box::new(linked)));
                 }
@@ -1638,6 +1640,10 @@ impl GetObjectOperation {
             }
             Ok(BlobEvent::Error(BlobError::UnknownBackend(_))) => {
                 return Err(self.backend_missing());
+            }
+            Ok(BlobEvent::Error(error @ BlobError::ReadError(_))) => {
+                warn!(version_id = ?self.resolved_version_id, %error, "The object bytes could not be opened");
+                return Err(GetObjectError::GetObjectFailed);
             }
             Ok(blob) => {
                 return Err(

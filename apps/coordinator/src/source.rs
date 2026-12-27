@@ -98,10 +98,13 @@ impl Workspace {
         let root = self.path();
         let mut settings = Settings::new(&self.entry);
         settings.language = language.map(uwe_language);
-        settings.setup = Some(
-            uwe::setup::Setup::from_files(&[], secrets)
-                .map_err(|failure| ContractError::internal(failure.to_string()))?,
-        );
+        let setup = uwe::setup::Setup::from_files(&[], secrets)
+            .map_err(|failure| ContractError::internal(failure.to_string()))?;
+        settings.setup = Some(uwe::setup::Setup {
+            // The node keeps an old file only where the workflow says so.
+            replaces_saved: true,
+            ..setup
+        });
         settings.secrets = secrets.clone();
         settings.cache_folder = Some(root.join("cache"));
         settings.journal_folder = Some(root.join("journals"));

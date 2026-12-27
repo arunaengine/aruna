@@ -1245,3 +1245,121 @@ fn copies_check_link() {
         .unwrap();
     assert!(format!("{next:?}").contains("LinkAccess"), "{next:?}");
 }
+
+// A link whose target another node holds is read and copied from that node. The read answers with
+// the version of the link, by which the next chunk is asked.
+#[test]
+fn reads_far_target() {
+    use super::super::data::{ReadDataOperation, WriteBody, WriteObjectOperation};
+    use super::super::tests::{child, sample_run};
+    use aruna_core::structs::execution::source_access::SourceMetadata;
+    use aruna_core::structs::identity::realm::RealmConfigDocument;
+    use aruna_core::structs::storage::blob::BucketInfo;
+    use aruna_core::structs::storage::link::LinkTarget;
+    use aruna_core::structs::storage::routing::{NodeRouting, RoutingSnapshot};
+    use aruna_ops_data::s3::object::get::{GetObjectError, GetObjectResult, LinkedVersion};
+    use aruna_ops_identity::document_repository::GetConfigError;
+    use aruna_ops_identity::groups::routing::RoutingInputsError;
+    use aruna_ops_identity::placement::policy::gate::{GateContext, GateContextError};
+
+    let run = sample_run();
+    let (local, epoch) = (run.node_id, std::time::SystemTime::UNIX_EPOCH);
+    let (link_ver, target_ver) = (Ulid::from_parts(8, 1), Ulid::from_parts(9, 1));
+    let info = BucketInfo {
+        group_id: run.group_id,
+        created_at: epoch,
+        created_by: run.created_by,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    };
+    let linked = || {
+        let arn = VersionedObjectArn {
+            realm_id: run.realm_id,
+            node_id: node(9),
+            bucket: "far".into(),
+            key: "plan.txt".into(),
+            version: target_ver,
+        };
+        let group_id = run.group_id;
+        let linked = LinkedVersion {
+            version_id: link_ver,
+            source: LinkTarget { arn, group_id }.binding(),
+            recorded: SourceMetadata {
+                content_length: 4,
+                content_type: None,
+                etag: None,
+                last_modified: None,
+                source_version: None,
+                digests: Default::default(),
+            },
+            last_refresh: epoch,
+            metadata: Default::default(),
+            source_policies: Vec::new(),
+        };
+        child(Err::<GetObjectResult, _>(GetObjectError::Link(Box::new(
+            linked,
+        ))))
+    };
+    let far = |call: &Next<HostRpcResult>| {
+        let call = format!("{call:?}");
+        call.contains("plan.txt") && call.contains(&format!("{:?}", node(9)))
+    };
+
+    let address = "s3://data/a.link".to_owned();
+    let call = DataCall::Download { address, offset: 0 };
+    let mut read = ReadDataOperation::new(run.clone(), local, call);
+    read.first().unwrap();
+    read.next(child(Ok::<_, CatalogError>(info.clone())))
+        .unwrap();
+    read.next(IoResult::Values(vec![None])).unwrap();
+    let asked = read.next(linked()).unwrap();
+    assert!(far(&asked), "{asked:?}");
+    let chunk = |version: Ulid| HostRpcResult::StorageChunk {
+        bytes: b"plan".to_vec(),
+        eof: true,
+        version: Some(version.to_string()),
+    };
+    let answer = read.next(child(Ok::<_, CatalogError>(chunk(target_ver))));
+    assert_eq!(answer.unwrap(), Next::Done(chunk(link_ver)));
+
+    let place = |bucket: &str, key: &str| Target {
+        bucket: bucket.into(),
+        key: key.into(),
+        version: None,
+        owned: false,
+        node: None,
+    };
+    let mut copy = WriteObjectOperation::new(
+        (run.clone(), local),
+        NodeRouting::default(),
+        place("results", "out.txt"),
+        WriteBody::Copy(place("data", "a.link")),
+    );
+    copy.first().unwrap();
+    for _ in ["the output bucket", "the bucket of the link"] {
+        copy.next(child(Ok::<_, CatalogError>(info.clone())))
+            .unwrap();
+    }
+    copy.next(IoResult::Values(vec![None])).unwrap();
+    let prepare = |copy: &mut WriteObjectOperation| {
+        copy.next(child(Ok::<_, GetConfigError>(RealmConfigDocument::new(
+            run.realm_id,
+            Vec::new(),
+            1,
+        ))))
+        .unwrap();
+        let routing = RoutingSnapshot::new(run.group_id, NodeRouting::default().catalog);
+        copy.next(child(Ok::<_, RoutingInputsError>(routing)))
+            .unwrap();
+        copy.next(child(Ok::<Option<GateContext>, GateContextError>(None)))
+            .unwrap()
+    };
+    prepare(&mut copy);
+    copy.next(linked()).unwrap();
+    let asked = prepare(&mut copy);
+    assert!(far(&asked), "{asked:?}");
+}
