@@ -107,10 +107,7 @@ pub fn plan_append(
         return (refused, plan);
     }
     let key = candidate.key();
-    let outcome = match admit_one(state, &evidence, &candidate) {
-        Admission::Authentic => fresh(state, &candidate).unwrap_or(Admission::Authentic),
-        outcome => outcome,
-    };
+    let outcome = admit_one(state, &evidence, &candidate);
     if matches!(outcome, Admission::Stale | Admission::Pruned) {
         return (outcome, plan);
     }
@@ -208,19 +205,20 @@ fn gate(
     (relayed && !spec && !holds_spec(state)).then_some(Admission::SpecNeeded)
 }
 
-/// An authentic spec that would start the family here must be newer than the horizon and than
-/// the last record of a pruned incarnation. A former holder's family started before the horizon.
+/// A new spec must be newer than the last record of a pruned incarnation, and one that would start
+/// the family here also newer than the horizon. A former holder may move an old one.
 fn fresh(state: &FamilyState<'_>, candidate: &JobRecordEnvelope) -> Option<Admission> {
     let JobFamilyRecord::Spec(spec) = &candidate.record else {
         return None;
     };
-    if holds_spec(state) {
-        return None;
-    }
     let pruned = state.tombstone.map(|tombstone| tombstone.last_record_ms);
     match spec_freshness(spec.created_at_ms, state.now_ms, pruned) {
         Freshness::Fresh => None,
-        Freshness::Stale if state.view.is_some_and(FamilyView::former_sender) => None,
+        Freshness::Stale
+            if holds_spec(state) || state.view.is_some_and(FamilyView::former_sender) =>
+        {
+            None
+        }
         Freshness::Stale => Some(Admission::Stale),
         Freshness::Pruned => Some(Admission::Pruned),
     }
@@ -480,7 +478,7 @@ fn admit_one(
         return Admission::Pending(PendingNeed::LocalView);
     };
     match candidate.verify(&view.context(evidence.select(&candidate.record), state.local)) {
-        Ok(RecordVerdict::Authentic) => Admission::Authentic,
+        Ok(RecordVerdict::Authentic) => fresh(state, candidate).unwrap_or(Admission::Authentic),
         Ok(RecordVerdict::LocalEvidence) => Admission::Local,
         Ok(RecordVerdict::MissingEvidence(kind)) => Admission::Pending(PendingNeed::Evidence(kind)),
         // Holder authority moves with membership: an unranked member is judged again,

@@ -410,6 +410,7 @@ impl Operation for SubmitLocalOperation {
 
 #[derive(Debug, PartialEq)]
 enum HandedStep {
+    Dedup,
     Mint,
     Seed(JobId),
     Queue,
@@ -455,6 +456,20 @@ impl HandedJobOperation {
         }
     }
 
+    /// Binds the handed job to `dedup_key`, so a retry joins the already queued job.
+    pub fn with_dedup(mut self, dedup_key: Vec<u8>) -> Self {
+        self.spec.dedup_key = Some(dedup_key);
+        self
+    }
+
+    fn mint(&mut self) -> SubmitNext {
+        self.step = HandedStep::Mint;
+        let owner = self.spec.owner_node_id;
+        let dedup = self.spec.dedup_key.as_deref();
+        let mint = MintJobOperation::new(self.realm_id, owner, dedup, self.serving);
+        Ok(Next::Call(IoCall::child(mint)))
+    }
+
     fn queue(&mut self, job_id: JobId) -> SubmitNext {
         self.step = HandedStep::Queue;
         let queue = QueueJobOperation::new(self.spec.clone(), job_id, self.serving);
@@ -476,13 +491,31 @@ impl Operation for HandedJobOperation {
     type Error = SubmitJobError;
 
     fn first(&mut self) -> SubmitNext {
-        let owner = self.spec.owner_node_id;
-        let mint = MintJobOperation::new(self.realm_id, owner, None, self.serving);
-        Ok(Next::Call(IoCall::child(mint)))
+        if let Some(dedup) = self.spec.dedup_key.as_deref() {
+            self.step = HandedStep::Dedup;
+            let find = DedupJobOperation::new(self.spec.created_by, dedup);
+            return Ok(Next::Call(IoCall::child(find)));
+        }
+        self.mint()
     }
 
     fn next(&mut self, result: IoResult) -> SubmitNext {
         match self.step {
+            HandedStep::Dedup => {
+                let found = result.child::<Option<(JobId, [u8; 32])>, SubmitJobError>()??;
+                let Some((job_id, digest)) = found else {
+                    return self.mint();
+                };
+                if digest != self.spec.payload.plan_digest() {
+                    return Err(SubmitJobError::JobPlanConflict {
+                        existing_job_id: job_id,
+                    });
+                }
+                Ok(Next::Done(SubmitJobResult {
+                    job_id,
+                    created: false,
+                }))
+            }
             HandedStep::Mint => {
                 let job_id = result.child::<JobId, SubmitJobError>()??;
                 self.minted(job_id)
@@ -759,6 +792,43 @@ mod tests {
         assert_eq!(
             read.next(conflict),
             Err(SubmitJobError::Storage(StorageError::TransactionConflict))
+        );
+    }
+
+    // A keyed handed job joins an existing job before minting or overwriting its checkpoint.
+    #[test]
+    fn handed_skips_seeded() {
+        use aruna_core::structs::execution::staging::StagingStrategy;
+        use aruna_core::structs::identity::auth::AuthContext;
+        use std::time::SystemTime;
+        use ulid::Ulid;
+
+        let staging = StagingJobSpec {
+            auth_context: AuthContext::new(user(), REALM),
+            group_id: Ulid::from_bytes([3; 16]),
+            node_id: node(1),
+            connector_id: Ulid::from_bytes([5; 16]),
+            bucket: "bucket".to_string(),
+            bucket_identity: (Ulid::nil(), SystemTime::UNIX_EPOCH, user()),
+            strategy: StagingStrategy::Reference,
+            items: Vec::new(),
+            prefixes: Vec::new(),
+            checksum_manifest: None,
+            table: None,
+            mirrors: Vec::new(),
+        };
+        let digest = JobPayload::Staging(staging.clone()).plan_digest();
+        let mut op = HandedJobOperation::new(staging, None, node(1), 1, (None, 1))
+            .with_dedup(b"global/handed-import/1".to_vec());
+        assert!(matches!(op.first(), Ok(Next::Call(IoCall::Child(_)))));
+        assert_eq!(op.step, HandedStep::Dedup);
+        let existing = child(Ok::<_, SubmitJobError>(Some((job(), digest))));
+        assert_eq!(
+            op.next(existing),
+            Ok(Next::Done(SubmitJobResult {
+                job_id: job(),
+                created: false,
+            }))
         );
     }
 }

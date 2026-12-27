@@ -25,7 +25,7 @@ use super::host::steps::{Granted, GrantedCall};
 use super::marks::{MARKED, is_marked};
 use super::rows::{StoreError, mapped_child};
 use super::unavailable;
-use aruna_core::bucket_read::GetBucketOperation;
+use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_ops_data::s3::object::get::{
     GetObjectError, GetObjectInput, GetObjectOperation, GetObjectResult,
 };
@@ -92,13 +92,16 @@ impl Operation for LocalObject {
         let read = GetBucketOperation::new(place.0.clone());
         let group_id = self.group_id;
         self.place = Some(place);
-        Ok(Next::Call(mapped_child(read, move |info| {
-            Ok::<bool, ()>(info.is_ok_and(|info| info.group_id == group_id))
+        Ok(Next::Call(mapped_child(read, move |info| match info {
+            Ok(info) => Ok(info.group_id == group_id),
+            // A record nobody can read will not get better with the next attempt.
+            Err(GetBucketError::NotFound | GetBucketError::ConversionError(_)) => Ok(false),
+            Err(error) => Err(error.to_string()),
         })))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, CallError> {
-        let found = result.child::<bool, ()>()?.unwrap_or(false);
+        let found = result.child::<bool, String>()?.map_err(unavailable)?;
         match (found, self.place.take()) {
             (true, Some(place)) => Ok(Next::Done(place)),
             _ => Err(CallError(HostError::new(

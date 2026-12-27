@@ -191,10 +191,16 @@ impl JobRequestOperation {
         let serving = self.serving;
         let now_ms = self.now_ms;
         let (step, call) = match request {
-            JobRequest::Status { job_id, .. } => (
-                RequestStep::Status,
-                IoCall::child(LocalStatusOperation::new(auth, job_id, serving)),
-            ),
+            JobRequest::Status { job_id, .. } => {
+                let status = ServeStatusOperation {
+                    auth: auth.clone(),
+                    job_id,
+                    serving,
+                    now_ms,
+                    local: false,
+                };
+                (RequestStep::Status, IoCall::child(status))
+            }
             JobRequest::Report {
                 job_id,
                 expected_digest,
@@ -248,6 +254,44 @@ impl JobRequestOperation {
             Err(JobRouteError::NotFound) => answer(JobResponse::NotFound),
             Err(error) => refuse(error),
         }
+    }
+}
+
+/// Serves one status request from the family projection when held here, else the local row.
+#[derive(Debug, PartialEq)]
+struct ServeStatusOperation {
+    auth: AuthContext,
+    job_id: JobId,
+    serving: ServingNode,
+    now_ms: u64,
+    local: bool,
+}
+
+impl Operation for ServeStatusOperation {
+    type Output = RoutedJobStatus;
+    type Error = JobRouteError;
+
+    fn first(&mut self) -> Result<Next<RoutedJobStatus>, JobRouteError> {
+        let read = FamilyStatusOperation::new(&self.auth, self.job_id, self.now_ms);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<RoutedJobStatus>, JobRouteError> {
+        if self.local {
+            return Ok(Next::Done(
+                result.child::<RoutedJobStatus, JobRouteError>()??,
+            ));
+        }
+        if let Some(status) = result.child::<Option<RoutedJobStatus>, JobRouteError>()?? {
+            return Ok(Next::Done(status));
+        }
+        self.local = true;
+        let read = LocalStatusOperation::new(&self.auth, self.job_id, self.serving);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn expected_error(error: &JobRouteError) -> bool {
+        matches!(error, JobRouteError::NotFound | JobRouteError::Pruned)
     }
 }
 
@@ -578,8 +622,8 @@ fn status_answer(result: Result<RoutedJobStatus, JobRouteError>) -> JobResponse 
             job: status.job,
             run_crate: status.run_crate.map(|value| value.to_string()),
         },
-        Err(JobRouteError::NotFound) => JobResponse::NotFound,
-        Err(error) => JobResponse::Unavailable(error.to_string()),
+        Err(JobRouteError::Pruned) => JobResponse::NotFound,
+        Err(error) => route_refusal(error),
     }
 }
 
@@ -932,6 +976,163 @@ mod pure_tests {
         };
         assert_eq!(job.result, Some(serde_json::json!({ "exit_code": 0 })));
         assert_eq!(run_crate.as_deref(), Some(r#"{"status":"pending"}"#));
+    }
+
+    // A routed status serves the family result rather than the bridged cache row, and stays private.
+    #[tokio::test]
+    async fn status_carries_result() {
+        use aruna_core::effects::StorageEffect;
+        use aruna_core::events::{Event, StorageEvent};
+        use aruna_core::keyspaces::{FAMILY_ALIAS_KEYSPACE, FAMILY_RECORD_KEYSPACE, JOB_KEYSPACE};
+        use aruna_core::structs::execution::job::local::job_record_key;
+        use aruna_core::structs::execution::job::record_keys::{alias_key, record_key};
+        use aruna_core::structs::execution::job::record_rows::to_bytes;
+        use aruna_core::types::Value;
+        use aruna_runner::driver::drive;
+
+        let family = Family::new([1u8; 32]);
+        let mut serve = authed(status_request());
+        let known = child(Ok::<_, JobRouteError>(Some(family.family())));
+        assert_eq!(
+            serve.next(known).unwrap(),
+            Next::Call(IoCall::child(ServeStatusOperation {
+                auth: auth_of(owner()),
+                job_id: job_id(),
+                serving: serving(),
+                now_ms: 5,
+                local: false,
+            }))
+        );
+
+        let (_dir, ctx) =
+            crate::tests::records::context(&family.config, family.holder.public()).await;
+        let records = family.stopped_run();
+        for envelope in &records {
+            let write = StorageEffect::Write {
+                key_space: FAMILY_RECORD_KEYSPACE,
+                key: record_key(&envelope.key()),
+                value: to_bytes(envelope).unwrap().into(),
+                txn_id: None,
+            };
+            let event = ctx.storage_handle.send_storage_effect(write).await;
+            assert!(matches!(
+                event,
+                Event::Storage(StorageEvent::WriteResult { .. })
+            ));
+        }
+        let alias = StorageEffect::Write {
+            key_space: FAMILY_ALIAS_KEYSPACE,
+            key: alias_key(family.job_id, &family.family()),
+            value: Value::from(records[1].key().to_bytes().as_slice()),
+            txn_id: None,
+        };
+        let event = ctx.storage_handle.send_storage_effect(alias).await;
+        assert!(matches!(
+            event,
+            Event::Storage(StorageEvent::WriteResult { .. })
+        ));
+
+        // The bridged local row carries only state, never the execution result.
+        let spec = family.spec();
+        let mut bridged = JobRecord::new(
+            family.job_id,
+            JobPayload::Execution(spec.payload),
+            spec.created_by,
+            spec.origin_node_id,
+            spec.created_at_ms,
+            spec.created_at_ms,
+            None,
+        );
+        bridged.state = JobState::Succeeded;
+        let row = StorageEffect::Write {
+            key_space: JOB_KEYSPACE,
+            key: job_record_key(family.job_id),
+            value: bridged.to_bytes().unwrap().into(),
+            txn_id: None,
+        };
+        let event = ctx.storage_handle.send_storage_effect(row).await;
+        assert!(matches!(
+            event,
+            Event::Storage(StorageEvent::WriteResult { .. })
+        ));
+
+        let auth = crate::tests::records::user_auth();
+        let read = ServeStatusOperation {
+            auth,
+            job_id: family.job_id,
+            serving: Some((family.holder.public(), crate::tests::records::REALM)),
+            now_ms: 2_000,
+            local: false,
+        };
+        let status = drive(read, &ctx).await.unwrap();
+        assert_eq!(status.job.state, JobState::Succeeded);
+        let result = status.job.result.expect("family status carries its result");
+        assert_eq!(result["exit_code"], 0);
+        assert_eq!(result["outputs"].as_array().map(Vec::len), Some(1));
+
+        let other = AuthContext::new(
+            user(crate::tests::records::REALM),
+            crate::tests::records::REALM,
+        );
+        let foreign = ServeStatusOperation {
+            auth: other,
+            job_id: family.job_id,
+            serving: Some((family.holder.public(), crate::tests::records::REALM)),
+            now_ms: 2_000,
+            local: false,
+        };
+        assert_eq!(drive(foreign, &ctx).await, Err(JobRouteError::NotFound));
+        assert_eq!(
+            status_answer(Err(JobRouteError::Pruned)),
+            JobResponse::NotFound
+        );
+    }
+
+    // Without a family alias, routed status still falls back to the local job row.
+    #[tokio::test]
+    async fn local_status_fallback() {
+        use aruna_core::effects::StorageEffect;
+        use aruna_core::events::{Event, StorageEvent};
+        use aruna_core::keyspaces::JOB_KEYSPACE;
+        use aruna_core::structs::execution::job::local::job_record_key;
+        use aruna_runner::driver::drive;
+
+        let family = Family::new([2u8; 32]);
+        let (_dir, ctx) =
+            crate::tests::records::context(&family.config, family.holder.public()).await;
+        let auth = crate::tests::records::user_auth();
+        let local_id = JobId::from_bytes([12u8; 16]);
+        let local = JobRecord::new(
+            local_id,
+            crate::jobs::job::reads::tests::probe(),
+            auth.user_id,
+            family.holder.public(),
+            10,
+            10,
+            None,
+        );
+        let row = StorageEffect::Write {
+            key_space: JOB_KEYSPACE,
+            key: job_record_key(local_id),
+            value: local.to_bytes().unwrap().into(),
+            txn_id: None,
+        };
+        let event = ctx.storage_handle.send_storage_effect(row).await;
+        assert!(matches!(
+            event,
+            Event::Storage(StorageEvent::WriteResult { .. })
+        ));
+
+        let read = ServeStatusOperation {
+            auth,
+            job_id: local_id,
+            serving: Some((family.holder.public(), crate::tests::records::REALM)),
+            now_ms: 2_000,
+            local: false,
+        };
+        let status = drive(read, &ctx).await.unwrap();
+        assert_eq!(status.job.job_id, local_id);
+        assert_eq!(status.job.kind, JobKind::Probe);
     }
 
     // A job with as many results as it may keep, under the long names of a workflow step, fits one

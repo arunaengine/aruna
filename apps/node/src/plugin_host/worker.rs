@@ -407,7 +407,9 @@ pub fn spawn_worker(
             }
             if now.saturating_sub(settled_at) >= SETTLE_MS {
                 settled_at = now;
-                if let Err(error) = drive(SettleWork::new(now), &worker.ctx).await {
+                let busy = worker.supervisor.active().into_values();
+                let settle = SettleWork::new(now).beside(busy);
+                if let Err(error) = drive(settle, &worker.ctx).await {
                     warn!(%error, "Could not keep the summaries of finished plugin work");
                 }
                 if let Err(error) = worker.follow_tasks().await {

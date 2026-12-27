@@ -735,6 +735,8 @@ impl PullFamilyOperation {
 pub(crate) enum CommitVerdict {
     /// Exact local capacity refused the execution.
     Capacity,
+    /// Another execution of this family is already active or decided here.
+    AlreadyRunning,
     /// Another admission committed first; its receipt answers this offer.
     Raced,
     /// Storage never accepted the write, so the reservation may be reattempted.
@@ -862,6 +864,9 @@ impl CommitReceiptOperation {
             CommitVerdict::Capacity => {
                 Ok(Next::Done(LaunchAnswer::declined(LaunchDecline::Capacity)))
             }
+            CommitVerdict::AlreadyRunning => Ok(Next::Done(LaunchAnswer::declined(
+                LaunchDecline::AlreadyRunning,
+            ))),
             // A commit conflict is two admissions racing one launch, not a refusal: the
             // winner's receipt is searched before the reservation is attempted again.
             CommitVerdict::Raced => self.read_receipts(CommitVerdict::Raced),
@@ -1016,14 +1021,22 @@ fn materialize_local(
     Ok(record)
 }
 
-/// The stored spec the launch names, by its exact digest.
+/// The stored spec the launch names, once its claim is stored here too so the alias exists.
 fn spec_of(records: &[JobRecordEnvelope], intent: &LaunchIntent) -> Option<LogicalJobSpec> {
-    records.iter().find_map(|envelope| match &envelope.record {
+    let spec = records.iter().find_map(|envelope| match &envelope.record {
         JobFamilyRecord::Spec(spec) if spec.spec_digest == intent.spec_digest => {
-            Some(spec.as_ref().clone())
+            Some(spec.as_ref())
         }
         _ => None,
-    })
+    })?;
+    let claimed = records.iter().any(|envelope| {
+        matches!(
+            &envelope.record,
+            JobFamilyRecord::Claim(claim)
+                if claim.job_id == spec.job_id && claim.spec_digest == spec.spec_digest
+        )
+    });
+    claimed.then(|| spec.clone())
 }
 
 /// The receipt this target already issued for the same launch id. A different
@@ -1097,6 +1110,7 @@ pub(crate) fn suits_offer(spec: &LogicalJobSpec, capability: &ExecutorCapability
 pub(crate) fn classify(error: &LifecycleError) -> CommitVerdict {
     match error {
         LifecycleError::Capacity => CommitVerdict::Capacity,
+        LifecycleError::AlreadyRunning => CommitVerdict::AlreadyRunning,
         LifecycleError::Storage(StorageError::TransactionConflict) => CommitVerdict::Raced,
         LifecycleError::Storage(storage) if storage.proves_no_commit() => CommitVerdict::Retry,
         LifecycleError::Storage(_) => CommitVerdict::Uncertain,

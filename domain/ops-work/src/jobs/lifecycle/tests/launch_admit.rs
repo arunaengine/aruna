@@ -254,6 +254,7 @@ fn unretained_launch_undecided() {
         &family.holder,
         JobFamilyRecord::Spec(Box::new(spec.clone())),
     );
+    let claimed = family.sign(&family.holder, JobFamilyRecord::Claim(family.claim(&spec)));
     let refused = || {
         child(Err::<AppendOutcome, _>(RecordStoreError::Storage(
             StorageError::Timeout,
@@ -262,11 +263,42 @@ fn unretained_launch_undecided() {
     let mut operation = admit(&family, &launch);
     past_fence(&mut operation);
     calls_child(operation.next(config_answer(&family)));
-    calls_child(operation.next(records(vec![stored])));
+    calls_child(operation.next(records(vec![stored, claimed])));
     calls_child(operation.next(child(Ok::<_, PageReadError>(spec))));
     let planned = Ok::<_, PageReadError>(Vec::<PlannedInput>::new());
     calls_child(operation.next(child(planned)));
     calls_child(operation.next(refused()));
     calls_child(operation.next(child(Ok::<(), IoError>(()))));
     assert_eq!(operation.next(refused()), Err(LaunchUndecided));
+}
+
+// A spec without its matching claim pulls first and stays undecided if the claim never arrives.
+#[test]
+fn unclaimed_spec_pulls() {
+    let family = Family::new([6; 32]);
+    let spec = family.spec();
+    let launch = family.launch(&spec, family.holder.public(), 0);
+    let stored = family.sign(
+        &family.holder,
+        JobFamilyRecord::Spec(Box::new(spec.clone())),
+    );
+    let claimed = family.sign(&family.holder, JobFamilyRecord::Claim(family.claim(&spec)));
+
+    let mut missing = admit(&family, &launch);
+    past_fence(&mut missing);
+    calls_child(missing.next(config_answer(&family)));
+    calls_child(missing.next(records(vec![stored.clone()])));
+    calls_child(missing.next(child(Ok::<(), IoError>(()))));
+    assert_eq!(
+        missing.next(records(vec![stored.clone()])),
+        Err(LaunchUndecided)
+    );
+
+    let mut pulled = admit(&family, &launch);
+    past_fence(&mut pulled);
+    calls_child(pulled.next(config_answer(&family)));
+    calls_child(pulled.next(records(vec![stored.clone()])));
+    calls_child(pulled.next(child(Ok::<(), IoError>(()))));
+    calls_child(pulled.next(records(vec![stored, claimed])));
+    calls_child(pulled.next(child(Ok::<_, PageReadError>(spec))));
 }

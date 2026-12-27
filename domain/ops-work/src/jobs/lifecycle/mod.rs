@@ -79,6 +79,9 @@ pub enum LifecycleError {
     /// Exact local admission found no capacity for the stored resources.
     #[error("no local capacity for the stored execution resources")]
     Capacity,
+    /// Another execution of the same family is already active or decided on this node.
+    #[error("this node already holds an execution of this job family")]
+    AlreadyRunning,
     /// The same idempotency key is already bound to a different request.
     #[error("idempotency key already bound to job {existing_job_id}")]
     IdempotencyConflict { existing_job_id: JobId },
