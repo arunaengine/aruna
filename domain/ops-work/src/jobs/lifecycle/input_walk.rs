@@ -24,7 +24,7 @@ use super::submission_rules::{input_reference, source_error};
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::job_request::SubmitJobError;
 use aruna_ops_data::distribution::guard::GuardError;
-use aruna_ops_data::distribution::routing::read_coordinator;
+use aruna_ops_data::distribution::routing::current_coordinator;
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
@@ -484,7 +484,7 @@ impl Operation for RangeHolderOperation {
                     return self.finish();
                 };
                 let (_, key, _) = source_parts(self.input()?);
-                let route = read_coordinator(&binding, key);
+                let route = current_coordinator(&binding, key);
                 self.step = HolderStep::Coordinator;
                 Ok(Next::Call(IoCall::child(route)))
             }
