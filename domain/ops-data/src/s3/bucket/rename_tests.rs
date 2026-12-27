@@ -1121,3 +1121,51 @@ async fn renames_decrypted_bucket() {
         Err(RenameError::Conflict(_))
     ));
 }
+
+// The expiry of a query result finds it by its key, so the expiry moves along; only a result that
+// is being removed keeps its key.
+#[tokio::test]
+async fn expiring_result_follows() {
+    use aruna_core::keyspaces::RESULT_EXPIRY_KEYSPACE;
+    use aruna_core::query::{IntentState, ResultIntent};
+
+    let (_directory, context) = setup().await;
+    let space = RESULT_EXPIRY_KEYSPACE;
+    let version_id = Ulid::from_parts(10, 1);
+    object(&context, "a/x", &[version_id], false).await;
+    let mut intent = ResultIntent {
+        state: IntentState::Open,
+        group_id: group(),
+        bucket: BUCKET.to_string(),
+        key: "a/x".to_string(),
+        query_id: Ulid::from_parts(5, 1),
+    };
+    let row = ResultIntent::key(100, intent.query_id);
+    let published = ResultIntent::published_key(&row);
+    put(&context, space, row.clone(), intent.to_bytes().unwrap()).await;
+    put(&context, space, published, version_id.to_bytes().to_vec()).await;
+    // A result that is not published yet has a row of its own and stays as it is.
+    let waiting = ResultIntent::key(90, Ulid::from_parts(5, 2));
+    put(&context, space, waiting.clone(), intent.to_bytes().unwrap()).await;
+
+    let rename = |from: &str, to: &str| {
+        let name = format!("{from}x");
+        RenameKeysOperation::new(input(from, to, Some(vec![name.as_str()]), true))
+    };
+    drive(rename("a/", "b/"), &context).await.unwrap();
+    let kept = get(&context, space, waiting).await.unwrap();
+    assert_eq!(ResultIntent::from_bytes(&kept).unwrap(), intent);
+    intent.key = "b/x".to_string();
+    let moved = get(&context, space, row.clone()).await.unwrap();
+    assert_eq!(ResultIntent::from_bytes(&moved).unwrap(), intent);
+
+    intent.state = IntentState::Closing {
+        version_id: Some(version_id),
+    };
+    put(&context, space, row, intent.to_bytes().unwrap()).await;
+    let refused = drive(rename("b/", "c/"), &context).await;
+    assert!(
+        matches!(refused, Err(RenameError::Conflict(_))),
+        "{refused:?}"
+    );
+}

@@ -310,3 +310,45 @@ async fn invalid_plan_refused() {
     let mut preview = RemapPreviewOperation::new(&bad, &scope(&access), (None, None, 1));
     assert!(matches!(preview.first(), Err(RenameError::Invalid(_))));
 }
+
+// A release keeps only the keys that it covers, and one whose crate is gone keeps none.
+#[tokio::test]
+async fn releases_keep_keys() {
+    use crate::s3::bucket::rename::tests::put;
+    use aruna_core::keyspaces::BUCKET_RELEASE_KEYSPACE;
+    use aruna_core::structs::storage::bucket_metadata::{
+        ReleasePointer, release_key, release_marker,
+    };
+
+    let (_directory, context) = setup().await;
+    let access = load(&context).await;
+    let scope = scope(&access);
+    let (current, gone) = (Ulid::from_parts(10, 1), Ulid::from_parts(10, 2));
+    for key in ["db/a.faa.gz", "x/b.faa.gz", "db/release.json"] {
+        object(&context, key, &[current], false).await;
+    }
+    let space = BUCKET_RELEASE_KEYSPACE;
+    let marker = gone.to_bytes().to_vec();
+    put(&context, space, release_marker(BUCKET), marker).await;
+    for (id, prefix) in [(current, "db/"), (gone, "")] {
+        let release = ReleasePointer {
+            key: "db/release.json".to_string(),
+            label: "1".to_string(),
+            prefix: prefix.to_string(),
+        };
+        let row = release.to_bytes().unwrap();
+        put(&context, space, release_key(BUCKET, id), row).await;
+    }
+    let plan = RemapPlan {
+        subfolders: true,
+        ..plan()
+    };
+    begin(&context, u64::MAX).await;
+    let (page, job) = step(&context, &plan, &scope).await;
+    assert_eq!(page.waiting, None);
+    assert_eq!((job.done, job.skipped), (1, 1));
+    let left = get(&context, BLOB_HEAD_KEYSPACE, head_key("db/a.faa.gz")).await;
+    assert!(left.is_some());
+    let moved = get(&context, BLOB_HEAD_KEYSPACE, head_key("x/b.faa.gz")).await;
+    assert!(moved.is_none());
+}
