@@ -3,11 +3,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::admin_events::{OldOutboxEvent, OldOutboxRecord, OpenCause};
+use super::admin_events::{OldOutboxEvent, OldOutboxRecord};
 use super::compare::OpenShards;
 use super::earlier_rows::read_facts;
 use super::events::EventReader;
-use super::registers::{REGISTER_SPACES, RegisterWrite, counting_writes, writer_view};
 use super::release::Release;
 use super::rows::{Fate, NewRows, OldNode, RowError, Run, decode};
 use aruna_core::admin_documents::AdminDocumentTarget;
@@ -47,6 +46,10 @@ use aruna_core::sync_checks::{
     check_vault_record, validate_link, validate_node_upsert, validate_pid_mapping,
     validate_policy_document, validate_usage_upsert, validate_watch_delete,
     validate_watch_interest, validate_watch_upsert,
+};
+use aruna_ops_identity::migrated::part::OpenCause;
+use aruna_ops_identity::migrated::registers::{
+    REGISTER_SPACES, RegisterWrite, counting_writes, writer_view,
 };
 use aruna_ops_identity::sync::outbox::record::{new_identified_record, outbox_write_entry};
 use commonstorage::backup::BackupError;
@@ -638,7 +641,7 @@ impl<'a> Announcer<'a> {
                 let old = announcer.old;
                 let write = RegisterWrite::read(announcer.realm, (space, value), |key| {
                     let row = old.get(SYNC_REVISION_KEYSPACE, key)?;
-                    Ok(row.map(|row| row.to_vec()))
+                    Ok::<_, RowError>(row.map(|row| row.to_vec()))
                 });
                 writes.push(write?);
                 Ok(())

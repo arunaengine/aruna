@@ -31,7 +31,7 @@ fn decode_error(name: &str, key: &[u8], error: impl std::fmt::Display) -> Explor
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::tests::fixtures::open_database;
     use aruna_core::structs::identity::realm::RealmId;
     use commonstorage::{KeyspaceOptions, Readable};
@@ -40,7 +40,7 @@ mod tests {
 
     const REALM: RealmId = RealmId([3u8; 32]);
 
-    pub(super) fn write(path: &Path, keyspace: &str, entries: Vec<(&[u8], Vec<u8>)>) {
+    pub(crate) fn write(path: &Path, keyspace: &str, entries: Vec<(&[u8], Vec<u8>)>) {
         let db = open_database(path);
         let keyspace = db.keyspace(keyspace, KeyspaceOptions::default()).unwrap();
         let mut txn = db.transaction().unwrap();
@@ -50,7 +50,7 @@ mod tests {
         txn.commit().unwrap();
     }
 
-    pub(super) fn read(path: &Path, keyspace: &str) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    pub(crate) fn read(path: &Path, keyspace: &str) -> BTreeMap<Vec<u8>, Vec<u8>> {
         let db = open_database(path);
         let keyspace = db.keyspace(keyspace, KeyspaceOptions::default()).unwrap();
         db.snapshot()
@@ -62,7 +62,7 @@ mod tests {
             .collect()
     }
 
-    pub(super) fn node_state(path: &Path) {
+    pub(crate) fn node_state(path: &Path) {
         use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
         use aruna_core::structs::identity::node_state::{
             BootOrigin, PersistedNodeIdentity, PersistedNodeState, PersistedNodeStatus,

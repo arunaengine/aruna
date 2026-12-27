@@ -4,13 +4,14 @@
 
 use std::time::{Duration, Instant};
 
-use aruna_api::monitoring::Readiness;
+use aruna_api::monitoring::{Readiness, StartWait};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::node::state::hold_row;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_ops_data::timer::TimerMemory;
+use aruna_ops_identity::shard::restore::RestoreTopicsOperation;
 use aruna_ops_work::node::outbox::rotation_run::RotationRunOperation;
 use aruna_ops_work::node::start_hold::{StartGap, StartHoldOperation};
 use aruna_runner::driver::{DriverContext, drive};
@@ -36,7 +37,7 @@ pub(crate) async fn note_hold(driver_ctx: &DriverContext, readiness: &Readiness)
         answer,
         Event::Storage(StorageEvent::ReadResult { value: None, .. })
     );
-    readiness.set_waiting(!is_free);
+    readiness.set_waiting((!is_free).then_some(StartWait::Restored));
 }
 
 /// Returns once the node may open its ports, or once `stop` was requested.
@@ -65,11 +66,21 @@ pub(crate) async fn await_start(
         };
         match gap {
             Ok(None) => {
-                readiness.set_waiting(false);
+                readiness.set_waiting(None);
                 info!("The restored node caught up with the other nodes and opens its ports");
                 return;
             }
             Ok(Some(gap)) => {
+                // Others can only begin a history with the answer of this node, and some only this
+                // node begins.
+                let restore = RestoreTopicsOperation::new(node_id, realm_id);
+                let restored = tokio::select! {
+                    _ = stop.cancelled() => return,
+                    restored = drive(restore, driver_ctx) => restored,
+                };
+                if let Err(error) = restored {
+                    warn!(error = %error, "The topics of the restored node are not ready");
+                }
                 // A change of this node that nobody has yet keeps its shard different, so it goes
                 // out now. Its timer runs only once the ports are open.
                 if matches!(gap, StartGap::Shards(_)) {

@@ -3,8 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::rows::{RowError, decode};
-use crate::migrate::refused;
+use super::{DecisionError, refused};
+use crate::secrets::owner::WriterView;
 use aruna_core::document::{DocumentChange, DocumentTarget};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
@@ -19,40 +19,50 @@ use aruna_core::storage_entries::sync_revision_key;
 use aruna_core::structs::execution::setting::SettingChannel;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::sync_checks::validate_register_upsert;
-use aruna_ops_identity::secrets::owner::WriterView;
-use commonstorage::backup::BackupError;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use ulid::Ulid;
 
 /// The keyspaces of the writes.
-pub(super) const REGISTER_SPACES: [&str; 3] = [
+pub const REGISTER_SPACES: [&str; 3] = [
     OWNER_SECRETS_KEYSPACE,
     EMAIL_SETTINGS_KEYSPACE,
     WEBHOOK_SETTINGS_KEYSPACE,
 ];
 
-/// One stored write, without what it seals.
+/// One stored write.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(super) struct RegisterWrite {
-    pub(super) target: DocumentTarget,
+pub struct RegisterWrite {
+    pub target: DocumentTarget,
     /// The secret or setting it belongs to, as an operator knows it.
-    pub(super) name: String,
+    pub name: String,
     /// Only a secret has more than one register.
     secret: Option<SecretDocument>,
     stamp: RegisterStamp,
-    /// The hash of the stored bytes.
-    pub(super) hash: [u8; 32],
+    /// The stored bytes, with what they seal.
+    pub value: Vec<u8>,
     /// Its revision, without which its author cannot announce it.
-    pub(super) change: Option<DocumentChange>,
+    pub change: Option<DocumentChange>,
 }
 
 impl RegisterWrite {
     /// Reads the row `value` of the keyspace `space`. `revision` looks up a row of the revisions.
-    pub(super) fn read(
+    pub fn read<E: From<DecisionError>>(
         realm_id: RealmId,
         (space, value): (&str, &[u8]),
-        revision: impl FnOnce(&[u8]) -> Result<Option<Vec<u8>>, BackupError>,
-    ) -> Result<Self, RowError> {
+        revision: impl FnOnce(&[u8]) -> Result<Option<Vec<u8>>, E>,
+    ) -> Result<Self, E> {
+        let mut write = Self::of_row(realm_id, (space, value))?;
+        if let Some(row) = revision(&sync_revision_key(&write.target))? {
+            let change: DocumentChange = decode(&row)?;
+            validate_register_upsert(&write.target, value, &change).map_err(refused)?;
+            write.change = Some(change);
+        }
+        Ok(write)
+    }
+
+    fn of_row(realm_id: RealmId, (space, value): (&str, &[u8])) -> Result<Self, DecisionError> {
         let (target, name, secret, stamp) = if space == OWNER_SECRETS_KEYSPACE {
             let mut secret: SecretDocument = decode(value)?;
             let target = DocumentTarget::OwnerSecret {
@@ -77,34 +87,33 @@ impl RegisterWrite {
                 true => (SettingChannel::Email, "e-mail"),
                 false => (SettingChannel::Webhook, "webhook"),
             };
-            let head = channel.head(value)?;
+            let head = (channel.head(value)).map_err(|error| refused(error.to_string()))?;
             let name = format!("the {what} setting of user {}", head.owner);
             (channel.target(head.owner, head.id), name, None, head.stamp)
         };
-        let change = revision(&sync_revision_key(&target))?;
-        let change: Option<DocumentChange> = change.map(|row| decode(&row)).transpose()?;
-        if let Some(change) = &change {
-            validate_register_upsert(&target, value, change).map_err(RowError::unreadable)?;
-        }
         Ok(Self {
             target,
             name,
             secret,
             stamp,
-            hash: *blake3::hash(value).as_bytes(),
-            change,
+            value: value.to_vec(),
+            change: None,
         })
     }
 
-    pub(super) fn author(&self) -> NodeId {
+    pub fn author(&self) -> NodeId {
         self.stamp.node_id
+    }
+
+    pub fn write_id(&self) -> Ulid {
+        self.stamp.write_id
     }
 }
 
 /// The writes that count by the settings in `view`, by the name of their secret or setting: the last
 /// create or delete of a secret with the rules and the value of that create, and the last write of a
 /// setting. A delete and a setting that is off count like any other write.
-pub(super) fn counting_writes<'a>(
+pub fn counting_writes<'a>(
     writes: &'a [RegisterWrite],
     view: &WriterView,
 ) -> BTreeMap<&'a str, Vec<&'a RegisterWrite>> {
@@ -141,69 +150,72 @@ pub(super) fn counting_writes<'a>(
 }
 
 /// What a state of the realm settings says about the servers that may write.
-pub(super) fn writer_view(state: &AdminDocumentState) -> WriterView {
+pub fn writer_view(state: &AdminDocumentState) -> WriterView {
     WriterView {
         clock: state.clock.clone(),
         intervals: state.node_intervals(),
     }
 }
 
-/// Refuses servers that do not agree about the writes that count, by their own settings and by the
-/// `joined` ones. A node that joins later gets each write from its author alone, so it could never
-/// learn of a delete that the author lacks, and would show what was deleted.
-pub(super) fn check_agreed(
-    servers: &[(NodeId, WriterView, &[RegisterWrite])],
-    joined: &WriterView,
-) -> Result<(), BackupError> {
-    let known: Vec<_> = servers
-        .iter()
-        .map(|(_, view, writes)| {
-            (
-                counting_writes(writes, view),
-                counting_writes(writes, joined),
-            )
-        })
-        .collect();
-    let names: BTreeSet<&str> = known
-        .iter()
-        // One that waits for a part of the settings counts nowhere yet, only once they are joined.
-        .flat_map(|(own, joined)| own.keys().chain(joined.keys()).copied())
-        .collect();
-    let mut open = Vec::new();
-    for name in names {
-        let first = known.first().and_then(|(own, _)| own.get(name));
-        let is_same = |(own, joined): &(BTreeMap<_, _>, BTreeMap<_, _>)| {
-            own.get(name) == first && joined.get(name) == first
-        };
-        let writes = first.into_iter().flatten();
-        let mut lost = writes.filter(|write| {
-            let is_known = servers.iter().any(|(node, ..)| *node == write.author());
-            !is_known || write.change.is_none()
-        });
-        if !known.iter().all(is_same) {
-            open.push(format!(
-                "{name}: the servers do not hold the same last writes"
-            ));
-        } else if let Some(write) = lost.next() {
-            let author = write.author();
-            open.push(format!(
-                "{name}: only node {author} may announce it, which is not in the realm or lacks its \
-                 revision"
-            ));
-        }
-    }
-    match open.is_empty() {
-        true => Ok(()),
-        false => Err(refused(format!(
-            "a server that joins later could show an older or deleted value of these secrets and \
-             settings:\n- {}\nStart all nodes of the old release again until they agree. If that does \
-             not help, write each of them there once more, and create a deleted secret again before \
-             you delete it",
-            open.join("\n- ")
-        ))),
-    }
+/// What a decision does with the writes of all servers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettledWrites {
+    /// The writes that count and that some server lacks.
+    pub stored: Vec<RegisterWrite>,
+    /// Older writes that every server deletes, since a server that joins later could take one of
+    /// them for the last.
+    pub dropped: Vec<DocumentTarget>,
+    /// What an operator has to know, one line for each secret or setting.
+    pub told: Vec<String>,
 }
 
-#[cfg(test)]
-#[path = "registers_tests.rs"]
-mod tests;
+/// Finds the last writes of all `servers` by the `joined` settings, so that each server gets them.
+/// A server that joins later gets each write from its author alone. Where the author cannot announce
+/// the last one any more, the older ones go, so that nobody ever shows them again.
+pub fn settle_writes(servers: &[(NodeId, &[RegisterWrite])], joined: &WriterView) -> SettledWrites {
+    let mut writes: BTreeMap<Vec<u8>, RegisterWrite> = BTreeMap::new();
+    for write in servers.iter().flat_map(|(_, writes)| *writes) {
+        let known = writes.entry(sync_revision_key(&write.target).to_vec());
+        let known = known.or_insert_with(|| write.clone());
+        if known.change.is_none() {
+            known.change.clone_from(&write.change);
+        }
+    }
+    let writes: Vec<_> = writes.into_values().collect();
+    let holds = |server: &[RegisterWrite], write: &RegisterWrite| {
+        let mut held = server.iter().filter(|held| held.target == write.target);
+        held.next().is_some_and(|held| held.change.is_some())
+    };
+    let mut settled = SettledWrites::default();
+    for (name, last) in counting_writes(&writes, joined) {
+        let is_announced = |write: &&RegisterWrite| {
+            let mut author = servers.iter().filter(|(node, _)| *node == write.author());
+            author.any(|(_, server)| holds(server, write))
+        };
+        if !last.iter().all(is_announced) {
+            let older = writes.iter().filter(|write| write.name == name);
+            let older = older.filter(|write| !last.contains(write));
+            settled
+                .dropped
+                .extend(older.map(|write| write.target.clone()));
+            settled.told.push(format!(
+                "{name}: the server that wrote it last is gone or lost its note about it, so a \
+                 server that joins later does not get it. Save it once more"
+            ));
+        }
+        for write in last {
+            if !servers.iter().all(|(_, server)| holds(server, write)) {
+                settled.stored.push(write.clone());
+            }
+        }
+    }
+    settled
+}
+
+fn decode<T: DeserializeOwned>(row: &[u8]) -> Result<T, DecisionError> {
+    match postcard::take_from_bytes(row) {
+        Ok((value, [])) => Ok(value),
+        Ok(_) => Err(refused("a row is too long".to_string())),
+        Err(error) => Err(refused(error.to_string())),
+    }
+}

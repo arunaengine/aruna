@@ -15,49 +15,21 @@ use aruna_core::reducer::paths::operation_paths;
 use aruna_core::storage_entries::reducer_state_key;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::placement::record::PlacementRef;
-use aruna_core::user::id::UserId;
+use aruna_ops_identity::migrated::part::{OpenCause, OpenChange};
 use commonstorage::backup::BackupError;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
-/// A change that did not reach every node. The decided state has to hold it, or it is shown.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct OpenChange {
-    pub(super) target: AdminDocumentTarget,
-    pub(super) event_id: Ulid,
-    /// The node that made the change, and its number there.
-    pub(super) node_id: NodeId,
-    pub(super) sequence: u64,
-    pub(super) user_id: UserId,
-    /// The kind of the change, and the places it sets, without their values.
-    pub(super) kind: String,
-    pub(super) paths: Vec<String>,
-    pub(super) cause: OpenCause,
-}
-
-/// Why a change is open on this node.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum OpenCause {
-    /// No other node is known to have it. The node that made it has taken it in.
-    Unsent,
-    /// This node received it and never took it in, such as when an earlier change is missing.
-    Unapplied,
-    /// This node refused it, for this reason.
-    Refused { reason: String, seen: bool },
-    /// This node waits for the node that published it to join the realm.
-    Waiting,
-}
-
 /// A change as release 3.0.0-alpha.159 stored it. Its author signed this form, so nobody converts it.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct OldAdminEvent {
     pub(super) event_id: Ulid,
     pub(super) target: AdminDocumentTarget,
     pub(super) origin_node_id: NodeId,
     pub(super) origin_seq: u64,
-    _observed: AdminDocumentClock,
+    pub(super) observed: AdminDocumentClock,
     pub(super) actor: Actor,
-    op: AdminDocumentOperation,
+    pub(super) op: AdminDocumentOperation,
 }
 
 impl OldAdminEvent {
@@ -102,11 +74,8 @@ impl OldAdminEvent {
 }
 
 /// A row of the old document outbox, as the first step of the migration leaves it.
-#[derive(Clone, Debug, Deserialize)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "a row is read whole, so that nothing follows it")
-)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename = "DocumentOutboxRecord")]
 pub(super) struct OldOutboxRecord {
     pub(super) outbox_id: Ulid,
     pub(super) node_id: NodeId,
@@ -120,7 +89,7 @@ pub(super) struct OldOutboxRecord {
     pub(super) incarnation: Option<Ulid>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) enum OldOutboxEvent {
     Upsert {
         bytes: Vec<u8>,
@@ -128,7 +97,7 @@ pub(super) enum OldOutboxEvent {
     },
     AdminOperation {
         event: Box<OldAdminEvent>,
-        _origin_signature: Option<iroh::Signature>,
+        origin_signature: Option<iroh::Signature>,
     },
     Delete {
         change: DocumentChange,

@@ -8,6 +8,7 @@
 )]
 
 use crate::migrate::release::Release;
+use aruna_core::id::NodeId;
 use clap::{Parser, Subcommand, ValueEnum};
 use commonstorage::DatabaseKind;
 use std::path::PathBuf;
@@ -171,39 +172,51 @@ pub enum Commands {
         #[arg(long)]
         craqle_path: Option<PathBuf>,
     },
-    /// Bring a stopped node of an old release into a new folder and compare every row. First run
-    /// `migrate` of the image built from a7e94a903a, which changes the old folder: keep a copy from
-    /// before it. This command changes no row there, but the database can tidy its files.
+    /// Bring a stopped node of release 3.0.0-alpha.159, 3.0.0-alpha.231 or 3.0.0-alpha.232 to this
+    /// one and compare every row. The old node goes into `before-migration` in its folder. After a
+    /// kill, run it again.
     Migrate {
-        /// Folder of the stopped node (`DATABASE_DIR`, formerly `STORAGE_PATH`).
+        /// Folder of the stopped node. Without it, the settings of the node name all folders
+        /// (`DATABASE_DIR`, `CRAQLE_STORAGE_PATH`, `DOCUMENT_SYNC_STORAGE_PATH`).
+        database_dir: Option<PathBuf>,
+        /// Write the new node into this new folder and leave the old one as it is, for example on
+        /// another disk. You then have to give the new folder the place of the old one.
         #[arg(long)]
-        from: PathBuf,
-        /// New folder of the node; it must not exist, but its parent must.
-        #[arg(long, required_unless_present = "dry_run")]
         to: Option<PathBuf>,
-        /// Metadata folder (`CRAQLE_STORAGE_PATH`); defaults to `<from>/craqle`.
+        /// Database of the new node: `fjall` or `sqlite`; defaults to `ARUNA_DATABASE`.
+        #[arg(long)]
+        database: Option<DatabaseKind>,
+        /// Metadata folder of the old node; defaults to `<database_dir>/craqle`.
         #[arg(long)]
         craqle_path: Option<PathBuf>,
-        /// Document sync database (`DOCUMENT_SYNC_STORAGE_PATH`); defaults to
-        /// `<from>/document-sync`.
+        /// Document sync database of the old node; defaults to `<database_dir>/document-sync`.
         #[arg(long)]
         sync_path: Option<PathBuf>,
         /// List of the shards whose holders differ, which `compare` made from the present files of
-        /// all nodes. Without it this node announces its documents in every shard as if the holders
-        /// differed. A node of a realm with others needs it if a dataset was deleted there.
+        /// all nodes. It only saves work in a large realm: without it this node announces its
+        /// documents in every shard.
         #[arg(long)]
         open_shards: Option<PathBuf>,
         /// Release that wrote the data. The data shows the later one by itself, except for a server
         /// that never started completely.
         #[arg(long)]
         release: Option<Release>,
+        /// Go on without this server, also on a migrated node that still waits. Only for one that is
+        /// switched off for good: if it runs on, its users keep rights that end elsewhere. It can only
+        /// join again as a new server. Repeat the option for more.
+        #[arg(long, value_name = "NODE_ID")]
+        without: Vec<NodeId>,
+        /// Leave job attempts on outside executors behind. Their jobs are deleted, so nobody ends or
+        /// cleans them up afterwards.
+        #[arg(long)]
+        abandon_attempts: bool,
         /// Read everything, write nothing and name each row that cannot be migrated.
         #[arg(long)]
         dry_run: bool,
     },
     /// Read a stopped node completely, before or after `migrate`, and write what it holds into a file
     /// for `compare`. Refuses what it does not know, and tells what of release 3.0.0-alpha.232 stops
-    /// the migration or gets lost. It changes no row, but the database can tidy its files.
+    /// the migration or gets lost.
     Check {
         /// Folder of the stopped node (`DATABASE_DIR`, formerly `STORAGE_PATH`).
         #[arg(long)]
@@ -245,12 +258,6 @@ pub enum Commands {
         /// all nodes, so the file for `migrate` is only written once somebody has agreed.
         #[arg(long)]
         confirm: Option<String>,
-    },
-    /// Decide over the rights, users and settings of a realm whose nodes were all migrated. No
-    /// node starts before that: `export` on every node, `decide` on one, `take` on every node.
-    Realm {
-        #[command(subcommand)]
-        command: RealmCommands,
     },
     Iroh {
         #[command(subcommand)]
@@ -314,46 +321,6 @@ pub enum SqlFormat {
     Table,
     Json,
     Csv,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum RealmCommands {
-    /// Write what a migrated node holds of the rights, users, groups and settings into a file for
-    /// `decide`. The file holds personal data and sealed secrets.
-    Export {
-        /// Folder of the stopped node after `migrate`.
-        #[arg(long)]
-        database_path: PathBuf,
-        /// New file for the result.
-        #[arg(long)]
-        output: PathBuf,
-    },
-    /// Join the files of all nodes and sign the result with the key of the realm. Prints every
-    /// difference between the nodes first, and writes nothing until the list is confirmed.
-    Decide {
-        /// Folder of the stopped management node that decides.
-        #[arg(long)]
-        database_path: PathBuf,
-        /// The files that `export` wrote, one of each node.
-        #[arg(required = true)]
-        files: Vec<PathBuf>,
-        /// New file for the result.
-        #[arg(long)]
-        output: PathBuf,
-        /// The code that this command printed below the list of differences.
-        #[arg(long)]
-        confirm: Option<String>,
-    },
-    /// Write the decided documents into a node. It can start once every node of the realm has taken
-    /// them. A run that is stopped changes nothing.
-    Take {
-        /// Folder of the stopped node after `export`.
-        #[arg(long)]
-        database_path: PathBuf,
-        /// The file that `decide` wrote.
-        #[arg(long)]
-        cut: PathBuf,
-    },
 }
 
 #[derive(Subcommand, Debug)]

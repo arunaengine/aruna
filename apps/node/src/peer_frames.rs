@@ -8,10 +8,11 @@ use std::sync::Arc;
 use crate::inbound_frames;
 use aruna_blob::native;
 use aruna_core::alpn::Alpn;
+use aruna_core::document::ShardTransportMessage;
 use aruna_core::heartbeat::{HEARTBEAT_IO_TIMEOUT, MAX_HEARTBEAT_BYTES};
 use aruna_core::id::NodeId;
 use aruna_core::structs::execution::notification::NotificationTransportMessage;
-use aruna_ops_identity::shard::incoming::ManifestAnswer;
+use aruna_ops_identity::shard::incoming::{ManifestAnswer, ServeManifestOperation};
 use aruna_ops_work::triggers::{PeerAnswer, PeerFailure, PeerInput, PeerRequest};
 use aruna_p2p::NetHandle;
 use aruna_p2p::heartbeat::HeartbeatSlot;
@@ -20,9 +21,10 @@ use aruna_p2p::notification::{
     close_stream, drain_request, read_frame, write_frame, write_message,
 };
 use aruna_p2p::shard_manifest::{
-    close_shard_stream, read_manifest_request, write_manifest, write_rejection,
+    close_shard_stream, read_manifest_request, write_manifest, write_migrated_page, write_rejection,
 };
 use aruna_p2p::streams::BiStream;
+use aruna_runner::driver::{DriverContext, drive};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, error, warn};
 
@@ -152,6 +154,30 @@ async fn read_metadata(
     })
 }
 
+/// Answers another node that asks for a page of this migrated one. Any other request of the shard
+/// protocol gets no answer.
+pub(crate) async fn serve_page(context: &DriverContext, mut stream: BiStream, peer: NodeId) {
+    let Some(net_handle) = context.net_handle.as_ref() else {
+        return;
+    };
+    let message = match read_manifest_request(&mut stream).await {
+        Ok(message @ ShardTransportMessage::MigratedPage { .. }) => message,
+        _ => return,
+    };
+    let local = (net_handle.node_id(), *net_handle.realm_id());
+    let operation = ServeManifestOperation::new(local, peer, message);
+    let written = match drive(operation, context).await {
+        Ok(ManifestAnswer::MigratedPage(page)) => write_migrated_page(&mut stream, page).await,
+        Ok(ManifestAnswer::Reject(reason)) => write_rejection(&mut stream, reason).await,
+        Ok(ManifestAnswer::Manifest(_)) => Ok(()),
+        Err(error) => write_rejection(&mut stream, error.to_string()).await,
+    };
+    close_shard_stream(&mut stream).await;
+    if let Err(error) = written {
+        debug!(%peer, %error, "A page of this migrated node was not sent");
+    }
+}
+
 /// Writes the answer of one converted protocol in its framing and closes the stream.
 pub(crate) async fn write_peer(
     input: &PeerInput,
@@ -177,6 +203,9 @@ pub(crate) async fn write_peer(
             let written = match answer {
                 Ok(PeerAnswer::Manifest(ManifestAnswer::Manifest(manifest))) => {
                     write_manifest(&mut stream, &manifest).await
+                }
+                Ok(PeerAnswer::Manifest(ManifestAnswer::MigratedPage(page))) => {
+                    write_migrated_page(&mut stream, page).await
                 }
                 Ok(PeerAnswer::Manifest(ManifestAnswer::Reject(reason))) => {
                     write_rejection(&mut stream, reason).await

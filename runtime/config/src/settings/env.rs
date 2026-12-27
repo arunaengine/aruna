@@ -251,6 +251,20 @@ pub(super) fn optional_nonempty_env(
     }
 }
 
+/// The value of `key`, or that of `old`, the name of this setting in release 3.0.0-alpha.159.
+pub(super) fn renamed_env(
+    env: &dyn SettingsEnv,
+    key: &'static str,
+    old: &'static str,
+) -> Option<String> {
+    let value = |key| env.var(key).filter(|value| !value.trim().is_empty());
+    value(key).or_else(|| {
+        let value = value(old)?;
+        tracing::warn!("{old} is named {key} now. The old name still works");
+        Some(value)
+    })
+}
+
 pub(super) fn required_nonempty_env(
     env: &dyn SettingsEnv,
     key: &'static str,

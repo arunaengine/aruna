@@ -6,12 +6,10 @@
 use super::announce::listed_placement;
 use super::announce::tests::nodes::{check_folder, meet, wait_until, write_rows};
 use super::compare::Comparison;
-use super::decide::tests::decided_by;
-use super::export::tests::states_of;
+use super::meeting_tests::{decided_by, take};
 use super::peer_tests::Peer;
 use super::rows::decode;
-use super::take::tests::replace_saves;
-use super::take::{TakeRequest, take_decision};
+use super::take_tests::replace_saves;
 use super::tests::OldFolder;
 use super::{MigrateRequest, migrate};
 use crate::bundle::tests::insert;
@@ -218,18 +216,12 @@ fn decided_moves_agree() {
 
     let (nodes, cut) = decided_by(folders.map(|folder| {
         assert_eq!(folder.run(false).unwrap().problems, Vec::<String>::new());
-        states_of(folder)
+        folder
     }));
-    for (folder, _) in &nodes {
-        let request = TakeRequest {
-            database_path: folder.to.clone(),
-            cut: cut.clone(),
-        };
-        runtime.block_on(take_decision(request)).unwrap();
+    for folder in &nodes {
+        runtime.block_on(take(&folder.to, &cut)).unwrap();
     }
-    let files = nodes
-        .iter()
-        .flat_map(|(folder, _)| [&folder.from, &folder.to]);
+    let files = nodes.iter().flat_map(|folder| [&folder.from, &folder.to]);
     let files: Vec<_> = files.map(|folder| check_folder(folder)).collect();
     let found = Comparison::read(&files).unwrap();
     let gone = format!("group {group_id}: gone on new by the decision of the realm");
@@ -263,18 +255,14 @@ fn former_holder_marks() {
     }
     let (nodes, cut) = decided_by(folders.map(|folder| {
         assert_eq!(folder.run(false).unwrap().problems, Vec::<String>::new());
-        states_of(folder)
+        folder
     }));
-    for (folder, _) in &nodes {
-        let request = TakeRequest {
-            database_path: folder.to.clone(),
-            cut: cut.clone(),
-        };
-        runtime.block_on(take_decision(request)).unwrap();
+    for folder in &nodes {
+        runtime.block_on(take(&folder.to, &cut)).unwrap();
     }
     // The first node is out of the shard, but its report of before names no number. So it has no
     // limit, and whatever it wrote goes on to count.
-    for (folder, _) in &nodes {
+    for folder in &nodes {
         let settings = Settings::of(&node_rows(&folder.to));
         let moves = settings.state.materialized_transitions();
         let mut last = moves
@@ -286,9 +274,7 @@ fn former_holder_marks() {
     }
     let vault = format!("vault {}: ", first.user_id);
     let compared = || {
-        let files = nodes
-            .iter()
-            .flat_map(|(folder, _)| [&folder.from, &folder.to]);
+        let files = nodes.iter().flat_map(|folder| [&folder.from, &folder.to]);
         let files: Vec<_> = files.map(|folder| check_folder(folder)).collect();
         let found = Comparison::read(&files).unwrap();
         [found.expected, found.differences].map(|mut texts| {
@@ -299,7 +285,7 @@ fn former_holder_marks() {
     let marked = format!("{vault}changed on new by the decision of the realm");
     assert_eq!(compared(), [vec![marked], Vec::new()]);
 
-    let database = open_database(&nodes[0].0.to);
+    let database = open_database(&nodes[0].to);
     let user = first.user_id.to_storage_key();
     for space in [VAULT_RETIRED_KEYSPACE, USER_KEY_KEYSPACE] {
         let rows = database.keyspace(space, KeyspaceOptions::default());
@@ -358,22 +344,21 @@ fn new_holder_learns() {
         let request = MigrateRequest {
             from: folder.from.clone(),
             to: Some(folder.to.clone()),
+            database: named_kind(),
             craqle_path: None,
             sync_path: None,
             open_shards: Some(path.clone()),
+            without: Default::default(),
+            abandon_attempts: false,
             dry_run: false,
         };
         let output = migrate(&request, |_| Ok(u64::MAX)).unwrap();
         assert_eq!(output.problems, Vec::<String>::new());
-        states_of(folder)
+        folder
     }));
-    let mut roots = nodes.each_ref().map(|(folder, _)| folder.to.clone());
+    let mut roots = nodes.each_ref().map(|folder| folder.to.clone());
     for root in &roots {
-        let request = TakeRequest {
-            database_path: root.clone(),
-            cut: cut.clone(),
-        };
-        runtime.block_on(take_decision(request)).unwrap();
+        runtime.block_on(take(root, &cut)).unwrap();
     }
     let mut held = node_rows(&roots[1]);
     let git = listed.iter().map(|(_, target)| {

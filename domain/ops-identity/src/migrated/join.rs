@@ -2,8 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::admin_events::{OpenCause, OpenChange};
-use super::export::NodeStates;
+use super::part::{NodePart, OpenCause, OpenChange};
+use super::{DecisionError, refused};
 use aruna_core::admin_documents::{AdminDocumentTarget, AdminRoleDefinition};
 use aruna_core::document::DocumentTarget;
 use aruna_core::id::NodeId;
@@ -21,38 +21,32 @@ use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::types::RoleId;
 use aruna_core::user::id::UserId;
 use aruna_core::user::validation::DEACTIVATED_ATTRIBUTE;
-use commonstorage::backup::BackupError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 use ulid::Ulid;
 
 /// What the realm has to agree to before its decision counts.
 #[derive(Debug, Default, PartialEq)]
-pub(super) struct Differences {
+pub struct Differences {
     /// Rights that will count everywhere, although a node had refused them.
-    pub(super) refused: Vec<String>,
-    pub(super) others: Vec<String>,
+    pub refused: Vec<String>,
+    pub others: Vec<String>,
     /// Changes that did not reach every node and that the result does not hold either.
-    pub(super) lost: Vec<String>,
+    pub lost: Vec<String>,
     /// What the decision adds, such as a missing definition of a role.
-    pub(super) added: Vec<String>,
+    pub added: Vec<String>,
 }
 
 impl Differences {
-    pub(super) fn is_empty(&self) -> bool {
-        let lists = [&self.refused, &self.others, &self.lost, &self.added];
-        lists.iter().all(|list| list.is_empty())
-    }
-
     /// Compares one joined document with what each node holds of it. The `result` also knows the
     /// definitions of its roles, so it tells who is assigned in the end.
     pub(super) fn compare(
         &mut self,
         joined: &AdminDocumentState,
         result: &AdminDocumentState,
-        nodes: &[NodeStates],
+        nodes: &[NodePart],
         config: &RealmConfigDocument,
-    ) -> Result<(), BackupError> {
+    ) -> Result<(), DecisionError> {
         let target = sync_target(&joined.target);
         let document = document_name(joined);
         let key = reducer_state_key(&joined.target);
@@ -127,7 +121,7 @@ impl Differences {
         }
         if keepers.is_empty() {
             let reason = "is on no node afterwards, since its shard has no holder in this realm";
-            return Err(crate::migrate::refused(format!("{document} {reason}")));
+            return Err(super::refused(format!("{document} {reason}")));
         }
         if !leaving.is_empty() {
             let (nodes, keepers) = (listed(&leaving), listed(&keepers));
@@ -164,7 +158,7 @@ impl Differences {
     }
 
     /// Looks for each change that did not reach every node in the document it belongs to.
-    pub(super) fn find_lost(&mut self, joined: &[AdminDocumentState], nodes: &[NodeStates]) {
+    pub(super) fn find_lost(&mut self, joined: &[AdminDocumentState], nodes: &[NodePart]) {
         let mut open: BTreeMap<Ulid, (&OpenChange, BTreeSet<String>)> = BTreeMap::new();
         for change in nodes.iter().flat_map(|node| &node.open_changes) {
             let (_, causes) = (open.entry(change.event_id)).or_insert((change, BTreeSet::new()));
@@ -220,17 +214,17 @@ impl Display for Differences {
 }
 
 /// Whether `node` keeps the document: those of the whole realm, and those of its own shards.
-pub(super) fn holds(
+pub fn holds(
     config: &RealmConfigDocument,
     target: &DocumentTarget,
     node: NodeId,
-) -> Result<bool, BackupError> {
+) -> Result<bool, DecisionError> {
     if !target.uses_shard_topic() {
         return Ok(true);
     }
     let placement = target_placement_ref(config, target, Default::default());
     let holders = try_resolve_holders(config, &placement);
-    Ok((holders.map_err(std::io::Error::other)?).contains(&node))
+    Ok((holders.map_err(|error| refused(error.to_string()))?).contains(&node))
 }
 
 /// The document as a person knows it.

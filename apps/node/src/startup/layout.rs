@@ -7,13 +7,15 @@ use aruna_config::settings::Settings;
 use aruna_core::calls::IoError;
 use aruna_core::errors::StorageError;
 use aruna_core::keyspaces::{
-    METADATA_INDEX_KEYSPACE, NODE_STATE_KEYSPACE, RECENT_INDEX_KEYSPACE, RETIRED_KEYSPACES,
+    GRAPH_SPACE_PREFIX, METADATA_INDEX_KEYSPACE, RECENT_INDEX_KEYSPACE, RETIRED_KEYSPACES,
 };
-use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, MIGRATION_ROW, REFUSED_EXIT_CODE};
+use aruna_core::structs::identity::node_layout::{
+    LAYOUT_NUMBER, NEW_NODE, PLACED_NODE, REFUSED_EXIT_CODE,
+};
 use aruna_ops_identity::node_layout::{CheckLayoutOperation, LayoutError, LayoutStart};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_storage::storage::handle::StorageHandle;
-use commonstorage::{DatabaseKind, KeyspaceOptions};
+use commonstorage::{Database, DatabaseKind, KeyspaceOptions};
 use std::path::{Path, PathBuf};
 use tracing::{error, info};
 
@@ -26,6 +28,12 @@ const NO_UPGRADE: &str = "Only data of the releases 3.0.0-alpha.159, 3.0.0-alpha
 /// creates nothing, so a refused start leaves every folder as it was.
 pub(crate) fn check_database(settings: &Settings) -> Result<(), DatabaseRefused> {
     let main = Path::new(&settings.storage_path);
+    if [NEW_NODE, PLACED_NODE]
+        .iter()
+        .any(|name| main.join(name).exists())
+    {
+        return Err(DatabaseRefused::HalfMigrated(absolute(main)));
+    }
     match DatabaseKind::detect(main)? {
         Some(held) if held != settings.database => {
             return Err(DatabaseRefused::Mismatch {
@@ -37,17 +45,26 @@ pub(crate) fn check_database(settings: &Settings) -> Result<(), DatabaseRefused>
         }
         _ => {}
     }
-    match &settings.old_sync_path {
-        Some(folder) if DatabaseKind::detect(folder)?.is_none() => {
-            Err(DatabaseRefused::UnusedFolder(absolute(folder)))
-        }
-        _ => Ok(()),
+    if settings.old_sync_path.is_some() {
+        info!(
+            "DOCUMENT_SYNC_STORAGE_PATH has no effect any more, since the database of DATABASE_DIR \
+             holds the document sync rows"
+        );
     }
+    Ok(())
 }
 
 /// The databases an earlier release kept beside that of the node: its document sync rows and its
-/// metadata graphs. A node that starts without them would lose both.
-pub(crate) fn old_stores(settings: &Settings) -> Result<Vec<PathBuf>, DatabaseRefused> {
+/// metadata graphs. A node that starts without them would lose both, unless its own database
+/// `main` holds them already.
+pub(crate) fn old_stores(
+    settings: &Settings,
+    main: Option<&Database>,
+) -> Result<Vec<PathBuf>, DatabaseRefused> {
+    let names = main.map(Database::keyspace_names).transpose()?;
+    if (names.iter().flatten()).any(|name| name.starts_with(GRAPH_SPACE_PREFIX)) {
+        return Ok(Vec::new());
+    }
     let beside = || Path::new(&settings.storage_path).join("document-sync");
     let sync = settings.old_sync_path.clone().unwrap_or_else(beside);
     let graph = Path::new(&settings.metadata_storage_path).join("store");
@@ -67,10 +84,8 @@ pub(crate) async fn check_layout(
     database_path: &str,
 ) -> Result<(), LayoutRefused> {
     let context = DriverContext::storage_only(storage.clone());
-    let read = holds_rows(storage).and_then(|rows| Ok((rows, open_migration(storage)?)));
-    let checked = match (read, retired_rows(storage)) {
-        (Ok((_, true)), _) => Err(LayoutError::OpenMigration),
-        (Ok((rows, false)), Ok(retired)) => {
+    let checked = match (holds_rows(storage), retired_rows(storage)) {
+        (Ok(rows), Ok(retired)) => {
             let check = CheckLayoutOperation::new(LAYOUT_NUMBER).with_rows(rows);
             drive(check.with_retired(retired), &context).await
         }
@@ -118,11 +133,11 @@ pub enum DatabaseRefused {
         command: String,
     },
     #[error(
-        "DOCUMENT_SYNC_STORAGE_PATH names {}, which holds no database. The node keeps its document \
-         sync rows in the database of DATABASE_DIR now, so the setting has no effect. Remove it.",
+        "The migration of the node in {} was stopped before its end. Run `aruna-doctor migrate` \
+         again, which finishes it.",
         .0.display()
     )]
-    UnusedFolder(PathBuf),
+    HalfMigrated(PathBuf),
     /// A folder that cannot be read or holds two databases.
     #[error(transparent)]
     Unclear(#[from] commonstorage::Error),
@@ -143,8 +158,7 @@ impl LayoutRefused {
         match self.error {
             LayoutError::NeedsMigrate { .. }
             | LayoutError::NeedsNewer { .. }
-            | LayoutError::OldForm { .. }
-            | LayoutError::OpenMigration => REFUSED_EXIT_CODE,
+            | LayoutError::OldForm { .. } => REFUSED_EXIT_CODE,
             LayoutError::NoIdentity | LayoutError::Unreadable(_) | LayoutError::Io(_) => 1,
         }
     }
@@ -184,12 +198,6 @@ impl std::fmt::Display for LayoutRefused {
                  build wrote the rows in `{keyspace}`, and this build would miss documents. \
                  {NO_UPGRADE}"
             ),
-            LayoutError::OpenMigration => write!(
-                f,
-                "The database at {path} was migrated, but its realm has not decided over its \
-                 rights, users and settings yet. Finish the migration with `aruna-doctor`, and \
-                 start no node of the realm before."
-            ),
             LayoutError::NoIdentity => write!(
                 f,
                 "The database at {path} holds rows but neither a node identity nor a storage \
@@ -221,7 +229,7 @@ fn stored_number(error: &LayoutError) -> Option<u32> {
     match error {
         LayoutError::NeedsMigrate { stored, .. } => *stored,
         LayoutError::NeedsNewer { stored, .. } => Some(*stored),
-        LayoutError::OldForm { .. } | LayoutError::OpenMigration => Some(LAYOUT_NUMBER),
+        LayoutError::OldForm { .. } => Some(LAYOUT_NUMBER),
         LayoutError::NoIdentity | LayoutError::Unreadable(_) | LayoutError::Io(_) => None,
     }
 }
@@ -243,22 +251,6 @@ fn holds_rows(storage: &StorageHandle) -> Result<bool, IoError> {
         }
     }
     Ok(false)
-}
-
-/// Whether the doctor migrated this node and a step of the whole realm is still open.
-fn open_migration(storage: &StorageHandle) -> Result<bool, IoError> {
-    let Some(database) = storage.database() else {
-        return Ok(false);
-    };
-    let failed =
-        |error: commonstorage::Error| IoError::Storage(StorageError::ReadError(error.to_string()));
-    match database
-        .existing_keyspace(NODE_STATE_KEYSPACE)
-        .map_err(failed)?
-    {
-        Some(rows) => Ok(rows.get(MIGRATION_ROW).map_err(failed)?.is_some()),
-        None => Ok(false),
-    }
 }
 
 /// The first keyspace with rows of documents that only an earlier build can have written.
@@ -327,7 +319,7 @@ mod tests {
     use super::*;
     use aruna_core::effects::StorageEffect;
     use aruna_core::events::{Event, StorageEvent};
-    use aruna_core::keyspaces::NODE_STATE_KEY;
+    use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
     use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
     use aruna_core::structs::identity::node_layout::{LAYOUT_ROW, encode_layout};
     use aruna_storage::storage::worker::FjallStorage;
@@ -441,22 +433,6 @@ mod tests {
                 let whole = check_layout(&storage, "/data").await.is_ok();
                 assert_eq!(whole, *name == METADATA_INDEX_KEYSPACE, "{name}");
             }
-        }
-    }
-
-    #[tokio::test]
-    async fn refuses_open_migration() {
-        for kind in DatabaseKind::DURABLE {
-            let temp = tempdir().expect("temp dir");
-            let number = encode_layout(LAYOUT_NUMBER).to_vec();
-            let open = (MIGRATION_ROW, b"rights".to_vec());
-            let rows = [(LAYOUT_ROW, number), open];
-            let storage = store_on(*kind, &temp, &rows).await;
-
-            let refused = check_layout(&storage, "/data").await.expect_err("refused");
-
-            assert!(matches!(refused.error, LayoutError::OpenMigration));
-            assert_eq!(refused.exit_code(), REFUSED_EXIT_CODE);
         }
     }
 

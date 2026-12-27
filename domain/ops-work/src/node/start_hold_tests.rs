@@ -216,6 +216,14 @@ fn opens_after_everything() {
                 hold.next(covered(true)),
                 Ok(Next::Call(IoCall::Page { .. }))
             ));
+            // Changes that another node sent meanwhile count too.
+            let again = hold.next(waiting(Vec::new(), None));
+            assert_eq!(again, asks(StartGap::Settings, 2));
+            for _ in 0..3 {
+                hold.next(counted()).unwrap();
+                hold.next(covered(true)).unwrap();
+            }
+            assert_eq!(hold.step, HoldStep::Waiting);
             assert_eq!(hold.next(waiting(Vec::new(), None)), opens());
             hold.step = HoldStep::Stored;
             let waits = hold.next(covered(false));
@@ -229,6 +237,7 @@ fn opens_after_everything() {
 fn waiting_changes_hold() {
     let (mut hold, _) = held(&[(1, RealmNodeKind::Server), (2, RealmNodeKind::Management)]);
     hold.stamp(2 * LONGEST_WAIT_MS);
+    hold.is_last = true;
     let next = Some(Key::from(&b"next"[..]));
     hold.step = HoldStep::Waiting;
     let turn = hold.next(waiting(vec![LONGEST_WAIT_MS], next.clone()));

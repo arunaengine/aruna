@@ -5,13 +5,10 @@
 
 use super::announce::tests::nodes::check_folder;
 use super::compare::Comparison;
-use super::decide::{DecideRequest, decide_realm};
-use super::export::tests::states_of;
 use super::later_rows::OPEN_RUNS;
-use super::registers::REGISTER_SPACES;
+use super::meeting_tests::{decided_by, take};
 use super::release::Release;
 use super::rows::decode;
-use super::take::{TakeRequest, take_decision};
 use super::tests::OldFolder;
 use crate::bundle::tests::insert;
 use crate::copy::tests::node_rows;
@@ -21,6 +18,7 @@ use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
 use aruna_core::plugin_runs::WAITING_EXPIRY_MS;
 use aruna_core::structs::execution::workflow_run::{RunState, WorkflowRunRecord};
 use aruna_core::structs::identity::node_layout::SOURCE_ROW;
+use aruna_ops_identity::migrated::registers::REGISTER_SPACES;
 use aruna_ops_work::plugins::decide::WaitingRow;
 use aruna_ops_work::plugins::waiting::RecheckWaiting;
 use aruna_runner::driver::{DriverContext, drive};
@@ -55,24 +53,14 @@ async fn later_realm_arrives() {
         assert!(announced == 0 || has(&told), "{:?}", output.notes);
         assert!(has("Confirmed by no other node: 0."), "{:?}", output.notes);
         untouched.push(before);
-        states_of(folder)
+        folder
     });
-    let cut = nodes[0].0.to.with_file_name("cut");
-    let request = DecideRequest {
-        database_path: nodes[0].0.to.clone(),
-        files: nodes.iter().map(|(_, file)| file.clone()).collect(),
-        output: cut.clone(),
-        confirm: None,
-    };
-    // The servers agree, so there is nothing to confirm.
-    decide_realm(request).await.unwrap();
+    let (nodes, cut) = decided_by(nodes);
+    // The servers agree, so there is nothing to tell.
+    assert_eq!(cut.payload.report, Vec::<String>::new());
     let mut taken = Vec::new();
-    for ((folder, _), before) in nodes.iter().zip(untouched) {
-        let request = TakeRequest {
-            database_path: folder.to.clone(),
-            cut: cut.clone(),
-        };
-        take_decision(request).await.unwrap();
+    for (folder, before) in nodes.iter().zip(untouched) {
+        take(&folder.to, &cut).await.unwrap();
         let [old, new] = [&folder.from, &folder.to].map(|folder| {
             let mut rows = node_rows(folder);
             rows.retain(|(space, _), _| REGISTER_SPACES.contains(&space.as_str()));
@@ -85,11 +73,11 @@ async fn later_realm_arrives() {
     }
     assert_eq!(differences(&taken), Vec::<String>::new());
     // A server that joins afterwards holds the same, without the note of a release.
-    let main = open_database(&nodes[2].0.to);
+    let main = open_database(&nodes[2].to);
     let state = main.keyspace(NODE_STATE_KEYSPACE, Default::default());
     state.unwrap().remove(SOURCE_ROW).unwrap();
     drop(main);
-    taken[2] = check_folder(&nodes[2].0.to);
+    taken[2] = check_folder(&nodes[2].to);
     assert_eq!(differences(&taken), Vec::<String>::new());
 }
 

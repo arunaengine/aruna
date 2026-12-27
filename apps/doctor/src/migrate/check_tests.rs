@@ -4,9 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::super::compare::{Comparison, OpenShards};
-use super::super::decide::tests::decided;
-use super::super::export::tests::states_of;
-use super::super::take::{TakeRequest, take_decision};
+use super::super::meeting_tests::{decided, take};
 use super::super::tests::OldFolder;
 use super::super::{MigrateRequest, migrate};
 use super::*;
@@ -157,9 +155,12 @@ impl Checked {
         let request = MigrateRequest {
             from: self.old.from.clone(),
             to: Some(to.clone()),
+            database: named_kind(),
             craqle_path: None,
             sync_path: None,
             open_shards: open_shards.or_else(|| self.old.compared()),
+            without: Default::default(),
+            abandon_attempts: false,
             dry_run: false,
         };
         let output = migrate(&request, |_| Ok(u64::MAX)).unwrap();
@@ -235,10 +236,7 @@ fn migrated_node_agrees() {
         assert_eq!(of_kind(&found.expected, "metadata_holders: ").len(), 1);
         assert!(found.to_string().contains("\nYES: "), "{found}");
         let waits = format!("after, this node, {NOT_READY}");
-        assert_eq!(
-            of_kind(&found.notes, "after, this node, not ready"),
-            [waits]
-        );
+        assert_eq!(of_kind(&found.notes, "after, this node, waits"), [waits]);
     }
 }
 
@@ -937,13 +935,9 @@ async fn expects_the_decision() {
         path
     };
     let mut files = Vec::new();
-    for (number, (folder, _)) in nodes.iter().enumerate() {
+    for (number, folder) in nodes.iter().enumerate() {
         files.push(check(&folder.from, format!("before-{number}")));
-        let database_path = folder.to.clone();
-        let cut = cut.clone();
-        take_decision(TakeRequest { database_path, cut })
-            .await
-            .unwrap();
+        take(&folder.to, &cut).await.unwrap();
         files.push(check(&folder.to, format!("after-{number}")));
     }
 
@@ -962,7 +956,7 @@ async fn expects_the_decision() {
 }
 
 /// The whole way of one node: its new rows, what the migration told, and the comparison of the node
-/// before and after it. The realm can decide with the node afterwards.
+/// before and after it.
 fn whole_way(node: Checked) -> (NodeRows, Vec<String>, Comparison) {
     let before = node.check(&node.old.from, "before.json");
     let output = node.old.run(false).unwrap();
@@ -970,8 +964,7 @@ fn whole_way(node: Checked) -> (NodeRows, Vec<String>, Comparison) {
     let after = node.check(&node.old.to, "after.json");
     let found = Comparison::read(&[before, after]).unwrap();
     assert!(found.to_string().contains("\nYES: "), "{found}");
-    let (folder, _) = states_of(node.old);
-    (node_rows(&folder.to), output.notes, found)
+    (node_rows(&node.old.to), output.notes, found)
 }
 
 /// Opens and seals the links of the old node.
@@ -1356,7 +1349,7 @@ fn names_open_changes() {
 
 #[test]
 fn reads_untouched_nodes() {
-    let nodes = [1, 2, 3].map(|number| Checked::new(named_kind(), number));
+    let nodes = [1, 2, 3].map(|number| Checked::new(DatabaseKind::Fjall, number));
     let check = |kind: &str| {
         let names = ["one", "two", "three"];
         std::array::from_fn::<_, 3, _>(|at| {
@@ -1378,9 +1371,31 @@ fn reads_untouched_nodes() {
     assert!(of_kind(&found.differences, "group ").len() == 10);
     let expected = Comparison::read(&prepared).unwrap().differences;
     assert_eq!(found.differences, expected);
-    let mixed = [prepared[0].clone(), untouched[1].clone()];
-    let error = Comparison::read(&mixed).err().unwrap().to_string();
-    assert!(error.contains("the first step"), "{error}");
+}
+
+/// The first steps run on a copy, so an untouched node becomes the same as a prepared one, and its
+/// own folder keeps the old form.
+#[test]
+fn prepares_untouched_nodes() {
+    for number in [1, 2, 3] {
+        let made = |is_untouched: bool| {
+            let node = Checked::new(DatabaseKind::Fjall, number);
+            let shards = node.old.compared();
+            if is_untouched {
+                node.untouch();
+            }
+            let before = node_rows(&node.old.from);
+            let mut rows = node.migrated(shards);
+            assert_eq!(node_rows(&node.old.from), before, "node {number}");
+            // Each announcement has a new number.
+            rows.retain(|(space, _), _| {
+                ![names::SYNC_OUTBOX_KEYSPACE, names::OUTBOX_INDEX_KEYSPACE]
+                    .contains(&space.as_str())
+            });
+            rows
+        };
+        assert_eq!(made(true), made(false), "node {number}");
+    }
 }
 
 #[test]
@@ -1390,22 +1405,6 @@ fn names_older_rows() {
     node.shorten();
     let error = Check::read(node.request(&node.old.from)).err().unwrap();
     assert!(error.to_string().contains("unknown form"), "{error}");
-
-    let node = Checked::new(named_kind(), 1);
-    node.untouch();
-    let main = open_database(&node.old.from);
-    drop(main.keyspace("former", KeyspaceOptions::default()).unwrap());
-    insert(&main, names::USER_KEYSPACE, b"odd", b"");
-    // The first step still brings the facts of a node to the form that this command reads.
-    insert(&main, names::NODE_INFO_KEYSPACE, &[1; 32], b"older");
-    drop(main);
-    let mut found = Check::read(node.request(&node.old.from))
-        .unwrap()
-        .findings();
-    found.retain(|found| found.what == OTHER_ROWS);
-    let places: Vec<_> = found.iter().map(|found| found.at.as_str()).collect();
-    assert_eq!(places, ["former", names::USER_KEYSPACE]);
-    assert!(found.iter().all(|found| found.weight == Weight::Unchecked));
 }
 
 #[test]

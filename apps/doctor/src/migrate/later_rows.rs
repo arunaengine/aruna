@@ -66,8 +66,16 @@ pub(super) const OLD_RESULTS: &str = "saved results of workflow steps are left o
      they come from. Such steps run once more";
 pub(super) const LEFT_ROWS: &str = "rows about the old history or a stopped download are left out";
 
+/// The keyspaces whose rows the first steps delete or change after they told something.
+const FIRST_TOLD: [&str; 4] = [
+    names::FAMILY_RECORD_KEYSPACE,
+    names::JOB_KEYSPACE,
+    names::JOB_COMMIT_KEYSPACE,
+    names::PLUGIN_WORK_KEYSPACE,
+];
+
 /// What one row means for the operator.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Told {
     pub(super) what: &'static str,
     /// Whether the old release has to solve it first.
@@ -76,7 +84,7 @@ pub(super) struct Told {
     pub(super) id: String,
 }
 
-/// What the row `key` of the keyspace `name` tells the operator, before and after the first step.
+/// What the row `key` of the keyspace `name` tells the operator, before and after the first steps.
 /// Of a run or job only the fields are read that both forms have.
 pub(super) fn tell_row(
     old: &OldNode,
@@ -84,7 +92,8 @@ pub(super) fn tell_row(
     key: &[u8],
     value: &[u8],
 ) -> Result<Vec<Told>, RowError> {
-    if old.release != Release::Alpha232 {
+    let is_told = old.told_first.is_some() && FIRST_TOLD.contains(&name);
+    if old.release != Release::Alpha232 || is_told {
         return Ok(Vec::new());
     }
     let stops = |what, id: &dyn ToString| Told {
@@ -203,16 +212,35 @@ pub(super) fn tell_row(
     Ok(told.into_iter().collect())
 }
 
+/// What the rows tell that the first steps delete or change. Of a row that cannot be read these
+/// steps decide themselves.
+pub(super) fn tell_first(old: &OldNode) -> Result<Vec<Told>, BackupError> {
+    let mut found = Vec::new();
+    for name in FIRST_TOLD {
+        for row in old.rows(name)? {
+            let (key, value) = row?;
+            match tell_row(old, name, &key, &value) {
+                Ok(told) => found.extend(told),
+                Err(RowError::Stopped(error)) => return Err(error),
+                Err(RowError::Unreadable(_)) => {}
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Hands what the rows told to the operator, each with its number. Whatever stops the migration is
 /// named in full.
 pub(super) fn report_told(run: &mut Run<'_>) {
+    for told in run.old.told_first.iter().flatten() {
+        run.told.entry(told.what).or_default().push(told.clone());
+    }
     for (what, told) in std::mem::take(&mut run.told) {
         let number = told.len();
         let ids: Vec<_> = told.iter().map(|told| told.id.as_str()).collect();
         if told.iter().any(|told| told.stops) {
             run.problems.push(format!(
-                "{number} {what}: {}. Only the old release can solve this, on the folder from before \
-                 the first step",
+                "{number} {what}: {}. Only the old release can solve this",
                 ids.join(", ")
             ));
         } else if let Some(first) = ids.first() {

@@ -10,8 +10,88 @@ pub const LAYOUT_NUMBER: u32 = 3;
 pub const LAYOUT_ROW: &[u8] = b"layout_number";
 
 /// The row of the node state keyspace that `aruna-doctor migrate` leaves until the realm has decided
-/// over its rights, users and settings. Its value names what is open.
+/// over its rights, users and settings, which it does when all its nodes meet.
 pub const MIGRATION_ROW: &[u8] = b"open_migration";
+
+/// Inside the folder of a node, the finished new one while `aruna-doctor migrate` moves the entries
+/// of the old one aside.
+pub const NEW_NODE: &str = ".migrated";
+/// The same folder while its entries move to their places.
+pub const PLACED_NODE: &str = ".migrated-placed";
+
+/// The most bytes of a page of a [`MigratedValue`], without its mark.
+const PAGE_BYTES: usize = 256 * 1024;
+
+/// A long value of a migrated node in the node state keyspace, which others read page by page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MigratedValue {
+    /// What this node brings to the decision over its realm.
+    Part,
+    /// The decision of the realm, which a node that comes later still needs.
+    Decision,
+}
+
+impl MigratedValue {
+    fn name(self) -> &'static [u8] {
+        match self {
+            Self::Part => b"migrated_part/",
+            Self::Decision => b"realm_decision/",
+        }
+    }
+
+    /// The row of the page `index`.
+    pub fn row(self, index: u32) -> Vec<u8> {
+        [self.name(), &index.to_be_bytes()].concat()
+    }
+
+    /// Whether the row `key` holds a page of any value or says how old it is.
+    pub fn is_page(key: &[u8]) -> bool {
+        let values = [Self::Part, Self::Decision];
+        values.iter().any(|value| key.starts_with(value.name()))
+    }
+
+    /// The rows and values of all pages of `value`. Each value begins with a mark, 1 on the last.
+    pub fn pages(self, value: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut pages: Vec<_> = value.chunks(PAGE_BYTES).collect();
+        if pages.is_empty() {
+            pages.push(&[]);
+        }
+        let last = pages.len() - 1;
+        let page = |(index, bytes): (usize, &[u8])| {
+            let mark = u8::from(index == last);
+            (self.row(index as u32), [&[mark], bytes].concat())
+        };
+        pages.into_iter().enumerate().map(page).collect()
+    }
+}
+
+/// The row that says since when, in milliseconds by its own clock, a node knows that its realm went on
+/// with the decision. It lies beside the pages of the decision.
+pub const DECIDED_ROW: &[u8] = b"realm_decision/since";
+
+/// A page of a [`MigratedValue`] with the time in milliseconds for which its realm went on with it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ValuePage {
+    pub bytes: Vec<u8>,
+    pub age_ms: u64,
+}
+
+/// Why a page of another migrated node did not arrive.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PageError {
+    /// This node itself could not ask, which says nothing about the other one.
+    #[error("{0}")]
+    Local(String),
+    /// The node could not be reached at all.
+    #[error("{0}")]
+    Silent(String),
+    /// The node is there, but gave no page.
+    #[error("{0}")]
+    Refused(String),
+    /// The node is there, and this one is no node of its realm any more.
+    #[error("its realm went on without this node, which can only join again as a new one")]
+    NoMember,
+}
 
 /// The row of the node state keyspace that names the release `aruna-doctor migrate` took the data
 /// from. A node of the first release that it takes has none.
@@ -46,6 +126,21 @@ pub struct UnreadableLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pages_hold_value() {
+        for (length, count) in [(0, 1), (1, 1), (PAGE_BYTES, 1), (PAGE_BYTES + 1, 2)] {
+            let value = vec![7; length];
+            let pages = MigratedValue::Part.pages(&value);
+            assert_eq!(pages.len(), count);
+            let marks: Vec<_> = pages.iter().map(|(_, page)| page[0]).collect();
+            assert_eq!(marks.iter().position(|mark| *mark == 1), Some(count - 1));
+            let joined: Vec<_> = pages.iter().flat_map(|(_, page)| &page[1..]).collect();
+            assert!(joined.len() == length && joined.iter().all(|byte| **byte == 7));
+            assert!(pages.is_sorted_by_key(|(row, _)| row));
+        }
+        assert_ne!(MigratedValue::Part.row(0), MigratedValue::Decision.row(0));
+    }
 
     #[test]
     fn layout_round_trips() {

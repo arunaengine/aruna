@@ -62,6 +62,9 @@ pub struct StartHoldOperation {
     now_ms: u64,
     /// When this node started. The time before that says nothing about a change that waits.
     started_ms: u64,
+    /// Whether the shards are done, and the settings, rights and secrets are asked for once more:
+    /// others can have sent changes meanwhile that lay in their queue before.
+    is_last: bool,
     step: HoldStep,
 }
 
@@ -132,9 +135,10 @@ impl Operation for StartHoldOperation {
                 (CatchUpEvent::Applied { covered: true }, StartGap::Rights) => {
                     self.begin(StartGap::Secrets)
                 }
-                (CatchUpEvent::Applied { covered: true }, _) => {
-                    Ok(self.compare(ShardRestoreCursor::default()))
-                }
+                (CatchUpEvent::Applied { covered: true }, _) => Ok(match self.is_last {
+                    true => self.read_waiting(None),
+                    false => self.compare(ShardRestoreCursor::default()),
+                }),
                 _ => Ok(Next::Done(Some(gap))),
             },
             HoldStep::Compare => {
@@ -176,10 +180,14 @@ impl Operation for StartHoldOperation {
                 if waiting.any(|one| self.now_ms.saturating_sub(since(one)) < LONGEST_WAIT_MS) {
                     return Ok(Next::Done(Some(StartGap::Changes)));
                 }
-                Ok(match next {
-                    Some(_) => self.read_waiting(next),
-                    None => self.release(),
-                })
+                match next {
+                    Some(_) => Ok(self.read_waiting(next)),
+                    None if self.is_last => Ok(self.release()),
+                    None => {
+                        self.is_last = true;
+                        self.begin(StartGap::Settings)
+                    }
+                }
             }
             HoldStep::Release => {
                 result.done()?;
@@ -202,6 +210,7 @@ impl StartHoldOperation {
             topics: Vec::new(),
             now_ms: 0,
             started_ms,
+            is_last: false,
             step: HoldStep::Hold,
         }
     }
