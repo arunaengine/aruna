@@ -345,6 +345,8 @@ pub struct IncomingBaoOperation {
     location: Option<BackendLocation>,
     candidates_ready: bool,
     had_denial: bool,
+    /// Why the last copy of a hash that this node could not serve was passed.
+    passed: Option<BaoReadRefusal>,
     refusal: Option<BaoReadRefusal>,
     /// The operation ended itself with an error, so the stream only closes.
     failed: bool,
@@ -523,6 +525,7 @@ impl IncomingBaoOperation {
             location: None,
             candidates_ready: false,
             had_denial: false,
+            passed: None,
             refusal: None,
             failed: false,
             policy_paths: HashSet::new(),
@@ -748,16 +751,29 @@ impl IncomingBaoOperation {
 
     fn next_candidate(&mut self) -> ServeTurn {
         let Some(candidate) = self.candidates.pop_front() else {
-            return self.send_refusal(if self.had_denial {
-                BaoReadRefusal::ReadDenied
-            } else {
-                BaoReadRefusal::NotFound
+            return self.send_refusal(match self.passed {
+                Some(refusal) => refusal,
+                None if self.had_denial => BaoReadRefusal::ReadDenied,
+                None => BaoReadRefusal::NotFound,
             });
         };
         let path = candidate.permission_path();
         let group_id = candidate.group_id;
         self.candidate = Some(candidate);
         self.start_policy(group_id, path, PolicyNext::Hash)
+    }
+
+    /// Goes on with the next copy of a hash when this one cannot be served; an exact version has
+    /// no other copy here and is refused.
+    fn pass_copy(&mut self, refusal: BaoReadRefusal) -> ServeTurn {
+        if self.hash_target().is_none() {
+            return self.send_refusal(refusal);
+        }
+        if refusal != BaoReadRefusal::NotFound {
+            self.passed = Some(refusal);
+        }
+        self.plain_key = None;
+        self.next_candidate()
     }
 
     fn read_location(&mut self) -> ServeTurn {
@@ -846,9 +862,9 @@ impl IncomingBaoOperation {
                 self.offer_admitted(location)
             }
             Ok(BlobEvent::Error(BlobError::BucketKey(BucketKeyError::Locked(id)))) => {
-                self.send_refusal(BaoReadRefusal::BucketLocked(id))
+                self.pass_copy(BaoReadRefusal::BucketLocked(id))
             }
-            Ok(BlobEvent::Error(_)) => self.send_refusal(BaoReadRefusal::BackendFailure),
+            Ok(BlobEvent::Error(_)) => self.pass_copy(BaoReadRefusal::BackendFailure),
             Ok(other) => {
                 let other = Event::blob(other);
                 self.unexpected(other)
@@ -1478,7 +1494,7 @@ impl IncomingBaoOperation {
         )
         .is_err()
         {
-            return self.send_refusal(BaoReadRefusal::NotFound);
+            return self.pass_copy(BaoReadRefusal::NotFound);
         }
         self.challenge_destination(location)
     }

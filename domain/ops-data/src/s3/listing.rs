@@ -2,7 +2,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::structs::storage::blob::common_prefix_of;
+use aruna_core::structs::storage::distribution::KeyRange;
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use ulid::Ulid;
 
 /// Resume point of a keyed listing: entries up to and including the marker are
@@ -67,8 +70,28 @@ impl PrefixTracker {
     }
 }
 
-/// Returns the entries after the one whose id equals `marker`; no marker keeps the list. A
-/// marker deleted since leaves the lower ids, as ids almost always follow the commit order.
+/// Drops the leading `ranges` whose keys all lie in the listed `group`, and tells whether the
+/// group reaches into the next one.
+pub fn skip_group(
+    ranges: &mut VecDeque<KeyRange>,
+    group: Option<&str>,
+    (prefix, delimiter): (Option<&str>, Option<&str>),
+) -> bool {
+    let holds =
+        |key: &str| group.is_some() && common_prefix_of(key, prefix, delimiter).as_deref() == group;
+    while let Some(range) = ranges.front()
+        && holds(&range.lower)
+    {
+        if !range.upper.as_deref().is_some_and(holds) {
+            return true;
+        }
+        ranges.pop_front();
+    }
+    false
+}
+
+/// Returns the entries after the one whose id equals `marker`; no marker keeps the list. A marker
+/// deleted since leaves the lower ids, or all where the ids do not follow the order of `entries`.
 pub fn split_after_marker<T>(
     mut entries: Vec<T>,
     marker: Option<Ulid>,
@@ -80,7 +103,10 @@ pub fn split_after_marker<T>(
     match entries.iter().position(|entry| id_of(entry) == marker) {
         Some(index) => entries.split_off(index + 1),
         None => {
-            entries.retain(|entry| id_of(entry) < marker);
+            // Out of order an id does not tell the place, and a version must not stay hidden.
+            if entries.is_sorted_by(|newer, older| id_of(newer) > id_of(older)) {
+                entries.retain(|entry| id_of(entry) < marker);
+            }
             entries
         }
     }

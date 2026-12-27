@@ -10,6 +10,7 @@ use super::backend::{
 use super::group::GROUP_WRITE_CHUNK;
 use super::pithos::{ArchiveEncoder, Share, working_set};
 use super::plain::Held;
+use super::read_pins::ReadPin;
 use crate::codec::{FrameEncoder, Guard};
 use crate::opendal::{UnsupportedAbort, abort_partial_writer, abort_writer};
 use crate::s3::{NativeMultipart, Transport};
@@ -1416,7 +1417,11 @@ impl BlobHandler {
             return event;
         }
         // As for a range below: a kept copy that is gone must fail before the stream starts.
-        if kept_copy(&location) {
+        let pin = match self.hold_kept(&location) {
+            Ok(pin) => pin,
+            Err(error) => return BlobEvent::Error(error),
+        };
+        if pin.is_some() {
             match self.stat_copy(location.clone()).await {
                 BlobEvent::CopyStat { exists: true } => {}
                 BlobEvent::CopyStat { exists: false } => {
@@ -1482,9 +1487,18 @@ impl BlobHandler {
         ));
 
         BlobEvent::ReadFinished {
-            blob,
+            blob: ReadPin::stream(pin, blob),
             stream_size: expected_size,
         }
+    }
+
+    /// Holds a kept copy against its deletion before it is opened; other files need no hold.
+    pub(super) fn hold_kept(
+        &self,
+        location: &BackendLocation,
+    ) -> Result<Option<ReadPin>, BlobError> {
+        let path = &location.backend_path;
+        (kept_copy(location).then(|| self.read_pins.hold(path))).transpose()
     }
 
     pub async fn read_blob_range(
@@ -1523,7 +1537,11 @@ impl BlobHandler {
         }
         // A range opens its file only with the first chunk. A kept copy that is gone must fail
         // here, while the caller can still read the bytes elsewhere.
-        if kept_copy(&location) {
+        let pin = match self.hold_kept(&location) {
+            Ok(pin) => pin,
+            Err(error) => return BlobEvent::Error(error),
+        };
+        if pin.is_some() {
             match timeout(self.io_timeout(), operator.stat(&storage_path)).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => return BlobEvent::Error(BlobError::ReadError(error.to_string())),
@@ -1557,17 +1575,18 @@ impl BlobHandler {
         };
 
         let idle_timeout = self.transfer_idle_timeout();
+        let blob = BackendStream::new(stream::try_unfold(
+            (BackendStream::new(reader), idle_timeout),
+            move |(mut stream, idle_timeout)| async move {
+                match next_chunk(&mut stream, idle_timeout).await? {
+                    Some(Ok(bytes)) => Ok(Some((bytes, (stream, idle_timeout)))),
+                    Some(Err(error)) => Err(BlobError::ReadError(error.to_string())),
+                    None => Ok(None),
+                }
+            },
+        ));
         BlobEvent::ReadFinished {
-            blob: BackendStream::new(stream::try_unfold(
-                (BackendStream::new(reader), idle_timeout),
-                move |(mut stream, idle_timeout)| async move {
-                    match next_chunk(&mut stream, idle_timeout).await? {
-                        Some(Ok(bytes)) => Ok(Some((bytes, (stream, idle_timeout)))),
-                        Some(Err(error)) => Err(BlobError::ReadError(error.to_string())),
-                        None => Ok(None),
-                    }
-                },
-            )),
+            blob: ReadPin::stream(pin, blob),
             stream_size,
         }
     }
@@ -1600,6 +1619,11 @@ impl BlobHandler {
         let storage_path = match key.get_storage_path() {
             Ok(path) => path,
             Err(error) => return BlobEvent::Error(BlobError::ConversionError(error)),
+        };
+        // The claim keeps new reads out until the file is gone.
+        let _claim = match self.read_pins.claim(&key.backend_path) {
+            Ok(claim) => claim,
+            Err(error) => return BlobEvent::Error(error),
         };
         if let Err(error) = self.delete_path(&operator, &storage_path).await {
             return BlobEvent::Error(BlobError::DeleteError(error.to_string()));

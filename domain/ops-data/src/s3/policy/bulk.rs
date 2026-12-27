@@ -42,6 +42,9 @@ use ulid::Ulid;
 
 /// Upper bound on the heads one pass touches.
 const BULK_PAGE_LIMIT: usize = 128;
+/// Ends the cursor of a scan that found nothing to do yet. It sorts right behind the key, so the
+/// scan goes on at the same place.
+const CLEAN_MARK: u8 = 0;
 
 type BulkTurn = Result<Next<BulkReport>, BulkError>;
 
@@ -613,14 +616,17 @@ impl PolicyBulkOperation {
         self.mint_next()
     }
 
-    /// Converged only when a full rescan from the start found nothing to do.
+    /// Converged only when every page of a full rescan from the start found nothing to do.
     fn after_page(&mut self) -> BulkTurn {
-        let converged = self.config.start_after.is_none()
-            && self.report.complete
+        let start = self.config.start_after.as_ref();
+        let clean = start.is_none_or(|start| start.last() == Some(&CLEAN_MARK))
             && self.report.minted == 0
             && self.report.replanned == 0
             && self.report.blocked.is_empty();
-        if !converged {
+        if clean && let Some(cursor) = self.report.cursor.as_mut() {
+            *cursor = [cursor.as_ref(), &[CLEAN_MARK]].concat().into();
+        }
+        if !clean || !self.report.complete {
             return self.finish();
         }
         self.close_run(PolicyStatus::Completed)

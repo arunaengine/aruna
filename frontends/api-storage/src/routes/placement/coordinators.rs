@@ -25,6 +25,9 @@ pub(super) struct SpreadCursor {
     next: BTreeMap<String, String>,
     /// Nodes whose pass reached the end of their heads.
     done: BTreeSet<String>,
+    /// Whether one of those passes left work, so the run is not completed by the others.
+    #[serde(default)]
+    left: bool,
 }
 
 impl SpreadCursor {
@@ -266,13 +269,15 @@ fn collect<T: Paged>(
 fn join(
     request: &BulkRunRequest,
     answers: Vec<BulkRunResponse>,
-    cursor: SpreadCursor,
+    mut cursor: SpreadCursor,
     unreached: Vec<String>,
 ) -> ServerResult<BulkRunResponse> {
     let complete = cursor.next.is_empty() && unreached.is_empty();
+    let mut ended = answers.iter().filter(|answer| answer.cursor.is_none());
+    cursor.left |= ended.any(|answer| answer.status != "completed");
     let status = if answers.iter().any(|answer| answer.status == "superseded") {
         "superseded"
-    } else if complete && answers.iter().all(|answer| answer.status == "completed") {
+    } else if complete && !cursor.left {
         "completed"
     } else {
         "active"

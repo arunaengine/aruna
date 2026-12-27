@@ -28,7 +28,9 @@ use aruna_core::structs::storage::distribution::on_use::{
     CACHE_CAPACITY_BYTES, FillClaim, KeptKind, PullPlan, claim_key,
 };
 use aruna_core::structs::storage::distribution::snapshot::DistributionView;
-use aruna_core::structs::storage::distribution::{DataStrategy, MemberState, RangeBehaviour};
+use aruna_core::structs::storage::distribution::{
+    DataStrategy, MemberState, MetadataCoverage, RangeBehaviour,
+};
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::types::Key;
 use bytes::Bytes;
@@ -743,9 +745,21 @@ impl PullMemberOperation {
         self.replicas = copies.len();
         // Members that keep copies on use may serve one; they are tried after the coordinator.
         let keepers = ready(&[DataStrategy::CopyOnUse, DataStrategy::CacheOnUse]);
+        // So may an edge, which keeps what was read there without being a replica of the range.
+        let edges = snapshot.config.members.iter().filter(|edge| {
+            edge.coverage == MetadataCoverage::All
+                && edge.state == MemberState::Ready
+                && matches!(
+                    edge.strategy,
+                    DataStrategy::CopyOnUse | DataStrategy::CacheOnUse
+                )
+                && edge.member_id != range.coordinator
+                && !range.replicas.contains(&edge.member_id)
+        });
         let holders: Vec<NodeId> = (copies.into_iter())
             .chain(std::iter::once(&range.coordinator))
             .chain(keepers)
+            .chain(edges.map(|edge| &edge.member_id))
             .filter(|holder| **holder != member.member_id)
             .filter_map(|holder| snapshot.member(*holder).map(|holder| holder.node_id))
             .collect();

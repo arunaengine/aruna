@@ -33,6 +33,7 @@ use crate::distribution::uploads::{
 use crate::distribution::versions::{
     InventoryVersionsError, InventoryVersionsInput, InventoryVersionsOperation,
 };
+use crate::s3::listing::skip_group;
 use crate::s3::object::link::{LinkCaller, LinkError, LinkNode};
 use crate::s3::object::list::{
     ListBucketError, ListBucketInput, ListBucketOperation, ListContinuationToken, ListedObject,
@@ -359,9 +360,22 @@ where
     }
 
     fn next_range(&mut self) -> ObjectsTurn {
+        let (last, input) = (self.last_prefix.as_deref(), &self.input);
+        let filter = (input.prefix.as_deref(), input.delimiter.as_deref());
+        let inside = self.resumed.is_none() && skip_group(&mut self.ranges, last, filter);
         let Some(range) = self.ranges.pop_front() else {
             return self.finish(None);
         };
+        if inside {
+            // The range starts within the prefix listed last, so it is listed from past it.
+            let last_key = BlobHeadKey::object_prefix(&self.input.bucket, &range.lower)
+                .map_err(|error| MergeError::Failed(error.to_string()))?;
+            self.input.continuation_token = Some(ListContinuationToken {
+                last_key,
+                last_common_prefix: self.last_prefix.clone(),
+            });
+            self.first = true;
+        }
         let visited = self.visited;
         self.visited += 1;
         let max = (self.input.max_keys).unwrap_or(ListBucketOperation::DEFAULT_MAX_KEYS);

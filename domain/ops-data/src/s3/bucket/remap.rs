@@ -365,7 +365,7 @@ impl RemapJobOperation {
         let fence = (job.to_bytes()?.into(), next.to_bytes()?.into());
         let mut apply = input(&self.scope, pairs, true);
         (apply.cutoff_ms, apply.job) = (Some(job.started_at_ms), Some(fence));
-        let rename = RenameKeysOperation::new(apply);
+        let rename = RenameKeysOperation::new(apply).sparing_releases();
         self.call(JobPageStep::Apply, IoCall::child(rename))
     }
 
@@ -414,7 +414,7 @@ impl Operation for CheckKeys {
         if pairs.is_empty() {
             return Ok(Next::Done((std::mem::take(&mut self.entries), None)));
         }
-        let preview = RenameKeysOperation::new(input(&self.scope, pairs, false));
+        let preview = RenameKeysOperation::new(input(&self.scope, pairs, false)).sparing_releases();
         Ok(Next::Call(IoCall::child(preview)))
     }
 
