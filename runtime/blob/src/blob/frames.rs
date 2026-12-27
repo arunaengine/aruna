@@ -5,12 +5,13 @@
 
 use super::BlobHandler;
 use super::io::reader_at;
+use super::unlock::ArchivePin;
 use crate::bao_tree::OpenDalReader;
 use crate::codec::{self, FrameIndex, Guard};
 use aruna_core::errors::BlobError;
 use aruna_core::events::BlobEvent;
 use aruna_core::stream::{BackendStream, StreamError};
-use aruna_core::structs::storage::blob::BackendLocation;
+use aruna_core::structs::storage::blob::{ArchiveKey, BackendLocation};
 use aruna_core::structs::storage::format::{FrameLayout, StoredLayout};
 use bytes::{Bytes, BytesMut};
 use futures::{StreamExt, stream};
@@ -87,6 +88,8 @@ pub(super) struct FrameReader {
     idle: Duration,
     /// Reservation each decode task keeps until it ends, also after a cancelled read.
     guard: Option<Guard>,
+    /// Keeps cleanup from deleting the framed object while range reads are still open.
+    _pin: Option<ArchivePin>,
 }
 
 /// Walks the frames of one range.
@@ -338,6 +341,11 @@ impl BlobHandler {
         location: &BackendLocation,
         layout: &FrameLayout,
     ) -> Result<FrameReader, BlobError> {
+        let pin = self
+            .unlocks
+            .lock()
+            .map_err(|_| BlobError::ReadError("unlock registry poisoned".to_string()))?
+            .pin(ArchiveKey::of(location))?;
         let size = location.blob_size;
         let operator = self.operator_from_location(location)?;
         let path = self.object_path(location)?;
@@ -354,6 +362,7 @@ impl BlobHandler {
             ahead: None,
             idle,
             guard: None,
+            _pin: Some(pin),
         })
     }
 
@@ -446,6 +455,7 @@ mod tests {
                 ahead: None,
                 idle: Duration::from_secs(60),
                 guard: Some(guard.clone()),
+                _pin: None,
             };
             let mut decode = Box::pin(reader.decode(&(0..2), bytes::Bytes::from(stored)));
             assert!(futures::poll!(&mut decode).is_pending());
@@ -458,5 +468,113 @@ mod tests {
             tokio::task::spawn_blocking(|| ()).await.unwrap();
             assert_eq!(Arc::strong_count(&guard), 1);
         });
+    }
+
+    #[tokio::test]
+    async fn read_pins_frames() {
+        // An open read of a compressed copy blocks backend deletion until the stream ends.
+        use super::BlobHandler;
+        use aruna_core::effects::BlobEffect;
+        use aruna_core::egress::EgressPolicy;
+        use aruna_core::errors::BlobError;
+        use aruna_core::events::BlobEvent;
+        use aruna_core::stream::BackendStream;
+        use aruna_core::structs::storage::blob::{
+            Backend, BackendConfig, BackendRef, ResolvedBackend,
+        };
+        use aruna_core::structs::storage::format::Compression;
+        use aruna_p2p::NetHandle;
+        use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
+        use aruna_storage::storage::memory::MemoryStorage;
+        use futures::StreamExt;
+        use std::collections::HashMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = MemoryStorage::open();
+        let net = NetHandle::new(
+            NetConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                discovery_method: DiscoveryMethod::None,
+                relay_method: RelayMethod::None,
+                ..NetConfig::default()
+            },
+            storage.clone(),
+        )
+        .await
+        .unwrap();
+        let handle = BlobHandler::with_egress(
+            BackendConfig {
+                backend_type: Backend::FileSystem,
+                bucket_prefix: Some("aruna_".to_string()),
+                max_bucket_size: Some(100_000),
+                multipart_bucket: Some("multipart".to_string()),
+                root: dir.path().to_str().unwrap().to_string(),
+                service_config: HashMap::new(),
+                timeouts: Default::default(),
+            },
+            storage,
+            net,
+            EgressPolicy::loopback(),
+        )
+        .await
+        .unwrap();
+
+        let data = vec![5u8; 2 * FRAME_SIZE as usize];
+        let body = BackendStream::new(futures::stream::iter([Ok::<_, std::io::Error>(
+            bytes::Bytes::from(data.clone()),
+        )]));
+        let written = handle
+            .send_blob_effect(BlobEffect::Write {
+                bucket: "b".to_string(),
+                key: "k".to_string(),
+                resolved: ResolvedBackend::new(BackendRef::node_default(), None)
+                    .with_compression(Compression::Zstd { level: 3 }),
+                created_by: Default::default(),
+                blob: body,
+                size: Some(data.len() as u64),
+            })
+            .await
+            .into_blob()
+            .unwrap();
+        let BlobEvent::WriteFinished { location } = written else {
+            panic!("expected WriteFinished, got {written:?}");
+        };
+
+        let read = handle
+            .send_blob_effect(BlobEffect::Read {
+                location: location.clone(),
+            })
+            .await
+            .into_blob()
+            .unwrap();
+        let BlobEvent::ReadFinished { mut blob, .. } = read else {
+            panic!("expected ReadFinished, got {read:?}");
+        };
+
+        let blocked = handle
+            .send_blob_effect(BlobEffect::Delete {
+                location: location.clone(),
+            })
+            .await
+            .into_blob()
+            .unwrap();
+        assert!(matches!(
+            blocked,
+            BlobEvent::Error(BlobError::DeleteError(_))
+        ));
+
+        let mut received = Vec::new();
+        while let Some(chunk) = blob.next().await {
+            received.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(received, data);
+        drop(blob);
+
+        let deleted = handle
+            .send_blob_effect(BlobEffect::Delete { location })
+            .await
+            .into_blob()
+            .unwrap();
+        assert!(matches!(deleted, BlobEvent::DeleteFinished));
     }
 }

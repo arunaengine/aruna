@@ -401,3 +401,95 @@ async fn admin_keeps_email() {
     let set = set_email(State(state), UnrestrictedAuth(auth), request).await;
     assert_eq!(set.unwrap().into_response().status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn unavailable_provider_retries() {
+    use aruna_core::structs::identity::realm::OidcProviderConfig;
+    use axum::Router;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use ed25519_dalek::pkcs8::EncodePrivateKey;
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new().route(
+        "/.well-known/openid-configuration",
+        get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let (_dir, storage) = crate::tests::routes::test_storage();
+    let context = Arc::new(aruna_runner::testing::test_context(storage));
+    let realm_key = generate_signing_key();
+    let realm_id = RealmId::from_bytes(realm_key.verifying_key().to_bytes());
+    let node_id = iroh::SecretKey::generate().public();
+    let issuer = "https://idp.example";
+    drive(
+        CreateRealmOperation::new(CreateRealmConfig {
+            actor: Actor {
+                node_id,
+                user_id: UserId::nil(realm_id),
+                realm_id,
+            },
+            realm_description: "Realm".to_string(),
+            oidc_providers: vec![OidcProviderConfig {
+                id: "main".to_string(),
+                issuer: issuer.to_string(),
+                audience: "aruna-portal".to_string(),
+                discovery_url: format!("http://{addr}/.well-known/openid-configuration"),
+            }],
+            node_location: None,
+            node_weight: None,
+            node_labels: Default::default(),
+        }),
+        &context,
+    )
+    .await
+    .unwrap();
+    let state = Arc::new(
+        crate::server::state::ServerState::new(
+            context,
+            realm_id,
+            node_id,
+            NodeCapabilities::management_node(realm_key).unwrap(),
+            false,
+            Some(Arc::new(crate::auth::OidcValidator::new().unwrap())),
+            aruna_runner::jobs::runtime::JobsRuntime::new(),
+        )
+        .await,
+    );
+
+    let oidc_key = generate_signing_key();
+    let claims = serde_json::json!({
+        "sub": "alice",
+        "iss": issuer,
+        "aud": "aruna-portal",
+        "exp": chrono::Utc::now().timestamp().max(0) as u64 + 600,
+    });
+    let pkcs8 = oidc_key.to_pkcs8_der().unwrap();
+    let key = EncodingKey::from_ed_der(pkcs8.as_bytes());
+    let mut header = Header::new(Algorithm::EdDSA);
+    header.kid = Some("k1".to_string());
+    let token = encode(&header, &claims, &key).unwrap();
+
+    // First failure is an HTTP error; the second hits the cooldown as ProviderUnavailable.
+    for _ in 0..2 {
+        let error = super::validate_oidc_provider(&state, &token)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    let bad = super::validate_oidc_provider(&state, "not-a-jwt")
+        .await
+        .unwrap_err();
+    assert_eq!(bad.into_response().status(), StatusCode::UNAUTHORIZED);
+
+    server.abort();
+}

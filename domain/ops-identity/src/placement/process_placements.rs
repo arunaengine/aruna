@@ -919,16 +919,16 @@ fn held_topics(
             if !membership.members.contains(&local) {
                 continue;
             }
-            let active_target = config.placement_transitions.iter().any(|transition| {
-                transition.plan.strategy_id == placement.strategy_id
+            let target_bucket = config.placement_transitions.iter().find_map(|transition| {
+                (transition.plan.strategy_id == placement.strategy_id
                     && matches!(transition.status, TransitionStatus::Active)
-                    && (transition.plan.bucket_plan(placement.shard)).is_some_and(|bucket| {
-                        transition.completion(placement.shard).is_none()
-                            && bucket.target_holders.contains(&local)
-                    })
+                    && transition.completion(placement.shard).is_none())
+                .then(|| transition.plan.bucket_plan(placement.shard))
+                .flatten()
+                .filter(|bucket| bucket.target_holders.contains(&local))
             });
             let topic = shard_topic_id(realm_id, &placement);
-            if holders.contains(&local) || active_target {
+            if holders.contains(&local) || target_bucket.is_some() {
                 held.reopen.push(topic);
             }
             let mut co_members: Vec<NodeId> = (membership.members.into_iter())
@@ -940,9 +940,12 @@ fn held_topics(
             let retained = draining_former_holders(config, &placement)
                 .into_iter()
                 .collect();
-            // Rank-0 is an activation role: a target that has not cut over yet
-            // never creates a genesis.
-            let groups = match holders.first() == Some(&local) {
+            // Rank-0 is an activation role; a target mints only when no old holder exists.
+            let first_target = holders.is_empty()
+                && target_bucket.is_some_and(|bucket| {
+                    bucket.old_holders.is_empty() && bucket.target_holders.first() == Some(&local)
+                });
+            let groups = match holders.first() == Some(&local) || first_target {
                 true => &mut held.leading,
                 false => &mut held.joining,
             };

@@ -237,7 +237,7 @@ impl Operation for ReleaseFilesOperation {
     fn next(&mut self, result: IoResult) -> PublishTurn<FilesPage> {
         if let Some(key) = self.current.take() {
             let origin = result.child::<OriginView, OriginError>()?;
-            self.add_file(key, origin.map_err(unavailable)?);
+            self.add_file(key, origin.map_err(unavailable)?)?;
             return self.next_key();
         }
         let listed = result.child::<ListBucketResult, ListBucketError>()?;
@@ -284,7 +284,8 @@ impl ReleaseFilesOperation {
             prefix: Some(self.prefix.clone()),
             delimiter: None,
             start_after: self.after.take(),
-        });
+        })
+        .refuse_broken();
         let list = match &self.range {
             Some(range) => list.with_bounds(range.lower.clone(), range.upper.clone()),
             None => list,
@@ -321,9 +322,12 @@ impl ReleaseFilesOperation {
     }
 
     /// Every field comes from the one version the origin read pinned.
-    fn add_file(&mut self, key: String, origin: OriginView) {
+    fn add_file(&mut self, key: String, origin: OriginView) -> Result<(), PublishError> {
         let Some(version) = self.scope.scope().exact(&key, origin.version_id) else {
-            return;
+            return Err(unavailable(format!("key {key} has no exact version id")));
+        };
+        let Some(size) = origin.size else {
+            return Err(unavailable(format!("key {key} has no stored size")));
         };
         let pin = origin.source.map(|source| {
             let pin = SourcePin {
@@ -336,10 +340,11 @@ impl ReleaseFilesOperation {
         self.files.push(ReleaseFile {
             key,
             version,
-            size: origin.size.unwrap_or_default(),
+            size,
             content: origin.content_hash.map(content_id),
             pin,
         });
+        Ok(())
     }
 }
 

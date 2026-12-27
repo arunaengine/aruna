@@ -229,3 +229,16 @@ fn access_stays_hidden() {
     assert!(!shown.contains(TOKEN));
     assert!(shown.contains("RangeAccess::Bearer"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn trickle_body_fails() {
+    let trickle = futures_util::stream::unfold((), |()| async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        Some((Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"a")), ()))
+    });
+    let response = Response::from(http::Response::new(reqwest::Body::wrap_stream(trickle)));
+    let error = read_body(response, Duration::from_secs(3))
+        .await
+        .unwrap_err();
+    assert!(error.contains("too long"), "{error}");
+}

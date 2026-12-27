@@ -12,10 +12,12 @@ use aruna_core::events::BlobEvent;
 use aruna_core::events::Event;
 use aruna_core::keyspaces::{
     BUCKET_ENCRYPTION_KEYSPACE, BUCKET_KEY_KEYSPACE, COMPRESSION_MIGRATION_KEYSPACE,
-    COMPRESSION_QUEUE_KEYSPACE, S3_BUCKET_KEYSPACE, TRANSITION_KEYSPACE, TRANSITION_QUEUE_KEYSPACE,
+    COMPRESSION_QUEUE_KEYSPACE, RENAME_MOVE_KEYSPACE, RENAME_TOTAL_KEYSPACE, S3_BUCKET_KEYSPACE,
+    TRANSITION_KEYSPACE, TRANSITION_QUEUE_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{read_row, values};
+use aruna_core::structs::storage::backend_import::{RenameRequest, RenameTotal};
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::encryption::{
     BucketEncryption, BucketKeyError, BucketKeyRecord, SealPlan, UnlockStatus,
@@ -108,7 +110,7 @@ impl Operation for PutCompressionOperation {
                 let (rows, next) = result.page()?;
                 self.links_scanned(rows, next)
             }
-            PutCompressionState::ReadMigration => self.read_rows(values::<3>(result)?),
+            PutCompressionState::ReadMigration => self.read_rows(values::<5>(result)?),
             PutCompressionState::CheckUnlocked => match result.blob()? {
                 BlobEvent::KeyStatus { generations } => self.check_unlocked(&generations),
                 other => Err(PutCompressionError::InvalidStateEvent {
@@ -189,6 +191,8 @@ impl PutCompressionOperation {
             (COMPRESSION_MIGRATION_KEYSPACE, self.key()),
             (BUCKET_ENCRYPTION_KEYSPACE, self.key()),
             (TRANSITION_KEYSPACE, self.key()),
+            (RENAME_MOVE_KEYSPACE, self.key()),
+            (RENAME_TOTAL_KEYSPACE, self.key()),
         ];
         self.call(PutCompressionState::ReadMigration, IoCall::Read(reads))
     }
@@ -196,7 +200,7 @@ impl PutCompressionOperation {
     /// An encrypted bucket re-encodes its archives through a transition instead of a migration.
     fn read_rows(
         &mut self,
-        [migration, settings, transition]: [Option<Value>; 3],
+        [migration, settings, transition, rename, total]: [Option<Value>; 5],
     ) -> CompressionTurn {
         let transition = transition
             .map(|row| EncryptionTransition::from_bytes(&row))
@@ -207,7 +211,7 @@ impl PutCompressionOperation {
         let settings = BucketEncryption::from_row(settings.as_deref())?;
         let changed = self.info.as_ref().map(|info| info.compression) != Some(self.compression);
         let Some(active) = settings.active_key().filter(|_| changed) else {
-            return self.write_bucket(migration);
+            return self.write_bucket(migration, rename, total);
         };
         self.settings = Some(settings);
         // Re-encoding opens every archive, so the active key must be unlocked before anything commits.
@@ -276,7 +280,12 @@ impl PutCompressionOperation {
         ])
     }
 
-    fn write_bucket(&mut self, value: Option<Value>) -> CompressionTurn {
+    fn write_bucket(
+        &mut self,
+        value: Option<Value>,
+        rename: Option<Value>,
+        total: Option<Value>,
+    ) -> CompressionTurn {
         let stored = value
             .map(|value| CompressionMigration::from_bytes(&value))
             .transpose()?;
@@ -284,7 +293,7 @@ impl PutCompressionOperation {
         let moving = stored
             .as_ref()
             .filter(|record| record.moving && record.finished_at_ms.is_none())
-            .map(|record| record.prefix.clone());
+            .map(|record| (record.started_at_ms, record.prefix.clone()));
         let stored = stored.filter(|record| record.target == self.compression);
         let mut info = self.info.take().ok_or(PutCompressionError::NotFinished)?;
         let previous = std::mem::replace(&mut info.compression, self.compression);
@@ -297,8 +306,32 @@ impl PutCompressionOperation {
         let migration = match previous != self.compression || retry {
             true => {
                 let mut record = CompressionMigration::new(self.compression, self.now_ms);
-                if let Some(prefix) = moving {
+                if let Some((old_start, prefix)) = moving {
                     (record.moving, record.prefix) = (true, prefix);
+                    let carry = rename
+                        .as_deref()
+                        .map(RenameRequest::from_bytes)
+                        .transpose()?
+                        .filter(|req| {
+                            req.started_at_ms == old_start && req.aborted_at_ms.is_none()
+                        });
+                    if let Some(mut request) = carry {
+                        request.started_at_ms = record.started_at_ms;
+                        writes.push((RENAME_MOVE_KEYSPACE, self.key(), request.to_bytes()?.into()));
+                        if let Some(mut planned) = total
+                            .as_deref()
+                            .map(RenameTotal::from_bytes)
+                            .transpose()?
+                            .filter(|planned| planned.started_at_ms == old_start)
+                        {
+                            planned.started_at_ms = record.started_at_ms;
+                            writes.push((
+                                RENAME_TOTAL_KEYSPACE,
+                                self.key(),
+                                planned.to_bytes()?.into(),
+                            ));
+                        }
+                    }
                 }
                 writes.push((
                     COMPRESSION_MIGRATION_KEYSPACE,
@@ -420,13 +453,13 @@ mod tests {
         assert_eq!(operation.state, PutCompressionState::ReadMigration);
     }
 
-    /// The answer to the read of migration, encryption settings and transition rows.
+    /// The answer to the read of migration, encryption, transition and rename rows.
     fn rows(
         migration: Option<Value>,
         settings: Option<Value>,
         transition: Option<Value>,
     ) -> IoResult {
-        IoResult::Values(vec![migration, settings, transition])
+        IoResult::Values(vec![migration, settings, transition, None, None])
     }
 
     fn written(turn: &CompressionTurn) -> &Vec<(&'static str, Key, Value)> {
@@ -693,6 +726,87 @@ mod tests {
         assert_eq!(
             status.next(row(Some(record.to_bytes().unwrap()))),
             Ok(Next::Done(Some(record)))
+        );
+    }
+
+    #[test]
+    fn keeps_running_rename() {
+        // Changing compression while a linked-file rename runs rebinds the rename to the new run.
+        use aruna_core::structs::identity::auth::AuthContext;
+        use aruna_core::structs::identity::realm::RealmId;
+        use aruna_core::structs::storage::backend_import::TokenGrant;
+
+        let realm_id = RealmId::from_bytes([1; 32]);
+        let request = RenameRequest {
+            started_at_ms: 2,
+            auth: AuthContext {
+                user_id: Default::default(),
+                realm_id,
+                path_restrictions: None,
+                session: None,
+            },
+            node_id: iroh::SecretKey::from_bytes(&[3; 32]).public(),
+            grant: TokenGrant {
+                token_hash: "hash".to_string(),
+                issuer: realm_id,
+                issued_at_secs: 1,
+                expires_at_secs: 2,
+                via: None,
+            },
+            paused: false,
+            aborted_at_ms: None,
+        };
+        let total = RenameTotal {
+            started_at_ms: 2,
+            total: 9,
+        };
+        let mut running = CompressionMigration::new(Compression::Off, 2);
+        (running.moving, running.prefix) = (true, "in/".to_string());
+        let mut operation = put(Compression::Zstd { level: 7 });
+        at_rows(&mut operation, &bucket(group()));
+        let turn = operation.next(IoResult::Values(vec![
+            Some(running.to_bytes().unwrap().into()),
+            None,
+            None,
+            Some(request.to_bytes().unwrap().into()),
+            Some(total.to_bytes().unwrap().into()),
+        ]));
+        let writes = written(&turn);
+        let moved = writes
+            .iter()
+            .find(|(space, ..)| *space == RENAME_MOVE_KEYSPACE)
+            .map(|(_, _, value)| RenameRequest::from_bytes(value).unwrap());
+        assert_eq!(moved.map(|req| req.started_at_ms), Some(5));
+        let kept = writes
+            .iter()
+            .find(|(space, ..)| *space == RENAME_TOTAL_KEYSPACE)
+            .map(|(_, _, value)| RenameTotal::from_bytes(value).unwrap());
+        assert_eq!(
+            kept,
+            Some(RenameTotal {
+                started_at_ms: 5,
+                total: 9,
+            })
+        );
+
+        // An aborted rename is not carried onto a new compression run.
+        let aborted = RenameRequest {
+            aborted_at_ms: Some(3),
+            ..request
+        };
+        let mut operation = put(Compression::Zstd { level: 7 });
+        at_rows(&mut operation, &bucket(group()));
+        let turn = operation.next(IoResult::Values(vec![
+            Some(running.to_bytes().unwrap().into()),
+            None,
+            None,
+            Some(aborted.to_bytes().unwrap().into()),
+            Some(total.to_bytes().unwrap().into()),
+        ]));
+        assert!(
+            !written(&turn)
+                .iter()
+                .any(|(space, ..)| *space == RENAME_MOVE_KEYSPACE)
         );
     }
 }

@@ -119,6 +119,8 @@ impl ConnectionActivity {
     pub(super) async fn wait_cancelled(&self) {
         while !self.is_cancelled() {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.is_cancelled() {
                 return;
             }
@@ -129,6 +131,8 @@ impl ConnectionActivity {
     pub(super) async fn wait_done(&self) {
         while !self.is_cancelled() && !self.is_stopped() {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.is_cancelled() || self.is_stopped() {
                 return;
             }
@@ -138,11 +142,13 @@ impl ConnectionActivity {
 
     pub(super) async fn wait_idle(&self) -> bool {
         loop {
+            let generation = self.generation.load(Ordering::Acquire);
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.is_cancelled() || self.is_stopped() {
                 return false;
             }
-            let generation = self.generation.load(Ordering::Acquire);
-            let notified = self.notify.notified();
             if generation != self.generation.load(Ordering::Acquire) {
                 continue;
             }
@@ -615,5 +621,31 @@ mod tests {
         let _ = task.await;
         assert_eq!(activity.active.load(Ordering::Acquire), 0);
         assert!(deadline.is_stopped());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_wake_completes() {
+        // Cancelling or stopping while a waiter enters must never miss the wakeup.
+        for round in 0..200 {
+            let activity = Arc::new(ConnectionActivity::default());
+            let waiter = activity.clone();
+            let task = tokio::spawn(async move {
+                match round % 3 {
+                    0 => waiter.wait_cancelled().await,
+                    1 => waiter.wait_done().await,
+                    _ => {
+                        let _ = waiter.wait_idle().await;
+                    }
+                }
+            });
+            match round % 3 {
+                0 => activity.cancel(),
+                _ => activity.stop(),
+            }
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("waiter must not miss wakeup")
+                .expect("waiter joins");
+        }
     }
 }

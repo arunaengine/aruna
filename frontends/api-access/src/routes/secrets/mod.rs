@@ -348,6 +348,7 @@ async fn owner_change(
 fn owner_error(error: OwnerSecretError) -> ServerError {
     match error {
         OwnerSecretError::Change(error) => change_error(error),
+        OwnerSecretError::NotMember => ServerError::Forbidden,
         other => ServerError::InternalError(other.into()),
     }
 }

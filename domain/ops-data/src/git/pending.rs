@@ -82,10 +82,20 @@ impl Operation for DrainMergesOperation {
                         return Ok(Next::Done(()));
                     }
                 };
-                let documents: BTreeSet<Ulid> = (rows.iter())
-                    .filter_map(|(key, _)| <[u8; 16]>::try_from(key.get(..16)?).ok())
-                    .map(Ulid::from_bytes)
-                    .collect();
+                let mut documents = BTreeSet::new();
+                for (key, _) in &rows {
+                    match <[u8; 16]>::try_from(key.get(..16).unwrap_or_default()) {
+                        Ok(bytes) => {
+                            documents.insert(Ulid::from_bytes(bytes));
+                        }
+                        Err(_) => {
+                            warn!(
+                                key_len = key.len(),
+                                "Skipping pending Git row with short key"
+                            );
+                        }
+                    }
+                }
                 self.documents = documents.into_iter().collect();
                 self.next_document()
             }
@@ -99,7 +109,9 @@ impl Operation for DrainMergesOperation {
                 Ok(Next::Call(IoCall::child(refresh)))
             }
             DrainStep::Refresh => {
-                result.child::<(), GitError>()??;
+                if let Err(error) = result.child::<(), GitError>()? {
+                    warn!(%error, "Pending Git merge refresh failed");
+                }
                 self.next_document()
             }
         }
@@ -564,6 +576,32 @@ mod tests {
         let document = child(Ok::<_, StorageReadError>(Some(dataset())));
         assert!(asks_child(&run.next(document)));
         assert_eq!(run.step, DrainStep::Refresh);
+        assert_eq!(run.next(child(Ok::<(), GitError>(()))), Ok(Next::Done(())));
+    }
+
+    // One document whose refresh fails or a short key row does not stop later documents.
+    #[test]
+    fn drain_skips_failed() {
+        let mut run = drain_merges(&git_node());
+        run.first().unwrap();
+        run.next(answered(GitAnswer::Configured(false))).unwrap();
+        let first = Ulid::from(1);
+        let second = Ulid::from(2);
+        let found = vec![
+            (vec![1, 2], merge()),
+            (first.to_bytes().to_vec(), merge()),
+            (second.to_bytes().to_vec(), merge()),
+        ];
+        assert!(asks_child(
+            &run.next(child(Ok::<PendingRows, GitError>(found)))
+        ));
+        let document = child(Ok::<_, StorageReadError>(Some(dataset())));
+        assert!(asks_child(&run.next(document)));
+        let failed = child(Err::<(), GitError>(GitError::Unavailable));
+        assert!(asks_child(&run.next(failed)));
+        assert_eq!(run.step, DrainStep::Document);
+        let document = child(Ok::<_, StorageReadError>(Some(dataset())));
+        assert!(asks_child(&run.next(document)));
         assert_eq!(run.next(child(Ok::<(), GitError>(()))), Ok(Next::Done(())));
     }
 }

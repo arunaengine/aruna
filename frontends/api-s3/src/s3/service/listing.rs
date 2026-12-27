@@ -483,7 +483,10 @@ impl ListingKeys for ListedKeys {
     }
 
     fn groups(&self, prefix: &str) -> bool {
-        (self.scope.as_ref()).is_none_or(|scope| scope.allows_prefix(prefix)) && self.reads(prefix)
+        // The probe checks `allows` on actual keys below `prefix`; checking the
+        // folder name itself hides folders when access only matches deeper paths.
+        (self.scope.as_ref()).is_none_or(|scope| scope.allows_prefix(prefix))
+            && (self.access.as_ref()).is_none_or(|access| access.reads_some(prefix))
     }
 }
 
@@ -511,5 +514,59 @@ mod tests {
             BlobHeadKey::from_bytes(&token.last_key).unwrap().key,
             "imaging/z"
         );
+    }
+
+    #[test]
+    fn groups_reach_subpaths() {
+        use super::{ListedKeys, ListingKeys};
+        use aruna_core::calls::IoResult;
+        use aruna_core::events::{Event, StorageEvent};
+        use aruna_core::request_policy::{CompiledPolicySet, CompiledSets};
+        use aruna_core::structs::identity::auth::{AuthContext, Permission, Role};
+        use aruna_core::structs::identity::realm::RealmId;
+        use aruna_core::user::id::UserId;
+        use aruna_ops_identity::auth::enforcement::compiled_policies;
+        use aruna_ops_identity::auth::permission_rules::{CollectedRole, PermissionRules};
+        use aruna_ops_identity::auth::request_authorization::BucketAccess;
+        use std::collections::{HashMap, HashSet};
+        use std::sync::Arc;
+        use ulid::Ulid;
+
+        let realm_id = RealmId([1; 32]);
+        let auth = AuthContext {
+            user_id: UserId::local(Ulid::from_bytes([2; 16]), realm_id),
+            realm_id,
+            path_restrictions: None,
+            session: None,
+        };
+        let bucket = "/r/g/G/data/n1/study".to_string();
+        let role = Role {
+            role_id: Ulid::from_bytes([3; 16]),
+            name: "sub".to_string(),
+            permissions: HashMap::from([(format!("{bucket}/results/sub/**"), Permission::READ)]),
+            assigned_users: HashSet::new(),
+        };
+        let rules = PermissionRules::from_roles(
+            vec![CollectedRole {
+                role,
+                direct: true,
+                public: false,
+            }],
+            None,
+        )
+        .unwrap();
+        let compiled = Arc::new(CompiledPolicySet::compile(&[]).unwrap());
+        let policies = compiled_policies(IoResult::Event(Box::new(Event::Storage(
+            StorageEvent::PoliciesCompiled(CompiledSets(vec![Ok(compiled)])),
+        ))))
+        .unwrap();
+        let keys = ListedKeys {
+            scope: None,
+            access: Some(BucketAccess::from_parts(auth, bucket, rules, policies)),
+        };
+        assert!(!keys.allows("results/"));
+        assert!(keys.allows("results/sub/file.csv"));
+        assert!(keys.groups("results/"));
+        assert!(!keys.groups("raw/"), "no grant reaches the folder");
     }
 }

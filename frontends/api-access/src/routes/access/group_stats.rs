@@ -298,9 +298,13 @@ async fn group_stats(
     let accounts = drive(accounts, &state.get_ctx())
         .await
         .map_err(|error| ServerError::InternalError(error.into()))?;
-    for account in accounts.users.iter().filter(|account| account.service) {
-        members.remove(&account.user_id);
-    }
+    let people: HashSet<UserId> = accounts
+        .users
+        .iter()
+        .filter(|account| !account.service)
+        .map(|account| account.user_id)
+        .collect();
+    members.retain(|user| user.realm_id != realm_id || people.contains(user));
     let admins = members
         .iter()
         .filter(|user| auth_doc.is_admin(realm_id, **user))

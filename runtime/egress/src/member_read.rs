@@ -15,12 +15,14 @@ use aruna_core::member_read::{
 };
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::storage::distribution::delegation::BodyTrailer;
-use futures_util::{Stream, StreamExt, stream};
+use futures_util::{Stream, stream};
 use reqwest::redirect::Policy;
 use reqwest::{Body, Certificate, Client, ClientBuilder, Method, Response};
 use tracing::warn;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a member's streaming body may go without sending a byte before failing.
+const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Bytes of a refusal read at most, enough for its error document.
 const MAX_REFUSAL_BYTES: usize = 64 * 1024;
 
@@ -120,7 +122,7 @@ async fn send_fetch(
     };
     let status = response.status();
     if status.is_success() || any_status {
-        return MemberAnswer::Body(answered(response));
+        return MemberAnswer::Body(answered(response, BODY_IDLE_TIMEOUT));
     }
     MemberAnswer::Refused {
         status: status.as_u16(),
@@ -160,7 +162,7 @@ fn failed_answer(connect: bool, timeout: bool) -> MemberAnswer {
     }
 }
 
-fn answered(response: Response) -> MemberBody {
+fn answered(response: Response, idle: Duration) -> MemberBody {
     let headers = (response.headers().iter())
         .filter_map(|(name, value)| {
             Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
@@ -169,13 +171,27 @@ fn answered(response: Response) -> MemberBody {
     MemberBody {
         status: response.status().as_u16(),
         headers,
-        stream: body_stream(response),
+        stream: body_stream(response, idle),
     }
 }
 
-fn body_stream(response: Response) -> ByteStream {
+fn body_stream(response: Response, idle: Duration) -> ByteStream {
+    let body = stream::unfold(Some(response), move |state| async move {
+        let mut response = state?;
+        match tokio::time::timeout(idle, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => Some((Ok(chunk), Some(response))),
+            Ok(Ok(None)) => None,
+            Ok(Err(error)) => Some((Err(io::Error::other(error.without_url())), None)),
+            Err(_) => Some((
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "member response body stalled",
+                )),
+                None,
+            )),
+        }
+    });
     // The lock only lends the stream `Sync`; one task polls it.
-    let body = (response.bytes_stream()).map(|item| item.map_err(io::Error::other));
     let body = Mutex::new(Box::pin(body));
     BackendStream::new(stream::poll_fn(move |cx| {
         let mut body = body.lock().unwrap_or_else(PoisonError::into_inner);
@@ -183,16 +199,16 @@ fn body_stream(response: Response) -> ByteStream {
     }))
 }
 
-/// The start of a refusal; a broken body leaves what arrived.
+/// The start of a refusal; a broken or stalled body leaves what arrived.
 async fn refusal_text(mut response: Response) -> String {
     let mut body = Vec::new();
     while body.len() < MAX_REFUSAL_BYTES {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
+        match tokio::time::timeout(BODY_IDLE_TIMEOUT, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
                 let room = MAX_REFUSAL_BYTES - body.len();
                 body.extend_from_slice(&chunk[..chunk.len().min(room)]);
             }
-            Ok(None) | Err(_) => break,
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
         }
     }
     String::from_utf8_lossy(&body).into_owned()
@@ -200,6 +216,7 @@ async fn refusal_text(mut response: Response) -> String {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::StreamExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::time::{Instant, sleep, timeout};
@@ -398,5 +415,15 @@ mod tests {
     async fn no_limit_waits() {
         let waiting = within_limit(None, std::future::pending());
         assert!(timeout(LIMIT * 100, waiting).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_body_fails() {
+        let stalled = stream::pending::<Result<bytes::Bytes, io::Error>>();
+        let response = Response::from(http::Response::new(Body::wrap_stream(stalled)));
+        let mut body = body_stream(response, Duration::from_secs(5));
+        let error = body.0.next().await.expect("error item").unwrap_err();
+        assert!(error.to_string().contains("stalled"), "{error}");
+        assert!(body.0.next().await.is_none());
     }
 }

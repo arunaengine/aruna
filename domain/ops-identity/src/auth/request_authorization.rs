@@ -398,6 +398,11 @@ impl BucketAccess {
             && self.rules.reads_below(&below)
             && !self.policies.reads_path()
     }
+
+    /// Whether some key that starts with `prefix` may be readable; `false` only when none is.
+    pub fn reads_some(&self, prefix: &str) -> bool {
+        (self.rules).reads_some(&format!("{}/{prefix}", self.bucket_path))
+    }
 }
 
 /// Loads one caller's [`BucketAccess`]: the rules below the bucket, then its policy sets.

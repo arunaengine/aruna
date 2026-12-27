@@ -16,8 +16,9 @@ use self::workspace::Workspace;
 use self::workspace::{ENTITY, LABEL, PART, QUEUE, decode_hop, encode_hop};
 
 use aruna_core::structs::storage::data::identity::text_values;
+use aruna_core::structs::storage::global_id::GlobalId;
 use aruna_core::structs::storage::release::{RELEASE_INCOMPLETE, RELEASE_MEMBERSHIP};
-use aruna_core::structs::storage::replication::W3idIdentifier;
+use aruna_core::structs::storage::replication::{VersionedObjectArn, W3idIdentifier};
 use serde_json::{Map, Value, json};
 use ulid::Ulid;
 
@@ -677,16 +678,23 @@ fn is_file(node: &Value) -> bool {
         .any(|kind| kind == "File" || kind == "MediaObject")
 }
 
-/// The exact version ids among an entity's `contentUrl` values.
+fn exact_version(value: &str) -> Option<String> {
+    match W3idIdentifier::parse(value) {
+        Ok(
+            W3idIdentifier::VersionedObject(_) | W3idIdentifier::Global(GlobalId::Version { .. }),
+        ) => Some(value.to_string()),
+        _ => VersionedObjectArn::parse(value)
+            .ok()
+            .map(|arn| arn.to_w3id()),
+    }
+}
+
+/// The exact version ids named by an entity's `contentUrl`, `@id` or `identifier`.
 fn exact_ids(node: &Value) -> Vec<String> {
-    text_values(node.get("contentUrl"))
+    ["contentUrl", "@id", "identifier"]
         .into_iter()
-        .filter(|url| {
-            matches!(
-                W3idIdentifier::parse(url),
-                Ok(W3idIdentifier::VersionedObject(_) | W3idIdentifier::Global(_))
-            )
-        })
+        .flat_map(|field| text_values(node.get(field)))
+        .filter_map(|url| exact_version(&url))
         .collect()
 }
 
@@ -705,7 +713,8 @@ fn inputs(run_crate: &Value) -> Vec<(String, Option<String>)> {
         for id in text_values(action.get("object")) {
             let exact = nodes
                 .get(&id)
-                .and_then(|node| exact_ids(node).into_iter().next());
+                .and_then(|node| exact_ids(node).into_iter().next())
+                .or_else(|| exact_version(&id));
             if !found.iter().any(|(known, _)| *known == id) {
                 found.push((id, exact));
             }

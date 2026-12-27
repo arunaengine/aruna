@@ -1092,7 +1092,9 @@ impl ListingKeys for AccessKeys {
     }
 
     fn groups(&self, prefix: &str) -> bool {
-        self.allows(prefix)
+        // The probe checks `allows` on actual keys below the prefix, so a grant on a deeper
+        // path still shows its parent folders.
+        self.0.reads_some(prefix)
     }
 }
 
@@ -1390,5 +1392,52 @@ mod tests {
         assert_eq!(token.last_common_prefix.as_deref(), Some("d/"));
         let head = BlobHeadKey::from_bytes(&token.last_key).unwrap();
         assert_eq!(head.key, "d/");
+    }
+
+    #[test]
+    fn access_groups_subpaths() {
+        use aruna_core::events::{Event, StorageEvent};
+        use aruna_core::request_policy::{CompiledPolicySet, CompiledSets};
+        use aruna_core::structs::identity::auth::Role;
+        use aruna_core::user::id::UserId;
+        use aruna_ops_identity::auth::enforcement::compiled_policies;
+        use aruna_ops_identity::auth::permission_rules::{CollectedRole, PermissionRules};
+        use std::collections::{HashMap, HashSet};
+
+        let realm_id = RealmId([1; 32]);
+        let auth = AuthContext {
+            user_id: UserId::local(Ulid::from_bytes([2; 16]), realm_id),
+            realm_id,
+            path_restrictions: None,
+            session: None,
+        };
+        let bucket = "/r/g/G/data/n1/study".to_string();
+        let role = Role {
+            role_id: Ulid::from_bytes([3; 16]),
+            name: "sub".to_string(),
+            permissions: HashMap::from([(format!("{bucket}/results/sub/**"), Permission::READ)]),
+            assigned_users: HashSet::new(),
+        };
+        let rules = PermissionRules::from_roles(
+            vec![CollectedRole {
+                role,
+                direct: true,
+                public: false,
+            }],
+            None,
+        )
+        .unwrap();
+        let compiled = Arc::new(CompiledPolicySet::compile(&[]).unwrap());
+        let policies = compiled_policies(IoResult::Event(Box::new(Event::Storage(
+            StorageEvent::PoliciesCompiled(CompiledSets(vec![Ok(compiled)])),
+        ))))
+        .unwrap();
+        let keys = AccessKeys(Arc::new(BucketAccess::from_parts(
+            auth, bucket, rules, policies,
+        )));
+        assert!(!keys.allows("results/"));
+        assert!(keys.allows("results/sub/file.csv"));
+        assert!(keys.groups("results/"));
+        assert!(!keys.groups("raw/"), "no grant reaches the folder");
     }
 }
