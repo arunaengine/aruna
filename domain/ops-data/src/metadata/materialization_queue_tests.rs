@@ -2105,7 +2105,7 @@ async fn late_merges_chain() {
     ];
     let prepare = crate::metadata::raw_revision::tests::prepare_merged_event;
     let mut fresh = RawStateCache::default();
-    let stored = prepare(&context, &newer, renders[0].clone(), 0, &mut fresh)
+    let stored = prepare(&context, &newer, renders[0].clone(), &mut fresh)
         .await
         .unwrap();
     let newer_status = materialized_status(document_id, &newer);
@@ -2122,7 +2122,7 @@ async fn late_merges_chain() {
     let mut finished = Vec::new();
     for (index, render) in renders[1..].iter().enumerate() {
         let late = create_event(document_id, Ulid::from_parts(index as u64 + 1, 1), "late");
-        let plan = prepare(&context, &late, render.clone(), 0, &mut cache)
+        let plan = prepare(&context, &late, render.clone(), &mut cache)
             .await
             .unwrap();
         plan.cache(&mut cache);

@@ -4,7 +4,7 @@
 
 use super::*;
 use aruna_core::effects::Effect;
-use aruna_core::metadata::CRATE_PROFILE_IRI;
+use aruna_core::metadata::{CRATE_PROFILE_IRI, MetadataMergedRevision};
 use aruna_core::structured_id::{BucketId, MetaResourceId, PlacementHandle, StructuredId};
 use craqle::{EncodedTerm, ShaclMessage};
 
@@ -173,23 +173,6 @@ fn keeps_untagged_writable() {
 }
 
 #[test]
-fn selects_merged_candidate() {
-    let mut raw = MetadataRawRevision {
-        jsonld: "displayed".to_string(),
-        winning_event_id: Ulid::nil(),
-        context_digest: [0u8; 32],
-        dataset_digest: Some([1u8; 32]),
-        merged: None,
-    };
-    assert!(merged_jsonld(&raw).is_none());
-    raw.merged = Some(aruna_core::metadata::MetadataMergedRevision {
-        jsonld: "candidate".to_string(),
-        findings: 1,
-    });
-    assert_eq!(merged_jsonld(&raw), Some("candidate"));
-}
-
-#[test]
 fn maps_component_rules() {
     assert_eq!(
         constraint_term(&format!("{SH}MinCountConstraintComponent")).as_deref(),
@@ -351,7 +334,7 @@ fn newer_status_hidden() {
 
 #[test]
 fn keys_status_digest() {
-    // A merge can leave the displayed revision behind the newest event, so freshness
+    // A late change replaces the text under the same newest event, so freshness
     // follows the render's digest, not the event id.
     let record = digest_record();
     let status_of = |digest: Option<[u8; 32]>, revision: Ulid| {
@@ -384,13 +367,19 @@ fn keys_status_digest() {
         stale.stale_reason.as_deref(),
         Some("dataset_revision_changed")
     );
-    let Ok(Next::Done(merged)) = run(
-        status_of(Some([9; 32]), Ulid::from_parts(1, 3)),
-        Some(raw_state([9; 32])),
-    ) else {
-        panic!("expected the status");
-    };
-    assert_eq!(merged.state, ProfileValidationState::NotProfiled);
+    // The status of a row from before names the digest of the older text that the row held.
+    let mut older = raw_state([8; 32]);
+    older.revision.as_mut().unwrap().merged = Some(MetadataMergedRevision {
+        jsonld: "{}".to_string(),
+        findings: 1,
+    });
+    for state in [raw_state([9; 32]), older] {
+        let judged = status_of(Some([9; 32]), Ulid::from_parts(1, 3));
+        let Ok(Next::Done(merged)) = run(judged, Some(state)) else {
+            panic!("expected the status");
+        };
+        assert_eq!(merged.state, ProfileValidationState::NotProfiled);
+    }
 }
 
 #[test]
@@ -675,7 +664,6 @@ fn revalidate_fences_revision() {
     status.dataset_digest = Some([9; 32]);
     let commit = || RevalidateCommitOperation {
         document_id: record.document_id,
-        merged: None,
         digest: Some([9; 32]),
         status: status.clone(),
         stage: CommitStage::Fence,

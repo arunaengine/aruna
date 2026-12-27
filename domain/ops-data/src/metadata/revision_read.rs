@@ -7,27 +7,28 @@ use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::errors::ConversionError;
 use aruna_core::keyspaces::{
     DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
-    MATERIALIZATION_STATUS_KEYSPACE, RAW_REVISION_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, RAW_REVISION_KEYSPACE, VALIDATION_STATUS_KEYSPACE,
 };
 use aruna_core::metadata::api::MetadataRawView;
 use aruna_core::metadata::{
     GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataError,
-    MetadataEventRecord, MetadataLifecycleRecord, MetadataRawRevision, raw_holds_private,
-    resolve_raw_revision,
+    MetadataEventRecord, MetadataLifecycleRecord, MetadataMergedRevision, MetadataRawRevision,
+    ProfileValidationStatus, raw_holds_private, resolve_raw_revision,
 };
 use aruna_core::operation::Operation;
 use aruna_core::storage_entries::{
-    create_event_key, document_event_key, document_lifecycle_key, graph_lifecycle_key,
-    materialization_status_key, raw_revision_key,
+    create_event_key, document_lifecycle_key, graph_lifecycle_key, materialization_status_key,
+    profile_validation_key, raw_revision_key,
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::{Key, TxnId, Value};
 use ulid::Ulid;
 
+use crate::metadata::profile::validation::violation_count;
 use crate::metadata::raw_events::{
     RawEventsOperation, RawLoadBudget, RawReadError, RawRevisionState,
 };
-use crate::metadata::raw_revision::created_raw_state;
+use crate::metadata::raw_revision::{created_raw_state, rendered_revision};
 
 /// The materialization status, when asked for, and the raw revision of a live document.
 pub type RawViewOutput = (
@@ -55,16 +56,28 @@ fn decode<T: serde::de::DeserializeOwned>(value: Option<Value>) -> Result<Option
         .map_err(|error| ConversionError::from(error).into())
 }
 
+/// The stored raw state. A row from before may hold an older text with the joined one beside it;
+/// then the joined one is shown, and `merged` still tells its findings.
+fn stored_state(value: Option<Value>) -> Result<Option<RawRevisionState>, RawReadError> {
+    let mut state = decode::<RawRevisionState>(value)?;
+    if let Some(state) = &mut state
+        && let Some(merged) = (state.revision.as_mut()).and_then(|older| older.merged.take())
+    {
+        let joined = rendered_revision(merged.jsonld.clone(), state.last_event_id)?;
+        state.revision = Some(MetadataRawRevision {
+            merged: Some(merged),
+            ..joined
+        });
+    }
+    Ok(state)
+}
+
 #[derive(Debug, PartialEq)]
 enum ViewStep {
     Status,
     Document,
     Graph,
     Raw,
-    /// Reading the event of a valid text that was kept beside a later, invalid one.
-    Kept(MetadataRawRevision),
-    /// The same for a text that no later event has, so it is that of the create.
-    KeptCreate(MetadataRawRevision),
     Events,
 }
 
@@ -157,16 +170,10 @@ impl RawViewOperation {
     // Once a batch has merged, the rendered graph is the document's revision;
     // the authored-text replay only serves a document until then.
     fn raw_read(&mut self, value: Option<Value>) -> ViewTurn {
-        if let Some(state) = decode::<RawRevisionState>(value)?
+        if let Some(state) = stored_state(value)?
             && state.merged
         {
-            return match state.revision {
-                Some(kept) if self.open && kept.merged.is_some() => {
-                    let key = document_event_key(self.document_id, kept.winning_event_id);
-                    self.read(ViewStep::Kept(kept), EVENT_LOG_KEYSPACE, key)
-                }
-                revision => self.done(revision),
-            };
+            return self.done(state.revision);
         }
         let budget = RawLoadBudget::default();
         let mut events =
@@ -219,18 +226,7 @@ impl Operation for RawViewOperation {
             return self.events_turn(turn);
         }
         let value = result.value()?;
-        match std::mem::replace(&mut self.step, ViewStep::Raw) {
-            ViewStep::Kept(kept) if value.is_none() => {
-                let key = create_event_key(self.document_id);
-                self.read(ViewStep::KeptCreate(kept), EVENT_LOG_KEYSPACE, key)
-            }
-            ViewStep::Kept(kept) | ViewStep::KeptCreate(kept) => {
-                let event = decode::<MetadataEventRecord>(value)?;
-                let open = event.is_some_and(|event| {
-                    event.event_id == kept.winning_event_id && event.record.public
-                });
-                self.done(open.then_some(kept))
-            }
+        match self.step {
             ViewStep::Status => {
                 self.status = decode(value)?;
                 self.read_document()
@@ -254,17 +250,21 @@ fn named_last(events: &[MetadataEventRecord], until: Option<Ulid>) -> Result<(),
     }
 }
 
-/// A live document's displayed revision with how far its projection caught up; `None` once the
-/// document or its graph is deleted or no revision exists.
+/// A live document's displayed revision with how far its projection caught up, and in `merged` how
+/// many findings keep it from its Profile; `None` once the document or its graph is deleted or no
+/// revision exists.
 #[derive(Debug, PartialEq)]
 pub struct RawDisplayOperation {
     view: RawViewOperation,
+    /// The view while its validation status is read.
+    shown: Option<MetadataRawView>,
 }
 
 impl RawDisplayOperation {
     pub fn new(document_id: Ulid) -> Self {
         Self {
             view: RawViewOperation::new(document_id, None, true),
+            shown: None,
         }
     }
 
@@ -282,18 +282,35 @@ impl RawDisplayOperation {
         self.view.log_empty()
     }
 
-    fn view_turn(turn: Next<RawViewOutput>) -> Result<Next<Option<MetadataRawView>>, RawReadError> {
-        match turn {
-            Next::Call(call) => Ok(Next::Call(call)),
-            Next::Wait => Ok(Next::Wait),
-            Next::Done((status, revision))
-            | Next::Then {
-                output: (status, revision),
-                ..
-            } => Ok(Next::Done(
-                revision.map(|revision| displayed(status, revision)),
-            )),
-        }
+    fn view_turn(
+        &mut self,
+        turn: Next<RawViewOutput>,
+    ) -> Result<Next<Option<MetadataRawView>>, RawReadError> {
+        let (status, revision) = match turn {
+            Next::Call(call) => return Ok(Next::Call(call)),
+            Next::Wait => return Ok(Next::Wait),
+            Next::Done(output) | Next::Then { output, .. } => output,
+        };
+        let Some(revision) = revision else {
+            return Ok(Next::Done(None));
+        };
+        self.shown = Some(displayed(status, revision));
+        let key = profile_validation_key(self.view.document_id);
+        Ok(Next::Call(row_call(VALIDATION_STATUS_KEYSPACE, key, None)))
+    }
+}
+
+/// Notes how many findings keep `revision` from its Profile, if `status` is about this very text.
+fn note_findings(revision: &mut MetadataRawRevision, status: Option<ProfileValidationStatus>) {
+    let digest = revision.dataset_digest;
+    if let Some(status) = status.filter(|_| digest.is_some())
+        && status.dataset_digest == digest
+    {
+        let findings = violation_count(&status);
+        revision.merged = (findings > 0).then(|| MetadataMergedRevision {
+            jsonld: revision.jsonld.clone(),
+            findings,
+        });
     }
 }
 
@@ -326,12 +343,16 @@ impl Operation for RawDisplayOperation {
 
     fn first(&mut self) -> Result<Next<Self::Output>, RawReadError> {
         let turn = self.view.first()?;
-        Self::view_turn(turn)
+        self.view_turn(turn)
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, RawReadError> {
+        if let Some(mut shown) = self.shown.take() {
+            note_findings(&mut shown.revision, decode(result.value()?)?);
+            return Ok(Next::Done(Some(shown)));
+        }
         let turn = self.view.next(result)?;
-        Self::view_turn(turn)
+        self.view_turn(turn)
     }
 }
 
@@ -386,18 +407,22 @@ impl Operation for RawStateOperation {
             let key = create_event_key(self.document_id);
             return Ok(Next::Call(row_call(EVENT_LOG_KEYSPACE, key, None)));
         }
-        Ok(Next::Done(decode(value)?))
+        Ok(Next::Done(stored_state(value)?))
     }
 }
 
 #[cfg(test)]
 mod call_tests {
     use super::*;
+    use crate::metadata::profile::rules::not_profiled_status;
     use crate::metadata::raw_events::call_tests::{event, page, page_call, row};
     use aruna_core::calls::IoError;
     use aruna_core::errors::StorageError;
     use aruna_core::events::{Event, StorageEvent};
-    use aruna_core::metadata::{MetadataBatchSource, MetadataDeleteRecord};
+    use aruna_core::metadata::{
+        MetadataBatchSource, MetadataDeleteRecord, ProfileValidationCompleteness,
+        ProfileValidationFinding, ProfileValidationSeverity, ProfileValidationState,
+    };
     use aruna_core::testing::batch_payload;
 
     fn document() -> Ulid {
@@ -476,6 +501,53 @@ mod call_tests {
         let missing = displayed(None, raw_revision(4));
         assert_eq!(missing.projection_state, MaterializationState::Pending);
         assert_eq!(missing.projected_event_id, None);
+    }
+
+    // Only a check of exactly the shown text says how much of it does not fit. The row of a node
+    // from before says it itself, until the joined text is checked again.
+    #[test]
+    fn note_needs_digest() {
+        let finding = ProfileValidationFinding {
+            code: "max_count".to_string(),
+            severity: ProfileValidationSeverity::Violation,
+            focus_node: None,
+            path: None,
+            rule: "maxCount".to_string(),
+            message: "two names".to_string(),
+            profile_revision: None,
+            completeness: ProfileValidationCompleteness::Complete,
+        };
+        let status = |digest: u8, state| ProfileValidationStatus {
+            dataset_digest: Some([digest; 32]),
+            state,
+            findings: vec![finding.clone(); 2],
+            ..not_profiled_status(document())
+        };
+        let (invalid, valid) = (
+            ProfileValidationState::Invalid,
+            ProfileValidationState::Valid,
+        );
+        let older = Some(MetadataMergedRevision {
+            jsonld: "{}".to_string(),
+            findings: 7,
+        });
+        for (status, stored, findings) in [
+            (None, None, None),
+            (Some(status(2, invalid)), None, Some(2)),
+            (Some(status(9, invalid)), None, None),
+            (Some(status(2, valid)), None, None),
+            (Some(status(9, invalid)), older.clone(), Some(7)),
+            (Some(status(2, invalid)), older.clone(), Some(2)),
+            (Some(status(2, valid)), older, None),
+        ] {
+            let mut revision = raw_revision(4);
+            revision.merged = stored;
+            note_findings(&mut revision, status);
+            let noted = revision
+                .merged
+                .map(|merged| (merged.jsonld, merged.findings));
+            assert_eq!(noted, findings.map(|count| ("{}".to_string(), count)));
+        }
     }
 
     fn read_call<T>(key_space: &'static str, key: Key) -> Next<T> {
@@ -611,7 +683,10 @@ mod call_tests {
                 let more = display.next(page(vec![(key.clone(), value)], Some(key)));
                 assert!(matches!(more, Ok(Next::Call(_))), "{more:?}");
             }
-            let read = display.next(page(vec![row(&events[2])], None));
+            let mut read = display.next(page(vec![row(&events[2])], None));
+            if read.is_ok() {
+                read = display.next(value(None));
+            }
             match (read, shown) {
                 (Ok(Next::Done(Some(view))), Some(name)) => {
                     assert!(view.revision.jsonld.contains(name), "{view:?}");
