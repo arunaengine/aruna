@@ -20,14 +20,17 @@ use aruna_core::automation::record::{Lifecycle, PendingChange, Stage};
 use aruna_core::install_work::{Binding, Identity, row_key};
 use aruna_core::plugin_installs::{InstallState, PluginInstall};
 use aruna_core::plugin_runs::{JOURNAL_ROW, SourceEvent, journal_entries, journal_key};
-use aruna_core::structs::execution::job::input::ExecutionSpec;
+use aruna_core::structs::execution::job::input::{
+    CapturedInput, ExecutionSpec, InputContent, InputMode, InputSelection, InputSource,
+};
 use aruna_core::structs::execution::job::local::{JobRecord, job_record_key};
 use aruna_core::structs::execution::workflow_run::{
-    CacheScope, WorkflowRunRecord, head_key, page_key, run_key, waiting_key,
+    PrecapturedInput, head_key, run_key, waiting_key,
 };
 use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
 use aruna_core::structs::identity::realm::TokenRevocation;
 use aruna_core::structs::storage::format::Compression;
+use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_core::structs::storage::transition::{TransitionKind, TransitionTarget};
 use aruna_core::structs::storage::vfs::{CLOSE_TAG, STAGE_TAG};
 use aruna_core::user::id::UserId;
@@ -129,45 +132,77 @@ fn open_runs_stop() {
             RunState::Queued | RunState::Planning | RunState::Running | RunState::Cancelling
         );
         let mut own = workflow_run(old.node, state).to_bytes().unwrap();
-        let again = (state != RunState::Succeeded).then_some((AGAIN_RUNS, false));
-        let expected = is_open.then_some((OPEN_RUNS, true)).or(again);
+        let expected = match is_open {
+            true => (OPEN_RUNS, true),
+            false => (AGAIN_RUNS, false),
+        };
         // The old record lacks the last field, and before the first step the one before it too.
         for _ in 0..3 {
-            assert_eq!(told(&old, name, b"", &own), Vec::from_iter(expected));
+            assert_eq!(told(&old, name, b"", &own), [expected]);
             own.pop();
         }
         // The node of a copied run stops itself.
         let other = workflow_run(node(8), state).to_bytes().unwrap();
-        assert_eq!(told(&old, name, b"", &other), Vec::from_iter(again));
+        assert_eq!(told(&old, name, b"", &other), [(AGAIN_RUNS, false)]);
     }
     assert!(tell_row(&old, name, b"", b"odd").is_err());
     assert!(tell_row(&old, names::NFS_STATE_KEYSPACE, &[CLOSE_TAG, 1], b"odd").is_err());
 }
 
-/// Nobody noted the storage rules of what an old run had read. So a resumed one must not take over
-/// any step that is done: neither from the log of the old run nor from the saved results.
+/// Nobody noted the storage rules of what an old run had read. So no other run takes over a step of
+/// it: the engine skips the steps of a resumed run only if both share a cache.
 #[test]
 fn old_runs_restart() {
     let folder = OldFolder::new(named_kind(), 1);
     mark_later(&folder);
+    let mut run = workflow_run(node(8), RunState::Succeeded);
+    let version = VersionedObjectArn::new(run.realm_id, node(8), "in", "link", run.run_id);
+    let captured = |link| PrecapturedInput {
+        pin_node_id: node(8),
+        pin_bucket: "in".to_string(),
+        pin_key: "link".to_string(),
+        pin_version_id: run.run_id,
+        resolved: InputSelection {
+            source: InputSource::S3 {
+                bucket: "in".to_string(),
+                key: "file".to_string(),
+                version_id: None,
+            },
+            source_node_id: Some(node(8)),
+            dest_key: "file".to_string(),
+            mode: InputMode::Snapshot,
+            container_path: None,
+            name: None,
+            description: None,
+        },
+        captured: CapturedInput {
+            destination_key: "file".to_string(),
+            source_node_id: node(8),
+            version_id: run.run_id,
+            content: InputContent::Blake3([1; 32]),
+            bytes: 1,
+            policies: Vec::new(),
+            source_group_id: GROUP,
+            public: false,
+            link,
+            source_pin: None,
+            served_by: None,
+            database: None,
+            releases: Vec::new(),
+            releases_complete: true,
+            grant: None,
+        },
+    };
+    let inputs = [None, Some(version.unwrap())].map(captured);
+    run.captured_remote = inputs.to_vec();
     let main = open_database(&folder.from);
-    let mut expected = NodeRows::new();
-    for (number, state) in [(1, RunState::Succeeded), (2, RunState::Failed)] {
-        let mut run = workflow_run(node(8), state);
-        run.run_id = Ulid::from_parts(7, number);
-        let (key, bytes) = (run_key(run.run_id), run.to_bytes().unwrap());
-        let name = names::WORKFLOW_RUN_KEYSPACE;
-        insert(&main, name, &key, &bytes[..bytes.len() - 1]);
-        expected.insert((name.to_string(), key.to_vec()), bytes);
-        let name = names::RUN_LOG_KEYSPACE;
-        for key in [head_key(run.run_id), page_key(run.run_id, 0)] {
-            insert(&main, name, &key, b"any form");
-            if state == RunState::Succeeded {
-                expected.insert((name.to_string(), key.to_vec()), b"any form".to_vec());
-            }
-        }
-        insert(&main, name, &waiting_key(run.run_id, 1, 1, 1), b"result");
-    }
+    let (key, bytes) = (run_key(run.run_id), run.to_bytes().unwrap());
+    let (runs, logs) = (names::WORKFLOW_RUN_KEYSPACE, names::RUN_LOG_KEYSPACE);
+    insert(&main, runs, &key, &bytes[..bytes.len() - 1]);
+    // The saved results are left out, also one that waits for the end of its step.
+    let head = head_key(run.run_id);
+    insert(&main, logs, &head, b"any form");
+    insert(&main, logs, &waiting_key(run.run_id, 1, 1, 1), b"result");
     insert(&main, names::WORKFLOW_CACHE_KEYSPACE, b"step", b"result");
     drop(main);
     let output = folder.run(false).unwrap();
@@ -177,13 +212,16 @@ fn old_runs_restart() {
         assert!(output.notes.iter().any(is_told), "{:?}", output.notes);
     }
     let mut rows = node_rows(&folder.to);
-    let spaces = [
-        names::WORKFLOW_RUN_KEYSPACE,
-        names::RUN_LOG_KEYSPACE,
-        names::WORKFLOW_CACHE_KEYSPACE,
-    ];
+    let spaces = [runs, logs, names::WORKFLOW_CACHE_KEYSPACE];
     rows.retain(|(name, _), _| spaces.contains(&name.as_str()));
-    assert_eq!(rows, expected);
+    run.cache_scope = CacheScope::Run;
+    run.captured_remote.truncate(1);
+    let expected = [
+        (runs, key, run.to_bytes().unwrap()),
+        (logs, head, b"any form".to_vec()),
+    ];
+    let expected = expected.map(|(name, key, value)| ((name.to_string(), key.to_vec()), value));
+    assert_eq!(rows, NodeRows::from(expected));
 }
 
 #[test]
