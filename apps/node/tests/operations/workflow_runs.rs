@@ -13,7 +13,7 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, DISTRIBUTION_KEYSPACE, S3_BUCKET_KEYSPACE,
-    USER_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
+    USER_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
 };
 use aruna_core::node::vault::NodeVaultKey;
 use aruna_core::secrets::{
@@ -29,9 +29,10 @@ use aruna_core::structs::execution::job::local::{JobError, JobErrorKind, JobReco
 use aruna_core::structs::execution::workflow::{StoredWorkflowLanguage, WorkflowVisibility};
 use aruna_core::structs::execution::workflow_run::{
     RunOutput, RunState, WorkflowRunRecord, WorkflowSecretBinding, WorkflowSecretScope,
-    WorkflowTaskRecord, task_key,
+    WorkflowTaskRecord, run_key, task_key,
 };
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
+use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::distribution::snapshot::{DistributionView, SignedSnapshot};
@@ -82,6 +83,7 @@ use futures_util::StreamExt;
 use serde_json::json;
 use ulid::Ulid;
 
+use crate::federation_regime::workflow_federation::{seed_blob, seed_policy};
 use crate::topology::{TestNode, TestResult, Topology, stop_node, wait_until};
 
 const CWL: &str = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\n";
@@ -620,24 +622,8 @@ impl SplitRun {
         let (creator, serving) = (realm.auth_for(person), (here.node_id(), realm.realm_id));
         let workflow = CreateWorkflowOperation::new(&creator, serving.0, new_workflow(group_id));
         let created = drive(workflow, &ctx).await?;
-        let request = RunRequest {
-            group_id,
-            workflow_id: created.workflow_id,
-            version: created.version,
-            values: json!({}),
-            inputs: Vec::new(),
-            inputs_json: None,
-            output: Some(RunOutput {
-                bucket: "results".to_owned(),
-                prefix: "out/".to_owned(),
-                node_id: None,
-                dataset_json: None,
-            }),
-            provenance_crate: false,
-            idempotency_key: None,
-            placement_site: None,
-            secrets: BTreeMap::new(),
-        };
+        let workflow = (created.workflow_id, created.version);
+        let request = run_request(group_id, workflow, json!({}));
         let admitted = drive(StartRunOperation::new(&creator, serving, request), &ctx).await?;
         let spec = aruna_core::structs::execution::workflow_run::WorkflowRunSpec {
             run_id: admitted.record.run_id,
@@ -664,6 +650,19 @@ impl SplitRun {
 
     fn there(&self) -> &TestNode {
         second(&self.realm)
+    }
+
+    /// Starts another run of the same person that names the file at `address`.
+    async fn begin(&self, address: &str) -> Result<WorkflowRunRecord, CatalogError> {
+        let workflow = (self.run.workflow_id, self.run.version);
+        let request = run_request(self.group_id, workflow, json!({ "reads": address }));
+        let creator = self.realm.auth_for(self.person);
+        let start = StartRunOperation::new(&creator, self.serving(), request);
+        Ok(drive(start, &self.ctx).await?.record)
+    }
+
+    fn serving(&self) -> (NodeId, RealmId) {
+        (self.here().node_id(), self.realm.realm_id)
     }
 
     /// Writes the file on its node; the bucket is joined meanwhile.
@@ -755,7 +754,11 @@ impl SplitRun {
     }
 
     /// Starts a task that reads the file at `address`, up to the job it submits or its refusal.
-    async fn submit(&self, task_id: u64, address: &str) -> Result<LogicalJobSpec, TaskFinished> {
+    async fn submit(
+        &self,
+        task_id: u64,
+        address: &str,
+    ) -> Result<LogicalJobSpec, Box<TaskFinished>> {
         let task = StartTask {
             task_id: Some(task_id),
             step_id: "read".into(),
@@ -799,7 +802,7 @@ impl SplitRun {
         });
         tokio::select! {
             answer = self.ask(HostRpcRequest::StartTask(Box::new(task))) => match answer {
-                HostRpcResult::TaskFinished(finished) => Err(*finished),
+                HostRpcResult::TaskFinished(finished) => Err(finished),
                 other => panic!("{other:?}"),
             },
             waited = submitted => {
@@ -843,6 +846,31 @@ impl SplitRun {
             bytes.extend_from_slice(&chunk);
         }
         Ok(bytes)
+    }
+}
+
+fn run_request(
+    group_id: GroupId,
+    (workflow_id, version): (Ulid, u32),
+    values: serde_json::Value,
+) -> RunRequest {
+    RunRequest {
+        group_id,
+        workflow_id,
+        version,
+        values,
+        inputs: Vec::new(),
+        inputs_json: None,
+        output: Some(RunOutput {
+            bucket: "results".to_owned(),
+            prefix: "out/".to_owned(),
+            node_id: None,
+            dataset_json: None,
+        }),
+        provenance_crate: false,
+        idempotency_key: None,
+        placement_site: None,
+        secrets: BTreeMap::new(),
     }
 }
 
@@ -919,10 +947,10 @@ async fn stages_other_part() -> TestResult<()> {
     let first = split.put(b"first").await?;
     let (here, there) = (split.here(), split.there());
     let third = split.realm.node_ids().into_iter();
-    let third = third.filter(|node| *node != here.node_id() && *node != there.node_id());
+    let mut third = third.filter(|node| *node != here.node_id() && *node != there.node_id());
     let third = split
         .realm
-        .find(third.last().ok_or("the realm has a third node")?);
+        .find(third.next().ok_or("the realm has a third node")?);
     // The third node has the same bytes in a bucket that the person reads.
     let (group, owner) = (split.group_id, split.realm.user_id);
     seed_bucket(&third.context, "copies", group, owner, Vec::new()).await;
@@ -1017,6 +1045,11 @@ async fn waiting_owner_refuses() -> TestResult<()> {
     for (task_id, named) in (2..).zip(&addresses) {
         let refused = split.refusal(named).await;
         assert!(refused.contains(waits), "{named}: {refused}");
+        let start = split.begin(named).await;
+        assert!(
+            matches!(&start, Err(CatalogError::Unavailable(text)) if text.contains(waits)),
+            "{named}: {start:?}"
+        );
         let (address, offset) = (named.clone(), 0);
         let download = HostRpcRequest::StorageDownload { address, offset };
         let HostRpcResult::Failed(refused) = split.ask(download).await else {
@@ -1037,11 +1070,123 @@ async fn waiting_owner_refuses() -> TestResult<()> {
         assert_eq!(split.current().await.version, Some(first.to_string()));
         assert_eq!(split.content(address).await.0, b"first");
         split.submit(task_id, address).await.unwrap();
+        split.begin(address).await?;
     }
     let bytes = split.load(here, &job, there.node_id()).await.unwrap();
     assert_eq!(bytes, b"first");
     shutdown
         .drain(crate::convergence::NO_PROGRESS_TIMEOUT)
         .await;
+    Ok(())
+}
+
+/// A run starts with a file of another node's part. The start fixes the version, so a task reads it
+/// after an overwrite, and so do a repeat and a resume of the run.
+#[tokio::test]
+async fn starts_other_part() -> TestResult<()> {
+    let mut split = SplitRun::start(3).await?;
+    let first = split.put(b"first").await?;
+    let run = split.begin("s3://split/z/two.txt").await?;
+    let exact = format!("s3://split/{FAR_KEY}?version={first}");
+    let values = json!({ "reads": exact }).to_string();
+    assert_eq!(run.values_json, values);
+    split.put(b"second").await?;
+    let there = split.there().node_id();
+    split.run = run.clone();
+    let job = split.submit(1, &exact).await.unwrap();
+    assert_eq!(job.captured_inputs[0].source_node_id, there);
+    let bytes = split.load(split.here(), &job, there).await.unwrap();
+    assert_eq!(bytes, b"first");
+
+    let creator = split.realm.auth_for(split.person);
+    for (follow, state) in [
+        (Follow::Repeat, RunState::Succeeded),
+        (Follow::Resume, RunState::Failed),
+    ] {
+        let mut ended = run.clone();
+        ended.state = state;
+        let (storage, key) = (&split.ctx.storage_handle, run_key(run.run_id).to_vec());
+        write_value(storage, WORKFLOW_RUN_KEYSPACE, key, ended.to_bytes()?).await;
+        let next = FollowRunOperation::new(&creator, split.serving(), run.run_id, follow);
+        let next = drive(next, &split.ctx).await?;
+        assert_ne!(next.run_id, run.run_id);
+        assert_eq!(next.values_json, values);
+    }
+
+    let missing = split.begin("s3://split/z/none.txt").await;
+    assert!(
+        matches!(&missing, Err(CatalogError::Unsupported(text))
+            if text.contains("z/none.txt does not exist as a file")),
+        "{missing:?}"
+    );
+    Ok(())
+}
+
+/// The node of the file decides about the person at the start too. A missing right is refused as for
+/// a file of the own node, with the same answer for a name that has no file.
+#[tokio::test]
+async fn start_asks_owner() -> TestResult<()> {
+    let split = SplitRun::start(2).await?;
+    let first = split.put(b"first").await?;
+    let exact = format!("s3://split/{FAR_KEY}?version={first}");
+    let named = ["s3://split/z/two.txt", &exact, "s3://split/z/none.txt"];
+    split.switch_off(true).await?;
+    for address in &named[..2] {
+        let off = split.begin(address).await;
+        assert!(matches!(off, Err(CatalogError::Forbidden)), "{off:?}");
+    }
+    split.switch_off(false).await?;
+    split.begin(&exact).await?;
+    split.take_right().await?;
+    for address in named {
+        let denied = split.begin(address).await;
+        assert!(matches!(denied, Err(CatalogError::Forbidden)), "{denied:?}");
+    }
+
+    split.realm.limit_dials(split.there().node_id()).await;
+    stop_node(split.there()).await;
+    let away = split.begin(&exact).await;
+    assert!(
+        matches!(&away, Err(CatalogError::Unavailable(text)) if text.contains("does not answer")),
+        "{away:?}"
+    );
+    Ok(())
+}
+
+/// A run holds the storage rules of such a file from its start on. A rule that does not allow the
+/// node of the run refuses the start and names the file, the rule and the node.
+#[tokio::test]
+async fn start_keeps_rules() -> TestResult<()> {
+    let split = SplitRun::start(3).await?;
+    let (here, there) = (split.here(), split.there());
+    let (group, both) = (split.group_id, [here, there]);
+    let closed = seed_policy(&split.realm, group, &[there], &both).await?;
+    let open = seed_policy(&split.realm, group, &both, &both).await?;
+    let mut starts = Vec::new();
+    for policy in [open, closed] {
+        split_bucket(both, "split", false).await?;
+        let storage = &there.context.storage_handle;
+        let row = read_value(storage, S3_BUCKET_KEYSPACE, b"split".to_vec()).await;
+        let mut info = BucketInfo::from_bytes(&row.ok_or("the bucket exists")?)?;
+        info.placement_policies = vec![policy];
+        write_value(
+            storage,
+            S3_BUCKET_KEYSPACE,
+            b"split".to_vec(),
+            info.to_bytes()?,
+        )
+        .await;
+        seed_blob(&split.realm, there, group, "split", FAR_KEY, 5).await?;
+        split_bucket(both, "split", true).await?;
+        starts.push(split.begin("s3://split/z/two.txt").await);
+    }
+    assert_eq!(starts[0].as_ref().unwrap().storage_rules, vec![open]);
+    let Err(CatalogError::StorageRules(text)) = &starts[1] else {
+        return Err(format!("the closed file is refused: {starts:?}").into());
+    };
+    let (rule, node) = (closed.policy_id.to_string(), here.node_id().to_string());
+    for part in [FAR_KEY, &rule, &node] {
+        assert!(text.contains(part), "{part} is missing in: {text}");
+    }
     Ok(())
 }
