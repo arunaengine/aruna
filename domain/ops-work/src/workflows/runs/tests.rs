@@ -4999,10 +4999,10 @@ async fn switched_off_ends() {
     use crate::jobs::store::row_calls::{insert_job, read_job_record};
     use crate::node::stop_work::StopWorkOperation;
     use crate::tests::records::account_row;
-    use aruna_core::keyspaces::USER_KEYSPACE;
+    use aruna_core::keyspaces::{JOB_KEYSPACE, USER_KEYSPACE};
     use aruna_core::structs::execution::job::identity::JobState;
     use aruna_core::structs::execution::job::input::JobPayload;
-    use aruna_core::structs::execution::job::local::JobRecord;
+    use aruna_core::structs::execution::job::local::{JobRecord, job_record_key};
     use aruna_core::user::validation::DEACTIVATED_ATTRIBUTE;
 
     let off: &[(&str, &str)] = &[(DEACTIVATED_ATTRIBUTE, "true")];
@@ -5041,10 +5041,20 @@ async fn switched_off_ends() {
         let account = account_row(alice, marks);
         write(context, USER_KEYSPACE, alice.to_bytes().to_vec(), account).await;
 
+        // The pass leaves alone what began a moment ago.
+        let parent = record.parent_job_id.unwrap();
+        let mut job = drive(read_job_record(parent), context)
+            .await
+            .unwrap()
+            .unwrap();
+        job.created_at_ms = 1;
+        let (key, row) = (job_record_key(parent).to_vec(), job.to_bytes().unwrap());
+        write(context, JOB_KEYSPACE, key, row).await;
+
         let stop = StopWorkOperation::new(node, realm_id);
         drive(stop, context).await.unwrap();
         assert_eq!(stored_run(&runs, record.run_id).await.state, run_state);
-        let jobs = [record.parent_job_id.unwrap(), child];
+        let jobs = [parent, child];
         for (job_id, state) in jobs.into_iter().zip(job_states) {
             let job = drive(read_job_record(job_id), context).await.unwrap();
             assert_eq!(job.unwrap().state, state, "{marks:?} {job_id}");
