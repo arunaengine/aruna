@@ -252,14 +252,8 @@ impl QuotaWrite {
             .unwrap_or_else(|| AdminDocumentState::new(target));
         let admin_event = reducer_state.apply_operation(
             &self.config.actor,
-            AdminDocumentOperation::ConfigQuotaSet {
+            AdminDocumentOperation::ConfigQuotaReplaced {
                 quota: self.config.quota.clone(),
-            },
-            self.write.ids.mint_event(self.write.now_ms),
-        )?;
-        let replicas_event = reducer_state.apply_operation(
-            &self.config.actor,
-            AdminDocumentOperation::ConfigReplicasSet {
                 replicas: self.config.replicas.clone(),
             },
             self.write.ids.mint_event(self.write.now_ms),
@@ -279,18 +273,16 @@ impl QuotaWrite {
             ),
             reducer_state_entry(&reducer_state)?,
         ];
-        for event in [admin_event, replicas_event] {
-            let record = new_identified_record(
-                event.event_id,
-                self.config.actor.node_id,
-                document_target.clone(),
-                Vec::new(),
-                DocumentOutboxEvent::admin(event),
-                placement,
-                false,
-            );
-            writes.push(outbox_write_entry(&record).map_err(ConversionError::from)?);
-        }
+        let record = new_identified_record(
+            admin_event.event_id,
+            self.config.actor.node_id,
+            document_target,
+            Vec::new(),
+            DocumentOutboxEvent::admin(admin_event),
+            placement,
+            false,
+        );
+        writes.push(outbox_write_entry(&record).map_err(ConversionError::from)?);
         writes.extend(conflict_write_entries(&reducer_state)?);
 
         self.document = Some(document.clone());

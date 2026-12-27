@@ -63,6 +63,7 @@ impl AdminOperationFamily {
             | AdminDocumentOperation::ConfigSettingsSet { .. }
             | AdminDocumentOperation::ConfigDescriptionSet { .. }
             | AdminDocumentOperation::ConfigQuotaSet { .. }
+            | AdminDocumentOperation::ConfigQuotaReplaced { .. }
             | AdminDocumentOperation::NodePlacementSet { .. }
             | AdminDocumentOperation::NodePlacementRemoved { .. }
             | AdminDocumentOperation::PlacementStrategyUpserted { .. }
@@ -654,6 +655,7 @@ pub fn config_mutation_allowed(op: &AdminDocumentOperation) -> bool {
             | AdminDocumentOperation::ConfigSettingsSet { .. }
             | AdminDocumentOperation::ConfigDescriptionSet { .. }
             | AdminDocumentOperation::ConfigQuotaSet { .. }
+            | AdminDocumentOperation::ConfigQuotaReplaced { .. }
             | AdminDocumentOperation::NodePlacementSet { .. }
             | AdminDocumentOperation::NodePlacementRemoved { .. }
             | AdminDocumentOperation::PlacementStrategyUpserted { .. }

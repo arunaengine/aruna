@@ -296,7 +296,7 @@ fn write_keeps_newer() {
     assert_eq!(written.quota, custom_quota());
     let state = aruna_core::reducer::decode_reducer_state(&value_of(&reducer_key)).unwrap();
     assert!(state.applied_event_ids.contains(&prior.event_id));
-    assert_eq!(state.applied_event_ids.len(), 3);
+    assert_eq!(state.applied_event_ids.len(), 2);
 
     let Ok(Next::Then { output, .. }) = write.next(IoResult::Done) else {
         panic!("expected the config with the drain wake");

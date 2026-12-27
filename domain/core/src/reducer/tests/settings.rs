@@ -66,10 +66,14 @@ fn realm_changes(number: u8) -> Vec<AdminDocumentOperation> {
         AdminDocumentOperation::ConfigDescriptionSet {
             description: format!("realm {number}"),
         },
-        AdminDocumentOperation::ConfigQuotaSet {
+        AdminDocumentOperation::ConfigQuotaReplaced {
             quota: QuotaConfig {
                 default_quota_bytes: Some(number.into()),
                 ..Default::default()
+            },
+            replicas: ReplicaQuota {
+                count: true,
+                groups: [(Ulid::from_bytes([number; 16]), false)].into(),
             },
         },
         AdminDocumentOperation::ConfigPoliciesSet {
@@ -83,12 +87,6 @@ fn realm_changes(number: u8) -> Vec<AdminDocumentOperation> {
         },
         AdminDocumentOperation::ConfigPortalSet {
             features: [(format!("feature-{number}"), true)].into(),
-        },
-        AdminDocumentOperation::ConfigReplicasSet {
-            replicas: ReplicaQuota {
-                count: true,
-                groups: [(Ulid::from_bytes([number; 16]), false)].into(),
-            },
         },
         AdminDocumentOperation::ConfigFeaturesSet {
             features: [(

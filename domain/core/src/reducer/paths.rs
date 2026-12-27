@@ -130,6 +130,10 @@ pub fn operation_paths(op: &AdminDocumentOperation) -> Vec<String> {
         AdminDocumentOperation::ConfigQuotaSet { .. } => {
             vec![CONFIG_QUOTA_PATH.to_string()]
         }
+        AdminDocumentOperation::ConfigQuotaReplaced { .. } => vec![
+            CONFIG_QUOTA_PATH.to_string(),
+            CONFIG_REPLICAS_PATH.to_string(),
+        ],
         AdminDocumentOperation::ConfigComputeSet { .. } => {
             vec![CONFIG_COMPUTE_PATH.to_string()]
         }

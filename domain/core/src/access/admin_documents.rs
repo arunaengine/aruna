@@ -389,6 +389,13 @@ pub enum AdminDocumentOperation {
         reported_by: NodeId,
         limit: Vec<u8>,
     },
+    /// Replaces the whole quota policy, so two administrators never end with a mix of both. Earlier
+    /// releases wrote `ConfigQuotaSet` and `ConfigReplicasSet` one after the other.
+    #[serde(rename = "RealmConfigQuotaReplaced")]
+    ConfigQuotaReplaced {
+        quota: QuotaConfig,
+        replicas: crate::structs::identity::realm::ReplicaQuota,
+    },
 }
 
 impl AdminDocumentOperation {
