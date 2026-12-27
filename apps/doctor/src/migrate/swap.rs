@@ -154,7 +154,8 @@ impl<'a> Swap<'a> {
             for entry in std::fs::read_dir(&folder)? {
                 let name = entry?.file_name().to_string_lossy().into_owned();
                 let is_new = is_node_entry(&name) || is_old(graph_entry(&name));
-                if !is_new && name != OLD_NODE && name != PLACED_NODE {
+                let is_work = name == PLACED_NODE || name.starts_with(COPY_PREFIX);
+                if !is_new && !is_work && name != OLD_NODE {
                     stays.push(format!("`{name}`"));
                 }
             }
