@@ -370,7 +370,8 @@ impl GroupStorage {
             _ if open.is_empty() => return None,
             (true, true) => "This folder is already in use by another storage.".to_string(),
             (true, false) => {
-                "Same folder as another storage. Nothing is deleted at the provider.".to_string()
+                "Shares a folder with another storage. Files in it stay at the provider."
+                    .to_string()
                     + &String::from_iter(lost)
             }
             _ if device => "A personal computer deletes nothing at the provider.".to_string(),

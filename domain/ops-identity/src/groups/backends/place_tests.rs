@@ -466,7 +466,12 @@ async fn unknown_server_counts() {
         realm.pass(0).await;
         let restored = realm.get(0, &restored).await.unwrap();
         assert_eq!(restored.may_delete("a"), None, "{silent}");
-        assert!(restored.place_notice().unwrap().starts_with("Same folder"));
+        assert!(
+            restored
+                .place_notice()
+                .unwrap()
+                .starts_with("Shares a folder")
+        );
     }
 }
 
@@ -620,7 +625,7 @@ async fn old_pair_works() {
         }
         let kept = realm.get(at, &young).await.unwrap();
         assert!(!kept.disabled && kept.may_delete("a").is_none());
-        assert!(kept.place_notice().unwrap().starts_with("Same folder"));
+        assert!(kept.place_notice().unwrap().starts_with("Shares a folder"));
         let first = realm.get(0, &old).await.unwrap();
         assert!(!first.disabled && first.may_delete("a").is_none());
         realm.take(0, &old).await;
