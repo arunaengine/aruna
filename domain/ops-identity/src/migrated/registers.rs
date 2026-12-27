@@ -192,7 +192,7 @@ pub fn settle_writes(servers: &[(NodeId, &[RegisterWrite])], joined: &WriterView
             let mut author = servers.iter().filter(|(node, _)| *node == write.author());
             author.any(|(_, server)| holds(server, write))
         };
-        if !last.iter().all(|write| is_announced(write)) {
+        if !last.iter().all(is_announced) {
             let older = writes.iter().filter(|write| write.name == name);
             let older = older.filter(|write| !last.contains(write));
             settled
