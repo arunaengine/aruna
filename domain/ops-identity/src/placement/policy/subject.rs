@@ -78,6 +78,8 @@ pub struct SubjectScanOperation {
     /// Rows of the current page still to decide, in reverse order.
     pending: Vec<SeenCopy>,
     current: Option<SeenCopy>,
+    /// Whether a copy changed while it was decided, so the next scan has to decide it.
+    changed: bool,
     result: SubjectScanResult,
 }
 
@@ -116,8 +118,10 @@ impl Operation for SubjectScanOperation {
             ScanState::Scan => self.handle_page(result),
             ScanState::Gate => self.finish_gate(result),
             ScanState::Transition(state) => {
-                if result.child::<bool, IoError>()?? {
-                    self.count(state);
+                match result.child::<Option<bool>, IoError>()?? {
+                    Some(true) => self.count(state),
+                    Some(false) => self.changed = true,
+                    None => {}
                 }
                 self.next_copy()
             }
@@ -144,6 +148,7 @@ impl SubjectScanOperation {
             ),
             pending: Vec::new(),
             current: None,
+            changed: false,
             result: SubjectScanResult::default(),
         }
     }
@@ -262,14 +267,15 @@ impl SubjectScanOperation {
         )))
     }
 
-    /// Serving resumes only once no non-compliant registration remains, and a
+    /// Serving resumes only once no non-compliant or undecided registration remains, and a
     /// departing node never resumes at all.
     fn finish(&mut self) -> ScanTurn {
         let record = self
             .record
             .clone()
             .ok_or(SubjectScanError::InvalidEvent("Clear"))?;
-        if self.result.quarantined > 0 || matches!(self.config.mode, SubjectScanMode::Depart) {
+        let departs = matches!(self.config.mode, SubjectScanMode::Depart);
+        if self.result.quarantined > 0 || self.changed || departs {
             return Ok(self.complete());
         }
         self.write_record(record.cleared(), ScanState::Clear)
@@ -342,7 +348,7 @@ impl SubjectScanOperation {
 }
 
 /// Rewrites one copy row only while it is as it was read, so a released file is not put back.
-/// Answers whether the copy still exists: one that changed stays, and its decision counts.
+/// Answers whether it did, or nothing if the copy is gone.
 #[derive(Clone, Debug, PartialEq)]
 struct WriteCopyPlan {
     key: Key,
@@ -351,17 +357,17 @@ struct WriteCopyPlan {
 }
 
 impl RowPlan for WriteCopyPlan {
-    type Output = bool;
+    type Output = Option<bool>;
     type Error = IoError;
 
-    fn plan(&self, rows: &mut PlanRows) -> Result<Planned<bool>, PlanStop<IoError>> {
+    fn plan(&self, rows: &mut PlanRows) -> Result<Planned<Option<bool>>, PlanStop<IoError>> {
         let (space, key) = (MANAGED_COPY_KEYSPACE, self.key.clone());
         let stored = rows.read(space, key.clone())?;
         if stored.as_ref() != Some(&self.seen) {
-            return Ok(Planned::output(stored.is_some()));
+            return Ok(Planned::output(stored.map(|_| false)));
         }
         Ok(Planned::changes(
-            true,
+            Some(true),
             Vec::new(),
             vec![(space, key, self.value.clone())],
         ))
@@ -507,7 +513,7 @@ mod pure_tests {
     }
 
     fn settled_copy() -> IoResult {
-        IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(true)))
+        IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(Some(true))))
     }
 
     // A copy that is dropped or stored anew while a scan decides it never comes back.
@@ -680,46 +686,51 @@ mod pure_tests {
         assert_eq!(restored.subject_generation, 4);
     }
 
+    // A row deleted after the page scan is not rewritten as registered, and one that changed keeps
+    // the block until the next scan decides it.
     #[test]
     fn released_stays_gone() {
-        // A row deleted after the page scan must not be rewritten as registered.
-        let mut operation = operation(
-            SubjectScanMode::Revalidate(ManagedCopyQuarantine::Rejoin),
-            "eu-west",
-        );
-        operation.first().unwrap();
-        let mut record = NodeSubjectRecord::seed(subject("eu-west")).expect("subject is valid");
-        record.serving_blocked = true;
-        operation.next(stored(&record)).unwrap();
+        for (answer, blocked) in [(None, false), (Some(false), true)] {
+            let mut operation = operation(
+                SubjectScanMode::Revalidate(ManagedCopyQuarantine::Rejoin),
+                "eu-west",
+            );
+            operation.first().unwrap();
+            let mut record = NodeSubjectRecord::seed(subject("eu-west")).expect("subject is valid");
+            record.serving_blocked = true;
+            operation.next(stored(&record)).unwrap();
 
-        let quarantined = copy(
-            ManagedCopyState::Quarantined(ManagedCopyQuarantine::Rejoin),
-            Vec::new(),
-        );
-        let turn = operation.next(page(vec![quarantined]));
-        let Ok(Next::Call(call)) = turn else {
-            panic!("expected one copy transition");
-        };
-        assert!(child_changes(call, |_| None).writes.is_empty());
+            let quarantined = copy(
+                ManagedCopyState::Quarantined(ManagedCopyQuarantine::Rejoin),
+                Vec::new(),
+            );
+            let turn = operation.next(page(vec![quarantined]));
+            let Ok(Next::Call(call)) = turn else {
+                panic!("expected one copy transition");
+            };
+            assert!(child_changes(call, |_| None).writes.is_empty());
 
-        let gone = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(false)));
-        let turn = operation.next(gone);
-        assert!(!written(turn, &record).serving_blocked);
-        let Ok(Next::Done(summary)) = operation.next(stored_subject()) else {
-            panic!("expected scan completion");
-        };
-        assert_eq!(summary.restored, 0);
-        assert_eq!(summary.quarantined, 0);
+            let answer = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(answer)));
+            let mut turn = operation.next(answer);
+            if !blocked {
+                assert!(!written(turn, &record).serving_blocked);
+                turn = operation.next(stored_subject());
+            }
+            let Ok(Next::Done(summary)) = turn else {
+                panic!("expected scan completion");
+            };
+            assert_eq!((summary.restored, summary.quarantined), (0, 0));
+        }
     }
 
-    // A copy that changed since the scan read it stays, and it still counts for the block.
+    // A copy that changed since the scan read it stays as it is.
     #[tokio::test]
-    async fn changed_copy_counts() {
+    async fn changed_copy_stays() {
         let row = |byte: u8| Value::from(vec![byte]);
-        for (stored, exists, left) in [
-            (None, false, None),
-            (Some(row(1)), true, Some(row(2))),
-            (Some(row(3)), true, Some(row(3))),
+        for (stored, wrote, left) in [
+            (None, None, None),
+            (Some(row(1)), Some(true), Some(row(2))),
+            (Some(row(3)), Some(false), Some(row(3))),
         ] {
             let context = memory_context();
             let key = Key::from(b"copy".to_vec());
@@ -736,7 +747,7 @@ mod pure_tests {
                 value: row(2),
             };
             let answer = drive(PlanOperation::new(plan), &context).await;
-            assert_eq!(answer, Ok(exists));
+            assert_eq!(answer, Ok(wrote));
             let found = read_value(&context.storage_handle, MANAGED_COPY_KEYSPACE, key.to_vec());
             assert_eq!(found.await, left);
         }
