@@ -1034,6 +1034,10 @@ impl<P: Operation> CallRun<P> {
         self.operation.hold_scope()
     }
 
+    pub fn judges_ends(&self) -> bool {
+        self.operation.judges_ends()
+    }
+
     /// What the run did to rows so far, for the guard of its caller.
     pub(crate) fn access(&self) -> ChildAccess {
         ChildAccess {

@@ -52,6 +52,12 @@ pub trait Operation: Send + std::fmt::Debug + PartialEq {
         None
     }
 
+    /// Whether this operation judges when access ends. The runner then stamps it with the wall
+    /// clock where that is ahead, so it takes no id and no stored time from its stamp.
+    fn judges_ends(&self) -> bool {
+        false
+    }
+
     /// Whether an error is an ordinary client-visible outcome (not found, denied), which the
     /// runner logs at debug so polling clients cannot flood the error stream.
     fn expected_error(_error: &Self::Error) -> bool
@@ -102,6 +108,10 @@ pub trait SubOperation: Send + std::fmt::Debug {
     /// The backend scope this child holds while it runs.
     fn hold_scope(&self) -> Option<HoldScope> {
         None
+    }
+    /// See [`Operation::judges_ends`].
+    fn judges_ends(&self) -> bool {
+        false
     }
     fn as_any(&self) -> &dyn Any;
     fn eq_dyn(&self, other: &dyn SubOperation) -> bool;
@@ -350,6 +360,10 @@ where
         self.operation.as_ref().and_then(CallRun::hold_scope)
     }
 
+    fn judges_ends(&self) -> bool {
+        self.operation.as_ref().is_some_and(CallRun::judges_ends)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -535,6 +549,13 @@ where
         }
     }
 
+    fn judges_ends(&self) -> bool {
+        match self.attempt.as_ref() {
+            Some(Attempt::Running(run) | Attempt::Waiting(run)) => run.judges_ends(),
+            Some(Attempt::Ended(_)) | None => false,
+        }
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -662,6 +683,10 @@ mod tests {
             Some(HoldScope::GraphFence(1))
         }
 
+        fn judges_ends(&self) -> bool {
+            true
+        }
+
         fn first(&mut self) -> Result<Next<Self::Output>, IoError> {
             Err(IoError::Conflict)
         }
@@ -681,6 +706,7 @@ mod tests {
         assert_eq!(child.hold_scope(), Some(HoldScope::GraphFence(1)));
         assert_eq!(child.start().len(), 1);
         assert_eq!(child.hold_scope(), Some(HoldScope::GraphFence(1)));
+        assert!(child.judges_ends());
         assert!(child.abort().is_empty());
         assert_eq!(child.hold_scope(), None);
     }

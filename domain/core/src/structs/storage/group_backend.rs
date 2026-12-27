@@ -349,7 +349,8 @@ impl GroupStorage {
         (!stays).then_some(settled || self.kind == GroupBackendKind::Fs)
     }
 
-    /// Why files are not deleted for good at the provider for now, in words for the group.
+    /// Why files are not deleted for good at the provider for now, in words for the group. The first
+    /// line stands alone, details follow on the next one.
     pub fn place_notice(&self) -> Option<String> {
         let open = self.places().into_values().map(|(_, state)| state);
         let open: Vec<PlaceState> = open
@@ -359,35 +360,29 @@ impl GroupStorage {
         let device = open.iter().any(|state| state.device);
         let mut lost = self.places();
         lost.retain(|name, (_, state)| !name.is_empty() && state.met());
-        let lost = lost.into_keys().map(|name| format!(" Bucket: {name}."));
+        let lost = lost.into_keys().map(|name| format!("\nBucket: {name}."));
         let nodes = open.iter().flat_map(|state| {
             let waiting = state.waiting.iter().flatten();
             waiting.chain(state.taken.keys())
         });
         let nodes: BTreeSet<String> = nodes.map(NodeId::to_string).collect();
-        let nodes = match nodes.is_empty() {
-            true => "all of them".to_string(),
-            false => Vec::from_iter(nodes).join(", "),
-        };
         Some(match (taken, self.disabled) {
             _ if open.is_empty() => return None,
-            (true, true) => "This storage is switched off, because another connection in this \
-                             realm uses the same folder at the provider. Please remove it."
-                .to_string(),
+            (true, true) => "This folder is already in use by another storage.".to_string(),
             (true, false) => {
-                "Another connection in this realm uses the same folder at the \
-                              provider. Files here are not deleted for good at the provider until \
-                              one of the two is removed."
+                "Shares a folder with another storage. Files in it stay at the provider."
                     .to_string()
                     + &String::from_iter(lost)
             }
-            _ if device => "A personal computer deletes no files for good at the provider, as no \
-                            server of the realm can ask it which folders it uses."
-                .to_string(),
-            (false, _) => format!(
-                "Files are deleted for good at the provider only after every server of the realm \
-                 has said that no other connection uses the same folder. Still missing: {nodes}."
-            ),
+            _ if device => "A personal computer deletes nothing at the provider.".to_string(),
+            (false, _) => match nodes.len() {
+                0 => "Not deleted at the provider yet: waiting for all servers.".to_string(),
+                count => format!(
+                    "Not deleted at the provider yet: waiting for {count} server{}.\nWaiting for {}.",
+                    if count == 1 { "" } else { "s" },
+                    Vec::from_iter(nodes).join(", ")
+                ),
+            },
         })
     }
 

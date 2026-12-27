@@ -679,8 +679,8 @@ trait Drive: Send {
 }
 
 /// The runner's clock for one event delivery, recording the event when the run is recorded.
-fn delivery(record: Option<u64>, event: &Event) -> u64 {
-    let now = clock::stamp_time();
+fn delivery(record: Option<u64>, event: &Event, judges_ends: bool) -> u64 {
+    let now = clock::judged_time(clock::stamp_time(), judges_ends);
     if let Some(run) = record {
         recorder::event(run, now, event);
     }
@@ -695,6 +695,7 @@ struct ParentRun<'a, P: Operation>(&'a mut CallRun<P>, Option<u64>, u32);
 impl<P: Operation> Drive for ParentRun<'_, P> {
     fn start(&mut self) -> Effects {
         let (now, entropy) = clock::start_stamp(self.2);
+        let now = clock::judged_time(now, self.0.judges_ends());
         self.1 = recorder::begin(type_name::<CallRun<P>>(), now, &*self.0, entropy);
         self.0.stamp(now);
         self.0.seed(entropy);
@@ -702,7 +703,7 @@ impl<P: Operation> Drive for ParentRun<'_, P> {
     }
 
     fn step(&mut self, event: Event) -> Effects {
-        let now = delivery(self.1, &event);
+        let now = delivery(self.1, &event, self.0.judges_ends());
         self.0.stamp(now);
         self.0.step(event)
     }
@@ -723,6 +724,7 @@ struct SubRun<'a>(&'a mut dyn SubOperation, Option<u64>, u32);
 impl Drive for SubRun<'_> {
     fn start(&mut self) -> Effects {
         let (now, entropy) = clock::start_stamp(self.2);
+        let now = clock::judged_time(now, self.0.judges_ends());
         let name = type_name_of_val(&*self.0);
         self.1 = recorder::begin(name, now, &*self.0, entropy);
         self.0.stamp(now);
@@ -731,7 +733,7 @@ impl Drive for SubRun<'_> {
     }
 
     fn step(&mut self, event: Event) -> Effects {
-        let now = delivery(self.1, &event);
+        let now = delivery(self.1, &event, self.0.judges_ends());
         self.0.stamp(now);
         self.0.step(event)
     }
