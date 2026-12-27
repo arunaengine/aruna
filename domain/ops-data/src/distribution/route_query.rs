@@ -9,11 +9,11 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::DISTRIBUTION_KEYSPACE;
 use aruna_core::operation::Operation;
-use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::fence::LocalFence;
 use aruna_core::structs::storage::distribution::route::{ReadRoute, RouteError, WriteRoute};
 use aruna_core::structs::storage::distribution::snapshot::DistributionView;
 use aruna_core::structs::storage::distribution::upload::UploadTag;
+use aruna_core::structs::storage::distribution::{DistributionBinding, SetPhase};
 use aruna_core::types::{Key, KeySpace, Value};
 use ulid::Ulid;
 
@@ -123,6 +123,16 @@ pub(super) fn coordinator_of(
         .member(range.coordinator)
         .ok_or(RouteError::NoRange(set_id))?;
     Ok(Some((range.range_id, coordinator.node_id)))
+}
+
+pub(super) fn active_coordinator(
+    args: &Bound<String>,
+    rows: &[Option<Value>],
+) -> Result<Option<(Ulid, NodeId)>, GuardError> {
+    match bound(&args.0, rows)?.snapshot().phase {
+        SetPhase::Active => coordinator_of(args, rows),
+        SetPhase::Pending => Err(RouteError::Pending(args.0.set_id).into()),
+    }
 }
 
 pub(super) fn upload_held(
@@ -279,7 +289,7 @@ pub(super) fn interval(lower: &str, upper: Option<&str>) -> Interval {
 mod tests {
     use super::*;
     use crate::distribution::guard::authority_reads;
-    use crate::distribution::routing::read_coordinator;
+    use crate::distribution::routing::{current_coordinator, read_coordinator};
     use crate::distribution::test_record::{binding, record};
     use aruna_core::calls::IoError;
     use aruna_core::errors::StorageError;
@@ -339,6 +349,20 @@ mod tests {
         let mut local = ask("a");
         local.first().unwrap();
         assert_eq!(local.next(rows()), Ok(Next::Done(None)));
+        let mut current = current_coordinator(&own, "x");
+        current.first().unwrap();
+        assert_eq!(current.next(rows()), Ok(Next::Done(named)));
+    }
+
+    // Before every member is admitted, a member's node may have another bucket of this name.
+    #[test]
+    fn pending_names_none() {
+        let (snapshot, bytes) = record(false);
+        let mut current = current_coordinator(&binding(&snapshot, 1, 5), "x");
+        current.first().unwrap();
+        let rows = IoResult::Values(vec![Some(Value::from(bytes)), None]);
+        let pending = RouteError::Pending(snapshot.set_id());
+        assert_eq!(current.next(rows), Err(pending.into()));
     }
 
     // A set whose record has not arrived yet cannot be routed.

@@ -680,7 +680,7 @@ impl Operation for ReadDataOperation {
                 }
                 self.accessed(target, *info)
             }
-            ReadStep::Head(target, info) => self.headed(target, *info, result),
+            ReadStep::Head(target, info) => self.headed(target, *info, result.child()?),
             ReadStep::Whole(target, info) => {
                 let member = info.distribution.as_ref().map(|binding| binding.member_id);
                 let asked = match &self.call {
@@ -781,6 +781,13 @@ impl ReadDataOperation {
 
     fn accessed(&mut self, target: Target, info: BucketInfo) -> ReadNext {
         match self.call.clone() {
+            // A copy here may still have the file that the coordinating node has no more.
+            DataCall::Stat { .. } if self.missing => {
+                self.headed(target, info, Err(HeadObjectError::NoSuchKey))
+            }
+            DataCall::Download { address, .. } if self.missing => {
+                Self::failed(not_found(format!("{address} does not exist")))
+            }
             DataCall::Stat { .. } => {
                 let head = HeadObjectOperation::new(HeadObjectInput {
                     bucket: target.bucket.clone(),
@@ -868,8 +875,12 @@ impl ReadDataOperation {
         Ok(Next::Call(IoCall::child(list)))
     }
 
-    fn headed(&mut self, target: Target, info: BucketInfo, result: IoResult) -> ReadNext {
-        let head = result.child::<HeadObjectResult, HeadObjectError>()?;
+    fn headed(
+        &mut self,
+        target: Target,
+        info: BucketInfo,
+        head: Result<HeadObjectResult, HeadObjectError>,
+    ) -> ReadNext {
         let missing = matches!(
             head,
             Err(HeadObjectError::NoSuchKey

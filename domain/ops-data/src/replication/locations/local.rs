@@ -130,11 +130,14 @@ impl Operation for LocationSummaryOperation {
             SummaryState::Init => self.first(),
             SummaryState::ReadRealm => self.accept_realm(result.value()?),
             SummaryState::ReadBucket => self.accept_bucket(result.value()?),
-            // Another member may take an older version for the current one, so it tells none.
+            // Another member may take an older version for the current one, so it tells none. An
+            // answer without a group is no refusal: the part is moving, or did already.
             SummaryState::ReadCoordinator => {
                 match result.child::<Option<(Ulid, NodeId)>, GuardError>()? {
                     Ok(None) => self.open_snapshot(),
-                    _ => self.deny(),
+                    _ => self.refuse(VersionReplicationMessage::LocationSummaryResponse(
+                        LocationSummary::absent(),
+                    )),
                 }
             }
             SummaryState::Snapshot => {
@@ -374,11 +377,14 @@ impl LocationSummaryOperation {
     /// A refusal is answered rather than dropped: a caller must be able to tell
     /// a node that will not answer from one that cannot.
     fn deny(&mut self) -> Turn {
+        self.refuse(VersionReplicationMessage::LocationSummaryDenied)
+    }
+
+    fn refuse(&mut self, answer: VersionReplicationMessage) -> Turn {
         let Some(stream_id) = self.stream_id else {
             return Err(LocationSummaryError::Denied);
         };
-        let payload = VersionReplicationMessage::LocationSummaryDenied.to_bytes()?;
-        self.send(SummaryState::SendDenial, stream_id, payload)
+        self.send(SummaryState::SendDenial, stream_id, answer.to_bytes()?)
     }
 
     fn accept_sent(&mut self, event: Event) -> Turn {
