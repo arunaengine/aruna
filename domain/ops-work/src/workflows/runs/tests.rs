@@ -3894,6 +3894,12 @@ async fn refuses_split_folders() {
     // The cut lies between a file and the folder of its name.
     join(1, 0, "a/").await;
     refused(ask(stat("s3://results/a")).await);
+    join(2, 0, "a/").await;
+    let started = start(json!({ "reads": "s3://results/a" }), "hello").await;
+    assert!(
+        matches!(started, Err(CatalogError::Unsupported(_))),
+        "{started:?}"
+    );
 
     join(1, 0, "m").await;
     let HostRpcResult::StorageList { entries } = ask(list("s3://results/a/")).await else {
@@ -3905,7 +3911,16 @@ async fn refuses_split_folders() {
         let answer = ask(stat(&format!("s3://results/{address}"))).await;
         assert_eq!(answer, missing, "{address}");
     }
+    let download = |address: &str| DataCall::Download {
+        address: address.into(),
+        offset: 0,
+    };
+    let HostRpcResult::Failed(gone) = ask(download("s3://results/a/none.txt")).await else {
+        panic!("a missing file is downloaded");
+    };
+    assert!(gone.to_string().contains("does not exist"), "{gone}");
     for call in [
+        download("s3://results/z/two.txt"),
         list("s3://results/"),
         list("s3://results/z/"),
         stat("s3://results/z/two.txt"),

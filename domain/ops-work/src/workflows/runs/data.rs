@@ -26,7 +26,7 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::hint::mint_version;
-use aruna_core::structs::storage::distribution::route::{ReadRoute, RouteError};
+use aruna_core::structs::storage::distribution::route::ReadRoute;
 use aruna_core::structs::storage::distribution::snapshot::DistributionView;
 use aruna_core::structs::storage::link::LinkTarget;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
@@ -432,6 +432,24 @@ pub(super) fn whole_folder(
     }
 }
 
+/// Who knows the `file` named `key`, and with `below` the folder of its name. In a split bucket a cut
+/// may lie between the two.
+pub(super) fn known_part(
+    view: &DistributionView,
+    member: Ulid,
+    key: &str,
+    (file, below): (bool, bool),
+) -> Result<ReadRoute, GuardError> {
+    let snapshot = view.snapshot();
+    if file {
+        let route = snapshot.read_route(member, key, false)?;
+        if !below || matches!(route, ReadRoute::Holder { .. }) {
+            return Ok(route);
+        }
+    }
+    Ok(snapshot.read_route(member, &folder(key), true)?)
+}
+
 /// A read-only data call of the coordinator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataCall {
@@ -486,7 +504,7 @@ enum ReadStep {
     Folder(Target, Box<BucketInfo>),
     List(Target, Box<BucketInfo>),
     Filter(Box<ListState>),
-    Get(Target),
+    Get(Target, Box<BucketInfo>),
     /// The storage rules of a link, before its target is read.
     Link(Target),
     Rules(Box<GetObjectResult>),
@@ -632,9 +650,17 @@ impl Operation for ReadDataOperation {
             }
             ReadStep::Head(target, info) => self.headed(target, *info, result),
             ReadStep::Whole(target, info) => {
+                let member = info.distribution.as_ref().map(|binding| binding.member_id);
+                let asked = match &self.call {
+                    DataCall::List { .. } => (false, true),
+                    DataCall::Stat { .. } => (true, target.version.is_none()),
+                    DataCall::Download { .. } => (true, false),
+                };
                 let route = result
                     .child::<DistributionView, GuardError>()?
-                    .and_then(|view| Ok(self.known_part(&view, &target, &info)?));
+                    .and_then(|view| {
+                        known_part(&view, member.unwrap_or_default(), &target.key, asked)
+                    });
                 match whole_folder(route, self.call.address()) {
                     Ok(()) => {
                         self.whole = true;
@@ -649,7 +675,7 @@ impl Operation for ReadDataOperation {
             ReadStep::Folder(target, info) => self.listed(target, *info, true, result),
             ReadStep::List(target, info) => self.listed(target, *info, false, result),
             ReadStep::Filter(state) => self.filtered(*state, result),
-            ReadStep::Get(target) => self.got(target, result),
+            ReadStep::Get(target, info) => self.got(target, *info, result),
             ReadStep::Link(target) => {
                 rules_answer(result)?;
                 self.read_linked(target)
@@ -693,26 +719,6 @@ impl ReadDataOperation {
         let binding = binding.filter(|_| !target.owned && !self.whole)?;
         self.step = Some(ReadStep::Whole(target.clone(), Box::new(info.clone())));
         Some(IoCall::child(bound_view(binding)))
-    }
-
-    /// Who knows the file of the target and the folder of its name. A cut may lie between the two,
-    /// a listing asks only for the folder, and an exact version is no folder.
-    fn known_part(
-        &self,
-        view: &DistributionView,
-        target: &Target,
-        info: &BucketInfo,
-    ) -> Result<ReadRoute, RouteError> {
-        let binding = info.distribution.as_ref();
-        let member = binding.map(|binding| binding.member_id).unwrap_or_default();
-        let snapshot = view.snapshot();
-        if !matches!(self.call, DataCall::List { .. }) {
-            let file = snapshot.read_route(member, &target.key, false)?;
-            if target.version.is_some() || matches!(file, ReadRoute::Holder { .. }) {
-                return Ok(file);
-            }
-        }
-        snapshot.read_route(member, &folder(&target.key), true)
     }
 
     fn failed(error: ContractError) -> ReadNext {
@@ -776,7 +782,7 @@ impl ReadDataOperation {
                     node_id: self.node_id,
                 })
                 .with_disallow_encrypted(!self.run.protected && !target.owned);
-                self.step = Some(ReadStep::Get(target));
+                self.step = Some(ReadStep::Get(target, Box::new(info)));
                 Ok(Next::Call(IoCall::child(get)))
             }
         }
@@ -1046,7 +1052,7 @@ impl ReadDataOperation {
         self.check_next(state)
     }
 
-    fn got(&mut self, target: Target, result: IoResult) -> ReadNext {
+    fn got(&mut self, target: Target, info: BucketInfo, result: IoResult) -> ReadNext {
         let object = match result.child::<GetObjectResult, GetObjectError>()? {
             Ok(object) => object,
             Err(GetObjectError::InvalidRange) => {
@@ -1061,6 +1067,9 @@ impl ReadDataOperation {
                 }));
             }
             Err(GetObjectError::NoSuchKey | GetObjectError::NoSuchVersion) => {
+                if let Some(ask) = self.ask_whole(&target, &info) {
+                    return Ok(Next::Call(ask));
+                }
                 return Self::failed(not_found(format!("{} does not exist", target.key)));
             }
             Err(GetObjectError::EncryptedDisallowed) => {

@@ -34,11 +34,12 @@ use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::blob::{BucketInfo, VersionKey, object_permission_path};
+use aruna_core::structs::storage::distribution::snapshot::DistributionView;
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::table_bucket::TableBucket;
 use aruna_core::types::{GroupId, Key};
 use aruna_ops_data::distribution::guard::GuardError;
-use aruna_ops_data::distribution::routing::{lists_interval, route_read};
+use aruna_ops_data::distribution::routing::{bound_view, lists_interval};
 use aruna_ops_data::s3::bucket::table::{ReadTableError, ReadTableOperation};
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
@@ -54,7 +55,7 @@ use byteview::ByteView;
 use serde_json::Value;
 use ulid::Ulid;
 
-use super::data::{ObjectAccessOperation, address_on};
+use super::data::{ObjectAccessOperation, address_on, known_part, whole_folder};
 use super::rules::{RESUMED_FILE, StartRulesOperation, bucket_name, rules_answer};
 use super::run::merge_run_inputs;
 use super::{RunChange, change_call, changed, events};
@@ -468,9 +469,16 @@ impl Operation for StartRunOperation {
                 version_id,
             } => self.check_retained(view, bucket, key, version_id, result),
             AdmitStep::DirBucket { view, bucket, key } => self.open_dir(view, bucket, key, result),
-            AdmitStep::DirWhole { view, scan } => {
-                let address = format!("{}/{}", scan.bucket, scan.prefix.trim_end_matches('/'));
-                super::data::whole_folder(result.child()?, &address)?;
+            AdmitStep::DirWhole { view, scan, member } => {
+                // A name without `/` at its end may be a file of another node.
+                let name = match scan.folder {
+                    true => scan.prefix.as_str(),
+                    false => scan.prefix.trim_end_matches('/'),
+                };
+                let route = result
+                    .child::<DistributionView, GuardError>()?
+                    .and_then(|split| known_part(&split, member, name, (true, true)));
+                whole_folder(route, &format!("{}/{name}", scan.bucket))?;
                 self.list_dir(*view, *scan)
             }
             AdmitStep::DirList { view, scan } => self.queue_listed(view, *scan, result),
@@ -932,9 +940,9 @@ impl StartRunOperation {
         let Some(binding) = &info.distribution else {
             return self.list_dir(*view, scan);
         };
-        let ask = route_read(binding, &scan.prefix, true);
+        let (ask, member) = (bound_view(binding), binding.member_id);
         let scan = Box::new(scan);
-        self.step = AdmitStep::DirWhole { view, scan };
+        self.step = AdmitStep::DirWhole { view, scan, member };
         Ok(Next::Call(IoCall::child(ask)))
     }
 
@@ -1611,6 +1619,7 @@ enum AdmitStep {
     DirWhole {
         view: Box<VersionView>,
         scan: Box<DirScan>,
+        member: Ulid,
     },
     DirList {
         view: Box<VersionView>,
