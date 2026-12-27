@@ -1,16 +1,14 @@
-//! Brings a stopped node of release 3.0.0-alpha.159 or 3.0.0-alpha.232 into a new folder.
-//! The old folder keeps its rows, and the new one appears once each of its rows was compared.
+//! Brings a stopped node of release 3.0.0-alpha.159, 3.0.0-alpha.231 or 3.0.0-alpha.232 into a new
+//! folder, which appears once each of its rows was compared. The old folder stays as it is.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::backup::open_target;
-use crate::bundle::{check_target_path, node_id};
+use crate::bundle::check_target_path;
 use crate::error::CliError;
 use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
-use crate::repair::node_state;
 use crate::storage::{STAGING_PREFIX, ensure_target_path};
 use admin_events::OpenChange;
-use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, IMPORT_INTENT_KEYSPACE, NODE_STATE_KEYSPACE};
 use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, SOURCE_ROW};
 use commonstorage::backup::BackupError;
@@ -21,7 +19,7 @@ use irokle::DatabaseStorage;
 use irokle::storage::StoragePressure;
 use kinds::{Entry, Kind, graph_entry, node_entry};
 use release::{Release, TAKEN};
-use rows::{Fate, NewRows, OldNode, RowCount, Run, Written, count_written};
+use rows::{Fate, NewRows, OldFolders, OldNode, RowCount, Run, Written, count_written};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -34,6 +32,7 @@ mod documents;
 mod earlier_rows;
 mod events;
 pub mod export;
+mod first;
 mod forms;
 mod graphs;
 #[cfg(test)]
@@ -41,6 +40,7 @@ mod holder_tests;
 mod join;
 mod kinds;
 mod later_rows;
+mod old_copy;
 #[cfg(test)]
 mod peer_tests;
 mod postings;
@@ -52,8 +52,7 @@ mod rows;
 mod sync_store;
 pub mod take;
 
-/// The commit of the doctor that has to prepare the node, and the storage layout it leaves.
-const PREPARING_DOCTOR: &str = "a7e94a903a";
+/// The storage layout that the first steps leave.
 const PREPARED_LAYOUT: u32 = 3;
 /// Block cache of the old database; the 32 MiB default rereads a large index block for each link.
 const OLD_CACHE: u64 = 1 << 30;
@@ -64,12 +63,16 @@ pub struct MigrateRequest {
     pub from: PathBuf,
     /// The new folder. A dry run needs none.
     pub to: Option<PathBuf>,
+    /// The database of the new folder.
+    pub database: DatabaseKind,
     /// Metadata folder; defaults to `<from>/craqle`.
     pub craqle_path: Option<PathBuf>,
     /// Document sync database; defaults to `<from>/document-sync`.
     pub sync_path: Option<PathBuf>,
     /// The list that `compare` wrote of the shards whose holders differ.
     pub open_shards: Option<PathBuf>,
+    /// Leaves attempts on outside executors behind, whose jobs do not exist any more afterwards.
+    pub abandon_attempts: bool,
     pub dry_run: bool,
 }
 
@@ -80,6 +83,8 @@ pub struct MigrateOutput {
     /// The new folder, unless nothing was written.
     to: Option<String>,
     node: String,
+    /// What the first steps changed in the copy of the old node, unless an earlier run had done it.
+    first: Option<first::MigrateOutput>,
     keyspaces: Vec<RowCount>,
     /// The rows of the new node, which a dry run only counts.
     written: Vec<Written>,
@@ -135,7 +140,7 @@ fn migrate_from(
 ) -> Result<MigrateOutput, BackupError> {
     let from = &request.from;
     let craqle = (request.craqle_path.clone()).unwrap_or_else(|| from.join("craqle"));
-    let sync = (request.sync_path.clone()).unwrap_or_else(|| from.join("document-sync"));
+    let folders = OldFolders::new(from, Some(&craqle), request.sync_path.as_ref());
     let target = match (&request.to, request.dry_run) {
         (_, true) => None,
         (Some(to), false) => Some(to),
@@ -143,25 +148,32 @@ fn migrate_from(
     };
     if let Some(to) = target {
         ensure_target_path(to)?;
-        check_target_path(&[from, &craqle, &sync], to)?;
+        check_target_path(&[from, &craqle, &folders.sync], to)?;
     }
-    // The old databases stay open, and so locked, until the new folder has its place.
-    let options = OpenOptions::new().read_only(true).cache_bytes(OLD_CACHE);
-    let main = open_stopped(from, options)?;
-    check_form(&main, from)?;
-    let node = NodeId::from_bytes(&node_id(&main)?).map_err(std::io::Error::other)?;
-    let open_shards = match (&request.open_shards, node_state(&main)?) {
-        (Some(path), Some(state)) => Some(read_shards(path, (&state.realm_id, &node))?),
-        _ => None,
+    let kind = DatabaseKind::detect(from)?.unwrap_or(DatabaseKind::Fjall);
+    let beside = parent_folder(target.unwrap_or(from));
+    // The old databases stay locked until the new folder has its place.
+    let (old, first) = OldNode::copied(
+        &folders,
+        beside,
+        (named, request.abandon_attempts),
+        |copy, rows| {
+            // The rows need their place in the new folder and once more in logs and compactions.
+            let new = if target.is_some() { 2 * rows } else { 0 };
+            check_space(copy + new, beside, &free)
+        },
+    )?;
+    let open_shards = match &request.open_shards {
+        Some(path) => Some(read_shards(path, (&old.realm, &old.node))?),
+        None => None,
     };
-    let kind = main.kind();
-    let mut old = OldNode::open(main, &sync, &craqle.join("store"))?;
-    old.release = Release::of(&old, named)?;
-    let mut problems = Vec::new();
+    let mut problems = first
+        .as_ref()
+        .map_or_else(Vec::new, |first| first.problems());
     let entry_of = |name: &str| node_entry(name, kind).or(old.release.left_entry(name));
     let content = check_entries(from, entry_of, &mut problems)?;
     check_entries(&craqle, graph_entry, &mut problems)?;
-    for folder in [&sync, &craqle.join("store")] {
+    for folder in [&folders.sync, &folders.graph] {
         let entry = |name: &str| kind.owns_file(name).then_some(Entry::Database);
         check_entries(folder, entry, &mut problems)?;
     }
@@ -170,6 +182,7 @@ fn migrate_from(
         from: from.display().to_string(),
         to: None,
         node: hex::encode(old.node.as_bytes()),
+        first,
         keyspaces: Vec::new(),
         written: Vec::new(),
         content,
@@ -184,15 +197,11 @@ fn migrate_from(
     if !output.problems.is_empty() {
         return Ok(output);
     }
-    check_space(&old, to, free)?;
     // Every error drops the staging folder, which removes it.
     let staging = Staging::begin(to, STAGING_PREFIX)?;
     let folder = staging.folder();
-    println!(
-        "Migrating into {}. If this run is killed, delete that folder and start again.",
-        folder.display()
-    );
-    let database = create_target(folder, kind)?;
+    println!("Writing the new folder in {}.", folder.display());
+    let database = create_target(folder, request.database)?;
     // Rows may hold numbers of the database they come from. The first new row keeps this one.
     database.raise_sequence(old.sequence()?)?;
     output.take_rows(&old, NewRows::stored(database), open_shards.as_ref())?;
@@ -291,20 +300,13 @@ fn move_rows(run: &mut Run<'_>) -> Result<(), BackupError> {
     announce::announce_documents(run)
 }
 
-/// Refuses a node that was not prepared by the first step, and one that has this form already.
+/// Refuses a node of a newer release, and one that has this form already.
 fn check_form(main: &Database, from: &Path) -> Result<(), BackupError> {
-    let stored = stored_layout(main)?;
-    refuse_newer(stored)?;
-    let from = from.display();
-    if stored != Some(PREPARED_LAYOUT) {
-        return Err(refused(format!(
-            "{from} was not prepared yet. Run `aruna-doctor migrate {from}` of the image built \
-             from {PREPARING_DOCTOR} first, and this command after it"
-        )));
-    }
+    refuse_newer(stored_layout(main)?)?;
     if (main.keyspace_names()?.iter()).any(|name| name.starts_with(GRAPH_SPACE_PREFIX)) {
         return Err(refused(format!(
-            "{from} has the form of this release already"
+            "{} has the form of this release already",
+            from.display()
         )));
     }
     Ok(())
@@ -350,22 +352,27 @@ fn check_entries(
     Ok(content)
 }
 
-/// Refuses a disk without room for the rows at their place and once more in logs and compactions.
+/// Refuses a disk without room for `needed` bytes in `folder`.
 fn check_space(
-    old: &OldNode,
-    to: &Path,
+    needed: u64,
+    folder: &Path,
     free: impl Fn(&Path) -> Result<u64, BackupError>,
 ) -> Result<(), BackupError> {
-    let parent = to.parent().filter(|parent| !parent.as_os_str().is_empty());
-    let parent = parent.unwrap_or(Path::new("."));
-    let (needed, available) = (2 * old.disk_bytes()?, free(parent)?);
+    let available = free(folder)?;
     if available < needed {
         return Err(refused(format!(
             "the migration needs about {needed} bytes of free space in {}, which has {available}",
-            parent.display()
+            folder.display()
         )));
     }
     Ok(())
+}
+
+/// The folder that holds `path`.
+fn parent_folder(path: &Path) -> &Path {
+    let parent = path.parent();
+    let parent = parent.filter(|parent| !parent.as_os_str().is_empty());
+    parent.unwrap_or(Path::new("."))
 }
 
 /// The free space of the file system that holds `folder`, as Irokle measures it for its writes.

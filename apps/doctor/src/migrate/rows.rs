@@ -7,9 +7,12 @@ use super::admin_events::OpenChange;
 use super::compare::OpenShards;
 use super::kinds::{Kind, kind_in};
 use super::later_rows::{self, Told};
+use super::old_copy::{OldCopy, database_bytes};
 use super::release::Release;
+use super::{OLD_CACHE, PREPARED_LAYOUT, check_form, first, sync_store};
+use crate::bundle::node_id;
 use crate::migrate::refused;
-use crate::repair::node_layout::open_stopped;
+use crate::repair::node_layout::{open_stopped, stored_layout};
 use crate::repair::node_state;
 use aruna_core::credential_encryption::{CredentialEncryptionKey, open_bytes, seal_bytes};
 use aruna_core::errors::ConversionError;
@@ -23,10 +26,11 @@ use byteview::ByteView;
 use commonstorage::backup::{BackupError, RowWriter};
 use commonstorage::{Database, Durability, KeyspaceOptions, OpenOptions, Readable, Snapshot};
 use iroh::SecretKey;
+use irokle::TopicId;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// One pass over the rows of the old node.
@@ -104,15 +108,92 @@ impl<'a> Run<'a> {
 /// document sync and graph databases begin with their prefix in one database.
 pub(super) struct OldNode {
     stores: [(&'static str, Database, Snapshot); 3],
+    /// Holds the files of the databases, which go after them.
+    _copy: Option<OldCopy>,
     /// Opens the rows that the node seals at rest.
     row_key: CredentialEncryptionKey,
     pub(super) node: NodeId,
     pub(super) release: Release,
     pub(super) realm: RealmId,
     config: OnceLock<RealmConfigDocument>,
+    /// Topics of the old history that nobody needs, so nothing about them is told.
+    pub(super) left_topics: BTreeSet<TopicId>,
+    /// What rows told that the first steps deleted, if these steps ran.
+    pub(super) told_first: Option<Vec<Told>>,
+}
+
+/// Where the three databases of a stopped node lie.
+pub(super) struct OldFolders {
+    pub(super) main: PathBuf,
+    pub(super) sync: PathBuf,
+    pub(super) graph: PathBuf,
+}
+
+impl OldFolders {
+    /// The folders of the node in `main`, unless its settings named others.
+    pub(super) fn new(main: &Path, craqle: Option<&PathBuf>, sync: Option<&PathBuf>) -> Self {
+        let craqle = craqle.cloned().unwrap_or_else(|| main.join("craqle"));
+        Self {
+            main: main.to_path_buf(),
+            sync: sync.cloned().unwrap_or_else(|| main.join("document-sync")),
+            graph: craqle.join("store"),
+        }
+    }
 }
 
 impl OldNode {
+    /// Copies the databases in `folders` into a folder in `beside`, runs the first steps there if
+    /// this node lacks them, and opens the copy as one of the release `named` or shown by its rows.
+    /// `check_space` gets the bytes that this needs and those of the old rows. `abandon` lets the
+    /// steps leave attempts on outside executors behind.
+    pub(super) fn copied(
+        folders: &OldFolders,
+        beside: &Path,
+        (named, abandon): (Option<Release>, bool),
+        check_space: impl FnOnce(u64, u64) -> Result<(), BackupError>,
+    ) -> Result<(Self, Option<first::MigrateOutput>), BackupError> {
+        let OldFolders { main, sync, graph } = folders;
+        let copy = OldCopy::plan(&[main, sync, graph], beside)?;
+        let (rows, graphs) = (database_bytes(main)?, database_bytes(graph)?);
+        // The first steps can write every row of the node anew.
+        check_space(copy.copied_bytes + rows, rows + graphs)?;
+        copy.fill()?;
+        let place = copy.place(main);
+        let options = || OpenOptions::new().read_only(true).cache_bytes(OLD_CACHE);
+        let mut database = open_stopped(&place, options())?;
+        check_form(&database, main)?;
+        // Read before the first steps, which need an identity too.
+        node_id(&database)?;
+        let (mut output, mut told) = (None, None);
+        if stored_layout(&database)?.is_none_or(|layout| layout < PREPARED_LAYOUT) {
+            if place == *main {
+                return Err(refused(format!(
+                    "{} has a database that no old release had",
+                    main.display()
+                )));
+            }
+            let mut before = Self::open(database, &copy.place(sync), &copy.place(graph))?;
+            before.release = Release::of(&before, named)?;
+            told = Some((before.release, later_rows::tell_first(&before)?));
+            drop(before);
+            let history = open_stopped(copy.place(sync), OpenOptions::new().read_only(true))?;
+            let holds_topic = |topic: &TopicId| sync_store::holds_topic(&history, topic);
+            let steps = first::run_steps(&place, holds_topic, abandon);
+            output = Some(steps.map_err(|error| refused(error.to_string()))?);
+            database = open_stopped(&place, options())?;
+        }
+        let mut node = Self::open(database, &copy.place(sync), &copy.place(graph))?;
+        match told {
+            Some((release, told)) => (node.release, node.told_first) = (release, Some(told)),
+            None => node.release = Release::of(&node, named)?,
+        }
+        if let Some(output) = &output {
+            node.left_topics = output.info_topics.iter().copied().collect();
+        }
+        node._copy = Some(copy);
+        Ok((node, output))
+    }
+
     pub(super) fn open(main: Database, sync: &Path, graph: &Path) -> Result<Self, BackupError> {
         let open = |folder| open_stopped(folder, OpenOptions::new().read_only(true));
         let (sync, graph) = (open(sync)?, open(graph)?);
@@ -133,6 +214,9 @@ impl OldNode {
             release: Release::Alpha159,
             realm: state.realm_id,
             config: OnceLock::new(),
+            left_topics: BTreeSet::new(),
+            told_first: None,
+            _copy: None,
         })
     }
 
@@ -188,15 +272,6 @@ impl OldNode {
 
     pub(super) fn holds_rows(&self, name: &str) -> Result<bool, BackupError> {
         Ok(self.rows(name)?.next().transpose()?.is_some())
-    }
-
-    pub(super) fn disk_bytes(&self) -> Result<u64, BackupError> {
-        let mut bytes = 0;
-        // The rows of the document sync database are not taken along.
-        for (_, store, _) in &self.stores[1..] {
-            bytes += store.disk_bytes()?;
-        }
-        Ok(bytes)
     }
 
     /// The highest number a row can hold that its database gave out.

@@ -6,6 +6,7 @@
 use super::admin_events::{OldAdminEvent, OldDocumentEvent, OpenCause};
 use super::release::Release;
 use super::rows::{Fate, OldNode, RowError, Run, decode};
+use crate::explorer::ExplorerError;
 use crate::repair::cursor_repair::decode_cursor;
 use crate::repair::topic_rows::cursor_key;
 use aruna_core::document::DocumentTarget;
@@ -16,6 +17,7 @@ use aruna_core::keyspaces::{
 use aruna_core::structs::sync_quarantine::{SyncQuarantineEvidence, SyncQuarantineFamily};
 use chrono::{DateTime, SecondsFormat, Utc};
 use commonstorage::backup::BackupError;
+use commonstorage::{Database, Readable};
 use craqle::CraqleGraphEvent;
 use irokle::storage::{PeerAck, TopicState};
 use irokle::{
@@ -50,6 +52,15 @@ pub(super) fn leave_history(run: &mut Run<'_>, name: &str) -> Result<(), BackupE
     Ok(())
 }
 
+/// Whether the old history in `sync` has `topic`.
+pub(super) fn holds_topic(sync: &Database, topic: &TopicId) -> Result<bool, ExplorerError> {
+    let Some(records) = sync.existing_keyspace("records")? else {
+        return Ok(false);
+    };
+    let key = [b"ts", &topic.as_bytes()[..]].concat();
+    Ok(sync.snapshot().get(&records, key)?.is_some())
+}
+
 /// Whether [`leave_history`] knows the row, or never gets it.
 pub(super) fn is_left(release: Release, name: &str, key: &[u8], value: &[u8]) -> bool {
     let is_history = name.starts_with(SYNC_SPACE_PREFIX) || name == APPLIED_OPS_KEYSPACE;
@@ -70,7 +81,10 @@ pub(super) fn report_refused(run: &mut Run<'_>, name: &str) -> Result<(), Backup
                 return Err(RowError::unreadable("the key names another change"));
             }
             let change = refusal.change()?;
-            notes.push(refusal.note(&change));
+            // Every node tells the others about itself again.
+            if !matches!(refusal.target(), Some(DocumentTarget::NodeInfo { .. })) {
+                notes.push(refusal.note(&change));
+            }
             if let Some(event) = change.rights {
                 let (reason, seen) = (refusal.reason, refusal.acknowledged);
                 open.push(event.open(OpenCause::Refused { reason, seen }));
@@ -117,6 +131,13 @@ impl Refusal {
                 at_ms: None,
                 rights: None,
             }),
+        }
+    }
+
+    fn target(&self) -> Option<&DocumentTarget> {
+        match &self.evidence {
+            SyncQuarantineEvidence::Event { target, .. } => Some(target),
+            _ => None,
         }
     }
 
@@ -234,7 +255,8 @@ impl History {
     fn find_gaps(&self, old: &OldNode) -> Result<Gaps, BackupError> {
         let own = PeerId::from_bytes(*old.node.as_bytes());
         let mut gaps = Gaps::default();
-        for state in &self.topics {
+        let told = |state: &&TopicState| !old.left_topics.contains(&state.topic_id);
+        for state in self.topics.iter().filter(told) {
             let topic = Topic { old, state };
             let clock = self
                 .clocks
