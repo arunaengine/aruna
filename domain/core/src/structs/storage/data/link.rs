@@ -248,7 +248,11 @@ impl DataLink {
                 node_id,
                 bucket,
                 prefix,
-            } => format!("arn:aruna:{realm_id}:{node_id}:s3/{bucket}/{prefix}"),
+            } => {
+                // `parse` decodes the prefix, so a percent sign of a name is encoded here.
+                let prefix = prefix.replace('%', "%25");
+                format!("arn:aruna:{realm_id}:{node_id}:s3/{bucket}/{prefix}")
+            }
             Self::Truncated => String::new(),
         }
     }

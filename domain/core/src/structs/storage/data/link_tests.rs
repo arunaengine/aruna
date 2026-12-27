@@ -111,4 +111,9 @@ fn decodes_arn_prefix() {
     let from_plain = DataLink::parse(&plain).unwrap();
     assert_eq!(from_encoded, from_plain);
     assert_eq!(from_encoded.scope().unwrap().1, "my folder/");
+
+    let percent = format!("arn:aruna:{}:{}:s3/lab/run%2520one/", realm(), node());
+    let link = DataLink::parse(&percent).unwrap();
+    assert_eq!(link.scope().unwrap().1, "run%20one/");
+    assert_eq!(DataLink::parse(&link.to_id()), Some(link));
 }
