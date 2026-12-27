@@ -2,9 +2,11 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use aruna::inbound::initialize_held_holder;
+use aruna_api::monitoring::Readiness;
 use aruna_compute::registry::ExecutorRegistry;
 use aruna_core::compute::Secret;
 use aruna_core::effects::StorageEffect;
@@ -20,7 +22,9 @@ use aruna_core::secrets::{
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::execution::job::family::LogicalJobSpec;
 use aruna_core::structs::execution::job::identity::JobId;
-use aruna_core::structs::execution::job::input::{JobPayload, parse_workflow_secrets};
+use aruna_core::structs::execution::job::input::{
+    JobPayload, RoCrateLimits, parse_workflow_secrets,
+};
 use aruna_core::structs::execution::job::local::{JobError, JobErrorKind, JobRecord};
 use aruna_core::structs::execution::workflow::{StoredWorkflowLanguage, WorkflowVisibility};
 use aruna_core::structs::execution::workflow_run::{
@@ -63,7 +67,9 @@ use aruna_ops_work::workflows::runs::run::{
 use aruna_ops_work::workflows::runs::tasks::{task_key_of, task_spec};
 use aruna_ops_work::workflows::versions::GetVersionOperation;
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::jobs::runtime::JobsRuntime;
 use aruna_runner::testing::{read_value, seed_bucket, write_value};
+use aruna_scheduler::shutdown::Shutdown;
 use aruna_workflow_contract::host::{
     DirectInput, SecretPlaceholder, StartTask, TaskFinished, TaskFolders, TaskResources,
 };
@@ -980,5 +986,62 @@ async fn stages_other_part() -> TestResult<()> {
     assert!(away.retryable);
     let error = split.load(third, &job, third.node_id()).await.unwrap_err();
     assert_eq!(error.kind, JobErrorKind::Retryable, "{error:?}");
+    assert!(error.message.contains("does not answer"), "{error:?}");
+    Ok(())
+}
+
+/// A restored node that waits for the others gives no file of its part, and no read takes the file
+/// for a missing one. Each can be tried again and works once the node is done.
+#[tokio::test]
+async fn waiting_owner_refuses() -> TestResult<()> {
+    let split = SplitRun::start(3).await?;
+    let first = split.put(b"first").await?;
+    let (here, there) = (split.here(), split.there());
+    let addresses = [
+        "s3://split/z/two.txt".to_owned(),
+        format!("s3://split/{FAR_KEY}?version={first}"),
+    ];
+    let job = split.submit(1, &addresses[1]).await.unwrap();
+
+    let (readiness, shutdown) = (Readiness::new(), Shutdown::new());
+    readiness.set_waiting(true);
+    initialize_held_holder(
+        there.context.clone(),
+        RoCrateLimits::default(),
+        BTreeSet::new(),
+        JobsRuntime::new(),
+        &shutdown,
+        readiness.clone(),
+    );
+    let waits = "does not answer, try again later";
+    for (task_id, named) in (2..).zip(&addresses) {
+        let refused = split.refusal(named).await;
+        assert!(refused.contains(waits), "{named}: {refused}");
+        let (address, offset) = (named.clone(), 0);
+        let download = HostRpcRequest::StorageDownload { address, offset };
+        let HostRpcResult::Failed(refused) = split.ask(download).await else {
+            return Err("a waiting node gives no bytes".into());
+        };
+        assert!(refused.to_string().contains(waits), "{refused}");
+        let refused = split.submit(task_id, named).await.unwrap_err();
+        let error = refused.error.unwrap_or_default();
+        assert!(error.contains(waits), "{error}");
+        assert!(refused.retryable);
+    }
+    let refused = split.load(here, &job, there.node_id()).await.unwrap_err();
+    assert_eq!(refused.kind, JobErrorKind::Retryable, "{refused:?}");
+    assert!(refused.message.contains(waits), "{refused:?}");
+
+    readiness.set_waiting(false);
+    for (task_id, address) in (4..).zip(&addresses) {
+        assert_eq!(split.current().await.version, Some(first.to_string()));
+        assert_eq!(split.content(address).await.0, b"first");
+        split.submit(task_id, address).await.unwrap();
+    }
+    let bytes = split.load(here, &job, there.node_id()).await.unwrap();
+    assert_eq!(bytes, b"first");
+    shutdown
+        .drain(crate::convergence::NO_PROGRESS_TIMEOUT)
+        .await;
     Ok(())
 }
