@@ -12,11 +12,10 @@ use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::input::{CapturedInput, InputSelection, InputSource};
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
-use aruna_core::structs::storage::replication::VersionedObjectArn;
 
 use super::admit::here::placement_failure;
 use super::input_capture::{CaptureCaller, CaptureInputsOperation};
-use super::input_walk::{FollowLinkOperation, InputCaller};
+use super::input_walk::{FollowLinkOperation, Followed, InputCaller, WalkedLink};
 use super::submission_rules::{fits, peer_refusal, refusal_of, resolver_admits};
 use super::submit_external::IngressNode;
 use crate::jobs::JOB_RETENTION_MS;
@@ -29,7 +28,7 @@ enum ServeStep {
     Token,
     Config(Box<AuthContext>),
     Follow,
-    Capture(Box<InputSelection>, Option<VersionedObjectArn>),
+    Capture(Box<InputSelection>, Option<WalkedLink>),
 }
 
 /// Each answer is an input after its links with its capture here; the answers that fit one
@@ -50,7 +49,6 @@ pub struct ServeInputsOperation {
 
 type ServeOutput = Vec<(InputSelection, CapturedInput)>;
 type ServeNext = Result<Next<ServeOutput>, SubmissionRefusal>;
-type Followed = (InputSelection, Option<VersionedObjectArn>);
 
 impl ServeInputsOperation {
     /// The node's clock bounds the grants.
@@ -126,13 +124,18 @@ impl ServeInputsOperation {
     fn answer(
         &mut self,
         mut input: InputSelection,
-        link: Option<VersionedObjectArn>,
+        link: Option<WalkedLink>,
         captured: Vec<CapturedInput>,
     ) -> ServeNext {
         let Some(mut captured) = captured.into_iter().next() else {
             return Err(SubmissionRefusal::Unavailable);
         };
-        captured.link = link;
+        if let Some(link) = link {
+            let marked = link.mark(&mut captured);
+            marked.map_err(|error| SubmissionRefusal::Invalid {
+                reason: format!("{}: {error}", input.dest_key),
+            })?;
+        }
         // An input asked without a version is pinned to the one captured here.
         let InputSource::S3 { version_id, .. } = &mut input.source else {
             let reason = "inline inputs are never resolved".to_string();
@@ -204,6 +207,9 @@ mod tests {
     use aruna_core::structs::execution::job::family::SubmissionId;
     use aruna_core::structs::execution::job::input::InputMode;
     use aruna_core::structs::identity::realm::{RealmNode, RealmNodeKind};
+    use aruna_core::structs::placement::policy::PlacementPolicyRef;
+    use aruna_core::structs::storage::replication::VersionedObjectArn;
+    use ulid::Ulid;
 
     fn input(key: &str, holder: Option<NodeId>) -> InputSelection {
         InputSelection {
@@ -304,7 +310,21 @@ mod tests {
         let asked = input("a", None);
         let (mut serve, next) = admitted(vec![asked.clone()]);
         assert!(matches!(next, Ok(Next::Call(IoCall::Child(_)))));
-        let followed = Ok::<Followed, SubmitJobError>((asked.clone(), None));
+        let rule = PlacementPolicyRef {
+            policy_id: Ulid::from_bytes([7; 16]),
+            digest: [7; 32],
+        };
+        let link = WalkedLink {
+            first: VersionedObjectArn {
+                realm_id: REALM,
+                node_id: node(1),
+                bucket: "b".to_string(),
+                key: "link".to_string(),
+                version: Ulid::from_bytes([8; 16]),
+            },
+            rules: vec![rule],
+        };
+        let followed = Ok::<Followed, SubmitJobError>((asked.clone(), Some(link)));
         assert!(matches!(
             serve.next(child(followed)),
             Ok(Next::Call(IoCall::Child(_)))
@@ -320,6 +340,7 @@ mod tests {
         };
         assert_eq!(version_id.as_deref(), Some(version.as_str()));
         assert_eq!(answers[0].0.source_node_id, Some(node(1)));
+        assert_eq!(answers[0].1.policies, vec![rule]);
     }
 
     // The inputs are read as the bearer validated here, so its session reaches their policies.

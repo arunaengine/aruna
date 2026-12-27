@@ -8,9 +8,10 @@ use std::collections::{BTreeSet, VecDeque};
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
-use aruna_core::structs::execution::job::input::{InputSelection, InputSource};
+use aruna_core::structs::execution::job::input::{CapturedInput, InputSelection, InputSource};
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, SessionRef};
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::link::LinkTarget;
 use aruna_core::structs::storage::read_grant::READ_OPERATION;
@@ -31,6 +32,7 @@ use aruna_ops_data::s3::object::list::{
     ListBucketError, ListBucketInput, ListBucketOperation, ListBucketResult, ListContinuationToken,
 };
 use aruna_ops_data::s3::object::read_access::{SourceObject, SourceReadError, SourceReadOperation};
+use aruna_ops_identity::placement::policy::gate::{PolicyGateError, union_refs};
 
 /// Who walks the inputs, in the realm this node serves, and where.
 #[derive(Clone, Debug, PartialEq)]
@@ -105,21 +107,38 @@ pub(super) fn reference_of(input: &InputSelection) -> String {
 struct LinkStep {
     link: VersionedObjectArn,
     target: VersionedObjectArn,
+    rules: Vec<PlacementPolicyRef>,
+}
+
+/// The first link of a walk and the placement rules of every link on it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct WalkedLink {
+    pub(super) first: VersionedObjectArn,
+    pub(super) rules: Vec<PlacementPolicyRef>,
+}
+
+impl WalkedLink {
+    /// Names the link in the capture of its target, whose rules the ones of the links join.
+    pub(super) fn mark(self, captured: &mut CapturedInput) -> Result<(), PolicyGateError> {
+        captured.policies = union_refs(&captured.policies, &self.rules)?;
+        captured.link = Some(self.first);
+        Ok(())
+    }
 }
 
 /// Follows links an input names on this node to the version they end at, which the caller must
-/// be able to read like any input. Answers the input of the target and the first link. A link
+/// be able to read like any input. Answers the input of the target and the walked links. A link
 /// to a link is followed; a cycle is refused; a target elsewhere ends the walk here.
 #[derive(Debug, PartialEq)]
 pub(super) struct FollowLinkOperation {
     caller: InputCaller,
     input: Option<InputSelection>,
-    first: Option<VersionedObjectArn>,
+    walked: Option<WalkedLink>,
     seen: BTreeSet<String>,
     step: Option<LinkStep>,
 }
 
-type Followed = (InputSelection, Option<VersionedObjectArn>);
+pub(super) type Followed = (InputSelection, Option<WalkedLink>);
 type FollowNext = Result<Next<Followed>, SubmitJobError>;
 
 impl FollowLinkOperation {
@@ -127,13 +146,13 @@ impl FollowLinkOperation {
         Self {
             caller,
             input: Some(input),
-            first: None,
+            walked: None,
             seen: BTreeSet::new(),
             step: None,
         }
     }
 
-    fn walked(&self) -> Result<&InputSelection, SubmitJobError> {
+    fn asked(&self) -> Result<&InputSelection, SubmitJobError> {
         let lost = || SubmitJobError::PlacementUnavailable("the input was lost".to_string());
         self.input.as_ref().ok_or_else(lost)
     }
@@ -141,11 +160,11 @@ impl FollowLinkOperation {
     fn finish(&mut self) -> FollowNext {
         let lost = || SubmitJobError::PlacementUnavailable("the input was lost".to_string());
         let input = self.input.take().ok_or_else(lost)?;
-        Ok(Next::Done((input, self.first.take())))
+        Ok(Next::Done((input, self.walked.take())))
     }
 
     fn head(&mut self) -> FollowNext {
-        let input = self.walked()?;
+        let input = self.asked()?;
         if input
             .source_node_id
             .is_some_and(|node| node != self.caller.local)
@@ -169,7 +188,7 @@ impl FollowLinkOperation {
         let Some(target) = binding.and_then(|binding| LinkTarget::of(binding, realm_id)) else {
             return self.finish();
         };
-        let (bucket, key, _) = source_parts(self.walked()?);
+        let (bucket, key, _) = source_parts(self.asked()?);
         let (bucket, key) = (bucket.to_string(), key.to_string());
         // The link itself must be readable by the caller before its target is.
         let check = self.caller.read_check(&bucket, &key);
@@ -186,19 +205,29 @@ impl FollowLinkOperation {
                 version,
             },
             target: target.arn,
+            rules: head.source_policies,
         });
         Ok(Next::Call(IoCall::child(check)))
     }
 
     fn follow(&mut self, step: LinkStep) -> FollowNext {
-        let reference = reference_of(self.walked()?);
-        let LinkStep { link, target } = step;
+        let reference = reference_of(self.asked()?);
+        let LinkStep {
+            link,
+            target,
+            rules,
+        } = step;
         if !self.seen.insert(link.to_w3id()) {
             return Err(SubmitJobError::InvalidWorkspace(format!(
                 "{reference}: the links form a cycle"
             )));
         }
-        self.first.get_or_insert(link);
+        let walked = self.walked.get_or_insert_with(|| WalkedLink {
+            first: link,
+            rules: Vec::new(),
+        });
+        walked.rules = union_refs(&walked.rules, &rules)
+            .map_err(|error| SubmitJobError::InvalidWorkspace(format!("{reference}: {error}")))?;
         let local = self.caller.local;
         if let Some(input) = self.input.as_mut() {
             input.source_node_id = (target.node_id != local).then_some(target.node_id);
@@ -229,7 +258,7 @@ impl Operation for FollowLinkOperation {
         };
         match result.child::<GroupId, SourceReadError>()? {
             Ok(_) => self.follow(step),
-            Err(error) => Err(source_error(&reference_of(self.walked()?), error)),
+            Err(error) => Err(source_error(&reference_of(self.asked()?), error)),
         }
     }
 }
@@ -473,11 +502,12 @@ impl Operation for RangeHolderOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::records::{node, user};
+    use crate::tests::records::{captured_input, node, user};
     use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::execution::job::input::InputMode;
     use aruna_core::structs::storage::distribution::{DistributionBinding, DistributionRevision};
     use aruna_core::structs::storage::format::Compression;
+    use aruna_core::structs::storage::multipart::MultipartChecksumType;
 
     fn caller() -> InputCaller {
         InputCaller {
@@ -540,6 +570,54 @@ mod tests {
         assert!(matches!(missing.first(), Ok(Next::Call(IoCall::Child(_)))));
         let head = child(Err::<HeadObjectResult, _>(HeadObjectError::NoSuchKey));
         assert_eq!(missing.next(head), Ok(Next::Done((input("a", "a"), None))));
+    }
+
+    // A link leads to its target on another node, and the capture there keeps the rules of both.
+    #[test]
+    fn links_keep_rules() {
+        let rule = |seed: u8| PlacementPolicyRef {
+            policy_id: Ulid::from_bytes([seed; 16]),
+            digest: [seed; 32],
+        };
+        let target = LinkTarget {
+            arn: VersionedObjectArn {
+                realm_id: caller().realm_id,
+                node_id: node(2),
+                bucket: "far".to_string(),
+                key: "a".to_string(),
+                version: Ulid::from_bytes([3; 16]),
+            },
+            group_id: Ulid::from_parts(2, 2),
+        };
+        let head = HeadObjectResult {
+            location: None,
+            metadata: Default::default(),
+            source_metadata: None,
+            last_refresh: None,
+            version_created_at: None,
+            version_id: Some(Ulid::from_bytes([4; 16])),
+            resolved_version_id: None,
+            checksum_type: MultipartChecksumType::FullObject,
+            composite_hashes: Default::default(),
+            part_count: None,
+            source_policies: vec![rule(1)],
+            source_binding: Some(target.binding()),
+        };
+        let mut walk = FollowLinkOperation::new(caller(), input("a", "a"));
+        walk.first().expect("the head is read");
+        walk.next(child(Ok::<_, HeadObjectError>(head)))
+            .expect("the link is checked");
+        let readable = child(Ok::<_, SourceReadError>(Ulid::from_parts(2, 2)));
+        let Ok(Next::Done((followed, Some(link)))) = walk.next(readable) else {
+            panic!("the walk ends at a target elsewhere");
+        };
+        assert_eq!(followed.source_node_id, Some(node(2)));
+        assert_eq!(link.first.version, Ulid::from_bytes([4; 16]));
+        let mut captured = captured_input(&followed, node(2));
+        captured.policies = vec![rule(2)];
+        link.mark(&mut captured).unwrap();
+        assert_eq!(captured.policies, vec![rule(1), rule(2)]);
+        assert_eq!(captured.link.unwrap().key, "a");
     }
 
     fn directory() -> ExpandDirectoryOperation {

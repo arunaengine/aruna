@@ -30,6 +30,9 @@ use super::data::{ObjectAccessOperation, address_of, bucket_answer};
 use super::{RunChange, changed, start_call};
 use crate::workflows::CatalogError;
 
+/// What brings the rules of a resumed run into the next one.
+pub(crate) const RESUMED_FILE: &str = "a file that the resumed run read";
+
 /// What brings rules into a run, as a refusal names it, with the rules.
 pub(crate) type Carrier = (String, Vec<PlacementPolicyRef>);
 
@@ -102,7 +105,8 @@ impl CheckRulesOperation {
                 Some(rule) => rules.iter().any(|known| known.policy_id == *rule),
                 None => !rules.is_empty(),
             };
-            let found = self.carriers.iter().find(|(_, rules)| holds(rules));
+            let found = self.carriers.iter().filter(|(_, rules)| holds(rules));
+            let found = found.min_by_key(|(name, _)| name == RESUMED_FILE);
             found.map_or("a file of the run", |(name, _)| name)
         };
         refusal(self.node.0, name, error)
@@ -357,6 +361,10 @@ pub(crate) fn refusal<'a>(
     error: PolicyGateError,
 ) -> CatalogError {
     let carried = |rule: Option<&Ulid>| match rule {
+        // Who resumes a run may not know the file, so its rule stays unnamed too.
+        Some(rule) if name(Some(rule)) == RESUMED_FILE => {
+            format!("{RESUMED_FILE} has a storage rule")
+        }
         Some(rule) => format!("{} has the storage rule {rule}", name(Some(rule))),
         None => format!("{} has storage rules", name(None)),
     };

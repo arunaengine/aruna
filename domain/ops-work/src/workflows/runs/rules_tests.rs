@@ -316,7 +316,13 @@ async fn follows_with_rules() {
 
     govern(&runs, ELSEWHERE, &[]).await;
     let reason = refused(drive(follow(&runs, &run, Follow::Resume), context).await);
+    assert!(reason.contains("in/1.txt"), "{reason}");
     assert!(reason.contains(&runs.fixture.node.to_string()), "{reason}");
+    // Another member may resume a run whose files they may not know, so its rule stays unnamed.
+    let reason = refused(drive(follow(&runs, &copy, Follow::Resume), context).await);
+    let rule = found.policy_ref().policy_id.to_string();
+    assert!(reason.contains("the resumed run read"), "{reason}");
+    assert!(!reason.contains(&rule), "{reason}");
 }
 
 // Rules that two reads add at the same time both stay, and one that is known writes nothing.
