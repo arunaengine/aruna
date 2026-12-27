@@ -164,6 +164,11 @@ pub fn probe_targets(snapshot: &DistributionSnapshot, local: NodeId) -> Vec<Vec<
     if !full.is_empty() {
         return vec![full];
     }
+    range_targets(snapshot, local)
+}
+
+/// Each range's ready record holders, its coordinator first; see [`probe_targets`].
+fn range_targets(snapshot: &DistributionSnapshot, local: NodeId) -> Vec<Vec<NodeId>> {
     let mut groups: Vec<Vec<NodeId>> = Vec::new();
     for range in &snapshot.config.ranges {
         let mut holders = snapshot.record_holders(range);
@@ -410,7 +415,6 @@ struct AskSetOperation {
     now_ms: u64,
     step: AskStep,
     local_proves: bool,
-    complete: bool,
     walk: ProbeWalk,
 }
 
@@ -433,7 +437,6 @@ impl AskSetOperation {
             now_ms: 0,
             step: AskStep::Bound,
             local_proves: false,
-            complete: true,
             walk: ProbeWalk::default(),
         }
     }
@@ -449,12 +452,14 @@ impl AskSetOperation {
         };
         self.local_proves = bound && ready_here(&self.snapshot, local);
         self.walk = ProbeWalk::new(&self.snapshot, local);
+        // A member that keeps every record may be behind, so its miss goes on to the ranges.
+        (self.walk.groups).extend(range_targets(&self.snapshot, local));
         self.next_group()
     }
 
     fn next_group(&mut self) -> Asking {
         if !self.walk.open(self.local_proves) {
-            return self.answer(match self.complete {
+            return self.answer(match self.coordinators_miss() {
                 true => SetAnswer::Absent,
                 false => SetAnswer::Unknown,
             });
@@ -462,13 +467,21 @@ impl AskSetOperation {
         self.next_probe()
     }
 
+    /// Whether the coordinator of every range answered that it has no such version.
+    fn coordinators_miss(&self) -> bool {
+        (self.snapshot.config.ranges.iter()).all(|range| {
+            let coordinator = self.snapshot.member(range.coordinator);
+            coordinator.is_some_and(|member| match self.ids {
+                Some((local, _)) if member.node_id == local => self.local_proves,
+                _ => self.walk.answered.get(&member.node_id) == Some(&true),
+            })
+        })
+    }
+
     fn next_probe(&mut self) -> Asking {
         let node_id = match self.walk.step() {
             Probe::Ask(node_id) => node_id,
-            Probe::GroupEnd { covered } => {
-                self.complete &= covered;
-                return self.next_group();
-            }
+            Probe::GroupEnd { .. } => return self.next_group(),
         };
         let Some((_, realm_id)) = self.ids else {
             return self.answer(SetAnswer::Unknown);

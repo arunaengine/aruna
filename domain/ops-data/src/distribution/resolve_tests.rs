@@ -192,6 +192,34 @@ fn spent_deadline_stops() {
     assert_eq!(ask(10), Ok(Next::Done((SetAnswer::Unknown, 0))));
 }
 
+// The miss of a member that may be behind proves nothing: each range's coordinator is asked.
+#[test]
+fn copy_miss_rechecked() {
+    use super::{AskSetOperation, MemberAnswer, SetAnswer, VersionKeyError};
+    use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+    use aruna_core::operation::Operation;
+
+    // Member 2 keeps the records of both ranges and coordinates the upper one.
+    let mut snapshot = ready_set();
+    snapshot.config.members[1].coverage = MetadataCoverage::All;
+    let ids = Some((
+        secret(3).public(),
+        crate::distribution::test_record::realm(),
+    ));
+    let answered = |lower: Result<MemberAnswer, VersionKeyError>| {
+        let mut ask = AskSetOperation::new(ids, snapshot.clone(), member(5), (0, None));
+        ask.probe_members(false).unwrap();
+        let miss = Ok::<_, VersionKeyError>(MemberAnswer::Key(None));
+        let lower_asked = ask.next(IoResult::Child(ChildOutcome::new(miss)));
+        assert!(matches!(lower_asked, Ok(Next::Call(IoCall::Child(_)))));
+        ask.next(IoResult::Child(ChildOutcome::new(lower)))
+    };
+    let absent = answered(Ok(MemberAnswer::Key(None)));
+    assert_eq!(absent, Ok(Next::Done((SetAnswer::Absent, 2))));
+    let silent = answered(Err(VersionKeyError::Unexpected));
+    assert_eq!(silent, Ok(Next::Done((SetAnswer::Unknown, 2))));
+}
+
 // A copy that is still filling answers for no file and serves none.
 #[test]
 fn filling_copy_excluded() {
