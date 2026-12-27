@@ -212,23 +212,18 @@ impl FollowLinkOperation {
 
     fn follow(&mut self, step: LinkStep) -> FollowNext {
         let reference = reference_of(self.asked()?);
-        let LinkStep {
-            link,
-            target,
-            rules,
-        } = step;
-        if !self.seen.insert(link.to_w3id()) {
+        if !self.seen.insert(step.link.to_w3id()) {
             return Err(SubmitJobError::InvalidWorkspace(format!(
                 "{reference}: the links form a cycle"
             )));
         }
         let walked = self.walked.get_or_insert_with(|| WalkedLink {
-            first: link,
+            first: step.link,
             rules: Vec::new(),
         });
-        walked.rules = union_refs(&walked.rules, &rules)
+        walked.rules = union_refs(&walked.rules, &step.rules)
             .map_err(|error| SubmitJobError::InvalidWorkspace(format!("{reference}: {error}")))?;
-        let local = self.caller.local;
+        let (local, target) = (self.caller.local, step.target);
         if let Some(input) = self.input.as_mut() {
             input.source_node_id = (target.node_id != local).then_some(target.node_id);
             input.source = InputSource::S3 {
