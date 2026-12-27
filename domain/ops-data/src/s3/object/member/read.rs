@@ -798,9 +798,8 @@ impl MemberReadOperation {
         Self::with_access(ids, ReadAccess::Delegated(caller), binding, object)
     }
 
-    /// A read through the REST route `ask` names, for the key `key`.
-    pub fn rest(binding: DistributionBinding, key: &str, ask: RestAsk) -> Self {
-        let object = MemberKey::get("", key, None);
+    /// A read of `object` through the REST route `ask` names.
+    pub fn rest(binding: DistributionBinding, object: MemberKey, ask: RestAsk) -> Self {
         Self::with_access(None, ReadAccess::Rest(ask), binding, object)
     }
 
