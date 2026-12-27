@@ -101,6 +101,33 @@ fn unwritable_location_tolerated() {
     assert_eq!(found.changed, BTreeSet::from(["data/a.csv".to_string()]));
 }
 
+// A check looks for no bucket, takes every file of the commit and names each where it will lie.
+#[test]
+fn planned_target_reads() {
+    let mut find = planned_target(&git_node(), &dataset(), &merge());
+    find.first().unwrap();
+    find.next(ran(GitEvent::Layout(Some(Layout::RoCrate))))
+        .unwrap();
+    let chosen = child(Ok::<_, GitError>((location(), true)));
+    assert!(asks_store(&find.next(chosen)));
+    let changes = vec![FileChange {
+        path: "data/a.csv".to_string(),
+        change: FileChangeKind::Added,
+    }];
+    let Ok(Next::Done(Some(found))) = find.next(ran(GitEvent::Diff(changes))) else {
+        panic!("expected the target");
+    };
+    assert_eq!(found, push_target(None));
+    let graph = r#"{"@graph":[{"@id":"data/a.csv","@type":"File"}]}"#;
+    let named: Value = serde_json::from_str(&found.named(graph).unwrap()).unwrap();
+    let stored = format!(
+        "s3://{}/{}",
+        location().bucket,
+        location().key("data/a.csv")
+    );
+    assert_eq!(named["@graph"][0]["contentUrl"], stored);
+}
+
 // Without a bucket nothing is stored and the graph stays as it is.
 #[test]
 fn bucketless_skips_files() {

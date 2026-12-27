@@ -6,7 +6,8 @@
 use crate::git::command;
 use aruna_core::extra_roots::ExtraRoots;
 use aruna_core::git::{LfsObject, PushRequest, RefUpdate, ZERO_OID, encode_push, refs_clash};
-use aruna_core::repo_layout::Layout;
+use aruna_core::repo_layout::{Layout, name_planned};
+use aruna_core::structs::storage::dataset_location::DatasetLocation;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
@@ -398,8 +399,18 @@ async fn mergeable(
     };
     let old = (!old.bytes().all(|byte| byte == b'0')).then_some(old);
     let graph = serde_json::to_string(&current)?;
-    let location = serde_json::from_value(fetch("/storage-location").await?)?;
-    crate::arc::merge_metadata(directory, (old, new), &graph, Some(&location))
-        .await?
-        .map_err(std::io::Error::other)
+    let location: DatasetLocation = serde_json::from_value(fetch("/storage-location").await?)?;
+    let merged = crate::arc::merge_metadata(directory, (old, new), &graph, Some(&location)).await?;
+    let Some(merged) = merged.map_err(std::io::Error::other)? else {
+        return Ok(None);
+    };
+    if crate::rocrate::layout(directory, new).await? != Layout::RoCrate {
+        return Ok(Some(merged));
+    }
+    // The node stores and names the files only after the push, so it judges their planned names.
+    let files = crate::repo::diff(directory, None, new).await?;
+    let files = files.into_iter().map(|change| change.path).collect();
+    let mut value = serde_json::from_str(&merged)?;
+    name_planned(&mut value, &files, &location);
+    Ok(Some(value.to_string()))
 }

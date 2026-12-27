@@ -10,7 +10,7 @@ use aruna_core::git::{
 };
 use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
-use aruna_core::repo_layout::{Layout, StoredFile, name_stored, unstored_paths};
+use aruna_core::repo_layout::{Layout, StoredFile, name_planned, name_stored, unstored_paths};
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::checksum::Hasher;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
@@ -63,6 +63,13 @@ impl PushTarget {
     pub(super) fn location(&self) -> &DatasetLocation {
         &self.location
     }
+
+    /// The graph `jsonld` with its files named as after storing them, which stores nothing.
+    pub(super) fn named(&self, jsonld: &str) -> Result<String, GitError> {
+        let mut value: Value = serde_json::from_str(jsonld).map_err(|_| GitError::Invalid)?;
+        name_planned(&mut value, &self.changed, &self.location);
+        Ok(value.to_string())
+    }
 }
 
 /// What the pending call of finding a push target answers.
@@ -85,9 +92,23 @@ pub(super) fn target(
         node: node.node(),
         document: document.clone(),
         merge: merge.clone(),
+        planned: false,
         step: TargetStep::Layout,
         location: None,
         bucket: None,
+    }
+}
+
+/// Like [`target`] for a check that must change nothing: every file of the commit without a
+/// bucket, which is not looked for and not made.
+pub(super) fn planned_target(
+    node: &GitNode,
+    document: &Document,
+    merge: &PendingMerge,
+) -> PushTargetOperation {
+    PushTargetOperation {
+        planned: true,
+        ..target(node, document, merge)
     }
 }
 
@@ -96,6 +117,7 @@ pub(super) struct PushTargetOperation {
     node: Option<NodeId>,
     document: Document,
     merge: PendingMerge,
+    planned: bool,
     step: TargetStep,
     location: Option<DatasetLocation>,
     bucket: Option<BucketInfo>,
@@ -127,6 +149,10 @@ impl Operation for PushTargetOperation {
             }
             TargetStep::Location => {
                 let (chosen, _) = result.child::<(DatasetLocation, bool), GitError>()??;
+                if self.planned {
+                    self.location = Some(chosen);
+                    return Ok(self.diff());
+                }
                 let auth = pusher(&self.document, &self.merge);
                 let check = location::writable(self.node, &auth, &self.document, &chosen);
                 self.location = Some(chosen);
@@ -142,14 +168,7 @@ impl Operation for PushTargetOperation {
                         None
                     }
                 };
-                let merge = &self.merge;
-                let diff = GitEffect::Diff {
-                    document_id: self.document.document_id,
-                    from: (merge.old != ZERO_OID).then(|| merge.old.clone()),
-                    to: merge.new.clone(),
-                };
-                self.step = TargetStep::Diff;
-                Ok(Next::Call(git_call(diff, merge.user_id)))
+                Ok(self.diff())
             }
             TargetStep::Diff => {
                 let GitEvent::Diff(changes) = git_event(result)? else {
@@ -167,6 +186,19 @@ impl Operation for PushTargetOperation {
                 })))
             }
         }
+    }
+}
+
+impl PushTargetOperation {
+    fn diff(&mut self) -> Next<Option<PushTarget>> {
+        let merge = &self.merge;
+        let diff = GitEffect::Diff {
+            document_id: self.document.document_id,
+            from: (!self.planned && merge.old != ZERO_OID).then(|| merge.old.clone()),
+            to: merge.new.clone(),
+        };
+        self.step = TargetStep::Diff;
+        Next::Call(git_call(diff, merge.user_id))
     }
 }
 

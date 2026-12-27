@@ -312,7 +312,11 @@ impl Operation for ApplyMergeOperation {
 
     fn first(&mut self) -> MergeTurn {
         self.node.node().ok_or(GitError::Unavailable)?;
-        let target = dataset::target(&self.node, &self.document, &self.merge);
+        let find = match self.checking {
+            true => dataset::planned_target,
+            false => dataset::target,
+        };
+        let target = find(&self.node, &self.document, &self.merge);
         Ok(Next::Call(IoCall::child(target)))
     }
 
@@ -393,15 +397,17 @@ impl ApplyMergeOperation {
     }
 
     fn assess(&mut self) -> MergeTurn {
-        let Some(jsonld) = &self.merged else {
+        let Some(jsonld) = self.merged.take() else {
             return Ok(Next::Done(()));
         };
+        let jsonld = match &self.target {
+            Some(target) => target.named(&jsonld)?,
+            None => jsonld,
+        };
         self.step = MergeStep::Assess;
-        Ok(Next::Call(assess_call(
-            self.node.node(),
-            &self.document,
-            jsonld,
-        )))
+        let assess = assess_call(self.node.node(), &self.document, &jsonld);
+        self.merged = Some(jsonld);
+        Ok(Next::Call(assess))
     }
 
     /// Pushed files are stored and named by content even when no metadata changed.
