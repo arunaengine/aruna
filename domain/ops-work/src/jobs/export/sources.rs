@@ -843,7 +843,12 @@ impl HashCandidatesOperation {
     fn use_resolved(&mut self) -> HashTurn {
         let state = &self.aliases;
         let (cached, denied) = state.resolved.get(&self.hash).ok_or_else(lost_cache)?;
-        merge_candidates(&mut self.candidates, cached, MAX_LOCAL_CANDIDATES);
+        // A check of consent looks at each copy, so there keyed ones stay beside the plain ones.
+        let limit = match self.scope.spec.selection {
+            Some(_) => REMOTE_ATTEMPTS,
+            None => MAX_LOCAL_CANDIDATES,
+        };
+        merge_candidates(&mut self.candidates, cached, limit);
         self.denied |= *denied;
         // An export into another realm reads only local copies, so other holders are never needed.
         if self.scope.spec.selection.is_some() {

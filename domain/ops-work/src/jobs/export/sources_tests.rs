@@ -90,9 +90,8 @@ fn enough_copies_stop() {
     assert_eq!(lookup.step, HashStep::Holders);
 }
 
-// Copies that need a bucket key never hide a plain one behind them, which is tried first.
-#[test]
-fn keyed_copies_yield() {
+/// A local copy whose stored bytes need a bucket key.
+fn keyed_candidate() -> ExportCandidate {
     let mut keyed = stored_candidate();
     let CandidateSource::Local { location, .. } = &mut keyed.source else {
         panic!("a stored candidate is local");
@@ -104,8 +103,35 @@ fn keyed_copies_yield() {
     };
     let key = BucketKeyRef::new(Ulid::from_bytes([1; 16]), 1);
     location.format = StoredFormat::pithos(layout, key);
+    keyed
+}
+
+// The bucket of a plain copy may ask for a key by now, so a keyed copy that the caller may read
+// stays among those whose consent is checked.
+#[test]
+fn consent_sees_keyed() {
+    let (scope, state) = (selected_scope(), AliasState::default());
+    let mut lookup = HashCandidatesOperation::new(scope, [1; 32], None, Vec::new(), state);
+    let versions = (0..=MAX_LOCAL_CANDIDATES as u8).map(|id| Some(Ulid::from_bytes([id; 16])));
+    let mut copies: Vec<_> = (versions.map(|resolved_version| ExportCandidate {
+        resolved_version,
+        ..stored_candidate()
+    }))
+    .collect();
+    copies[0].source = keyed_candidate().source;
+    lookup.resolved = copies;
+    let Ok(Next::Done(found)) = lookup.next_alias() else {
+        panic!("an export into another realm asks no holders");
+    };
+    let keyed = found.candidates.iter().filter(|copy| !is_plain(copy));
+    assert_eq!(keyed.count(), 1);
+}
+
+// Copies that need a bucket key never hide a plain one behind them, which is tried first.
+#[test]
+fn keyed_copies_yield() {
     let mut lookup = lookup(AliasState::default());
-    lookup.resolved = vec![keyed; MAX_LOCAL_CANDIDATES];
+    lookup.resolved = vec![keyed_candidate(); MAX_LOCAL_CANDIDATES];
     lookup.after = Some(Key::from(vec![1]));
     lookup.next_alias().unwrap();
     assert_eq!(lookup.step, HashStep::Paths);
