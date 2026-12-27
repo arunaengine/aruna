@@ -199,8 +199,8 @@ refused. The vault is self-scoped, so a caller writes only their own.
 **Behavior**
 - Each save is an immutable revision on the holders of the user's vault placement. A node that is
   no holder forwards the save to a holder with the caller's token; when no holder accepts it the
-  save fails with 503 and nothing is kept. 502 means that the answer of a holder was lost and the
-  save may be stored; read the vault before saving again.
+  save fails with 503 and nothing is kept. 502, and 503 with the code `storage_unavailable`, mean
+  that the save may be stored; read the vault before saving again.
 - `predecessors` names the heads the save replaces. Pass every head the last read returned.
 - A save never fails because another browser saved first: both saves stay as heads, and the next
   read returns both for the portal to merge.
@@ -232,7 +232,7 @@ refused. The vault is self-scoped, so a caller writes only their own.
         (status = 409, description = "The holder lost a concurrent write; retry", body = ErrorResponse),
         (status = 413, description = "The payload exceeds 64 KiB", body = ErrorResponse),
         (status = 502, description = "The answer of a holder was lost and the save may be stored; code `relay_failed`", body = ErrorResponse),
-        (status = 503, description = "No vault holder accepted the save", body = ErrorResponse)
+        (status = 503, description = "No vault holder accepted the save; with code `storage_unavailable` it may be stored", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -272,14 +272,15 @@ refused. The vault is self-scoped, so a caller deletes only their own.
 
 **Behavior**
 - The delete reaches the holders like a save. The next read returns no heads.
-- 502 means that the answer of a holder was lost and the delete may be stored; read the vault again.
+- 502, and 503 with the code `storage_unavailable`, mean that the delete may be stored; read the
+  vault again.
 - A save made concurrently on another holder stays as a head and is returned by later reads.
 - Deleting a vault that is not there, or one already deleted, answers 204 without a write."#,
     responses(
         (status = 204, description = "The vault is deleted or was never there"),
         (status = 403, description = "The token belongs to another realm or carries path restrictions", body = ErrorResponse),
         (status = 502, description = "The answer of a holder was lost and the delete may be stored; code `relay_failed`", body = ErrorResponse),
-        (status = 503, description = "No vault holder accepted the delete", body = ErrorResponse)
+        (status = 503, description = "No vault holder accepted the delete; with code `storage_unavailable` it may be stored", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

@@ -443,6 +443,10 @@ fn coordinator_error(forward: &RestForward, status: StatusCode, body: &str) -> S
     if status == StatusCode::NOT_FOUND && code.as_deref() == Some("connector_not_found") {
         return ServerError::Refused(status, "connector_not_found", message);
     }
+    // The write may be stored, so no time to retry after is added here either.
+    if status == StatusCode::SERVICE_UNAVAILABLE && code.as_deref() == Some("storage_unavailable") {
+        return ServerError::Refused(status, "storage_unavailable", message);
+    }
     refused(forward.node_id, status, message)
 }
 
@@ -549,6 +553,11 @@ mod tests {
             coordinator_error(&forward(), StatusCode::NOT_FOUND, missing),
             ServerError::Refused(StatusCode::NOT_FOUND, "connector_not_found", message)
                 if message == "connector missing"
+        ));
+        let late = r#"{"error":"may be stored","code":"storage_unavailable"}"#;
+        assert!(matches!(
+            coordinator_error(&forward(), StatusCode::SERVICE_UNAVAILABLE, late),
+            ServerError::Refused(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable", _)
         ));
         let ServerError::ServiceUnavailableReason(message) = unreachable(&forward(), "unreachable")
         else {
