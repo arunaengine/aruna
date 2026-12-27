@@ -37,9 +37,7 @@ use aruna_core::structs::execution::offered_directory::OfferedDirectory;
 use aruna_core::structs::execution::source_connector::{SourceConnector, SourceConnectorSecret};
 use aruna_core::structs::execution::webhook::WebhookSubscription;
 use aruna_core::structs::execution::workflow::{ToolRecord, WorkflowRecord, WorkflowVersionRecord};
-use aruna_core::structs::execution::workflow_run::{
-    WorkflowCacheRecord, WorkflowRunRecord, WorkflowTaskRecord,
-};
+use aruna_core::structs::execution::workflow_run::WorkflowTaskRecord;
 use aruna_core::structs::identity::admin_audit::AdminAuditRecord;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
@@ -301,9 +299,7 @@ pub(super) fn read_row(
         names::WORKFLOW_KEYSPACE => read::<WorkflowRecord>(value)?,
         names::WORKFLOW_VERSION_KEYSPACE => read::<WorkflowVersionRecord>(value)?,
         names::WORKFLOW_TOOL_KEYSPACE => read::<ToolRecord>(value)?,
-        names::WORKFLOW_RUN_KEYSPACE => read::<WorkflowRunRecord>(value)?,
         names::WORKFLOW_TASK_KEYSPACE => read::<WorkflowTaskRecord>(value)?,
-        names::WORKFLOW_CACHE_KEYSPACE => read::<WorkflowCacheRecord>(value)?,
         _ => return Ok(false),
     }
     Ok(true)

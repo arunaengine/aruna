@@ -22,7 +22,9 @@ use aruna_core::plugin_installs::{InstallState, PluginInstall};
 use aruna_core::plugin_runs::{JOURNAL_ROW, SourceEvent, journal_entries, journal_key};
 use aruna_core::structs::execution::job::input::ExecutionSpec;
 use aruna_core::structs::execution::job::local::{JobRecord, job_record_key};
-use aruna_core::structs::execution::workflow_run::{CacheScope, WorkflowRunRecord};
+use aruna_core::structs::execution::workflow_run::{
+    CacheScope, WorkflowRunRecord, head_key, page_key, run_key, waiting_key,
+};
 use aruna_core::structs::identity::node_layout::LAYOUT_ROW;
 use aruna_core::structs::identity::realm::TokenRevocation;
 use aruna_core::structs::storage::format::Compression;
@@ -87,6 +89,7 @@ fn workflow_run(node_id: NodeId, state: RunState) -> WorkflowRunRecord {
         automation: None,
         applet: None,
         session: None,
+        storage_rules: Vec::new(),
     }
 }
 
@@ -126,17 +129,61 @@ fn open_runs_stop() {
             RunState::Queued | RunState::Planning | RunState::Running | RunState::Cancelling
         );
         let mut own = workflow_run(old.node, state).to_bytes().unwrap();
-        let expected = is_open.then_some((OPEN_RUNS, true));
-        assert_eq!(told(&old, name, b"", &own), Vec::from_iter(expected));
-        // Before the first step the record lacks its last field.
-        own.pop();
-        assert_eq!(told(&old, name, b"", &own), Vec::from_iter(expected));
+        let again = (state != RunState::Succeeded).then_some((AGAIN_RUNS, false));
+        let expected = is_open.then_some((OPEN_RUNS, true)).or(again);
+        // The old record lacks the last field, and before the first step the one before it too.
+        for _ in 0..3 {
+            assert_eq!(told(&old, name, b"", &own), Vec::from_iter(expected));
+            own.pop();
+        }
         // The node of a copied run stops itself.
         let other = workflow_run(node(8), state).to_bytes().unwrap();
-        assert_eq!(told(&old, name, b"", &other), []);
+        assert_eq!(told(&old, name, b"", &other), Vec::from_iter(again));
     }
     assert!(tell_row(&old, name, b"", b"odd").is_err());
     assert!(tell_row(&old, names::NFS_STATE_KEYSPACE, &[CLOSE_TAG, 1], b"odd").is_err());
+}
+
+/// Nobody noted the storage rules of what an old run had read. So a resumed one must not take over
+/// any step that is done: neither from the log of the old run nor from the saved results.
+#[test]
+fn old_runs_restart() {
+    let folder = OldFolder::new(named_kind(), 1);
+    mark_later(&folder);
+    let main = open_database(&folder.from);
+    let mut expected = NodeRows::new();
+    for (number, state) in [(1, RunState::Succeeded), (2, RunState::Failed)] {
+        let mut run = workflow_run(node(8), state);
+        run.run_id = Ulid::from_parts(7, number);
+        let (key, bytes) = (run_key(run.run_id), run.to_bytes().unwrap());
+        let name = names::WORKFLOW_RUN_KEYSPACE;
+        insert(&main, name, &key, &bytes[..bytes.len() - 1]);
+        expected.insert((name.to_string(), key.to_vec()), bytes);
+        let name = names::RUN_LOG_KEYSPACE;
+        for key in [head_key(run.run_id), page_key(run.run_id, 0)] {
+            insert(&main, name, &key, b"any form");
+            if state == RunState::Succeeded {
+                expected.insert((name.to_string(), key.to_vec()), b"any form".to_vec());
+            }
+        }
+        insert(&main, name, &waiting_key(run.run_id, 1, 1, 1), b"result");
+    }
+    insert(&main, names::WORKFLOW_CACHE_KEYSPACE, b"step", b"result");
+    drop(main);
+    let output = folder.run(false).unwrap();
+    assert_eq!(output.problems, Vec::<String>::new());
+    for what in [AGAIN_RUNS, OLD_RESULTS] {
+        let is_told = |note: &String| note.starts_with(&format!("1 {what}"));
+        assert!(output.notes.iter().any(is_told), "{:?}", output.notes);
+    }
+    let mut rows = node_rows(&folder.to);
+    let spaces = [
+        names::WORKFLOW_RUN_KEYSPACE,
+        names::RUN_LOG_KEYSPACE,
+        names::WORKFLOW_CACHE_KEYSPACE,
+    ];
+    rows.retain(|(name, _), _| spaces.contains(&name.as_str()));
+    assert_eq!(rows, expected);
 }
 
 #[test]
@@ -145,7 +192,8 @@ fn stops_are_named() {
     mark_later(&folder);
     let run = workflow_run(folder.open().node, RunState::Running);
     let main = open_database(&folder.from);
-    let (id, bytes) = (run.run_id.to_bytes(), run.to_bytes().unwrap());
+    let (id, mut bytes) = (run.run_id.to_bytes(), run.to_bytes().unwrap());
+    bytes.pop();
     insert(&main, names::WORKFLOW_RUN_KEYSPACE, &id, &bytes);
     insert(&main, names::APPLIED_SYNC_KEYSPACE, &[1; 16], b"any form");
     insert(&main, names::NFS_STATE_KEYSPACE, &[STAGE_TAG, 1], b"");
@@ -606,7 +654,7 @@ fn check_tells_beforehand() {
     let store = |main: &Database, node_id| {
         let run = workflow_run(node_id, RunState::Running);
         let mut row = run.to_bytes().unwrap();
-        row.pop();
+        row.truncate(row.len() - 2);
         insert(
             main,
             names::WORKFLOW_RUN_KEYSPACE,
@@ -670,18 +718,14 @@ fn later_rows_arrive() {
         .filter(|name| matches!(kind_in(Release::Alpha159, name), Some(Kind::Absent)))
         .filter(|name| matches!(kind_in(Release::Alpha232, name), Some(Kind::Keep)))
         .collect();
-    assert_eq!(later.len(), 52);
+    assert_eq!(later.len(), 49);
     let mut expected = NodeRows::new();
     let empty = OldFolder::new(named_kind(), 6);
     let empty = open_later(&empty);
     let is_known = |name: &str| !matches!(read_row(&empty, name, b"", b""), Ok(false));
-    let run = workflow_run(node(8), RunState::Succeeded)
-        .to_bytes()
-        .unwrap();
     for name in later {
         // Of these the form is known, and an odd row stops the run.
         let value: &[u8] = match *name {
-            names::WORKFLOW_RUN_KEYSPACE => &run,
             names::COUNT_QUEUE_KEYSPACE
             | names::LINK_CHANGE_KEYSPACE
             | names::RECEIPT_EXPIRY_KEYSPACE

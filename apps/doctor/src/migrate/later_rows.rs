@@ -21,7 +21,7 @@ use aruna_core::storage_entries::reducer_state_key;
 use aruna_core::structs::execution::job::family::SubmissionId;
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::input::JobPayload;
-use aruna_core::structs::execution::workflow_run::RunState;
+use aruna_core::structs::execution::workflow_run::{RunState, WorkflowRunRecord};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::transition::{EncryptionTransition, TransitionState};
@@ -60,6 +60,10 @@ pub(super) const MERGED_USERS: &str =
     "accounts were merged into another one. The person reaches the bucket keys of both now";
 pub(super) const OPEN_KEYS: &str =
     "changes of the encryption of buckets have not ended. The node opens their keys at its start";
+pub(super) const AGAIN_RUNS: &str = "workflow runs failed or were stopped. A resumed one starts all its steps again, since nobody \
+     noted the storage rules of the files it had read";
+pub(super) const OLD_RESULTS: &str = "saved results of workflow steps are left out, since nobody noted the storage rules of the files \
+     they come from. Such steps run once more";
 pub(super) const LEFT_ROWS: &str = "rows about the old history or a stopped download are left out";
 
 /// What one row means for the operator.
@@ -94,15 +98,15 @@ pub(super) fn tell_row(
     };
     let told = match (name, key.first()) {
         (names::WORKFLOW_RUN_KEYSPACE, _) => {
-            type Head = (
-                (Ulid, RealmId, GroupId, Ulid, String, u32, Ulid),
-                RunState,
-                NodeId,
-            );
-            let (((run_id, ..), state, node), _) = postcard::take_from_bytes::<Head>(value)?;
+            let (run_id, state, node) = run_head(value)?;
             // The others are copies, and the node of such a run stops itself.
-            (node == old.node && state.is_active()).then(|| stops(OPEN_RUNS, &run_id))
+            match state {
+                _ if node == old.node && state.is_active() => Some(stops(OPEN_RUNS, &run_id)),
+                RunState::Succeeded => None,
+                _ => Some(tells(AGAIN_RUNS, &run_id)),
+            }
         }
+        (names::WORKFLOW_CACHE_KEYSPACE, _) => Some(tells(OLD_RESULTS, &hex::encode(key))),
         (names::APPLIED_SYNC_KEYSPACE, _) => Some(stops(OPEN_FOLLOWS, &hex::encode(key))),
         (names::EVENT_JOURNAL_KEYSPACE, Some(&AUTO_PENDING_ROW)) => {
             type Head = (SourceKind, GroupId, [String; 3]);
@@ -212,6 +216,48 @@ pub(super) fn report_told(run: &mut Run<'_>) {
                 .push(format!("{number} {what}. The first one is {first}"));
         }
     }
+}
+
+/// Gives each workflow run the list of the storage rules it holds. The old release noted none, so it
+/// is empty, and a resumed run takes over the rules of its files when it gets them.
+pub(super) fn renew_runs(run: &mut Run<'_>, name: &str) -> Result<(), BackupError> {
+    run.each_row(name, |new, key, value| {
+        let value = [value, &[0]].concat();
+        decode::<WorkflowRunRecord>(&value)?;
+        new.write(name, key, &value)?;
+        Ok(Fate::Rewritten)
+    })
+}
+
+/// Keeps the logs of the workflow runs that succeeded, for their results. A resumed run would skip
+/// the steps that the log of another one names as done, and with them the rules of what they read.
+pub(super) fn keep_logs(run: &mut Run<'_>, name: &str) -> Result<(), BackupError> {
+    let old = run.old;
+    run.each_row(name, |new, key, value| {
+        let (id, rest) = key
+            .split_at_checked(16)
+            .ok_or_else(|| RowError::unreadable("its key names no workflow run"))?;
+        let owner = old.get(names::WORKFLOW_RUN_KEYSPACE, id)?;
+        let state = owner.map(|owner| run_head(&owner)).transpose()?;
+        let is_done = state.is_some_and(|(_, state, _)| state == RunState::Succeeded);
+        // The last kind is a saved result that waits for the end of its step.
+        if !is_done || rest.first() == Some(&b'v') {
+            return Ok(Fate::Dropped);
+        }
+        new.write(name, key, value)?;
+        Ok(Fate::Unread)
+    })
+}
+
+/// The id, the state and the node of a workflow run, which every form has.
+fn run_head(value: &[u8]) -> Result<(Ulid, RunState, NodeId), RowError> {
+    type Head = (
+        (Ulid, RealmId, GroupId, Ulid, String, u32, Ulid),
+        RunState,
+        NodeId,
+    );
+    let (((run_id, ..), state, node), _) = postcard::take_from_bytes::<Head>(value)?;
+    Ok((run_id, state, node))
 }
 
 /// Keeps the work of plugins and marks each open one, since this release looks only for the marks.

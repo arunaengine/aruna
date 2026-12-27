@@ -356,8 +356,12 @@ pub(super) fn kind_in(release: Release, name: &str) -> Option<Kind> {
             later(Kind::Step(later_rows::keep_private))
         }
         names::PLUGIN_WORK_KEYSPACE => later(Kind::Step(later_rows::mark_work)),
-        // Work on the old history, answers about deleted compute jobs, and parts of a download.
+        names::WORKFLOW_RUN_KEYSPACE => later(Kind::Step(later_rows::renew_runs)),
+        names::RUN_LOG_KEYSPACE => later(Kind::Step(later_rows::keep_logs)),
+        // Work on the old history, answers about deleted compute jobs, parts of a download, and
+        // results of workflow steps without the storage rules of what the steps had read.
         names::PROVENANCE_SPOOL_KEYSPACE
+        | names::WORKFLOW_CACHE_KEYSPACE
         | names::APPLIED_SYNC_KEYSPACE
         | names::APPLIED_ORDER_KEYSPACE
         | names::LAUNCH_CLOSURE_KEYSPACE => later(Kind::Drop),
@@ -404,12 +408,9 @@ pub(super) fn kind_in(release: Release, name: &str) -> Option<Kind> {
         | names::WORKFLOW_VERSION_KEYSPACE
         | names::WORKFLOW_SOURCE_KEYSPACE
         | names::WORKFLOW_TOOL_KEYSPACE
-        | names::WORKFLOW_RUN_KEYSPACE
         | names::WORKFLOW_TASK_KEYSPACE
         | names::RUN_EVENT_KEYSPACE
-        | names::RUN_LOG_KEYSPACE
         | names::RUN_IDEMPOTENCY_KEYSPACE
-        | names::WORKFLOW_CACHE_KEYSPACE
         | names::WORKFLOW_CRATE_KEYSPACE
         | names::APPLETS_KEYSPACE
         | names::APPLET_HOSTS_KEYSPACE => later(Kind::Keep),
