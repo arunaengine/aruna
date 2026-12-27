@@ -88,7 +88,9 @@ impl From<HolderWriteError> for MetadataWriteError {
             HolderWriteError::Unauthorized => Self::Unauthorized,
             HolderWriteError::Forbidden => Self::Forbidden,
             HolderWriteError::NotFound => Self::NotFound,
-            HolderWriteError::Undeliverable(detail) => Self::Undeliverable(detail),
+            HolderWriteError::Undeliverable(detail) | HolderWriteError::Uncertain(detail) => {
+                Self::Undeliverable(detail)
+            }
         }
     }
 }
