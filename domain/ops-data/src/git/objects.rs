@@ -7,7 +7,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::git::{GitEffect, GitEvent, GitPack, LOCAL_OBJECTS, MAX_PACK_BYTES, StoredObject};
 use aruna_core::id::NodeId;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::rows::read_row;
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::checksum::{ChecksumAlgorithm, ExpectedChecksum};
 use aruna_core::structs::identity::auth::AuthContext;
@@ -23,7 +24,7 @@ use tracing::debug;
 use ulid::Ulid;
 
 use super::calls::{git_call, git_event};
-use super::records::{InsertRowOperation, LoadRowOperation, RemoveRowOperation, SyncedOperation};
+use super::records::{InsertRowOperation, LoadRowOperation, SyncedOperation};
 use super::{GitError, records};
 use crate::s3::bucket::create::{CreateBucketError, CreateBucketOperation};
 use crate::s3::object::head::{
@@ -161,9 +162,49 @@ pub(super) fn copy(document: &Document, sha256: &str) -> LoadRowOperation<Stored
     records::load(LOCAL_OBJECTS, index_key(document, sha256))
 }
 
-/// Forgets this node's copy of content, once its version was deleted for good.
-pub(super) fn forget(document: &Document, sha256: &str) -> RemoveRowOperation {
-    records::remove(LOCAL_OBJECTS, index_key(document, sha256))
+/// Forgets this node's copy `gone`, whose version was deleted for good. Answers `false` when an
+/// upload has stored the content again meanwhile.
+pub(super) fn forget(document: &Document, gone: StoredObject) -> ForgetCopyOperation {
+    ForgetCopyOperation {
+        key: index_key(document, &gone.sha256),
+        gone,
+        deleting: false,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ForgetCopyOperation {
+    key: Vec<u8>,
+    gone: StoredObject,
+    deleting: bool,
+}
+
+impl Operation for ForgetCopyOperation {
+    type Output = bool;
+    type Error = GitError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<bool>, GitError> {
+        Ok(Next::Call(read_row(LOCAL_OBJECTS, self.key.clone())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, GitError> {
+        if self.deleting {
+            result.done()?;
+            return Ok(Next::Done(true));
+        }
+        let row = result.value()?;
+        let row = row.map(|row| records::decode::<StoredObject>(&row));
+        if row.transpose()?.is_none_or(|copy| copy != self.gone) {
+            return Ok(Next::Done(false));
+        }
+        self.deleting = true;
+        let row = (LOCAL_OBJECTS, self.key.clone().into());
+        Ok(Next::Call(IoCall::Delete(vec![row])))
+    }
 }
 
 /// Asks whether this node still stores the exact version of `object`.

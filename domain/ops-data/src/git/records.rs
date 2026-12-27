@@ -24,7 +24,7 @@ impl<T: DeserializeOwned + Send + Debug + PartialEq + 'static> Row for T {}
 /// Rows written together: keyspace, key and value.
 pub(super) type Writes = Vec<(&'static str, Key, Value)>;
 
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GitError> {
+pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GitError> {
     postcard::from_bytes(bytes).map_err(|_| GitError::Unavailable)
 }
 

@@ -44,6 +44,27 @@ fn describing(version: Option<Ulid>) -> DescribeObjectOperation {
     }
 }
 
+// Only the copy that was looked at is forgotten, never the one another upload stored meanwhile.
+#[test]
+fn forgets_same_copy() {
+    let forgotten = |row: Option<StoredObject>| {
+        let mut forget = forget(&dataset(), stored());
+        assert!(matches!(forget.first(), Ok(Next::Call(IoCall::Read(_)))));
+        let row = row.map(|row| postcard::to_allocvec(&row).unwrap().into());
+        match forget.next(IoResult::Values(vec![row])) {
+            Ok(Next::Call(IoCall::Delete(_))) => forget.next(IoResult::Done),
+            answer => answer,
+        }
+    };
+    assert_eq!(forgotten(Some(stored())), Ok(Next::Done(true)));
+    let newer = StoredObject {
+        version_id: Ulid::from_bytes([5; 16]),
+        ..stored()
+    };
+    assert_eq!(forgotten(Some(newer)), Ok(Next::Done(false)));
+    assert_eq!(forgotten(None), Ok(Next::Done(false)));
+}
+
 // A dataset bucket of another group is a conflict, never adopted.
 #[test]
 fn foreign_bucket_conflicts() {

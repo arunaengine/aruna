@@ -96,7 +96,13 @@ fn purged_upload_stored() {
     let mut run = uploading();
     assert!(asks_child(&run.next(purged())));
     assert_eq!(run.step, UploadStep::Forget);
-    assert!(asks_child(&run.next(child(Ok::<(), GitError>(())))));
+    // The copy of an upload that was first is looked at again, not dropped.
+    assert!(asks_child(&run.next(child(Ok::<_, GitError>(false)))));
+    assert_eq!(run.step, UploadStep::Copy);
+    let copy = child(Ok::<_, GitError>(Some(stored(None, node(1)))));
+    run.next(copy).unwrap();
+    run.next(purged()).unwrap();
+    assert!(asks_child(&run.next(child(Ok::<_, GitError>(true)))));
     assert_eq!(run.step, UploadStep::Permit);
     assert!(asks_child(&run.next(child(Ok::<(), GitError>(())))));
     assert_eq!(run.step, UploadStep::Store);

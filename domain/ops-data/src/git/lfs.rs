@@ -150,6 +150,7 @@ pub fn upload(
         step: UploadStep::Open,
         document: None,
         bucket: None,
+        copy: None,
         target: None,
     }
 }
@@ -166,6 +167,8 @@ pub struct UploadObjectOperation {
     step: UploadStep,
     document: Option<Document>,
     bucket: Option<String>,
+    /// The copy the index names, while its version is looked for.
+    copy: Option<StoredObject>,
     target: Option<StoredObject>,
 }
 
@@ -198,32 +201,35 @@ impl Operation for UploadObjectOperation {
         match self.step {
             UploadStep::Open => {
                 let (document, repository) = result.child::<Repository, GitError>()??;
-                let copy = objects::copy(&document, &self.object.oid);
                 self.document = Some(document);
                 self.bucket = Some(repository.bucket);
-                self.step = UploadStep::Copy;
-                Ok(Next::Call(IoCall::child(copy)))
+                self.look_up()
             }
             UploadStep::Copy => {
                 let Some(copy) = result.child::<Located, GitError>()?? else {
                     return self.permit();
                 };
                 self.step = UploadStep::Stored;
-                Ok(Next::Call(objects::stored_call(&copy)))
+                let stored = objects::stored_call(&copy);
+                self.copy = Some(copy);
+                Ok(Next::Call(stored))
             }
             UploadStep::Stored => {
                 if objects::stored_answer(result)? {
                     return Ok(Next::Done(()));
                 }
                 let document = self.document.as_ref().ok_or(IoError::Unfinished)?;
-                let forget = objects::forget(document, &self.object.oid);
+                let gone = self.copy.take().ok_or(IoError::Unfinished)?;
+                let forget = objects::forget(document, gone);
                 self.step = UploadStep::Forget;
-                Ok(Next::Call(IoCall::child(forget)))
+                let seed = self.object.oid.as_bytes();
+                Ok(Next::Call(IoCall::retry(forget, seed)))
             }
-            UploadStep::Forget => {
-                result.child::<(), GitError>()??;
-                self.permit()
-            }
+            UploadStep::Forget => match result.child::<bool, GitError>()?? {
+                true => self.permit(),
+                // Another upload was first, so its copy is looked at like any other.
+                false => self.look_up(),
+            },
             UploadStep::Permit => {
                 result.child::<(), GitError>()??;
                 self.store()
@@ -237,6 +243,13 @@ impl Operation for UploadObjectOperation {
 }
 
 impl UploadObjectOperation {
+    fn look_up(&mut self) -> UploadTurn {
+        let document = self.document.as_ref().ok_or(IoError::Unfinished)?;
+        let copy = objects::copy(document, &self.object.oid);
+        self.step = UploadStep::Copy;
+        Ok(Next::Call(IoCall::child(copy)))
+    }
+
     fn permit(&mut self) -> UploadTurn {
         let bucket = self.bucket.take().ok_or(IoError::Unfinished)?;
         let document = self.document.as_ref().ok_or(IoError::Unfinished)?;
