@@ -6,8 +6,8 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::errors::ConversionError;
 use aruna_core::keyspaces::RAW_REVISION_KEYSPACE;
 use aruna_core::metadata::{
-    MetadataError, MetadataEventPayload, MetadataEventRecord, MetadataMergedRevision,
-    MetadataRawRevision, raw_context_digest, resolve_raw_revision,
+    MetadataError, MetadataEventPayload, MetadataEventRecord, MetadataRawRevision,
+    raw_context_digest, resolve_raw_revision,
 };
 use aruna_core::operation::Operation;
 use aruna_core::storage_entries::raw_revision_key;
@@ -118,46 +118,28 @@ impl Operation for PrepareRawOperation {
 pub struct PrepareMergedOperation {
     event: MetadataEventRecord,
     render: String,
-    findings: u32,
     cache: RawStateCache,
-    opening: bool,
 }
 
 impl PrepareMergedOperation {
-    pub fn new(
-        event: MetadataEventRecord,
-        (render, findings): (String, u32),
-        cache: RawStateCache,
-    ) -> Self {
+    pub fn new(event: MetadataEventRecord, render: String, cache: RawStateCache) -> Self {
         Self {
             event,
             render,
-            findings,
             cache,
-            opening: false,
         }
-    }
-
-    /// Whether the event may open a closed document. The texts from before are not for its readers,
-    /// so none of them stays beside the one of this event.
-    pub fn opening(mut self, opening: bool) -> Self {
-        self.opening = opening;
-        self
     }
 
     fn merged(&mut self, cached: Option<RawRevisionState>) -> PlanTurn {
         let event = &self.event;
-        let mut previous = cached.unwrap_or(RawRevisionState {
+        let previous = cached.unwrap_or(RawRevisionState {
             base: None,
             last_event_id: event.event_id,
             revision: None,
             merged: true,
         });
-        if self.opening {
-            previous.revision = None;
-        }
         let render = std::mem::take(&mut self.render);
-        let state = merged_raw_state(previous, event, render, self.findings)?;
+        let state = merged_raw_state(previous, event, render)?;
         Ok(Next::Done(RawEventPlan::new(event, state)?))
     }
 }
@@ -181,25 +163,16 @@ impl Operation for PrepareMergedOperation {
     }
 }
 
-/// Only a valid render is displayed: an invalid one is flagged beside the last
-/// valid revision so the editor can open it and the export stays sound.
+/// Every server shows the joined text, also one that breaks its Profile, so none depends on the
+/// order of the changes. No text from before stays, which may have been for fewer readers.
 fn merged_raw_state(
     mut state: RawRevisionState,
     event: &MetadataEventRecord,
     render: String,
-    findings: u32,
 ) -> Result<RawRevisionState, MetadataError> {
     state.merged = true;
     state.last_event_id = state.last_event_id.max(event.event_id);
-    match state.revision.as_mut() {
-        Some(revision) if findings > 0 => {
-            revision.merged = Some(MetadataMergedRevision {
-                jsonld: render,
-                findings,
-            });
-        }
-        _ => state.revision = Some(rendered_revision(render, state.last_event_id)?),
-    }
+    state.revision = Some(rendered_revision(render, state.last_event_id)?);
     Ok(state)
 }
 
@@ -249,10 +222,9 @@ pub(crate) mod tests {
         context: &DriverContext,
         event: &MetadataEventRecord,
         render: String,
-        findings: u32,
         cache: &mut RawStateCache,
     ) -> Result<RawEventPlan, RawReadError> {
-        let prepare = PrepareMergedOperation::new(event.clone(), (render, findings), cache.clone());
+        let prepare = PrepareMergedOperation::new(event.clone(), render, cache.clone());
         let plan = drive(prepare, context).await?;
         plan.cache(cache);
         Ok(plan)
@@ -280,9 +252,9 @@ pub(crate) mod tests {
         }
     }
 
+    // The joined text takes the place of the one before, and a late change leaves the newest event.
     #[test]
-    fn invalid_render_flagged() {
-        // Only a valid crate is displayed; an invalid merge is flagged beside it.
+    fn merge_replaces_text() {
         let mut base = test_event(Ulid::from_parts(1, 10), 1);
         base.payload = crate_payload("displayed");
         let state = created_raw_state(&base).unwrap();
@@ -293,23 +265,18 @@ pub(crate) mod tests {
         })
         .to_string();
 
-        let flagged = merged_raw_state(state, &event, render.clone(), 2).unwrap();
-
-        assert!(flagged.merged);
-        let revision = flagged.revision.clone().unwrap();
-        assert!(revision.jsonld.contains("\"name\":\"displayed\""));
-        assert_eq!(revision.winning_event_id, Ulid::from_parts(1, 10));
-        let merged = revision.merged.unwrap();
-        assert_eq!(merged.findings, 2);
-        assert_eq!(merged.jsonld, render);
-
-        let later = test_event(Ulid::from_parts(3, 10), 3);
-        let repaired = merged_raw_state(flagged, &later, render.clone(), 0).unwrap();
-
-        let revision = repaired.revision.unwrap();
-        assert_eq!(revision.jsonld, render);
-        assert_eq!(revision.winning_event_id, later.event_id);
-        assert!(revision.merged.is_none());
+        let joined = merged_raw_state(state, &event, render.clone()).unwrap();
+        assert!(joined.merged);
+        let late = test_event(Ulid::from_parts(1, 20), 3);
+        for state in [
+            joined.clone(),
+            merged_raw_state(joined, &late, render.clone()).unwrap(),
+        ] {
+            let revision = state.revision.unwrap();
+            assert_eq!(revision.jsonld, render);
+            assert_eq!(revision.winning_event_id, event.event_id);
+            assert!(revision.merged.is_none());
+        }
     }
 
     #[test]
@@ -397,36 +364,11 @@ pub(crate) mod tests {
             loaded: true,
             state: None,
         };
-        let mut prepare = PrepareMergedOperation::new(event, (render(), 0), cache);
+        let mut prepare = PrepareMergedOperation::new(event, render(), cache);
         let plan = planned(prepare.first());
         let revision = plan.revision.expect("a valid render becomes the revision");
         assert_eq!(revision.jsonld, render());
         assert!(plan.state.merged);
-    }
-
-    // A change may break a Profile, and then the last valid text stays beside it. An opening keeps none
-    // from before, since its readers were not those of that text.
-    #[test]
-    fn opening_keeps_none() {
-        let before = render().replace("merged", "before");
-        let state = RawRevisionState {
-            base: None,
-            last_event_id: Ulid::from_parts(4, 1),
-            revision: Some(rendered_revision(before, Ulid::from_parts(4, 1)).unwrap()),
-            merged: true,
-        };
-        for opening in [false, true] {
-            let cache = RawStateCache {
-                loaded: true,
-                state: Some(state.clone()),
-            };
-            let event = test_event(Ulid::from_parts(5, 1), 5);
-            let prepare = PrepareMergedOperation::new(event, (render(), 1), cache);
-            let plan = planned(prepare.opening(opening).first());
-            let revision = plan.state.revision.expect("a text is shown");
-            assert_eq!(revision.jsonld == render(), opening);
-            assert_eq!(revision.merged.is_some(), !opening);
-        }
     }
 
     #[test]
@@ -434,8 +376,7 @@ pub(crate) mod tests {
         let event = test_event(Ulid::from_parts(5, 1), 5);
         // The state before the merge, which only the create may still tell.
         let read = RawStateOperation::new(event.record.document_id);
-        let mut prepare =
-            PrepareMergedOperation::new(event, (render(), 0), RawStateCache::default());
+        let mut prepare = PrepareMergedOperation::new(event, render(), RawStateCache::default());
         assert_eq!(prepare.first(), Ok(Next::Call(IoCall::child(read))));
         let plan = planned(prepare.next(state_read(None)));
         assert!(plan.state.merged);

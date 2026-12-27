@@ -762,10 +762,14 @@ impl Check {
                 ("delete", encoded(&delete)?)
             }
             names::RAW_REVISION_KEYSPACE => {
-                let (_, _, shown, _) = decode::<ShownState>(value)?;
+                let (_, last, shown, _) = decode::<ShownState>(value)?;
                 // It also holds the last edit of the owner while a profile refuses that one.
                 self.document(document).count_own("kept text", key, value);
-                let shown = shown.map(|shown| (shown.winning_event_id, shown.jsonld));
+                // A row from before holds the joined text, which is the one shown, beside an older.
+                let shown = shown.map(|shown| match shown.merged {
+                    Some(joined) => (last, joined.jsonld),
+                    None => (shown.winning_event_id, shown.jsonld),
+                });
                 ("shown text", encoded(&shown)?)
             }
             names::ID_MAPPING_KEYSPACE => {

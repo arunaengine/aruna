@@ -627,9 +627,9 @@ impl ValidationStatusOperation {
             .ok_or_else(|| MetadataError::Backend("the validation status is missing".to_string()))
     }
 
-    /// A merged document's status is bound to the render it validated, because a merge can
-    /// leave the displayed revision behind the newest event. A status written before the first
-    /// merge still carries only its event id.
+    /// A merged document's status is bound to the render it validated, because a late change
+    /// replaces the text under the same newest event. A status written before the first merge
+    /// still carries only its event id.
     fn stored_read(&mut self, result: IoResult) -> StatusTurn {
         let stored = result.child::<Option<ProfileValidationStatus>, MetadataError>()??;
         let Some(status) = stored else {
@@ -659,12 +659,11 @@ impl ValidationStatusOperation {
         let state = result
             .child::<Option<RawRevisionState>, RawReadError>()?
             .map_err(|error| MetadataError::Backend(error.to_string()))?;
-        let digest = state
-            .and_then(|state| state.revision)
-            .and_then(|revision| revision.dataset_digest);
-        let current = self.status.as_ref().is_some_and(|status| {
-            status.dataset_digest.is_some() && status.dataset_digest == digest
-        });
+        let revision = state.and_then(|state| state.revision);
+        let judged = (self.status.as_ref()).and_then(|status| status.dataset_digest);
+        // A row from before was stored with its status, which names the digest of an older text.
+        let current = revision
+            .is_some_and(|revision| revision.merged.is_some() || revision.dataset_digest == judged);
         self.after_current(current)
     }
 
@@ -758,21 +757,12 @@ impl RevalidateOperation {
                 "metadata raw revision has no dataset digest to fence on".to_string(),
             ));
         }
-        let assess = match merged_jsonld(&raw) {
-            Some(jsonld) => ProfileAssessOperation::render(
-                self.local_node,
-                self.record.document_id,
-                self.record.group_id,
-                jsonld.to_string(),
-            ),
-            None => ProfileAssessOperation::new(
-                self.local_node,
-                self.record.document_id,
-                ProfileScope::Group(self.record.group_id),
-                raw.jsonld.clone(),
-                false,
-            ),
-        };
+        let assess = ProfileAssessOperation::render(
+            self.local_node,
+            self.record.document_id,
+            self.record.group_id,
+            raw.jsonld.clone(),
+        );
         self.raw = Some(raw);
         self.stage = RevalidateStage::Assess;
         Ok(Next::Call(IoCall::child(assess)))
@@ -784,15 +774,11 @@ impl RevalidateOperation {
             .take()
             .ok_or_else(|| MetadataError::Backend("the raw revision is missing".to_string()))?;
         let assessed = result.child::<MetadataProfilePreview, MetadataError>()?;
-        let mut status = match merged_jsonld(&raw) {
-            Some(_) => render_verdict(assessed, self.record.document_id),
-            None => assessed?.status,
-        };
+        let mut status = assessed?.status;
         status.dataset_revision = raw.winning_event_id;
         status.dataset_digest = raw.dataset_digest;
         let commit = RevalidateCommitOperation {
             document_id: self.record.document_id,
-            merged: merged_jsonld(&raw).map(str::to_owned),
             digest: raw.dataset_digest,
             status,
             stage: CommitStage::Fence,
@@ -807,7 +793,6 @@ impl RevalidateOperation {
 #[derive(Debug, PartialEq)]
 pub struct RevalidateCommitOperation {
     document_id: Ulid,
-    merged: Option<String>,
     digest: Option<[u8; 32]>,
     status: ProfileValidationStatus,
     stage: CommitStage,
@@ -872,8 +857,7 @@ impl RevalidateCommitOperation {
             } => raw,
         };
         let digest = raw.as_ref().and_then(|raw| raw.dataset_digest);
-        let merged = raw.as_ref().and_then(merged_jsonld);
-        if digest != self.digest || merged != self.merged.as_deref() {
+        if digest != self.digest {
             return Err(revision_changed());
         }
         let row = profile_validation_entry(&self.status)
@@ -898,7 +882,7 @@ pub fn equivalent_profile_iris(iri: &str) -> Vec<String> {
     )
 }
 
-/// Findings that make a document invalid, and so keep the render undisplayed.
+/// Findings that make a document invalid.
 pub fn violation_count(status: &ProfileValidationStatus) -> u32 {
     if status.state != ProfileValidationState::Invalid {
         return 0;
@@ -1267,10 +1251,6 @@ fn unavailable_error(code: &str, message: &str, revision: Option<&str>) -> Metad
         profile_revision: revision.map(str::to_string),
         completeness: ProfileValidationCompleteness::Incomplete,
     }])
-}
-
-fn merged_jsonld(raw: &MetadataRawRevision) -> Option<&str> {
-    raw.merged.as_ref().map(|merged| merged.jsonld.as_str())
 }
 
 fn revision_changed() -> MetadataError {

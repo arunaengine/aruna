@@ -9,7 +9,7 @@ use super::super::iri_index::{
 };
 use super::super::profile::rules::submission_profile_tag;
 use super::super::profile::validation::{
-    MetadataProfilePreview, ProfileAssessOperation, render_verdict, violation_count,
+    MetadataProfilePreview, ProfileAssessOperation, render_verdict,
 };
 use super::super::raw_events::{RawReadError, RawRevisionState};
 use super::super::raw_revision::{
@@ -281,7 +281,6 @@ impl StagedJob {
                     Err(error) => Err(error),
                 };
                 let mut status = render_verdict(assessed, record.document_id);
-                let render = (render, violation_count(&status));
                 let mut merged = PrepareMergedOperation::new(event.clone(), render, cache.clone());
                 let Ok(Next::Done(plan)) = merged.first() else {
                     return None;
@@ -874,12 +873,8 @@ impl MaterializationJobOperation {
             JobStage::Assess(render) => {
                 let assessed = result.child::<MetadataProfilePreview, MetadataError>()?;
                 let status = render_verdict(assessed, event.record.document_id);
-                let findings = violation_count(&status);
-                let opens = self.opens(event);
-                let event = event.clone();
                 let prepare =
-                    PrepareMergedOperation::new(event, (render, findings), self.cache.clone())
-                        .opening(opens);
+                    PrepareMergedOperation::new(event.clone(), render, self.cache.clone());
                 self.stage = JobStage::Merged(Box::new(status));
                 Ok(Next::Call(IoCall::child(prepare)))
             }

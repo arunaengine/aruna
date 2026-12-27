@@ -12,6 +12,7 @@ use aruna_core::git::{
 use aruna_core::git_state::Projection;
 use aruna_core::keyspaces::COMMIT_MESSAGE_KEYSPACE;
 use aruna_core::metadata::MetadataEventRecord;
+use aruna_core::metadata::api::MetadataRawView;
 use aruna_core::operation::Operation;
 use aruna_core::repo_layout::{ARUNA_FILE, CRATE_FILE};
 use aruna_core::storage_entries::{document_event_key, logged_event_reads, logged_event_value};
@@ -24,12 +25,14 @@ use serde_json::Value;
 use ulid::Ulid;
 
 use super::calls::{StageTimes, git_call, git_event};
-use super::changes::summary;
+use super::changes::{misfit_note, summary};
 use super::linked::linked;
 use super::project::author;
 use super::publish::PublishRecordOperation;
 use super::versions::{copied, plain};
 use super::{GitError, objects, publish, records};
+use crate::metadata::raw_events::RawReadError;
+use crate::metadata::revision_read::RawDisplayOperation;
 
 type Document = MetadataRegistryRecord;
 
@@ -88,6 +91,7 @@ enum GenerateStep {
     Event,
     Message,
     Subject,
+    Findings,
     Linked,
     Generate,
     Pack,
@@ -134,7 +138,7 @@ impl Operation for GenerateOperation {
                 match message.filter(|message| !message.is_empty()) {
                     Some(message) => {
                         self.message = message;
-                        self.find_links()
+                        self.read_findings()
                     }
                     None => {
                         self.step = GenerateStep::Subject;
@@ -146,6 +150,18 @@ impl Operation for GenerateOperation {
             }
             GenerateStep::Subject => {
                 self.message = result.child::<String, GitError>()??;
+                self.read_findings()
+            }
+            GenerateStep::Findings => {
+                let shown = result.child::<Option<MetadataRawView>, RawReadError>()?;
+                let shown = shown.map_err(|_| GitError::Unavailable)?;
+                // A later text may be shown by now, whose findings are not those of this snapshot.
+                let same = (shown.map(|view| view.revision))
+                    .filter(|revision| revision.dataset_digest == self.digest);
+                if let Some(misfit) = same.and_then(|revision| revision.merged) {
+                    self.message.push_str("\n\n");
+                    self.message.push_str(&misfit_note(misfit.findings));
+                }
                 self.find_links()
             }
             GenerateStep::Linked => {
@@ -214,6 +230,12 @@ impl GenerateOperation {
 
     fn event_key(&self) -> Vec<u8> {
         document_event_key(self.id(), self.event_id).to_vec()
+    }
+
+    fn read_findings(&mut self) -> GenerateTurn {
+        self.step = GenerateStep::Findings;
+        let shown = RawDisplayOperation::new(self.id());
+        Ok(Next::Call(IoCall::child(shown)))
     }
 
     fn find_links(&mut self) -> GenerateTurn {

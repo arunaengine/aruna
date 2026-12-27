@@ -11,7 +11,7 @@ use aruna_core::document::DocumentReconcileResult;
 use aruna_core::effects::StorageEffect;
 use aruna_core::keyspaces::{
     DATA_LINK_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, LINK_CHANGE_KEYSPACE,
-    NODE_STATE_KEYSPACE, PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE,
+    NODE_STATE_KEYSPACE, PENDING_PROJECTION_KEYSPACE, PRUNE_JOB_KEYSPACE, RAW_REVISION_KEYSPACE,
     VALIDATION_STATUS_KEYSPACE,
 };
 use aruna_core::metadata::api::{
@@ -19,13 +19,13 @@ use aruna_core::metadata::api::{
 };
 use aruna_core::metadata::{
     CRATE_PROFILE_IRI, GraphLifecycleRecord, MetadataBatch, MetadataBatchSource, MetadataDot,
-    MetadataQuadOp, MetadataQueryResults, MetadataSearchHit, ProfileValidationState,
-    ProfileValidationStatus,
+    MetadataQuadOp, MetadataQueryResults, MetadataRawRevision, MetadataSearchHit,
+    ProfileValidationState, ProfileValidationStatus,
 };
 use aruna_core::shard_records::leave_records;
 use aruna_core::storage_entries::{
     create_event_key, create_projection_entries, graph_lifecycle_entry, metadata_document_key,
-    profile_validation_key,
+    profile_validation_key, raw_revision_key,
 };
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::RealmId;
@@ -55,7 +55,10 @@ use crate::metadata::api::export::ExportOperation;
 use crate::metadata::api::export_types::ExportMetadataRequest;
 use crate::metadata::deletion_guard::PruneGraphsOperation;
 use crate::metadata::local_query::LocalQueryOperation;
+use crate::metadata::profile::validation::{RevalidateOperation, ValidationStatusOperation};
 use crate::metadata::projection::{ProjectEventsOperation, ReplayPageOperation};
+use crate::metadata::raw_events::RawRevisionState;
+use crate::metadata::raw_revision::rendered_revision;
 use crate::metadata::text_search::LocalSearchOperation;
 use crate::metadata::update_document::{
     UpdateDocumentConfig, UpdateDocumentError, UpdateDocumentOperation,
@@ -1259,6 +1262,123 @@ async fn left_document_returns() {
     for built in 0..3 {
         let (stayed, returned) = (run(false, built).await, run(true, built).await);
         returned.assert_same(&stayed, &format!("built at step {built}"));
+    }
+}
+
+/// The create of document 1 with a Profile, and two saves of its name and license that do not know
+/// each other.
+fn crossed_saves() -> [Change; 3] {
+    let create_id = Ulid::from_parts(1_001, 1);
+    let license = |name: &str| format!("https://example.org/{name}");
+    [(1, "base"), (2, "alpha"), (3, "beta")].map(|(turn, name)| {
+        let event_id = Ulid::from_parts(1_000 + turn, 1);
+        let mut event = create_event(document(1), event_id, "crossed");
+        let MetadataEventPayload::RoCrate { jsonld } = crate_payload(document(1), name) else {
+            panic!("the payload is a crate");
+        };
+        let mut saved: serde_json::Value = serde_json::from_str(&jsonld).unwrap();
+        let root = &mut saved["@graph"][1];
+        root["conformsTo"] = serde_json::json!({"@id": CRATE_PROFILE_IRI});
+        root["license"] = serde_json::json!({"@id": license(name)});
+        let jsonld = saved.to_string();
+        event.payload = match turn {
+            1 => MetadataEventPayload::RoCrate { jsonld },
+            _ => {
+                let (old, new) = ((create_id, "base"), (event_id, name));
+                rename_payload(&event.record.graph_iri, old, new, (jsonld, &[create_id]))
+            }
+        };
+        if let MetadataEventPayload::ApplyBatch { batch, .. } = &mut event.payload {
+            let mut licensed = batch.ops.clone();
+            for op in &mut licensed {
+                let (MetadataQuadOp::Add {
+                    predicate, object, ..
+                }
+                | MetadataQuadOp::Remove {
+                    predicate, object, ..
+                }) = op;
+                *predicate = "<http://schema.org/license>".to_string();
+                *object = format!("<{}>", license(object.trim_matches('"')));
+            }
+            batch.ops.extend(licensed);
+        }
+        event.record.establishing_event_id = create_id;
+        (event.record.updated_at_ms, event.occurred_at_ms) = (turn, turn);
+        Change::Event(event)
+    })
+}
+
+// Each of two saves fits the Profile, both together give the dataset two licenses. Whichever comes
+// first, every server shows the joined text and says how much of it does not fit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crossed_saves_agree() {
+    let [create, first, second] = crossed_saves();
+    let mut shown = Vec::new();
+    for order in [[&create, &first, &second], [&create, &second, &first]] {
+        let node = Node::new();
+        node.open().await;
+        for (step, change) in order.into_iter().enumerate() {
+            node.receive(std::slice::from_ref(change)).await;
+            assert!(node.follow_up(std::slice::from_ref(change)).await);
+            node.materialize(true).await;
+            let raw = node.raw(document(1)).await.expect("everybody may read");
+            assert_eq!(raw.revision.merged.is_some(), step == 2, "{raw:?}");
+        }
+        shown.push(node.raw(document(1)).await.unwrap().revision);
+    }
+    let revision = &shown[0];
+    let licenses = ["base", "alpha", "beta"].map(|name| format!("example.org/{name}"));
+    let shows = licenses.map(|license| revision.jsonld.contains(&license));
+    assert_eq!(shows, [false, true, true]);
+    assert_eq!(revision.winning_event_id, Ulid::from_parts(1_003, 1));
+    let note = revision.merged.as_ref().expect("the note is there");
+    assert_eq!((&note.jsonld, note.findings), (&revision.jsonld, 1));
+    assert_eq!(revision, &shown[1]);
+}
+
+// A row from before holds the save that came first, with the joined text beside it. It is read as
+// the joined text all the same, and its check counts until the document is checked again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn older_row_joined() {
+    let changes = crossed_saves();
+    let (node, _) = revised_node(&changes).await;
+    node.materialize(true).await;
+    let joined = node.raw(document(1)).await.unwrap().revision;
+    let rows = MemoryStorage::rows(&node.storage);
+    let raw_key = (RAW_REVISION_KEYSPACE, raw_revision_key(document(1)));
+    let status_key = (
+        VALIDATION_STATUS_KEYSPACE,
+        profile_validation_key(document(1)),
+    );
+    let row = (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document(1)));
+    let record: MetadataRegistryRecord = postcard::from_bytes(&rows[&row]).unwrap();
+    let MetadataEventPayload::RoCrate { jsonld } = crate_payload(document(1), "alpha") else {
+        panic!("the payload is a crate");
+    };
+    let older = rendered_revision(jsonld, Ulid::from_parts(1_002, 1)).unwrap();
+    let mut status: ProfileValidationStatus = postcard::from_bytes(&rows[&status_key]).unwrap();
+    status.dataset_digest = older.dataset_digest;
+    let mut state: RawRevisionState = postcard::from_bytes(&rows[&raw_key]).unwrap();
+    state.revision = Some(MetadataRawRevision {
+        merged: joined.merged.clone(),
+        ..older
+    });
+    let state = postcard::to_allocvec(&state).unwrap();
+    let status = postcard::to_allocvec(&status).unwrap();
+    let old_rows = vec![
+        (raw_key.0, raw_key.1, state.into()),
+        (status_key.0, status_key.1, status.into()),
+    ];
+    write_entries(&node.storage, old_rows).await;
+    for checked in [false, true] {
+        if checked {
+            let check = RevalidateOperation::new(None, record.clone());
+            drive(check, &node.context).await.expect("the check runs");
+        }
+        assert_eq!(node.raw(document(1)).await.unwrap().revision, joined);
+        let status = ValidationStatusOperation::new(None, record.clone());
+        let status = drive(status, &node.context).await.unwrap();
+        assert_eq!(status.state, ProfileValidationState::Invalid);
     }
 }
 

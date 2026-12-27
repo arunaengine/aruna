@@ -346,17 +346,18 @@ impl OpeningRule {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataRawRevision {
-    /// The displayed revision: the last render that passed profile validation.
+    /// The displayed revision: the joined text of all changes, also when it breaks its Profile.
     pub jsonld: String,
     /// The last event whose merge is reflected in `jsonld`.
     pub winning_event_id: Ulid,
     pub context_digest: [u8; 32],
     pub dataset_digest: Option<[u8; 32]>,
+    /// Stored rows no longer hold it. An answer has it while the displayed text breaks its Profile.
     pub merged: Option<MetadataMergedRevision>,
 }
 
-/// The merged graph render while it fails profile validation. The editor opens
-/// it so the owner can fix the document; export keeps serving the displayed one.
+/// The displayed text while it breaks its Profile, with the number of findings. In a stored row
+/// from before, `jsonld` beside it is an older text that fitted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataMergedRevision {
     pub jsonld: String,

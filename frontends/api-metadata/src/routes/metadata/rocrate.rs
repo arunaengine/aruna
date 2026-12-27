@@ -67,10 +67,11 @@ unreadable one because both answer 404.
   projected crate that `full` returns, with `projection_state` `materialized` and
   `winning_event_id` and `projected_event_id` naming the event the graph reflects; like the
   projected views it answers 503 while that graph is not materialized.
-- Metadata graphs merge as OR-Sets and only a valid crate is displayed: when the merged graph fails
-  Profile validation the displayed revision stays at the last valid render and the `raw` view also
-  carries `merged` with the invalid render and its finding count, which is what an editor opens.
-  The projected views render the merged graph either way.
+- Metadata graphs merge as OR-Sets, and every view shows the joined crate of all saves, on every
+  holder. Two saves at the same time can each fit the Profile of the dataset and break it together.
+  While the shown crate does not fit, the `raw` view also carries `merged`, with the same crate as
+  `rocrate` and the number of `findings`; `GET /metadata/{document_id}/profile/validation` lists
+  them. Without `merged` the crate fits, names no Profile or could not be checked yet.
 - The pagination fields are only populated for the `page` view, and in the `summary` and `page`
   views the crate's root identifier is rewritten to carry the requested view and cursor, so a
   partial crate is not mistaken for the full one.

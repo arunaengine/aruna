@@ -908,11 +908,10 @@ pub struct GraphState {
     pub record: MetadataRegistryRecord,
     /// The graph's live quads with their dots, joined into the device's replica.
     pub snapshot: GraphReplicaSnapshot,
-    /// The last valid render, which is what the device displays and exports.
+    /// The joined text of all changes, which is what the device displays and exports.
     pub displayed_jsonld: String,
     pub dataset_digest: Option<[u8; 32]>,
-    /// Profile findings against the merged state while it is invalid. Zero
-    /// means the displayed render is the merged one.
+    /// Profile findings against the displayed text. Zero means that none is known.
     pub findings: u32,
 }
 
