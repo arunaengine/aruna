@@ -706,7 +706,9 @@ impl Operation for ReserveDoiOperation {
             },
             ReserveStep::Refused(session) => {
                 let draft = json_body(result)?;
-                if draft["pids"]["doi"]["identifier"].is_string() {
+                // One step further is the reservation; a later draft holds an edit of somebody.
+                let step = draft["revision_id"].as_u64() == Some(self.record.revision_id + 1);
+                if step && draft["pids"]["doi"]["identifier"].is_string() {
                     return self.reserved(&session, &draft);
                 }
                 // A repository without a DOI provider still publishes; the next push tries again.

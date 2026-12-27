@@ -452,6 +452,12 @@ fn lost_reservation_found() {
     };
     assert_eq!(answer.identifier.as_deref(), Some("10.1/7"));
     assert_eq!(answer.revision_id, 2);
+
+    // A draft that somebody edited since keeps the known revision, so nothing is written over it.
+    let mut edited = draft();
+    edited["pids"] = json!({"doi": {"identifier": "10.1/7"}});
+    edited["revision_id"] = json!(3);
+    assert_eq!(refused().next(body(edited)), Ok(Next::Done(record())));
 }
 
 #[test]
