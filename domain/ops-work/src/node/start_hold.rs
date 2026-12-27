@@ -5,13 +5,16 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::DocumentTarget;
+use aruna_core::document_apply::waiting::WaitingEvent;
 use aruna_core::effects::{CatchUpEffect, Effect, NetEffect};
 use aruna_core::events::CatchUpEvent;
 use aruna_core::id::NodeId;
+use aruna_core::keyspaces::ADMIN_WAITING_KEYSPACE;
 use aruna_core::node::state::hold_row;
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::PlacementRef;
+use aruna_core::types::Key;
 
 use crate::jobs::fence::catch_up_peers;
 use crate::node::catch_up::catch_up_answer;
@@ -28,11 +31,19 @@ pub enum StartGap {
     Settings,
     #[error("the realm rights of another node")]
     Rights,
+    #[error("the secrets and settings of users at another node")]
+    Secrets,
     #[error("a comparison with another holder for {0} shards")]
     Shards(usize),
     #[error("changes that arrived and are not applied yet")]
     Changes,
 }
+
+/// How long a change may wait for an earlier one before the node serves without it. The earlier one
+/// comes with the next exchange, unless no other node has it.
+const LONGEST_WAIT_MS: u64 = 10 * 60 * 1_000;
+/// Waiting changes read at once.
+const WAITING_PAGE: usize = 256;
 
 /// Lets a restored node serve once it caught up, by deleting its hold. Answers what it lacks
 /// first, or nothing if it may serve: at once without a hold, on a device and in a realm without
@@ -48,6 +59,7 @@ pub struct StartHoldOperation {
     targets: Vec<irokle::ActorClock>,
     /// The topics of the held shards, whose stored changes all have to be applied.
     topics: Vec<irokle::TopicId>,
+    now_ms: u64,
     step: HoldStep,
 }
 
@@ -62,6 +74,7 @@ enum HoldStep {
     Renewed,
     Count,
     Stored,
+    Waiting,
     Release,
 }
 
@@ -74,6 +87,10 @@ impl Operation for StartHoldOperation {
     /// Runs alone while the node starts, and only a restore writes the row.
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Separate
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
     }
 
     fn first(&mut self) -> HoldTurn {
@@ -110,6 +127,9 @@ impl Operation for StartHoldOperation {
                 (CatchUpEvent::Applied { covered: true }, StartGap::Settings) => {
                     self.begin(StartGap::Rights)
                 }
+                (CatchUpEvent::Applied { covered: true }, StartGap::Rights) => {
+                    self.begin(StartGap::Secrets)
+                }
                 (CatchUpEvent::Applied { covered: true }, _) => {
                     Ok(self.compare(ShardRestoreCursor::default()))
                 }
@@ -142,9 +162,22 @@ impl Operation for StartHoldOperation {
                 open => Ok(Next::Done(Some(StartGap::Shards(open)))),
             },
             HoldStep::Stored => match catch_up_answer(result)? {
-                CatchUpEvent::Applied { covered: true } => Ok(self.release()),
+                CatchUpEvent::Applied { covered: true } => Ok(self.read_waiting(None)),
                 _ => Ok(Next::Done(Some(StartGap::Changes))),
             },
+            HoldStep::Waiting => {
+                let (rows, next) = result.page()?;
+                // One that cannot be read is never applied, however long the node waits.
+                let mut waiting =
+                    (rows.iter()).filter_map(|(_, row)| WaitingEvent::from_bytes(row).ok());
+                if waiting.any(|one| self.now_ms.saturating_sub(one.since_ms) < LONGEST_WAIT_MS) {
+                    return Ok(Next::Done(Some(StartGap::Changes)));
+                }
+                Ok(match next {
+                    Some(_) => self.read_waiting(next),
+                    None => self.release(),
+                })
+            }
             HoldStep::Release => {
                 result.done()?;
                 Ok(Next::Done(None))
@@ -163,6 +196,7 @@ impl StartHoldOperation {
             asked: 0,
             targets: Vec::new(),
             topics: Vec::new(),
+            now_ms: 0,
             step: HoldStep::Hold,
         }
     }
@@ -216,6 +250,11 @@ impl StartHoldOperation {
         let realm_id = self.realm_id;
         let target = match gap {
             StartGap::Rights => DocumentTarget::RealmAuthorization { realm_id },
+            // Secrets and the settings of users share this topic.
+            StartGap::Secrets => DocumentTarget::WatchInterest {
+                realm_id,
+                node_id: self.local,
+            },
             _ => DocumentTarget::RealmConfig { realm_id },
         };
         target.sync_topic_id(realm_id, &PlacementRef::NIL)
@@ -233,6 +272,17 @@ impl StartHoldOperation {
         let stop = RecoveryStop::default();
         let pass = RestorePassOperation::new(self.local, self.realm_id, cursor, stop);
         Next::Call(IoCall::child(pass))
+    }
+
+    /// A change that waits for an earlier one is applied nowhere, though its topic went on.
+    fn read_waiting(&mut self, after: Option<Key>) -> Next<Option<StartGap>> {
+        self.step = HoldStep::Waiting;
+        Next::Call(IoCall::Page {
+            space: ADMIN_WAITING_KEYSPACE,
+            prefix: Key::from(&[][..]),
+            after,
+            limit: WAITING_PAGE,
+        })
     }
 
     fn release(&mut self) -> Next<Option<StartGap>> {

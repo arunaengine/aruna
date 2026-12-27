@@ -3,8 +3,12 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::ChildOutcome;
+use aruna_core::document::{
+    DocumentChange, DocumentChangeKind, DocumentEvent, DocumentSyncRevision,
+};
 use aruna_core::events::{Event, NetEvent};
 use aruna_core::structs::identity::realm::RealmNodeKind;
+use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
 use aruna_core::types::Value;
 use aruna_core::user::id::UserId;
 use aruna_ops_identity::shard::restore::plan::ShardRestorePass;
@@ -44,6 +48,39 @@ fn covered(covered: bool) -> IoResult {
 
 fn silent() -> IoResult {
     answer(CatchUpEvent::Failed("down".into()))
+}
+
+/// Changes that wait for an earlier one since these times.
+fn waiting(since: Vec<u64>, next: Option<Key>) -> IoResult {
+    let row = |since_ms| {
+        let event_id = ulid::Ulid::from_parts(since_ms, 1);
+        let current = DocumentSyncRevision {
+            generation: 1,
+            event_id,
+            actor: node(2),
+            updated_at_ms: since_ms,
+        };
+        let change = DocumentChange {
+            base: None,
+            current,
+            kind: DocumentChangeKind::Delete,
+            placement: PlacementRef::NIL,
+        };
+        let target = DocumentTarget::RealmConfig { realm_id: REALM };
+        let waiting = WaitingEvent {
+            identity: SyncQuarantineIdentity::from_parts([1; 32], [2; 32], 1),
+            event: DocumentEvent::Delete {
+                event_id,
+                target,
+                change,
+            },
+            since_ms,
+        };
+        let key = Key::from(event_id.to_bytes().to_vec());
+        (key, Value::from(waiting.to_bytes().unwrap()))
+    };
+    let rows = since.into_iter().map(row).collect();
+    IoResult::Page { rows, next }
 }
 
 fn asks(gap: StartGap, peer: u8) -> HoldTurn {
@@ -130,10 +167,17 @@ fn opens_after_everything() {
     assert_eq!(hold.next(covered(true)), asks(StartGap::Rights, 2));
     assert_eq!(hold.next(silent()), Ok(Next::Done(Some(StartGap::Rights))));
 
+    let (mut hold, _) = held(&nodes);
+    for step in [counted(), covered(true), counted()] {
+        hold.next(step).unwrap();
+    }
+    assert_eq!(hold.next(covered(true)), asks(StartGap::Secrets, 2));
+
     // A pass that could not read its plan compared nothing.
     let (mut hold, _) = held(&nodes);
-    for step in [counted(), covered(true), counted(), covered(true)] {
-        hold.next(step).unwrap();
+    for _ in 0..3 {
+        hold.next(counted()).unwrap();
+        hold.next(covered(true)).unwrap();
     }
     let blind = (ShardRestorePass::default(), ShardRestoreCursor::default());
     let blind = IoResult::Child(ChildOutcome::new(Ok::<RestoredPass, IoError>(blind)));
@@ -147,8 +191,9 @@ fn opens_after_everything() {
     let shards = Ok(Next::Done(Some(StartGap::Shards(3))));
     for (open, last) in [(3usize, shards), (0, stored)] {
         let (mut hold, _) = held(&nodes);
-        for step in [counted(), covered(true), counted(), covered(true)] {
-            hold.next(step).unwrap();
+        for _ in 0..3 {
+            hold.next(counted()).unwrap();
+            hold.next(covered(true)).unwrap();
         }
         assert_eq!(hold.step, HoldStep::Compare);
         for wrapped in [false, true] {
@@ -167,12 +212,34 @@ fn opens_after_everything() {
         assert_eq!(hold.next(count), last);
         if open == 0 {
             // What arrived has to be applied as well.
-            assert_eq!(hold.next(covered(true)), opens());
+            assert!(matches!(
+                hold.next(covered(true)),
+                Ok(Next::Call(IoCall::Page { .. }))
+            ));
+            assert_eq!(hold.next(waiting(Vec::new(), None)), opens());
             hold.step = HoldStep::Stored;
             let waits = hold.next(covered(false));
             assert_eq!(waits, Ok(Next::Done(Some(StartGap::Changes))));
         }
     }
+}
+
+// A change that waits for an earlier one keeps the node closed, until it has waited too long.
+#[test]
+fn waiting_changes_hold() {
+    let (mut hold, _) = held(&[(1, RealmNodeKind::Server), (2, RealmNodeKind::Management)]);
+    hold.stamp(2 * LONGEST_WAIT_MS);
+    let next = Some(Key::from(&b"next"[..]));
+    hold.step = HoldStep::Waiting;
+    let turn = hold.next(waiting(vec![LONGEST_WAIT_MS], next.clone()));
+    let Ok(Next::Call(IoCall::Page { after, .. })) = turn else {
+        panic!("reads on: {turn:?}");
+    };
+    assert_eq!(after, next);
+    let turn = hold.next(waiting(vec![LONGEST_WAIT_MS, LONGEST_WAIT_MS + 1], None));
+    assert_eq!(turn, Ok(Next::Done(Some(StartGap::Changes))));
+    hold.step = HoldStep::Waiting;
+    assert_eq!(hold.next(waiting(vec![LONGEST_WAIT_MS], None)), opens());
 }
 
 // A round that stopped at its page limit goes on with the same node.
