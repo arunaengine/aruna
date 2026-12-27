@@ -359,6 +359,10 @@ impl Operation for RunTaskOperation {
             },
             TaskStep::Control(summary) => {
                 match result.child::<BTreeMap<String, Vec<u8>>, CatalogError>()? {
+                    // A failed job has no result to wait for.
+                    Err(CatalogError::Unavailable(_)) if summary.failed => {
+                        self.collected(*summary, BTreeMap::new())
+                    }
                     Err(CatalogError::Unavailable(error)) => self.reread(summary.job_id, &error),
                     files => self.collected(*summary, files?),
                 }

@@ -598,6 +598,17 @@ fn waits_for_files() {
             task.next(IoResult::Woke).expect("asks for the job again");
             assert_eq!(task.step, TaskStep::Poll(job_id), "{name}");
         }
+        // A failed job has no result, so its task ends at once.
+        let mut summary = ChildSummary::from_projection(&ran);
+        summary.failed = true;
+        task.step = TaskStep::Control(Box::new(summary));
+        let away = CatalogError::Unavailable("away".into());
+        let next = task.next(child(Err::<BTreeMap<String, Vec<u8>>, _>(away)));
+        assert!(
+            !matches!(next, Ok(Next::Call(IoCall::Delay(_)))),
+            "{next:?}"
+        );
+        assert!(!matches!(task.step, TaskStep::Wait(_)), "{:?}", task.step);
     }
 }
 

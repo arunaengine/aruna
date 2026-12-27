@@ -1641,6 +1641,10 @@ impl GetObjectOperation {
             Ok(BlobEvent::Error(BlobError::UnknownBackend(_))) => {
                 return Err(self.backend_missing());
             }
+            Ok(BlobEvent::Error(error @ BlobError::ReadError(_))) => {
+                warn!(version_id = ?self.resolved_version_id, %error, "The object bytes could not be opened");
+                return Err(GetObjectError::GetObjectFailed);
+            }
             Ok(blob) => {
                 return Err(
                     self.unexpected("Event::Blob(BlobEvent::ReadFinished)", Event::blob(blob))
