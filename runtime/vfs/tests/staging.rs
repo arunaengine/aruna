@@ -599,6 +599,7 @@ async fn rebind_keeps_edits() {
     assert_eq!(
         handle.execute(effect).await,
         VfsEvent::StageRead {
+            key: "h.txt".to_string(),
             slices: vec![base],
             logical_size: 3,
             base_limit: 3,

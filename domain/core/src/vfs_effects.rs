@@ -296,6 +296,7 @@ pub enum VfsEvent {
         holder: ByteLock,
     },
     StageRead {
+        key: String,
         slices: Vec<StageSlice>,
         logical_size: u64,
         base_limit: u64,

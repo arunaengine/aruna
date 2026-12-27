@@ -34,6 +34,8 @@ pub struct ReadInput {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadResult {
+    /// The name the bytes were served under, which a rename may have changed meanwhile.
+    pub key: String,
     pub data: Vec<u8>,
     pub eof: bool,
     /// The committed version the base bytes come from; `None` for an unpublished name.
@@ -55,7 +57,7 @@ pub struct VfsReadOperation {
     size: u64,
     /// The exact committed version that served the read.
     version_id: Option<Ulid>,
-    /// True once staged slices are captured and only re-authorized for a newer base version.
+    /// True once staged slices are captured and only re-authorized for a newer name or version.
     staged: bool,
 }
 
@@ -179,6 +181,7 @@ impl VfsReadOperation {
     fn stage_read(&mut self, result: IoResult) -> ReadTurn {
         match vfs_event(result)? {
             VfsEvent::StageRead {
+                key,
                 slices,
                 logical_size,
                 base_version,
@@ -188,10 +191,10 @@ impl VfsReadOperation {
                 let needs_base = slices
                     .iter()
                     .any(|slice| matches!(slice, StageSlice::Base { .. }));
-                if needs_base && base_version != self.input.version_id {
-                    let version_id = base_version.ok_or(VfsError::StaleHandle)?;
-                    self.input.version_id = Some(version_id);
-                    self.version_id = Some(version_id);
+                if key != self.input.key || (needs_base && base_version != self.input.version_id) {
+                    self.input.key = key;
+                    self.input.version_id = base_version;
+                    self.version_id = base_version;
                     self.slices = slices;
                     self.staged = true;
                     return self.first();
@@ -297,6 +300,7 @@ impl VfsReadOperation {
         let eof = end >= self.size || data.len() < self.input.length as usize;
         let version_id = self.version_id;
         Ok(Next::Done(ReadResult {
+            key: self.input.key.clone(),
             data,
             eof,
             version_id,

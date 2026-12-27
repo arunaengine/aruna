@@ -166,7 +166,7 @@ fn empty_write_unchanged() {
         let turn = operation.first();
         assert!(matches!(asked(&turn), VfsEffect::AcquireGuards { .. }));
         let turn = operation.next(vfs(VfsEvent::GuardAcquired { guard_id: id(10) }));
-        assert!(matches!(asked(&turn), VfsEffect::LookupInstance { .. }));
+        assert!(matches!(asked(&turn), VfsEffect::LookupById { .. }));
         let turn = operation.next(vfs(VfsEvent::Instance(Some(instance()))));
         assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
         let turn = operation.next(granted());
@@ -601,6 +601,7 @@ fn staged_read_version() {
     };
     assert_eq!(lock_check, ReadLockCheck::Owner(5));
     let read = VfsEvent::StageRead {
+        key: "p/a".to_string(),
         slices: vec![StageSlice::Written {
             offset: 0,
             data: vec![1, 2, 3],
@@ -671,6 +672,7 @@ fn base_ranges_read() {
     operation.first().unwrap();
     operation.next(granted()).unwrap();
     let read = VfsEvent::StageRead {
+        key: "p/a".to_string(),
         slices: vec![
             StageSlice::Written {
                 offset: 0,
@@ -1185,6 +1187,7 @@ fn read_follows_save() {
     operation.first().unwrap();
     operation.next(granted()).unwrap();
     let read = VfsEvent::StageRead {
+        key: "p/a".to_string(),
         slices: vec![StageSlice::Base {
             offset: 0,
             length: 3,
@@ -1225,6 +1228,7 @@ fn read_follows_save() {
     staged.first().unwrap();
     staged.next(granted()).unwrap();
     let written = VfsEvent::StageRead {
+        key: "p/a".to_string(),
         slices: vec![StageSlice::Written {
             offset: 0,
             data: b"cur".to_vec(),
@@ -1237,4 +1241,84 @@ fn read_follows_save() {
         panic!("expected staged bytes without base read");
     };
     assert_eq!(output.data, b"cur");
+}
+
+#[test]
+fn write_follows_rename() {
+    // A write that waited for a rename goes on under the new name with the right for that name;
+    // a file that lost its name takes no write.
+    let write = |found: InstanceSummary| {
+        let mut operation = VfsWriteOperation::new(WriteInput {
+            context: context(),
+            key: "p/a".to_string(),
+            instance_id: 1,
+            owner_id: 1,
+            change: StageChange::Write {
+                offset: 0,
+                data: b"later".to_vec(),
+                append: false,
+            },
+            stable: WriteStable::Unstable,
+            anonymous: false,
+            checkpoint: None,
+        });
+        operation.first().unwrap();
+        operation
+            .next(vfs(VfsEvent::GuardAcquired { guard_id: id(10) }))
+            .unwrap();
+        operation.next(vfs(VfsEvent::Instance(Some(found))))
+    };
+    let renamed = InstanceSummary {
+        key: "p/b".to_string(),
+        ..instance()
+    };
+    let mut expected = VfsRequest::new(VfsAccess::Put, "bucket", Some("p/b"));
+    expected.length = Some(5);
+    let allowed = authorize_call(&context(), expected);
+    assert_eq!(write(renamed), Ok(Next::Call(allowed)));
+    let lost = InstanceSummary {
+        detached: Some(DetachReason::LostLife),
+        ..instance()
+    };
+    assert_eq!(write(lost), Err(VfsError::StaleHandle));
+}
+
+#[test]
+fn read_follows_rename() {
+    // A file is renamed after a reader looked its name up: the right for the new name is checked,
+    // the bytes come from the new name, and the answer names it for a replay.
+    let mut operation = VfsReadOperation::new(ReadInput {
+        context: context(),
+        key: "p/a".to_string(),
+        instance_id: Some(1),
+        version_id: Some(id(2)),
+        offset: 0,
+        length: 3,
+        lock_check: ReadLockCheck::Owner(5),
+    });
+    operation.first().unwrap();
+    operation.next(granted()).unwrap();
+    let read = VfsEvent::StageRead {
+        key: "p/b".to_string(),
+        slices: vec![StageSlice::Written {
+            offset: 0,
+            data: b"new".to_vec(),
+        }],
+        logical_size: 3,
+        base_limit: 3,
+        base_version: Some(id(9)),
+    };
+    let turn = operation.next(vfs(read));
+    let mut expected = VfsRequest::new(VfsAccess::Get, "bucket", Some("p/b"));
+    expected.version_id = Some(id(9));
+    expected.range = Some((0, 2));
+    assert_eq!(turn, Ok(Next::Call(authorize_call(&context(), expected))));
+    let Ok(Next::Done(output)) = operation.next(granted()) else {
+        panic!("expected the read");
+    };
+    assert_eq!(
+        (output.key.as_str(), &output.data[..]),
+        ("p/b", &b"new"[..])
+    );
+    assert_eq!(output.version_id, Some(id(9)));
 }

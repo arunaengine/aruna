@@ -24,7 +24,7 @@ use aruna_ops_data::vfs::{
     AllocateHandleOperation, InstanceTarget, LiveStageOperation, LookupInstanceOperation,
     QuotaStageOperation, UpdateShareOperation, VfsCloseOperation, VfsCommitOperation, VfsError,
     VfsLockOperation, VfsMkdirOperation, VfsOpenOperation, VfsPublishOperation, VfsReadOperation,
-    VfsRemoveOperation, VfsRenameOperation, VfsWriteOperation, stage_scope,
+    VfsRemoveOperation, VfsRenameOperation, VfsWriteOperation, owns_publish, stage_scope,
 };
 use aruna_runner::driver::{drive, drive_owned};
 use bytes::Bytes;
@@ -376,7 +376,14 @@ impl ArunaNfsBackend {
         slot: &OpenSlot,
     ) -> Result<(VfsCloseOperation, bool), NfsStat4> {
         let scope = bucket_scope(binding).map_err(status_of)?;
-        let summary = self.shared_of(binding, object, slot).await?;
+        let mut summary = self.shared_of(binding, object, slot).await?;
+        let last = (summary.as_ref()).is_some_and(|found| owns_publish(slot.write, false, found));
+        if last {
+            // Saved while still open, as a rename that copies the file ends it once nobody has it
+            // open; the close below settles a refusal.
+            let _ = self.flush_open(binding, object, slot).await;
+            summary = self.shared_of(binding, object, slot).await?;
+        }
         let detached = summary
             .as_ref()
             .is_some_and(|found| found.detached.is_some());
@@ -650,7 +657,7 @@ impl ArunaNfsBackend {
         };
         let input = ReadInput {
             context: self.access_context(binding),
-            key: key.clone(),
+            key,
             instance_id,
             version_id,
             offset,
@@ -664,7 +671,7 @@ impl ArunaNfsBackend {
             data: read.data.into(),
             eof: read.eof,
             source: Some(ReadSource {
-                key,
+                key: read.key,
                 version_id: read.version_id,
                 instance_id,
                 base_ranges: read.base_ranges,
