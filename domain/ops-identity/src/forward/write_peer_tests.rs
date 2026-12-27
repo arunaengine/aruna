@@ -157,16 +157,24 @@ fn replay_age_authoring() {
     }
 }
 
+// A login that could not be checked is the node's outage and lets nobody in; a wrong one is refused.
 #[test]
 fn bad_bearer_refused() {
-    let bearer = AuthToken::bearer("token").unwrap();
-    let mut check = WritePeerOperation::new(node(1), bearer);
-    check.first().unwrap();
-    assert!(runs_child(check.next(realm_answer(Some(REALM)))));
-    let refused = child(Err::<aruna_core::structs::identity::auth::TokenClaims, _>(
-        ArunaBearerError::TokenRevoked,
-    ));
-    assert_eq!(check.next(refused), Err(PeerAuthRefusal::Unauthorized));
+    let answered = |error: ArunaBearerError| {
+        let bearer = AuthToken::bearer("token").unwrap();
+        let mut check = WritePeerOperation::new(node(1), bearer);
+        check.first().unwrap();
+        assert!(runs_child(check.next(realm_answer(Some(REALM)))));
+        check.next(child(Err::<
+            aruna_core::structs::identity::auth::TokenClaims,
+            _,
+        >(error)))
+    };
+    for error in [ArunaBearerError::TokenRevoked, ArunaBearerError::Expired] {
+        assert_eq!(answered(error), Err(PeerAuthRefusal::Unauthorized));
+    }
+    let unread = answered(ArunaBearerError::RevocationUnavailable);
+    assert!(matches!(unread, Err(PeerAuthRefusal::Unavailable(_))));
 }
 
 #[test]

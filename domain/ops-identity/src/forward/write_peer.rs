@@ -66,8 +66,12 @@ impl Operation for WritePeerOperation {
             }
             PeerStage::Bearer => {
                 let claims = result.child::<_, ArunaBearerError>()?;
-                let auth =
-                    (claims.and_then(claims_auth)).map_err(|_| PeerAuthRefusal::Unauthorized)?;
+                let auth = (claims.and_then(claims_auth)).map_err(|error| match error {
+                    ArunaBearerError::RevocationUnavailable => {
+                        unavailable(MetadataError::Backend(error.to_string()))
+                    }
+                    _ => PeerAuthRefusal::Unauthorized,
+                })?;
                 let local_realm = self.local_realm("forwarded metadata auth")?;
                 match auth.realm_id == local_realm || self.bound {
                     true => self.config(auth, PeerTrust::Member),
