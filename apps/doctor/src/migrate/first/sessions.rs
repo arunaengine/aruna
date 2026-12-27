@@ -103,6 +103,7 @@ mod tests {
             issued_by: [5; 32],
             last_used_at: None,
             previous: None,
+            session: None,
         };
         let temp = tempfile::tempdir().expect("temporary directory");
         let path = temp.path().join("db");

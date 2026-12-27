@@ -4,10 +4,13 @@
 
 use super::Rewrites;
 use crate::explorer::ExplorerError;
-use aruna_core::admin_documents::AdminDocumentTarget;
-use aruna_core::reducer::decode_reducer_state;
+use aruna_core::admin_documents::{AdminDocumentDot, AdminDocumentTarget};
+use aruna_core::reducer::paths::{config_node_path, node_history_path};
+use aruna_core::reducer::{AdminAttributeVersion, AdminDocumentState, decode_reducer_state};
 use aruna_core::storage_entries::reducer_state_key;
+use aruna_core::structs::identity::realm::RealmNodeKind;
 use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
+use serde::Serialize;
 
 /// Realm config states carry this key byte; other reducer states are not read.
 const CONFIG_STATE: u8 = b'c';
@@ -31,7 +34,7 @@ pub(super) fn legacy_states(
             continue;
         }
         scanned += 1;
-        if state.keep_legacy_history() == 0 {
+        if keep_history(&mut state) == 0 {
             continue;
         }
         let bytes = postcard::to_allocvec(&state)
@@ -39,6 +42,46 @@ pub(super) fn legacy_states(
         rows.push((key.to_vec(), bytes));
     }
     Ok(Rewrites { scanned, rows })
+}
+
+/// Stores the history entry of every add without one as its add event would have, so each node
+/// and each rerun writes the same entries once. Answers how many it wrote.
+fn keep_history(state: &mut AdminDocumentState) -> usize {
+    let mut written = 0;
+    for (node_id, kind) in state.materialized_config_nodes() {
+        if !matches!(kind, RealmNodeKind::Server | RealmNodeKind::Management) {
+            continue;
+        }
+        let path = config_node_path(&node_id);
+        let Some(version) = state.user_subject_ids.get(&path) else {
+            continue;
+        };
+        let equivalent = state.equivalent_value_dots.get(&path).into_iter().flatten();
+        let adds: Vec<_> = std::iter::once(&version.dot)
+            .chain(equivalent)
+            .copied()
+            .collect();
+        for dot in adds {
+            // The path the add event writes since the history is kept, so the entry is the same.
+            let path = node_history_path(&node_id, dot.event_id);
+            let Ok(value) = serde_json::to_string(&NodeAdd::Added { dot }) else {
+                continue;
+            };
+            let value = Some(value);
+            if !state.user_subject_ids.contains_key(&path) {
+                let version = AdminAttributeVersion { value, dot };
+                state.user_subject_ids.insert(path, version);
+                written += 1;
+            }
+        }
+    }
+    written
+}
+
+/// The stored form of the entry of an add.
+#[derive(Serialize)]
+enum NodeAdd {
+    Added { dot: AdminDocumentDot },
 }
 
 #[cfg(test)]

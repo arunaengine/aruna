@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{LegacyExportResult, LegacyExportSpec, LegacyJob, LegacyPayload, LegacyResult};
-use crate::migrate::migrate_output;
-use crate::migrate::tests::{read, write};
+use crate::migrate::first::migrate_output;
+use crate::migrate::first::tests::{read, write};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{JOB_KEYSPACE, JOB_STATE_KEYSPACE};
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
@@ -446,7 +446,7 @@ fn rewrites_later_kinds() {
 // bytes, the plan digest included, and a second run changes nothing.
 #[test]
 fn sessionless_jobs_rewritten() {
-    use crate::migrate::tests::strip;
+    use crate::migrate::first::tests::strip;
     use aruna_core::structs::execution::job::family::SubmissionId;
     use aruna_core::structs::storage::read_grant::{GrantScope, READ_OPERATION, ReadGrant};
     use aruna_core::structs::storage::replication::VersionedObjectArn;

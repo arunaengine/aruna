@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::explorer::ExplorerError;
-use crate::migrate::tests::{read, write};
-use crate::migrate::{MigrateOutput, migrate_output};
+use crate::migrate::first::tests::{read, write};
+use crate::migrate::first::{MigrateOutput, migrate_output};
 use aruna::tasks::runner::recover_stale_jobs;
 use aruna_core::compute::ExecutionTargetId;
 use aruna_core::id::NodeId;
@@ -672,7 +672,7 @@ fn layout_one(path: &Path) {
 
 /// The spec of job `job_id` of the old family as layout 1 stored it, without the session.
 fn layout_one_spec(job_id: JobId, input_pages: Option<PageManifest>) -> Vec<u8> {
-    use crate::migrate::tests::strip;
+    use crate::migrate::first::tests::strip;
     use aruna_core::structs::execution::job::family::LogicalJobSpec;
 
     let resources = EffectiveResources {
@@ -730,7 +730,7 @@ fn layout_one_spec(job_id: JobId, input_pages: Option<PageManifest>) -> Vec<u8> 
 /// A spec page of one granted input as layout 1 stored it, before the session of the grant, and
 /// the digest of those bytes.
 fn granted_page(index: u32, next: Option<[u8; 32]>) -> (Vec<u8>, [u8; 32]) {
-    use crate::migrate::tests::strip;
+    use crate::migrate::first::tests::strip;
     use aruna_core::structs::execution::job::input::{
         CapturedInput, InputContent, InputMode, InputSelection, InputSource,
     };
@@ -1058,8 +1058,8 @@ fn attempt_family(path: &Path, state: JobState, owed: bool) -> (JobId, JobId) {
 fn refuses_left_attempts() {
     // A running attempt on an outside executor and a cleanup still owed of a removed family stop
     // the run before it changes anything, also no empty keyspace; the refusal lists both.
-    use crate::migrate::migrate_checked;
-    use crate::migrate::node_layout::tests::keyspace_names;
+    use crate::migrate::first::migrate_checked;
+    use crate::migrate::first::node_layout::tests::keyspace_names;
     use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
 
     let temp = tempdir().unwrap();
@@ -1117,7 +1117,7 @@ fn abandons_left_attempts() {
 fn passes_finished_attempts() {
     // A finished attempt and a cleanup that owes no outside executor anything leave nothing
     // behind, so the run goes on without the switch.
-    use crate::migrate::migrate_checked;
+    use crate::migrate::first::migrate_checked;
 
     let temp = tempdir().unwrap();
     let path = temp.path().join("db");
@@ -1156,7 +1156,7 @@ fn failed_cleanup(path: &Path) -> (JobId, JobId) {
 fn refuses_failed_cleanup() {
     // A failed cleanup is not run again, so its attempt stops the run like a running one, even
     // though its execution and the cleanup job both ended.
-    use crate::migrate::migrate_checked;
+    use crate::migrate::first::migrate_checked;
 
     let temp = tempdir().unwrap();
     let path = temp.path().join("db");
@@ -1214,7 +1214,7 @@ fn store_tombstone(path: &Path, physical: JobId) {
 fn passes_tombstoned_cleanup() {
     // A Docker tombstone is stored only after the container was removed, so a failed cleanup
     // beside it leaves nothing behind and the run goes on without the switch.
-    use crate::migrate::migrate_checked;
+    use crate::migrate::first::migrate_checked;
 
     let temp = tempdir().unwrap();
     let path = temp.path().join("db");
@@ -1230,7 +1230,7 @@ fn passes_tombstoned_cleanup() {
 fn refuses_staged_attempts() {
     // An Apptainer or Slurm tombstone removes the attempt folder but not the staging folders of
     // a start that failed, so a failed cleanup beside it still stops the run.
-    use crate::migrate::migrate_checked;
+    use crate::migrate::first::migrate_checked;
 
     for kind in ["apptainer", "slurm"] {
         let temp = tempdir().unwrap();
@@ -1289,7 +1289,7 @@ fn exhausted(path: &Path, cleanup: JobState) -> (JobId, JobId) {
 fn refuses_exhausted_attempt() {
     // An execution that spent its local attempts is settled: its pending cleanup stops the run,
     // and the attempt is listed once, not again for the execution.
-    use crate::migrate::migrate_checked;
+    use crate::migrate::first::migrate_checked;
 
     let temp = tempdir().unwrap();
     let path = temp.path().join("db");
@@ -1309,7 +1309,7 @@ fn refuses_exhausted_attempt() {
 fn passes_cleaned_attempt() {
     // Once the cleanup of an exhausted execution succeeded, nothing is left behind, so the run
     // goes on without the switch.
-    use crate::migrate::migrate_checked;
+    use crate::migrate::first::migrate_checked;
 
     let temp = tempdir().unwrap();
     let path = temp.path().join("db");
@@ -1341,7 +1341,7 @@ fn tombstoned_cleanup(path: &Path, kind: &str, cleanup: JobState) -> (JobId, Job
 fn refuses_kubernetes_cleanup() {
     // A Kubernetes tombstone only marks the Job, so the queued cleanup still owes the Job and its
     // volume claim: the attempt stops the run without the switch.
-    use crate::migrate::migrate_checked;
+    use crate::migrate::first::migrate_checked;
 
     let temp = tempdir().unwrap();
     let path = temp.path().join("db");

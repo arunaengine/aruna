@@ -3,10 +3,11 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::old_types::DocumentOutboxEvent;
 use super::removals::outbox_record;
 use super::{Rewrites, decode_error};
 use crate::explorer::ExplorerError;
-use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
+use aruna_core::document::DocumentTarget;
 use aruna_core::structs::persistent_id::{PersistentIdMapping, secondary_index_entries};
 use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
 use std::collections::BTreeMap;
@@ -92,14 +93,15 @@ pub(super) fn index_rebuild(
 
 #[cfg(test)]
 mod tests {
-    use crate::migrate::migrate_output;
-    use crate::migrate::tests::{read, write};
+    use crate::migrate::first::migrate_output;
+    use crate::migrate::first::old_types::LegacyMapping;
+    use crate::migrate::first::tests::{read, write};
     use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
     use aruna_core::keyspaces::{ID_MAPPING_KEYSPACE, SECONDARY_ID_KEYSPACE, SYNC_OUTBOX_KEYSPACE};
     use aruna_core::structs::execution::job::identity::JobId;
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::persistent_id::{
-        LegacyMapping, PersistentIdMapping, PersistentIdRevision, persistent_id_change,
+        PersistentIdMapping, PersistentIdRevision, persistent_id_change,
     };
     use aruna_core::structs::placement::record::PlacementRef;
     use aruna_core::structs::secondary_id::{

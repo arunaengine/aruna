@@ -7,7 +7,6 @@ use super::{decode_error, row_note};
 use crate::explorer::ExplorerError;
 use aruna_core::compute::SecretBytes;
 use aruna_core::credential_encryption::{CredentialEncryptionKey, open_bytes};
-use aruna_core::keyspaces::{BACKEND_SECRET_KEYSPACE, SOURCE_SECRET_KEYSPACE};
 use aruna_core::node::vault::{NodeVaultKey, VaultEntry, VaultPurpose};
 use aruna_core::structs::execution::source_connector::SourceConnectorSecret;
 use aruna_core::structs::storage::group_backend::GroupStorageSecret;
@@ -15,6 +14,8 @@ use aruna_storage::storage::sealing::row_aad;
 use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
 use ulid::Ulid;
 
+pub(super) const BACKEND_SECRET_KEYSPACE: &str = "group_storage_backend_secret";
+pub(super) const SOURCE_SECRET_KEYSPACE: &str = "source_connector_secret";
 /// Old secret keyspaces and the vault purpose of their rows.
 pub(super) const MOVED_KEYSPACES: [(&str, VaultPurpose); 2] = [
     (SOURCE_SECRET_KEYSPACE, VaultPurpose::SourceConnector),

@@ -172,8 +172,8 @@ impl From<LegacyConfig> for RealmConfigDocument {
 
 #[cfg(test)]
 mod tests {
-    use crate::migrate::migrate_output;
-    use crate::migrate::tests::{read, write};
+    use crate::migrate::first::migrate_output;
+    use crate::migrate::first::tests::{read, write};
     use aruna_core::federation::{
         AcceptedRealms, DESCRIPTOR_DOMAIN, FederationSettings, RegistrationMode, Signer,
     };

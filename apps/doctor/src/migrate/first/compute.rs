@@ -4,15 +4,14 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::families::exact;
+use super::old_types::{ComputeDemandSnapshot, DocumentOutboxEvent, NodeInfoDocument};
 use super::removals::outbox_record;
 use super::session_refs::{self, LAYOUT_ONE, Layout, SESSION_REF};
 use super::tombstones::Stated;
 use crate::explorer::ExplorerError;
-use aruna_core::compute::quota::{
-    ComputeDemandSnapshot, ComputeReservationSnapshot, JobReservationRecord,
-};
+use aruna_core::compute::quota::{ComputeReservationSnapshot, JobReservationRecord};
 use aruna_core::compute::{ExecutorAvailability, ResourceEnvelope};
-use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
+use aruna_core::document::DocumentTarget;
 use aruna_core::id::NodeId;
 use aruna_core::scheduling::PlannedInput;
 use aruna_core::scheduling::eligibility::RejectionVerdict;
@@ -29,9 +28,7 @@ use aruna_core::structs::execution::job::pages::PageManifest;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::policy::{PlacementPolicyRef, PlacementSubject};
 use aruna_core::structs::placement::record::PlacementRef;
-use aruna_core::structs::storage::node_info::{
-    AdvertisementEpoch, NodeInfoDocument, NodeUrls, NodeUtilization,
-};
+use aruna_core::structs::storage::node_info::{AdvertisementEpoch, NodeUrls, NodeUtilization};
 use aruna_ops_work::jobs::lifecycle::witness::arm::WitnessExplain;
 use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
 use serde::de::DeserializeOwned;

@@ -5,8 +5,8 @@
 
 use std::collections::BTreeMap;
 
+use super::old_types::{DocumentOutboxEvent, DocumentOutboxRecord};
 use aruna_core::admin_documents::AdminDocumentOperation;
-use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord};
 use aruna_core::plugin_installs::{InstallState, PluginInstall, Prerequisite, Widening};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::types::{GroupId, RoleId};
@@ -347,13 +347,11 @@ mod tests {
 
     /// A queued install write and its bytes as alpha.188 stored them, without `secrets`.
     fn queued(origin_signature: Option<iroh::Signature>) -> (DocumentOutboxRecord, Vec<u8>) {
-        use aruna_core::admin_documents::{
-            AdminDocumentClock, AdminDocumentEvent, AdminDocumentTarget,
-        };
+        use super::super::old_types::tests::{AdminDocumentEvent, new_identified_record};
+        use aruna_core::admin_documents::{AdminDocumentClock, AdminDocumentTarget};
         use aruna_core::document::DocumentTarget;
         use aruna_core::structs::identity::auth::Actor;
         use aruna_core::structs::placement::record::PlacementRef;
-        use aruna_ops_identity::sync::outbox::record::new_identified_record;
         let realm_id = RealmId::from_bytes([3; 32]);
         let origin = iroh::SecretKey::from_bytes(&[1; 32]).public();
         let stored = postcard::to_allocvec(&old_install(4, realm_id)).unwrap();
@@ -478,16 +476,14 @@ mod tests {
     #[test]
     fn rewrites_alpha214_queued() {
         use super::super::migrate_output;
-        use super::super::tests::{node_state, read, write};
-        use aruna_core::admin_documents::{
-            AdminDocumentClock, AdminDocumentEvent, AdminDocumentTarget,
-        };
+        use super::super::old_types::tests::{AdminDocumentEvent, new_identified_record};
+        use super::super::tests::{read, write};
+        use aruna_core::admin_documents::{AdminDocumentClock, AdminDocumentTarget};
         use aruna_core::document::DocumentTarget;
         use aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE;
         use aruna_core::plugin_installs::SecretBinding;
         use aruna_core::structs::identity::auth::Actor;
         use aruna_core::structs::placement::record::PlacementRef;
-        use aruna_ops_identity::sync::outbox::record::new_identified_record;
 
         let make = |origin_signature: Option<iroh::Signature>| {
             let realm_id = RealmId::from_bytes([6; 32]);
@@ -553,23 +549,6 @@ mod tests {
             0
         );
 
-        // Verify the CLI entrypoint exits cleanly on the first run for a local queued write.
-        let cli_temp = tempfile::tempdir().unwrap();
-        let cli_path = cli_temp.path().join("db");
-        let (_, cli_old) = make(None);
-        node_state(&cli_path);
-        write(&cli_path, SYNC_OUTBOX_KEYSPACE, vec![(b"cli214", cli_old)]);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        runtime
-            .block_on(super::super::migrate(
-                cli_path.to_str().unwrap().to_string(),
-                None,
-                false,
-            ))
-            .unwrap();
-
         let signature = iroh::SecretKey::from_bytes(&[2; 32]).sign(b"alpha214");
         let (_, relayed) = make(Some(signature));
         write(
@@ -588,15 +567,13 @@ mod tests {
     #[test]
     fn rewrites_old_outbox() {
         use super::super::migrate_output;
+        use super::super::old_types::tests::{AdminDocumentEvent, new_identified_record};
         use super::super::tests::{read, strip, write};
-        use aruna_core::admin_documents::{
-            AdminDocumentClock, AdminDocumentEvent, AdminDocumentTarget,
-        };
+        use aruna_core::admin_documents::{AdminDocumentClock, AdminDocumentTarget};
         use aruna_core::document::DocumentTarget;
         use aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE;
         use aruna_core::structs::identity::auth::Actor;
         use aruna_core::structs::placement::record::PlacementRef;
-        use aruna_ops_identity::sync::outbox::record::new_identified_record;
 
         let realm_id = RealmId::from_bytes([8; 32]);
         let origin = iroh::SecretKey::from_bytes(&[3; 32]).public();

@@ -3,11 +3,13 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use crate::migrate::families::tests::key;
-use crate::migrate::migrate_output;
-use crate::migrate::tests::{read, strip, write};
+use crate::migrate::first::families::tests::key;
+use crate::migrate::first::migrate_output;
+use crate::migrate::first::old_types::DemandGroup;
+use crate::migrate::first::old_types::tests::new_identified_record;
+use crate::migrate::first::tests::{read, strip, write};
 use aruna_core::compute::backend::DeclaredCapabilities;
-use aruna_core::compute::quota::{DemandFamily, DemandGroup};
+use aruna_core::compute::quota::DemandFamily;
 use aruna_core::compute::{ExecutionTargetId, ExecutorCapability};
 use aruna_core::document::{DocumentChange, DocumentChangeKind, DocumentSyncRevision};
 use aruna_core::keyspaces::{
@@ -30,7 +32,6 @@ use aruna_core::structs::execution::job::rows::job_insert_entries;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::node_info::node_info_key;
 use aruna_core::user::id::UserId;
-use aruna_ops_identity::sync::outbox::record::new_identified_record;
 use aruna_ops_work::jobs::lifecycle::family_reads::FamilyStatusOperation;
 use aruna_ops_work::jobs::records::pages::page_key;
 use aruna_ops_work::jobs::route::JobRouteError;
@@ -568,7 +569,7 @@ fn deletes_unnamed_documents() {
         secret().public(),
         iroh::SecretKey::from_bytes(&[8u8; 32]).public(),
     );
-    let current = document(new_node).to_bytes().unwrap();
+    let current = postcard::to_allocvec(&document(new_node)).unwrap();
     write(
         &path,
         NODE_INFO_KEYSPACE,
@@ -1168,7 +1169,7 @@ fn upgrades_node_info() {
     }];
     let decl_bytes = postcard::to_allocvec(&doc.executors[0].declared).unwrap();
     let eff_bytes = postcard::to_allocvec(&eff).unwrap();
-    let mut old_doc = doc.to_bytes().unwrap();
+    let mut old_doc = postcard::to_allocvec(&doc).unwrap();
     old_doc = strip(&old_doc, &decl_bytes, 2);
     old_doc = strip(&old_doc, &eff_bytes, 1);
 
@@ -1189,9 +1190,8 @@ fn upgrades_node_info() {
         output.stale_rows_deleted.get(SYNC_OUTBOX_KEYSPACE),
         Some(&1)
     );
-    let stored =
-        NodeInfoDocument::from_bytes(&read(&path, NODE_INFO_KEYSPACE)[&node_info_key(node)])
-            .unwrap();
+    let stored: NodeInfoDocument =
+        postcard::from_bytes(&read(&path, NODE_INFO_KEYSPACE)[&node_info_key(node)]).unwrap();
     assert_eq!(stored, doc);
     assert!(read(&path, SYNC_OUTBOX_KEYSPACE).is_empty());
 

@@ -3,24 +3,16 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::old_types::DocumentOutboxRecord;
 use crate::explorer::ExplorerError;
-use aruna_core::document::{DocumentOutboxRecord, DocumentTarget};
+use aruna_core::document::DocumentTarget;
 use aruna_core::id::TopicId as DocumentTopic;
 use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE};
 use aruna_core::structs::identity::node_state::PersistedNodeState;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::sync_quarantine::{QUARANTINE_USAGE_KEY, SyncQuarantineUsage};
 use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
-use irokle::{FjallStorage, Storage, TopicId};
-use std::path::Path;
-
-/// Rows one purge transaction deletes: large, since each step rescans the rows earlier steps
-/// deleted, but within irokle's 128 MiB transaction buffer.
-const PURGE_STEP: usize = 250_000;
-/// Block cache for the purge; the 32 MiB default rereads each table block per removed op.
-const PURGE_CACHE: u64 = 1 << 30;
-/// Fan-out cursors of the document sync store.
-const FANOUT_KEYSPACE: &str = "document-sync-fanout";
+use irokle::TopicId;
 
 /// Rows of the node database to delete, and the topics to purge after they are gone. Empty when
 /// the node no longer holds `/node-info-v2`, so a repeated migration keeps the new topic.
@@ -85,17 +77,14 @@ pub(super) fn persisted_node_state(
 
 pub(super) fn info_cleanup(
     db: &OptimisticTxDatabase,
-    storage: Option<&FjallStorage>,
+    holds_topic: impl Fn(&TopicId) -> Result<bool, ExplorerError>,
     rows: InfoRows<'_>,
 ) -> Result<InfoCleanup, ExplorerError> {
     let Some(realm_id) = node_realm(db)? else {
         return Ok(InfoCleanup::default());
     };
     let topics = info_topics(realm_id);
-    let Some(storage) = storage else {
-        return Ok(InfoCleanup::default());
-    };
-    if storage.topic_state(&topics[1])?.is_none() {
+    if !holds_topic(&topics[1])? {
         return Ok(InfoCleanup::default());
     }
     topic_rows(db, &topics, rows, |record| {
@@ -148,40 +137,10 @@ pub(super) fn topic_rows(
     Ok(cleanup)
 }
 
-/// Purges `topics` and their fan-out cursors from the document sync store, in order, so the
-/// `/node-info-v2` topic that marks pending work goes last. Returns ops and cursors deleted.
-pub(super) fn purge_topics(
-    sync_path: &Path,
-    topics: &[TopicId],
-) -> Result<(usize, usize), ExplorerError> {
-    if topics.is_empty() {
-        return Ok((0, 0));
-    }
-    let db = OptimisticTxDatabase::builder(sync_path)
-        .cache_size(PURGE_CACHE)
-        .open()?;
-    let fanout = db.keyspace(FANOUT_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let storage = FjallStorage::from_database(db.clone())?;
-    let (mut ops, mut cursors) = (0, 0);
-    for topic_id in topics {
-        for provisional in storage.provisional_topics()? {
-            if provisional.topic_id == *topic_id {
-                storage.discard_provisional(&provisional)?;
-            }
-        }
-        if fanout.get(cursor_key(topic_id))?.is_some() {
-            fanout.remove(cursor_key(topic_id))?;
-            cursors += 1;
-        }
-        ops += storage.purge_topic(topic_id, PURGE_STEP)?;
-    }
-    Ok((ops, cursors))
-}
-
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::migrate_output;
     use super::super::tests::{node_state, read, write};
+    use super::super::{migrate_output, run_steps};
     use super::*;
     use aruna_core::document::{
         DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentSyncRevision,
@@ -192,8 +151,6 @@ pub(super) mod tests {
     };
     use aruna_core::structs::placement::record::PlacementRef;
     use aruna_ops_identity::sync::outbox::record::new_identified_record;
-    use irokle::oplog::Oplog;
-    use irokle::{Ed25519Signer, ReplicationPolicy, Signer, TopicGenesis, actor_id_for};
     use tempfile::tempdir;
     use ulid::Ulid;
 
@@ -201,23 +158,6 @@ pub(super) mod tests {
 
     pub(in crate::migrate) fn node(seed: u8) -> aruna_core::id::NodeId {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
-    }
-
-    pub(in crate::migrate) fn genesis(storage: &FjallStorage, topic_id: TopicId) {
-        let signer = Ed25519Signer::from_bytes(&[5u8; 32]);
-        let genesis = TopicGenesis {
-            event_type_id: "test".to_string(),
-            initial_peers: Default::default(),
-            replication_policy: ReplicationPolicy::default(),
-        };
-        Oplog::with_storage(storage.clone())
-            .create_topic_genesis(
-                topic_id,
-                actor_id_for(topic_id, signer.peer_id()),
-                genesis,
-                &signer,
-            )
-            .unwrap();
     }
 
     pub(in crate::migrate) fn outbox(target: DocumentTarget) -> Vec<u8> {
@@ -260,27 +200,15 @@ pub(super) mod tests {
         );
     }
 
-    /// Both node info topics, their cursors, quarantine rows and queued publishes go, while
-    /// other topics stay; a repeat keeps the new `/node-info` topic the node created since.
+    /// The cursors, quarantine rows and queued publishes of both node info topics go, while those
+    /// of other topics stay. A node without the former topic keeps them all.
     #[test]
     fn deletes_info_topics() {
         let temp = tempdir().unwrap();
         let path = temp.path().join("db");
-        let sync = path.join("document-sync");
         node_state(&path);
         let [current, former] = info_topics(REALM);
         let other = shared_topic(REALM, b"/node-usage");
-        {
-            let db = OptimisticTxDatabase::builder(&sync).open().unwrap();
-            let storage = FjallStorage::from_database(db.clone()).unwrap();
-            for topic_id in [current, former, other] {
-                genesis(&storage, topic_id);
-            }
-            let fanout = db
-                .keyspace(FANOUT_KEYSPACE, KeyspaceCreateOptions::default)
-                .unwrap();
-            fanout.insert(cursor_key(&former), b"cursor").unwrap();
-        }
         let info = DocumentTarget::NodeInfo {
             realm_id: REALM,
             node_id: node(1),
@@ -324,12 +252,17 @@ pub(super) mod tests {
             vec![(cursor.as_slice(), b"cursor".to_vec())],
         );
 
-        let output = migrate_output(path.to_str().unwrap()).unwrap();
-
+        let keeps = migrate_output(path.to_str().unwrap()).unwrap();
         assert_eq!(
-            (output.info_ops_deleted, output.info_cursors_deleted),
-            (2, 2)
+            (keeps.info_cursors_deleted, keeps.info_outbox_deleted),
+            (0, 0)
         );
+        assert!(keeps.info_topics.is_empty());
+
+        let output = run_steps(&path, |topic| Ok(*topic == former), true).unwrap();
+
+        assert_eq!(output.info_topics, [current, former]);
+        assert_eq!(output.info_cursors_deleted, 1);
         assert_eq!(
             (output.info_outbox_deleted, output.info_quarantine_deleted),
             (1, 1)
@@ -345,18 +278,5 @@ pub(super) mod tests {
         let left = SyncQuarantineUsage::from_bytes(usage_row).unwrap();
         assert_eq!((left.records, left.bytes), (1, 6));
         assert!(read(&path, APPLIED_OPS_KEYSPACE).is_empty());
-        {
-            let storage = FjallStorage::open(&sync).unwrap();
-            assert!(storage.topic_state(&current).unwrap().is_none());
-            assert!(storage.topic_state(&former).unwrap().is_none());
-            assert!(storage.topic_state(&other).unwrap().is_some());
-            genesis(&storage, current);
-        }
-
-        let repeat = migrate_output(path.to_str().unwrap()).unwrap();
-
-        assert_eq!(repeat.info_ops_deleted, 0);
-        let storage = FjallStorage::open(&sync).unwrap();
-        assert!(storage.topic_state(&current).unwrap().is_some());
     }
 }

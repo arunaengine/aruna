@@ -49,15 +49,15 @@ pub(super) enum OpenCause {
 }
 
 /// A change as release 3.0.0-alpha.159 stored it. Its author signed this form, so nobody converts it.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct OldAdminEvent {
     pub(super) event_id: Ulid,
     pub(super) target: AdminDocumentTarget,
     pub(super) origin_node_id: NodeId,
     pub(super) origin_seq: u64,
-    _observed: AdminDocumentClock,
+    pub(super) observed: AdminDocumentClock,
     pub(super) actor: Actor,
-    op: AdminDocumentOperation,
+    pub(super) op: AdminDocumentOperation,
 }
 
 impl OldAdminEvent {
@@ -102,11 +102,8 @@ impl OldAdminEvent {
 }
 
 /// A row of the old document outbox, as the first step of the migration leaves it.
-#[derive(Clone, Debug, Deserialize)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "a row is read whole, so that nothing follows it")
-)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename = "DocumentOutboxRecord")]
 pub(super) struct OldOutboxRecord {
     pub(super) outbox_id: Ulid,
     pub(super) node_id: NodeId,
@@ -120,7 +117,7 @@ pub(super) struct OldOutboxRecord {
     pub(super) incarnation: Option<Ulid>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) enum OldOutboxEvent {
     Upsert {
         bytes: Vec<u8>,
@@ -128,7 +125,7 @@ pub(super) enum OldOutboxEvent {
     },
     AdminOperation {
         event: Box<OldAdminEvent>,
-        _origin_signature: Option<iroh::Signature>,
+        origin_signature: Option<iroh::Signature>,
     },
     Delete {
         change: DocumentChange,

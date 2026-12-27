@@ -3,11 +3,11 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::old_types::{DocumentOutboxEvent, DocumentOutboxRecord};
 use super::session_refs::{self, Layout};
 use super::{Rewrites, decode_error, row_note};
 use crate::explorer::ExplorerError;
 use aruna_core::admin_documents::AdminDocumentOperation;
-use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord};
 use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
 
 /// Node removals before the publisher cutoffs, stored with the node id only.
@@ -68,18 +68,16 @@ pub(super) fn removal_rows(
 #[cfg(test)]
 mod tests {
     use super::super::migrate_output;
+    use super::super::old_types::tests::{AdminDocumentEvent, new_identified_record};
     use super::super::tests::{read, strip, write};
     use super::*;
-    use aruna_core::admin_documents::{
-        AdminDocumentClock, AdminDocumentEvent, AdminDocumentTarget,
-    };
+    use aruna_core::admin_documents::{AdminDocumentClock, AdminDocumentTarget};
     use aruna_core::document::DocumentTarget;
     use aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE;
     use aruna_core::structs::identity::auth::Actor;
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::placement::record::PlacementRef;
     use aruna_core::user::id::UserId;
-    use aruna_ops_identity::sync::outbox::record::new_identified_record;
     use ulid::Ulid;
 
     /// A queued node removal and its bytes before the publisher cutoffs.
