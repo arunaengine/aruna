@@ -20,6 +20,7 @@ use aruna_core::keyspaces::{
     NODE_STATE_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
     VAULT_RETIRED_KEYSPACE, VAULT_REVISION_KEYSPACE,
 };
+use aruna_core::node::state::hold_row;
 use aruna_core::operation::Operation;
 use aruna_core::storage_entries::{sync_revision_entry, sync_revision_key};
 use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, MigratedValue};
@@ -186,11 +187,13 @@ impl Operation for DroppedRowsOperation {
 }
 
 /// All that the node of `own` writes and deletes to take the `signed` decision, in one transaction.
-/// `found` are the rows of [`DroppedRowsOperation`], and `new_id` makes the ids of announcements.
+/// `found` are the rows of [`DroppedRowsOperation`], and `new_id` makes the ids of announcements. A
+/// node that comes later than the others catches up before it serves, like a restored one.
 pub fn take_plan(
     signed: &Signed<RealmDecision>,
     own: &NodePart,
     found: Vec<(KeySpace, Key)>,
+    now_ms: u64,
     mut new_id: impl FnMut() -> Ulid,
 ) -> Result<DecidedPlan, DecisionError> {
     let failed = |error: &dyn std::fmt::Display| refused(error.to_string());
@@ -223,6 +226,11 @@ pub fn take_plan(
     let bytes = postcard::to_allocvec(signed).map_err(|error| failed(&error))?;
     for (key, page) in MigratedValue::Decision.pages(&bytes) {
         writes.push((NODE_STATE_KEYSPACE, Key::from(key), Value::from(page)));
+    }
+
+    if decision.is_old(now_ms) {
+        let (space, key) = hold_row();
+        writes.push((space, key, Value::from(&[1][..])));
     }
 
     // A replaced save stays marked, so that a late announcement does not bring it back.

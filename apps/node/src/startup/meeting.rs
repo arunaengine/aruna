@@ -226,7 +226,8 @@ async fn take_decision(
     let dropped = DroppedRowsOperation::new(&decision.payload.dropped);
     let found = drive(dropped, driver_ctx).await;
     let found = found.map_err(|error| failed(&error))?;
-    let plan = take_plan(decision, own, found, Ulid::generate)?;
+    let now_ms = aruna_clock::unix_timestamp_millis();
+    let plan = take_plan(decision, own, found, now_ms, Ulid::generate)?;
     let taken = drive(PlanOperation::new(plan), driver_ctx).await;
     taken.map_err(|error| failed(&error))
 }

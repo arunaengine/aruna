@@ -32,6 +32,9 @@ use ulid::Ulid;
 
 /// How often this realm left its earlier events behind.
 const CUT: u64 = 1;
+/// How long in milliseconds the nodes of a realm take a decision together. Later the first ones went
+/// on with their work.
+const TAKEN_TOGETHER_MS: u64 = 60_000;
 
 /// The decided documents of a realm, for each of its nodes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -125,6 +128,13 @@ pub fn joined_config(parts: &[NodePart]) -> Result<RealmConfigDocument, Decision
 }
 
 impl RealmDecision {
+    /// Whether other nodes went on with this decision some time ago, at the time `now_ms`.
+    pub(super) fn is_old(&self, now_ms: u64) -> bool {
+        let made = self.events.first();
+        let made = made.map(|event| event.payload.event_id.timestamp_ms());
+        made.is_none_or(|made| now_ms.saturating_sub(made) > TAKEN_TOGETHER_MS)
+    }
+
     /// Decides over the `parts` of all nodes but those that are `gone` for good, as the node
     /// `decider` that holds the `key` of the realm. `new_id` makes the ids of events.
     pub fn of(

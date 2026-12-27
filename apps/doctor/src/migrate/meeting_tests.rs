@@ -18,6 +18,7 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE,
 };
+use aruna_core::node::state::hold_row;
 use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
 use aruna_core::reducer::AdminDocumentState;
 use aruna_core::row_plan::PlanOperation;
@@ -123,7 +124,7 @@ pub(super) async fn take(
     let context = DriverContext::storage_and_tasks(storage.clone());
     let dropped = DroppedRowsOperation::new(&decision.payload.dropped);
     let found = drive(dropped, &context).await.unwrap();
-    let taken = match take_plan(decision, &own, found, Ulid::generate) {
+    let taken = match take_plan(decision, &own, found, 0, Ulid::generate) {
         Ok(plan) => {
             let taken = drive(PlanOperation::new(plan), &context).await;
             taken.map_err(|error| refused(error.to_string()))
@@ -170,6 +171,23 @@ fn decides_packed_realm() {
             .iter()
             .any(|line| line.contains("which gets it"))
     );
+}
+
+// A node that takes the decision long after the others lacks what they closed since, so it has to
+// catch up first. All that take it together go on at once.
+#[test]
+fn latecomer_catches_up() {
+    let (nodes, decision) = decided([1, 2, 3]);
+    let own = part_of(&nodes[0].to);
+    let made = decision.payload.events[0].payload.event_id.timestamp_ms();
+    let holds = |now_ms| {
+        let plan = take_plan(&decision, &own, Vec::new(), now_ms, Ulid::generate).unwrap();
+        let (space, key) = hold_row();
+        let mut writes = plan.writes.iter();
+        writes.any(|write| (write.0, &write.1) == (space, &key))
+    };
+    assert!(!holds(made) && !holds(made + 60_000));
+    assert!(holds(made + 60_001));
 }
 
 // Only a node that has the whole realm behind it goes on, and it keeps the decision for others.
