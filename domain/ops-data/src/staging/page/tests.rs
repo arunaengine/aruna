@@ -475,16 +475,27 @@ fn checksum_keeps_mirrors() {
         if !etag {
             (file.observation.etag, file.observation.last_modified) = (None, None);
         }
-        let held = reference(&file.source_path, file.observation.clone(), true).unwrap();
-        let mut held = BlobVersion::from_bytes(&held).unwrap();
-        let BlobVersionState::Reference { source, .. } = &mut held.state else {
-            panic!("expected a linked file");
-        };
+        // The stored version names the server the connector had when it was written.
+        let mut before = connector();
+        if moved {
+            let endpoint = "http://127.0.0.1:10".to_string();
+            (before.public_config).insert("endpoint".to_string(), endpoint);
+        }
+        let mut binding = build_source_binding(
+            StagingStrategy::Reference,
+            &before,
+            &file.observation,
+            file.source_path.clone(),
+            Some(node()),
+            Some(before.connector_id),
+        );
         let further = SourceMirror {
-            descriptor: source.descriptor.clone(),
+            descriptor: binding.descriptor.clone(),
             connector_id: Some(Ulid::from_bytes([9; 16])),
         };
-        source.mirrors = vec![further.clone()];
+        binding.mirrors = vec![further.clone()];
+        let (seen, now) = (file.observation.clone(), SystemTime::UNIX_EPOCH);
+        let held = BlobVersion::reference(binding, seen, now, UserId::default(), now);
         let digest = SourceDigest {
             digest: vec![1; 32],
             scope: DigestScope::FullObject,
@@ -492,12 +503,7 @@ fn checksum_keeps_mirrors() {
         };
         (file.observation.digests).insert(ChecksumAlgorithm::Sha256, digest);
         file.observation.content_length = size;
-        let mut input = input(vec![file]);
-        if moved {
-            let endpoint = "http://127.0.0.1:10".to_string();
-            (input.connector.public_config).insert("endpoint".to_string(), endpoint);
-        }
-        let mut operation = PageImportOperation::new(input);
+        let mut operation = PageImportOperation::new(input(vec![file]));
         let heads = vec![head(Ulid::from_parts(JOB_CREATED_MS - 1, 1))];
         let held = value(held.to_bytes().unwrap());
         let writes = run_to_writes(&mut operation, heads, Some(vec![held]));
