@@ -696,7 +696,10 @@ impl StartRunOperation {
     /// Resolves head versions of local unversioned file parameters so cross-node resumes keep
     /// exact object identities.
     fn next_head(&mut self, view: VersionView) -> AdmitNext {
-        if let Some((bucket, key)) = self.value_heads.pop() {
+        while let Some((bucket, key)) = self.value_heads.pop() {
+            if self.is_retained(&bucket, &key) {
+                continue;
+            }
             let head = HeadObjectOperation::new(HeadObjectInput {
                 bucket: bucket.clone(),
                 key: key.clone(),
@@ -790,21 +793,12 @@ impl StartRunOperation {
 
     /// Captures authorized versioned file entries below each local directory-valued parameter.
     fn next_dir(&mut self, view: VersionView) -> AdmitNext {
-        let keep = self.lineage.resumes.is_some() || self.lineage.repeats.is_some();
         while let Some((bucket, key)) = self.value_dirs.pop() {
             let prefix = match key.is_empty() || key.ends_with('/') {
                 true => key.clone(),
                 false => format!("{key}/"),
             };
-            let retained = keep
-                && (self.directory_roots.iter().any(|root| {
-                    root.source_node_id.is_none() && root.bucket == bucket && root.prefix == prefix
-                }) || self.directory_pins.iter().any(|pin| {
-                    pin.source_node_id.is_none()
-                        && pin.bucket == bucket
-                        && pin.key.starts_with(&prefix)
-                }));
-            if retained {
+            if self.is_retained(&bucket, &prefix) {
                 continue;
             }
             // The tool was asked for the path as it was named, and is for each entry below.
@@ -822,6 +816,17 @@ impl StartRunOperation {
             return Ok(Next::Call(IoCall::child(access)));
         }
         self.check_output(view)
+    }
+
+    /// Whether a resumed or repeated run holds the address, or a folder it lies in, as the earlier
+    /// run saw it. What was missing there then stays missing.
+    fn is_retained(&self, bucket: &str, key: &str) -> bool {
+        let keep = self.lineage.resumes.is_some() || self.lineage.repeats.is_some();
+        keep && self.directory_roots.iter().any(|root| {
+            root.source_node_id.is_none()
+                && root.bucket == bucket
+                && (key.starts_with(&root.prefix) || root.prefix.strip_suffix('/') == Some(key))
+        })
     }
 
     /// Checks that the caller may write the output below its prefix.
@@ -869,7 +874,8 @@ impl StartRunOperation {
             Err(CatalogError::NotFound | CatalogError::Forbidden) => return self.next_dir(*view),
             Err(error) => return Err(error),
         };
-        let prefix = match key.is_empty() || key.ends_with('/') {
+        let folder = key.is_empty() || key.ends_with('/');
+        let prefix = match folder {
             true => key,
             false => format!("{key}/"),
         };
@@ -887,6 +893,7 @@ impl StartRunOperation {
             bucket,
             group_id: info.group_id,
             prefix,
+            folder,
             pending: VecDeque::new(),
             checking: None,
             next_token: None,
@@ -922,10 +929,19 @@ impl StartRunOperation {
         let listed = result
             .child::<ListBucketResult, ListBucketError>()?
             .map_err(|error| CatalogError::Storage(error.to_string()))?;
+        scan.folder |= !listed.objects.is_empty();
         for object in listed.objects {
             scan.pending.push_back((object.head.key, object.version_id));
         }
         scan.next_token = listed.continuation_token;
+        if !scan.folder && scan.next_token.is_none() {
+            // Nothing lies at the address, as with a file pattern or a wrong name.
+            self.directory_roots.retain(|root| {
+                root.source_node_id.is_some()
+                    || root.bucket != scan.bucket
+                    || root.prefix != scan.prefix
+            });
+        }
         self.next_dir_auth(*view, scan)
     }
 
@@ -1519,6 +1535,8 @@ struct DirScan {
     bucket: String,
     group_id: GroupId,
     prefix: String,
+    /// The address ends like a folder, or something lies below it.
+    folder: bool,
     pending: VecDeque<(String, Ulid)>,
     checking: Option<(String, Ulid)>,
     next_token: Option<ListContinuationToken>,
@@ -1597,7 +1615,7 @@ fn value_refs(
 ) -> Result<(), String> {
     match value {
         Value::String(text) if text.starts_with("aruna://") || text.starts_with("s3://") => {
-            let parsed = super::data::parse_address(text).map_err(|error| error.to_string())?;
+            let parsed = super::data::parse_value(text).map_err(|error| error.to_string())?;
             out.push(parsed);
         }
         Value::Array(items) => {

@@ -67,6 +67,63 @@ async fn launch_record(config: ApptainerConfig, spec: &TaskSpec) -> Result<Launc
 }
 
 #[tokio::test]
+async fn binds_final_folder() {
+    // The staging folder is renamed before the job starts, so a bind must name the new folder.
+    let root = tempdir().unwrap();
+    let config = ApptainerConfig {
+        state_root: root.path().join("state"),
+        sif_cache: root.path().join("cache"),
+        cgroup_root: root.path().join("cgroup"),
+        ..Default::default()
+    };
+    let mut spec = TaskSpec::new(AttemptRef::new("job", 1), "alpine");
+    spec.inputs = vec![TaskInput::from_bytes("/in/data.txt", b"data".to_vec())];
+    spec.output_paths = vec!["/out/result.txt".to_string()];
+
+    let record = launch_record(config, &spec).await.expect("prepared");
+    let bound: Vec<_> = (record.binds.iter())
+        .map(|bind| (bind.container.to_str().unwrap(), bind.host.exists()))
+        .collect();
+    assert_eq!(bound, [("/in/data.txt", true), ("/out", true)]);
+}
+
+#[tokio::test]
+async fn reaches_deep_socket() {
+    // The path of an attempt is longer than the address of a socket may be.
+    let root = tempdir().unwrap();
+    let backend = test_backend(&root.path().join("s".repeat(120)));
+    let context = FenceContext {
+        attempt: AttemptRef::new("job", 1),
+        attempt_epoch: 1,
+        controller_generation: 1,
+    };
+    let mut spec = TaskSpec::new(context.attempt.clone(), "alpine");
+    spec.session = true;
+    spec.workdir = Some("/work".to_string());
+    let guard = backend.state.control(&context).unwrap();
+    let metadata = OciMetadata {
+        entrypoint: vec!["/bin/true".to_string()],
+        command: Vec::new(),
+    };
+    let (_guard, directory) = backend
+        .prepare_attempt(
+            guard,
+            &context,
+            &spec,
+            PathBuf::from("/image.sif"),
+            metadata,
+        )
+        .await
+        .unwrap();
+    let socket = (directory.join("workspace/root/work")).join(SESSION_SOCKET_PATH);
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let (_folder, short) = runtime::short_socket(&socket).unwrap();
+    let _listener = std::os::unix::net::UnixListener::bind(short).unwrap();
+
+    backend.open_session(&context).await.unwrap();
+}
+
+#[tokio::test]
 async fn enforces_cgroup_ceilings() {
     // Every attempt runs inside a cgroup limit: the stored ceiling when it
     // has one, the backend default otherwise, and never none at all.
@@ -428,12 +485,27 @@ fn test_backend(root: &Path) -> ApptainerBackend {
 }
 
 #[test]
-fn offers_no_disk() {
-    // The backend refuses every task with a disk size, so its offer must not take one.
+fn accepts_disk_requests() {
+    // A CWL tool always asks for disk space. The task runs, and no enforced size is reported.
     let root = tempdir().unwrap();
-    let limits = test_backend(root.path()).capabilities().limits;
-    assert!(limits.fits(&disk_request(0)));
-    assert!(!limits.fits(&disk_request(1)));
+    let backend = test_backend(root.path());
+    assert!(backend.capabilities().limits.fits(&disk_request(1)));
+    let context = FenceContext {
+        attempt: AttemptRef::new("job", 1),
+        attempt_epoch: 1,
+        controller_generation: 1,
+    };
+    let mut spec = TaskSpec::new(
+        context.attempt.clone(),
+        format!("alpine@sha256:{}", "0".repeat(64)),
+    );
+    spec.security.run_as = process_identity();
+    spec.resources.disk_bytes = Some(1);
+    assert_eq!(
+        validate_spec(&context, &spec).is_ok(),
+        !is_root(spec.security.run_as)
+    );
+    assert_eq!(backend.granted(&spec).unwrap().disk_bytes, None);
 }
 
 /// A request for one core and `disk_bytes` of disk.

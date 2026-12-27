@@ -432,9 +432,15 @@ pub(super) fn values_held_by(value: &mut Value, node: NodeId) {
                 None
             };
             if let Some(scheme) = scheme
-                && let Ok((bucket, key, version, None)) = super::data::parse_address(text)
+                && let Ok((bucket, key, version, None)) = super::data::parse_value(text)
             {
-                *text = super::data::format_address(scheme, &bucket, &key, version, Some(node));
+                // Without a version the text stays as it is, since it may be a file pattern.
+                *text = match version {
+                    None => format!("{scheme}{node}@{}", &text[scheme.len()..]),
+                    Some(_) => {
+                        super::data::format_address(scheme, &bucket, &key, version, Some(node))
+                    }
+                };
             }
         }
         Value::Array(items) => {
