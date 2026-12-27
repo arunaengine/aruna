@@ -134,9 +134,10 @@ pub enum Commands {
     /// folder. The started node checks every bucket and lists versions whose blob is missing.
     #[command(
         after_help = "The restored node numbers its changes in a new random series, so its peers \
-                      take them and return the changes that the backup lacks. A storage folder \
-                      copied back by hand has no new series, so its peers ignore some of its \
-                      changes. Never run two copies of one node at the same time."
+                      take them and return the changes that the backup lacks. It serves nobody \
+                      until it caught up with them. A storage folder copied back by hand has \
+                      neither, so run `after-restore <folder> wait` on it first. Never run two \
+                      copies of one node at the same time."
     )]
     Restore {
         backup_path: String,

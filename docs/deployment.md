@@ -117,9 +117,10 @@ in databases of their own: the sync rows in `<DATABASE_DIR>/document-sync` or wh
 finds such a database does not serve: it stays up, `/healthz` answers 503, and the log names the
 folder. If its own database holds rows of an earlier release too, it ends with status 81 before that,
 and the log tells why. Only data of the releases 3.0.0-alpha.159, 3.0.0-alpha.231 and
-3.0.0-alpha.232 can be brought to this release, with `aruna-doctor migrate`. For any other, start the
-release that wrote the data. The command cannot recognize the data of every other build. If it asks
-for the release, a wrong name can lose data.
+3.0.0-alpha.232 can be brought to this release, see
+[Migrating a realm](#migrating-a-realm-from-an-earlier-release). For any other, start the release
+that wrote the data. The migration cannot recognize the data of every other build. If it asks for
+the release, a wrong name can lose data.
 Without a sync database, remove `DOCUMENT_SYNC_STORAGE_PATH`; the node refuses to start while it is
 set. `CRAQLE_STORAGE_PATH` still names the folder of the full text index.
 
@@ -791,7 +792,7 @@ The bundle covers one node at one instant. It does not cover:
 - TLS certificates and keys, `PORTAL_LEGAL` files, `SPOOL_PATH`, `ARUNA_VFS_STAGE_DIR`, and
   `ARUNA_COMPUTE_STATE_ROOT`.
 - Changes the rest of the realm made after the bundle was written. The restored node catches up
-  through document sync once it runs again. [Keep users away](#restoring-from-backup) until then.
+  through document sync before it serves again.
 
 Stored blob locations name the blob folder they were written to. Restore the blobs to the same
 `CONTENT_DIR` path the node used before, and keep that path in the restored `.env`. The full text
@@ -877,14 +878,18 @@ the file. Add `--database sqlite` for a node with `ARUNA_DATABASE=sqlite`.
    be brought here with `aruna-doctor migrate`.
 
 3. Move `/srv/aruna/data-restored` into `/srv/aruna/data` (keeping the old directory aside until
-   verified). Keep users away from the node, for example with a closed firewall for its public
-   ports, and start it with `docker compose up -d`. It must reach the other nodes. Until it has
-   caught up with them it answers with the rights, accounts, tokens, and datasets of the backup, so
-   what was closed or revoked since then can be read again. `/readyz` does not wait for this. Check
-   that the latest changes of the other nodes show here.
-4. Repeat what only this node knew, then let users in again. Files that were deleted and S3 keys
-   that were revoked on this node after the backup are back, so delete and revoke them again. New
-   files, and all changes that had not reached another node, are lost.
+   verified) and start the node with `docker compose up -d`. Its public ports stay closed until it
+   has caught up with the other nodes, so that nobody reads what was closed or revoked after the
+   backup. Meanwhile `/readyz` fails with the reason, and the log names what is missing. The only
+   node of a realm opens at once.
+
+   If the other nodes are gone for good, stop the node, run
+   `aruna-doctor after-restore <DATABASE_DIR> open`, and start it again. For a folder that came back
+   in another way, such as a copy or a snapshot of the machine, run the same command with `wait`
+   before its first start.
+4. Repeat what only this node knew. Files that were deleted and S3 keys that were revoked on this
+   node after the backup are back, so delete and revoke them again. New files, and all changes that
+   had not reached another node, are lost.
 5. On boot, Aruna runs a backing-file check across every bucket. Call
    `GET /api/v1/data/buckets/{bucket}/storage/check` once it has finished. Page by page (`next`, then
    `after`), it lists the current versions that you may read and whose object is missing. It does not
@@ -900,6 +905,36 @@ the file. Add `--database sqlite` for a node with `ARUNA_DATABASE=sqlite`.
    Then an operator with WRITE on the realm configuration sends `POST /api/v1/compute/drain` with
    `{"draining": false}`. The fence lifts at the node's next successful catch-up with its
    management peers.
+
+### Migrating a realm from an earlier release
+
+Data of the releases 3.0.0-alpha.159, 3.0.0-alpha.231 and 3.0.0-alpha.232 can be brought to this
+release. All nodes of the realm migrate together, and none starts before the last step. `<data>` is
+the `DATABASE_DIR` of a node.
+
+1. Let Aruna Desktop send all its edits. Stop all nodes and keep a complete copy of their folders.
+2. On every node, run `aruna-doctor migrate <data>` of the image built from `a7e94a903a`. It
+   changes the folder. All later commands are of this release.
+3. On every node, run `aruna-doctor check --database-path <data> --output <node>.json`. It names
+   what stops the migration or gets lost.
+4. With the files of all nodes, run `aruna-doctor compare --shards open.json <files>`. If it lists
+   datasets that end on all nodes, run it again with the code below the list.
+5. On every node, run `aruna-doctor migrate --from <data> --to <new> --open-shards open.json`. Then
+   move `<data>` aside and `<new>` to its place, and the folders that the command names into it.
+   `DATABASE_DIR` keeps its value.
+6. On every node, run `aruna-doctor realm export --database-path <data> --output <node>.export`.
+7. On one management node, run `aruna-doctor realm decide --database-path <data> --output realm.cut
+   <exports>`. Read the differences and run it again with the code below them.
+8. On every node, run `aruna-doctor realm take --database-path <data> --cut realm.cut`.
+9. Remove `DOCUMENT_SYNC_STORAGE_PATH` from the settings. If `CRAQLE_STORAGE_PATH` is set, let it
+   name an empty folder; it now holds only the search index, which the node builds again.
+10. Start all nodes. Then update `aruna-cli` and Aruna Desktop.
+
+A realm with one node leaves out steps 3 and 4, and `--open-shards` in step 5. If the two settings
+of step 9 named folders elsewhere, pass them to `check` and `migrate` as `--sync-path` and
+`--craqle-path`. The files of steps 6 and 7 hold personal data and sealed secrets, so keep them as
+safe as the nodes. Until somebody writes to the new nodes, the way back is the old release on the
+copies of step 1.
 
 ### Upgrading to a new pinned release
 
