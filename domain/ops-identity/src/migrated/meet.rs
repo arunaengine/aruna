@@ -204,9 +204,8 @@ impl Operation for DroppedRowsOperation {
 }
 
 /// All that the node of `own` writes and deletes to take the `signed` decision, in one transaction.
-/// `found` are the rows of [`DroppedRowsOperation`], and `new_id` makes the ids of announcements. The
-/// realm went on `age_ms` before `now_ms`. If that is some time ago, this node catches up before it
-/// serves, like a restored one.
+/// `found` are the rows of [`DroppedRowsOperation`]. The realm went on `age_ms` before `now_ms`; if
+/// that is some time ago, this node catches up before it serves, like a restored one.
 pub fn take_plan(
     signed: &Signed<RealmDecision>,
     own: &NodePart,
