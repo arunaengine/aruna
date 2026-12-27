@@ -8,6 +8,7 @@ use aruna_core::permission_path::{
 };
 use aruna_core::structs::identity::auth::{PathRestriction, Permission};
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
+use std::borrow::Cow;
 
 pub(super) fn object_range_request(range: s3s::dto::Range) -> ObjectRangeRequest {
     match range {
@@ -37,15 +38,16 @@ pub(super) fn restrictions_reach(
         .filter(|rule| rule.permission == Permission::DENY)
         .map(|rule| bind_wildcards(&rule.pattern, bucket_path))
         .collect();
-    if denies.iter().any(|deny| covers_path(deny, bucket_path)) {
+    // A deny of the bucket's own path alone leaves what lies below it.
+    if (denies.iter()).any(|deny| deny.ends_with("/**") && covers_path(deny, bucket_path)) {
         return false;
     }
     (restrictions.iter())
         .filter(|rule| rule.permission != Permission::DENY)
         .any(|rule| {
             let allow = bind_wildcards(&rule.pattern, bucket_path);
-            pattern_reaches(&allow, bucket_path)
-                && !denies.iter().any(|deny| deny_covers(deny, &allow))
+            pattern_within(&allow, bucket_path)
+                .is_some_and(|scope| !denies.iter().any(|deny| deny_covers(deny, &scope)))
         })
 }
 
@@ -65,9 +67,15 @@ fn deny_covers(deny: &str, allow: &str) -> bool {
         || (literal(allow) && permission_pattern_matches(deny, allow))
 }
 
-fn pattern_reaches(pattern: &str, bucket_path: &str) -> bool {
+/// What `pattern` allows at or below the bucket, with the bucket's own path in place of the part
+/// that matched it unless a `**` there may match deeper; `None` when it does not reach the bucket.
+fn pattern_within<'a>(pattern: &'a str, bucket_path: &str) -> Option<Cow<'a, str>> {
+    let within = |matched: &str, rest: &str| match matched.contains("**") {
+        true => Cow::Borrowed(pattern),
+        false => Cow::Owned(format!("{bucket_path}{rest}")),
+    };
     if permission_pattern_matches(pattern, bucket_path) {
-        return true;
+        return Some(within(pattern, ""));
     }
     let (mut braces, mut bracket, mut escaped) = (0usize, false, false);
     for (index, ch) in pattern.char_indices() {
@@ -83,12 +91,12 @@ fn pattern_reaches(pattern: &str, bucket_path: &str) -> bool {
                 && index + 1 < pattern.len()
                 && permission_pattern_matches(&pattern[..index], bucket_path) =>
             {
-                return true;
+                return Some(within(&pattern[..index], &pattern[index..]));
             }
             _ => {}
         }
     }
-    false
+    None
 }
 
 #[cfg(test)]
@@ -137,6 +145,37 @@ mod tests {
             rule("/r/g/G/data/n1/study/private/**", Permission::DENY),
         ];
         assert!(restrictions_reach(Some(&partial), "/r/g/G/data/n1/study"));
+
+        // The deny of one bucket's folder cancels a wildcard grant there, and nowhere else.
+        let wildcard = [
+            rule("/r/g/G/data/n1/study-*/logs/**", Permission::READ),
+            rule("/r/g/G/data/n1/study-1/logs/**", Permission::DENY),
+        ];
+        assert!(!restrictions_reach(
+            Some(&wildcard),
+            "/r/g/G/data/n1/study-1"
+        ));
+        assert!(restrictions_reach(
+            Some(&wildcard),
+            "/r/g/G/data/n1/study-2"
+        ));
+
+        // A deny of the bucket's own path leaves the files below it readable by name.
+        let exact = [
+            rule("/r/g/G/data/n1/study/results/**", Permission::READ),
+            rule("/r/g/G/data/n1/study", Permission::DENY),
+        ];
+        assert!(restrictions_reach(Some(&exact), "/r/g/G/data/n1/study"));
+        let deeper = [
+            rule("/r/g/G/data/**/logs/**", Permission::READ),
+            rule("/r/g/G/data/n1/study/logs/**", Permission::DENY),
+        ];
+        assert!(restrictions_reach(Some(&deeper), "/r/g/G/data/n1/study"));
+        let only = [
+            rule("/r/g/G/data/n1/study*", Permission::READ),
+            rule("/r/g/G/data/n1/study", Permission::DENY),
+        ];
+        assert!(!restrictions_reach(Some(&only), "/r/g/G/data/n1/study"));
     }
 
     #[test]
