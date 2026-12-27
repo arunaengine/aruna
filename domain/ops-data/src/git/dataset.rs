@@ -10,7 +10,7 @@ use aruna_core::git::{
 };
 use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
-use aruna_core::repo_layout::{Layout, StoredFile, name_stored, unstored_paths};
+use aruna_core::repo_layout::{Layout, StoredFile, name_planned, name_stored, unstored_paths};
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::checksum::Hasher;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
@@ -53,6 +53,8 @@ fn pusher(document: &Document, merge: &PendingMerge) -> AuthContext {
 pub(super) struct PushTarget {
     location: DatasetLocation,
     bucket: Option<BucketInfo>,
+    /// Every file of the commit, looked up only for a check.
+    files: BTreeSet<String>,
     changed: BTreeSet<String>,
     /// Files stored so far, reused when the metadata update is retried.
     stored: BTreeMap<String, StoredFile>,
@@ -62,6 +64,14 @@ impl PushTarget {
     /// The location of this push, for matching pushed paths to stored entities.
     pub(super) fn location(&self) -> &DatasetLocation {
         &self.location
+    }
+
+    /// The graph `jsonld` with its files named as after storing them, which stores nothing.
+    pub(super) fn named(&self, jsonld: &str) -> Result<String, GitError> {
+        let mut value: Value = serde_json::from_str(jsonld).map_err(|_| GitError::Invalid)?;
+        let files = (&self.files, &self.changed);
+        name_planned(&mut value, files, &self.location);
+        Ok(value.to_string())
     }
 }
 
@@ -85,9 +95,24 @@ pub(super) fn target(
         node: node.node(),
         document: document.clone(),
         merge: merge.clone(),
+        planned: false,
+        files: None,
         step: TargetStep::Layout,
         location: None,
         bucket: None,
+    }
+}
+
+/// Like [`target`] for a check that must change nothing: with every file of the commit and without
+/// a bucket, which is not looked for and not made.
+pub(super) fn planned_target(
+    node: &GitNode,
+    document: &Document,
+    merge: &PendingMerge,
+) -> PushTargetOperation {
+    PushTargetOperation {
+        planned: true,
+        ..target(node, document, merge)
     }
 }
 
@@ -96,6 +121,8 @@ pub(super) struct PushTargetOperation {
     node: Option<NodeId>,
     document: Document,
     merge: PendingMerge,
+    planned: bool,
+    files: Option<BTreeSet<String>>,
     step: TargetStep,
     location: Option<DatasetLocation>,
     bucket: Option<BucketInfo>,
@@ -127,6 +154,10 @@ impl Operation for PushTargetOperation {
             }
             TargetStep::Location => {
                 let (chosen, _) = result.child::<(DatasetLocation, bool), GitError>()??;
+                if self.planned {
+                    self.location = Some(chosen);
+                    return Ok(self.diff());
+                }
                 let auth = pusher(&self.document, &self.merge);
                 let check = location::writable(self.node, &auth, &self.document, &chosen);
                 self.location = Some(chosen);
@@ -142,31 +173,44 @@ impl Operation for PushTargetOperation {
                         None
                     }
                 };
-                let merge = &self.merge;
-                let diff = GitEffect::Diff {
-                    document_id: self.document.document_id,
-                    from: (merge.old != ZERO_OID).then(|| merge.old.clone()),
-                    to: merge.new.clone(),
-                };
-                self.step = TargetStep::Diff;
-                Ok(Next::Call(git_call(diff, merge.user_id)))
+                Ok(self.diff())
             }
             TargetStep::Diff => {
                 let GitEvent::Diff(changes) = git_event(result)? else {
                     return Err(GitError::Unavailable);
                 };
-                let changed = (changes.into_iter())
+                let paths = (changes.into_iter())
                     .filter(|change| change.change != FileChangeKind::Deleted)
                     .map(|change| change.path)
                     .collect();
+                if self.planned && self.files.is_none() {
+                    self.files = Some(paths);
+                    return Ok(self.diff());
+                }
                 Ok(Next::Done(Some(PushTarget {
                     location: self.location.take().ok_or(IoError::Unfinished)?,
                     bucket: self.bucket.take(),
-                    changed,
+                    files: self.files.take().unwrap_or_default(),
+                    changed: paths,
                     stored: BTreeMap::new(),
                 })))
             }
         }
+    }
+}
+
+impl PushTargetOperation {
+    /// Asks for the changed files, or first for every file of the commit that a check needs.
+    fn diff(&mut self) -> Next<Option<PushTarget>> {
+        let merge = &self.merge;
+        let every = self.planned && self.files.is_none();
+        let diff = GitEffect::Diff {
+            document_id: self.document.document_id,
+            from: (!every && merge.old != ZERO_OID).then(|| merge.old.clone()),
+            to: merge.new.clone(),
+        };
+        self.step = TargetStep::Diff;
+        Next::Call(git_call(diff, merge.user_id))
     }
 }
 

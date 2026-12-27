@@ -55,7 +55,8 @@ fn open_needs_node() {
     assert_eq!(read.first(), Err(GitError::Unavailable));
 }
 
-// The recording node comes first, then every other holder; none left means unavailable.
+// The recording node comes first, then every holder, this node too: it may hold the version as a
+// member of a distributed bucket. None left means unavailable.
 #[test]
 fn open_tries_holders() {
     let holders = [node(1), node(2), node(3)];
@@ -69,9 +70,23 @@ fn open_tries_holders() {
     assert!(asks_child(&read.first()));
     let none = child(Ok::<Option<StoredObject>, GitError>(None));
     assert!(asks_child(&read.next(none)));
-    assert_eq!(read.sources.len(), 1);
+    let left: Vec<_> = read.sources.iter().map(|(source, _)| *source).collect();
+    assert_eq!(left, [node(1), node(3)]);
+    assert!(asks_child(&read.next(no_stream())));
     assert!(asks_child(&read.next(no_stream())));
     assert_eq!(read.next(no_stream()), Err(GitError::Unavailable));
+}
+
+// This node's version without a known group goes through the read that checks access itself.
+#[test]
+fn unknown_group_read() {
+    let mut own = object(node(1));
+    own.group_id = None;
+    let mut read = open(Some(node(1)), &auth(), &dataset(), &own, &[]);
+    assert!(asks_child(&read.first()));
+    let none = child(Ok::<Option<StoredObject>, GitError>(None));
+    assert!(asks_child(&read.next(none)));
+    assert!(!read.local);
 }
 
 // Content no record or upload names is not found.

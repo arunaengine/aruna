@@ -76,18 +76,18 @@ pub async fn batch(
             output.push(item);
             continue;
         }
-        match drive(
-            git::lfs::inspect(
-                state.get_ctx().node_id(),
-                &auth,
-                id,
-                &object,
-                permission.clone(),
-            ),
-            &state.get_ctx(),
-        )
-        .await
-        {
+        let mut inspect = git::lfs::inspect(
+            state.get_ctx().node_id(),
+            &auth,
+            id,
+            &object,
+            permission.clone(),
+        );
+        // The receive hook asks about every file of a pushed tree, not only about new ones.
+        if body["recorded"] == true {
+            inspect = inspect.recorded();
+        }
+        match drive(inspect, &state.get_ctx()).await {
             Ok(Some(_)) if operation == "upload" => {}
             Ok(None) if operation == "download" => {
                 item["error"] = json!({"code":404,"message":"object not found"});

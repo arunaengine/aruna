@@ -116,7 +116,8 @@ pub fn reduce(records: &[GitRecord], ancestry: &Ancestry) -> (GitState, Vec<(Str
                 if snapshot && digest.is_some() && *digest == state.digest {
                     continue;
                 }
-                let mut applied = false;
+                let mut outdated = false;
+                let mut moved = Vec::new();
                 for update in refs {
                     let current = state.refs.get(&update.name).cloned();
                     let matches = current.as_deref().unwrap_or(ZERO_OID) == update.old;
@@ -133,8 +134,9 @@ pub fn reduce(records: &[GitRecord], ancestry: &Ancestry) -> (GitState, Vec<(Str
                     // Git cannot store `a` next to `a/b`; a clashing new name loses.
                     let clash = current.is_none()
                         && state.refs.keys().any(|name| refs_clash(name, &update.name));
+                    outdated |= !matches && !forward;
                     if (matches || forward) && !clash {
-                        applied = true;
+                        moved.push((&update.name, current));
                         if update.new == ZERO_OID {
                             state.refs.remove(&update.name);
                         } else {
@@ -148,8 +150,16 @@ pub fn reduce(records: &[GitRecord], ancestry: &Ancestry) -> (GitState, Vec<(Str
                         );
                     }
                 }
-                // An outdated snapshot is dropped; the server makes a current one.
-                if snapshot && (applied || refs.is_empty()) {
+                // An outdated snapshot is dropped as a whole; the server makes a current one. With
+                // only `aruna` moved, nothing would ever bring its metadata into `main`.
+                if snapshot && outdated {
+                    for (name, before) in moved {
+                        match before {
+                            Some(before) => state.refs.insert(name.clone(), before),
+                            None => state.refs.remove(name),
+                        };
+                    }
+                } else if snapshot {
                     state.revision = *revision;
                     state.digest = *digest;
                 }
@@ -338,6 +348,47 @@ mod tests {
         assert_eq!(state.refs.len(), 1);
         assert_eq!(state.revision, Some(Ulid::from(6)));
         assert_eq!(state.digest, Some([6; 32]));
+    }
+
+    /// A snapshot that moves `aruna` and `main` together.
+    fn paired(id: u128, (aruna, main): (&str, &str), new: &str, revision: u128) -> GitRecord {
+        let mut both = update(id, "refs/heads/aruna", aruna, new, Some(revision));
+        if let GitChange::Objects { refs, .. } = &mut both.change {
+            refs.push(RefUpdate {
+                name: "refs/heads/main".into(),
+                old: main.into(),
+                new: new.into(),
+            });
+        }
+        both
+    }
+
+    // A client commit that main got first drops the whole snapshot, so a current one follows.
+    #[test]
+    fn snapshot_moves_both() {
+        let records = [
+            paired(10, (ZERO_OID, ZERO_OID), &oid('a'), 5),
+            update(20, "refs/heads/main", &oid('a'), &oid('b'), None),
+            paired(30, (&oid('a'), &oid('a')), &oid('c'), 6),
+        ];
+        let ancestry = Ancestry::from([((oid('b'), oid('c')), false)]);
+        let state = done(&records, &ancestry);
+        assert_eq!(state.refs["refs/heads/main"], oid('b'));
+        assert_eq!(state.refs["refs/heads/aruna"], oid('a'));
+        assert_eq!(state.digest, Some([5; 32]));
+    }
+
+    // A branch below `main/` keeps main away for good, so making the snapshot again cannot help.
+    #[test]
+    fn clash_keeps_snapshot() {
+        let records = [
+            update(10, "refs/heads/main/x", ZERO_OID, &oid('b'), None),
+            paired(20, (ZERO_OID, ZERO_OID), &oid('c'), 5),
+        ];
+        let state = done(&records, &Ancestry::new());
+        assert_eq!(state.refs["refs/heads/aruna"], oid('c'));
+        assert!(!state.refs.contains_key("refs/heads/main"));
+        assert_eq!(state.digest, Some([5; 32]));
     }
 
     #[test]

@@ -507,6 +507,9 @@ pub struct PushRequest {
     pub lfs: Vec<String>,
     /// Files the push changes, checked against other users' LFS locks.
     pub paths: Vec<String>,
+    /// The metadata document as a push to main would change it, judged like a write of it.
+    #[serde(default)]
+    pub graph: Option<String>,
 }
 
 /// A length-prefixed JSON request followed by the raw pack.
@@ -645,7 +648,12 @@ pub fn valid_ref(name: &str, server: bool) -> bool {
         return false;
     };
     let reserved = name == "refs/heads/aruna" || name.starts_with("refs/heads/aruna/");
-    name.len() <= 255
+    // A kept conflict adds `conflicts/` and `/<record id>` to a name that may be full length.
+    let longest = match name.starts_with("refs/conflicts/") {
+        true => 255 + "conflicts/".len() + 1 + ulid::ULID_LEN,
+        false => 255,
+    };
+    name.len() <= longest
         && !short.is_empty()
         && (server || !reserved)
         && !short
@@ -955,6 +963,22 @@ mod tests {
         assert!(valid_ref("refs/heads/aruna", true));
         assert!(!valid_ref("refs/conflicts/heads/main/x", false));
         assert!(valid_ref("refs/conflicts/heads/main/x", true));
+    }
+
+    // The conflict kept for a branch of full length can be discarded and folded.
+    #[test]
+    fn long_conflict_valid() {
+        let branch = format!("heads/{}", "a".repeat(255 - "refs/heads/".len()));
+        assert!(valid_ref(&format!("refs/{branch}"), false));
+        assert!(!valid_ref(&format!("refs/{branch}a"), false));
+        let conflict = format!("refs/conflicts/{branch}/{}", Ulid::from(9));
+        assert!(valid_ref(&conflict, true));
+        let mut discard = push(&conflict, None);
+        if let GitChange::Objects { refs, .. } = &mut discard.change {
+            refs[0].old = "a".repeat(40);
+            refs[0].new = ZERO_OID.into();
+        }
+        assert!(discard.validate());
     }
 
     #[test]

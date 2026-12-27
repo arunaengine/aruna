@@ -22,6 +22,7 @@ use super::access::{Repository, RepositoryOperation};
 use super::calls::{
     push_key_answer, push_key_call, sequence_answer, sequence_call, served_answer, served_call,
 };
+use super::pending::{assess_answer, assess_call};
 use super::publish::PublishRecordOperation;
 use super::state::reduce;
 use super::{GitError, objects, records};
@@ -87,6 +88,7 @@ enum AcceptStep {
     Scan,
     Served,
     Copy,
+    Assess,
     Sequence,
     Publish,
 }
@@ -124,6 +126,12 @@ impl Operation for AcceptPushOperation {
                 let valid = self.asked.take().ok_or(IoError::Unfinished)?;
                 self.keep(copy, valid)?;
                 self.next_object()
+            }
+            AcceptStep::Assess => {
+                let jsonld = self.request.graph.take().ok_or(IoError::Unfinished)?;
+                assess_answer(result, self.id, &jsonld)?;
+                self.step = AcceptStep::Sequence;
+                Ok(Next::Call(sequence_call()))
             }
             AcceptStep::Sequence => self.publish(Some(sequence_answer(result)?)),
             AcceptStep::Publish => Ok(Next::Done(result.child::<GitRecord, GitError>()??)),
@@ -211,6 +219,11 @@ impl AcceptPushOperation {
         });
         if self.merge.is_none() {
             return self.publish(None);
+        }
+        if let Some(jsonld) = &self.request.graph {
+            let document = self.document.as_ref().ok_or(IoError::Unfinished)?;
+            self.step = AcceptStep::Assess;
+            return Ok(Next::Call(assess_call(self.node, document, jsonld)));
         }
         self.step = AcceptStep::Sequence;
         Ok(Next::Call(sequence_call()))
@@ -388,7 +401,10 @@ fn objects_in(pack: &[u8]) -> u32 {
 mod tests {
     use super::super::testing::{answered, asks_child, asks_store, auth, child, dataset, node};
     use super::*;
+    use crate::metadata::profile::rules::stale_status;
+    use crate::metadata::profile::validation::MetadataProfilePreview;
     use aruna_core::git::{GitAnswer, encode_push};
+    use aruna_core::metadata::MetadataError;
 
     #[test]
     fn body_roundtrip() {
@@ -400,6 +416,7 @@ mod tests {
             }],
             lfs: vec!["b".repeat(64)],
             paths: vec!["isa.investigation.xlsx".into()],
+            graph: Some("{}".into()),
         };
         let body = encode_push(&request, b"PACK\0\0\0\x02\0\0\0\x03rest").expect("encodes");
         let (decoded, pack) = decode(Bytes::from(body)).expect("decodes");
@@ -426,6 +443,7 @@ mod tests {
                 refs,
                 lfs,
                 paths: Vec::new(),
+                graph: None,
             },
             pack: Some(Bytes::new()),
             open: None,
@@ -468,15 +486,37 @@ mod tests {
         assert_eq!(accept.step, AcceptStep::Publish);
     }
 
+    fn main_update() -> RefUpdate {
+        RefUpdate {
+            name: "refs/heads/main".into(),
+            ..update(ZERO_OID)
+        }
+    }
+
+    // Metadata the document refuses refuses the push before it is recorded.
+    #[test]
+    fn invalid_push_refused() {
+        let judged = |verdict: Result<MetadataProfilePreview, MetadataError>| {
+            let mut accept = pushing(vec![main_update()], Vec::new());
+            accept.request.graph = Some("{}".to_string());
+            accept.next(scanned()).unwrap();
+            assert!(asks_child(&accept.next(no_served())));
+            assert_eq!(accept.step, AcceptStep::Assess);
+            accept.next(child(verdict))
+        };
+        let refused = judged(Err(MetadataError::ProfileValidation(Vec::new())));
+        assert!(matches!(refused, Err(GitError::Refused(_))));
+        let accepted = MetadataProfilePreview {
+            status: stale_status(dataset().document_id, "test"),
+            structural_violations: Vec::new(),
+        };
+        assert!(asks_store(&judged(Ok(accepted))));
+    }
+
     // A push to main takes its place in the merge order before it is recorded.
     #[test]
     fn main_push_ordered() {
-        let main = RefUpdate {
-            name: "refs/heads/main".into(),
-            old: ZERO_OID.into(),
-            new: "a".repeat(40),
-        };
-        let mut accept = pushing(vec![main], Vec::new());
+        let mut accept = pushing(vec![main_update()], Vec::new());
         accept.next(scanned()).unwrap();
         assert!(asks_store(&accept.next(no_served())));
         assert_eq!(accept.step, AcceptStep::Sequence);

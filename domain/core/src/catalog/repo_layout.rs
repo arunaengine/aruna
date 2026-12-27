@@ -6,6 +6,7 @@ use crate::structs::storage::data::identity::{
     CONTENT_URL, DataEntity, LOCAL_PATH, LOCAL_PATH_IRI, ObjectLocation, content_id,
     ensure_local_term, local_paths, normalized_id, text_values,
 };
+use crate::structs::storage::dataset_location::DatasetLocation;
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -248,6 +249,29 @@ pub fn name_stored(document: &mut Value, stored: &BTreeMap<String, StoredFile>) 
         ensure_local_term(document);
     }
     changed
+}
+
+/// Names those `files` of a commit that are new or `changed` as [`name_stored`] would in
+/// `location`, so that metadata can be judged before. Content hash and size are placeholders, and
+/// any other stored file keeps its entity, so no valid metadata looks refused.
+pub fn name_planned(
+    document: &mut Value,
+    (files, changed): (&BTreeSet<String>, &BTreeSet<String>),
+    location: &DatasetLocation,
+) {
+    let planned = unstored_paths(document, changed).into_iter();
+    let planned = planned.filter(|path| files.contains(path)).map(|path| {
+        let file = StoredFile {
+            hash: *blake3::hash(path.as_bytes()).as_bytes(),
+            location: ObjectLocation {
+                bucket: location.bucket.clone(),
+                key: location.key(&path),
+            },
+            size: 1,
+        };
+        (path, file)
+    });
+    name_stored(document, &planned.collect());
 }
 
 /// The Git copy of a graph: stored entities get their repository path as `@id` and lose
@@ -601,6 +625,38 @@ mod tests {
         );
         let text = crate_value.to_string();
         validate(Some(text.as_bytes())).expect("normalized crate stays valid");
+    }
+
+    // New and changed files of the commit are named where they will lie; the others stay.
+    #[test]
+    fn names_planned_files() {
+        let stored = |name: &str, hash| {
+            json!({"@id": content_id([hash; 32]), "@type": "File",
+                "contentUrl": format!("s3://older/{name}"), "localPath": name})
+        };
+        let kept = stored("data/kept.csv", 1);
+        let files = vec![
+            json!({"@id": "data/a.csv", "@type": "File"}),
+            json!({"@id": "data/gone.csv", "@type": "File"}),
+            kept.clone(),
+            stored("data/new.csv", 2),
+        ];
+        let parts = json!([{"@id": "data/a.csv"}, {"@id": "data/gone.csv"}]);
+        let mut crate_value = document(parts, files);
+        let location = DatasetLocation::new("datasets-g", "doc").unwrap();
+        let commit = ["data/a.csv", "data/kept.csv", "data/new.csv"];
+        let changed = ["data/a.csv", "data/new.csv"].map(String::from).into();
+        let commit = commit.map(String::from).into();
+        name_planned(&mut crate_value, (&commit, &changed), &location);
+        let graph = &crate_value["@graph"];
+        assert_eq!(graph[2]["contentUrl"], "s3://datasets-g/doc/data/a.csv");
+        assert_eq!(graph[2]["localPath"], "data/a.csv");
+        assert_eq!(graph[2]["contentSize"], "1");
+        assert_eq!(graph[3]["@id"], "data/gone.csv");
+        assert_eq!(graph[4], kept);
+        // A changed file gets the size and the place that storing it brings.
+        assert_eq!(graph[5]["contentSize"], "1");
+        assert_eq!(graph[5]["contentUrl"], "s3://datasets-g/doc/data/new.csv");
     }
 
     #[test]

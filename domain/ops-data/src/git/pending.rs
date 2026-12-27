@@ -7,6 +7,9 @@ use super::dataset::{self, PushTarget};
 use super::snapshot::held_refresh;
 use super::{GitError, records};
 use crate::metadata::deletion_guard::metadata_call;
+use crate::metadata::profile::validation::{
+    MetadataProfilePreview, ProfileAssessOperation, submission_verdict,
+};
 use crate::metadata::record_reads::DocumentRecordOperation;
 use crate::metadata::update_document::{
     UpdateDocumentConfig, UpdateDocumentError, UpdateDocumentOperation,
@@ -15,6 +18,7 @@ use crate::metadata::update_entry::UpdateEntryOperation;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::StorageReadError;
 use aruna_core::git::{GitEffect, GitEvent, GitNode, PENDING, PendingMerge, ZERO_OID};
+use aruna_core::id::NodeId;
 use aruna_core::metadata::api::UpdateDocumentMutation;
 use aruna_core::metadata::{MetadataEffect, MetadataError, MetadataEvent};
 use aruna_core::operation::Operation;
@@ -225,6 +229,50 @@ impl ApplyPendingOperation {
     }
 }
 
+/// Asks for the verdict that a write of `jsonld` to the document would get.
+pub(super) fn assess_call(node: Option<NodeId>, document: &Document, jsonld: &str) -> IoCall {
+    let (id, group_id) = (document.document_id, document.group_id);
+    IoCall::child(ProfileAssessOperation::write(
+        node,
+        id,
+        group_id,
+        jsonld.to_string(),
+    ))
+}
+
+/// The answer of an [`assess_call`]: a verdict refuses the metadata, a failure is tried again.
+pub(super) fn assess_answer(result: IoResult, id: Ulid, jsonld: &str) -> Result<(), GitError> {
+    let assessed = result.child::<MetadataProfilePreview, MetadataError>()?;
+    match submission_verdict(assessed, id, jsonld) {
+        Ok(_) => Ok(()),
+        Err(error) if is_final(&error) => Err(GitError::Refused(error.to_string())),
+        Err(_) => Err(GitError::Unavailable),
+    }
+}
+
+/// Only a verdict on the merged crate itself is final; anything else is retried.
+fn is_final(error: &MetadataError) -> bool {
+    let verdict = matches!(
+        error,
+        MetadataError::InvalidInput(_)
+            | MetadataError::Validation(_)
+            | MetadataError::ProfileValidation(_)
+    );
+    verdict && !error.is_transient()
+}
+
+/// Whether the document would take the metadata of `merge`; changes nothing in it.
+pub(super) fn check_merge(
+    node: &GitNode,
+    document: &Document,
+    merge: PendingMerge,
+) -> ApplyMergeOperation {
+    ApplyMergeOperation {
+        checking: true,
+        ..apply_merge(node, document, merge)
+    }
+}
+
 /// Merges the values `merge` changed onto the current graph. The update is planned against
 /// the exact graph version it was merged with, so a concurrent or late edit is never removed.
 fn apply_merge(node: &GitNode, document: &Document, merge: PendingMerge) -> ApplyMergeOperation {
@@ -232,6 +280,7 @@ fn apply_merge(node: &GitNode, document: &Document, merge: PendingMerge) -> Appl
         node: node.clone(),
         document: document.clone(),
         merge,
+        checking: false,
         step: MergeStep::Target,
         target: None,
         attempts: 0,
@@ -242,10 +291,12 @@ fn apply_merge(node: &GitNode, document: &Document, merge: PendingMerge) -> Appl
 }
 
 #[derive(Debug, PartialEq)]
-struct ApplyMergeOperation {
+pub(super) struct ApplyMergeOperation {
     node: GitNode,
     document: Document,
     merge: PendingMerge,
+    /// Stops at the verdict on the merged metadata, before anything is stored.
+    checking: bool,
     step: MergeStep,
     target: Option<PushTarget>,
     attempts: usize,
@@ -262,6 +313,7 @@ enum MergeStep {
     Target,
     Export,
     Merge,
+    Assess,
     Store,
     Update,
 }
@@ -272,7 +324,11 @@ impl Operation for ApplyMergeOperation {
 
     fn first(&mut self) -> MergeTurn {
         self.node.node().ok_or(GitError::Unavailable)?;
-        let target = dataset::target(&self.node, &self.document, &self.merge);
+        let find = match self.checking {
+            true => dataset::planned_target,
+            false => dataset::target,
+        };
+        let target = find(&self.node, &self.document, &self.merge);
         Ok(Next::Call(IoCall::child(target)))
     }
 
@@ -306,11 +362,19 @@ impl Operation for ApplyMergeOperation {
             MergeStep::Merge => match git_event(result)? {
                 GitEvent::MetadataMerged(Ok(merged)) => {
                     self.merged = merged;
-                    self.store_files()
+                    match self.checking {
+                        true => self.assess(),
+                        false => self.store_files(),
+                    }
                 }
                 GitEvent::MetadataMerged(Err(error)) => Err(GitError::Refused(error)),
                 _ => Err(GitError::Unavailable),
             },
+            MergeStep::Assess => {
+                let jsonld = self.merged.take().ok_or(IoError::Unfinished)?;
+                assess_answer(result, self.document.document_id, &jsonld)?;
+                Ok(Next::Done(()))
+            }
             MergeStep::Store => {
                 let (target, stored) = result.child::<dataset::StoredFiles, GitError>()??;
                 self.target = Some(target);
@@ -319,12 +383,9 @@ impl Operation for ApplyMergeOperation {
             MergeStep::Update => match result.child::<Document, UpdateDocumentError>()? {
                 Ok(_) => Ok(Next::Done(())),
                 Err(UpdateDocumentError::GraphChanged) => self.export(),
-                // Only a verdict on the merged crate itself is final; anything else is retried.
-                Err(UpdateDocumentError::MetadataError(
-                    error @ (MetadataError::InvalidInput(_)
-                    | MetadataError::Validation(_)
-                    | MetadataError::ProfileValidation(_)),
-                )) if !error.is_transient() => Err(GitError::Refused(error.to_string())),
+                Err(UpdateDocumentError::MetadataError(error)) if is_final(&error) => {
+                    Err(GitError::Refused(error.to_string()))
+                }
                 Err(error) => {
                     let document_id = self.document.document_id;
                     warn!(%document_id, %error, "Pushed metadata waits");
@@ -345,6 +406,20 @@ impl ApplyMergeOperation {
         Ok(Next::Call(metadata_call(MetadataEffect::ExportVersioned {
             graph_iri: self.document.graph_iri.clone(),
         })))
+    }
+
+    fn assess(&mut self) -> MergeTurn {
+        let Some(jsonld) = self.merged.take() else {
+            return Ok(Next::Done(()));
+        };
+        let jsonld = match &self.target {
+            Some(target) => target.named(&jsonld)?,
+            None => jsonld,
+        };
+        self.step = MergeStep::Assess;
+        let assess = assess_call(self.node.node(), &self.document, &jsonld);
+        self.merged = Some(jsonld);
+        Ok(Next::Call(assess))
     }
 
     /// Pushed files are stored and named by content even when no metadata changed.
@@ -535,6 +610,29 @@ mod tests {
         let refused = ran(GitEvent::MetadataMerged(Err("conflict".to_string())));
         let expected = GitError::Refused("conflict".to_string());
         assert_eq!(merging().next(refused), Err(expected));
+    }
+
+    fn refused() -> IoResult {
+        let error = MetadataError::ProfileValidation(Vec::new());
+        child(Err::<MetadataProfilePreview, _>(error))
+    }
+
+    // A check ends at the verdict on the merged metadata, before a file is stored.
+    #[test]
+    fn check_stops_early() {
+        let check = || {
+            let mut run = merging();
+            run.checking = true;
+            let merged = ran(GitEvent::MetadataMerged(Ok(Some("{}".to_string()))));
+            assert!(asks_child(&run.next(merged)));
+            assert_eq!(run.step, MergeStep::Assess);
+            run
+        };
+        assert!(matches!(check().next(refused()), Err(GitError::Refused(_))));
+        // A Profile that cannot be read now is no verdict.
+        let busy = MetadataError::Backend("busy".to_string());
+        let busy = child(Err::<MetadataProfilePreview, _>(busy));
+        assert_eq!(check().next(busy), Err(GitError::Unavailable));
     }
 
     // A graph that moved is merged again, and only a few times.
