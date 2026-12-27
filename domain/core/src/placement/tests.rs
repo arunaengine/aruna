@@ -754,6 +754,32 @@ fn missing_activation_fails() {
     );
 }
 
+// A new strategy starts while a server is being emptied, since nobody held its shards before.
+#[test]
+fn strategy_starts_draining() {
+    let (mut config, placement) = config_and_placement();
+    config.strategies[0].replica_count = None;
+    for seed in 1..=4u8 {
+        config.placement_map.push(NodePlacementEntry {
+            node_id: node(seed),
+            location: String::new(),
+            weight: crate::structs::placement::record::DEFAULT_NODE_WEIGHT,
+            full: false,
+            draining: seed == 1,
+            labels: std::collections::BTreeMap::new(),
+        });
+    }
+    config.snapshot_candidate_map();
+    let mut before = config.clone();
+    before.placement_activations.clear();
+    assert!(is_draining_holder(&before, &placement, node(1)));
+    assert_eq!(first_draining_change(&before, &config), None);
+
+    // Before the first map every server resolves from the settings, so that one held the shard.
+    before.candidate_maps.clear();
+    assert!(first_draining_change(&before, &config).is_some());
+}
+
 #[test]
 fn empty_shard_newest() {
     // The guard validates the map a future activation would pin, not the

@@ -678,7 +678,11 @@ pub fn first_draining_change(
                     strategy_id: strategy.strategy_id,
                     shard,
                 };
-                if is_draining_holder(pre, &placement, node_id)
+                // With a candidate map, nobody held a shard before its first activation.
+                let held = pre.candidate_maps.is_empty()
+                    || pre.activation(&strategy.strategy_id, shard).is_some();
+                if held
+                    && is_draining_holder(pre, &placement, node_id)
                     && !is_draining_holder(post, &placement, node_id)
                 {
                     return Some((node_id, placement));
