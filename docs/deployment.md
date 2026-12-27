@@ -1273,7 +1273,8 @@ the fault:
 
 | Body | Meaning |
 | --- | --- |
-| `storage refuses writes after a failed flush or sync; restart the node` | The database could not write, for example on a full disk, and refuses every later write. |
+| `storage refuses writes after a failed flush or sync; restart the node` | The database could not write and refuses every later write. |
+| `storage refuses writes since the disk is full; free some space, then restart the node` | The same, because the disk was full. |
 | `storage worker stuck in one call for <n> s; restart the node` | One database call has not returned for 10 minutes, for example because the disk hangs or because a failed flush blocks every write behind it. |
 | `storage worker dead` | The storage thread ended; the node can neither read nor write. |
 
@@ -1414,6 +1415,8 @@ require workflows). Node operators can hard-disable features per node with `ARUN
 1. Mint a one-time server onboarding secret as a realm admin in the portal or via the API.
 2. On the new node with an empty `DATABASE_DIR`, set `ONBOARDING_SECRET=<secret>` plus optional
    `ARUNA_NODE_LOCATION`, `ARUNA_NODE_WEIGHT`, and `ARUNA_NODE_LABELS` (`k=v,...`) before boot.
+   The realm keeps the location and labels of the first try, also when the join is repeated. An
+   administrator changes them later in the placement settings of the realm.
 3. Start the node, wait for sync to complete, and remove `ONBOARDING_SECRET` from `aruna.env` once
    it has joined.
 

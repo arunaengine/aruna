@@ -136,7 +136,7 @@ fn possible_send_stops() {
         operation.first().unwrap();
         assert!(matches!(
             operation.next(failed_answer(node(1), error)),
-            Err(HolderWriteError::Undeliverable(detail)) if detail.contains("refusing to replay")
+            Err(HolderWriteError::Uncertain(detail)) if detail.contains("refusing to replay")
         ));
         assert!(!operation.remaining.is_empty());
     }

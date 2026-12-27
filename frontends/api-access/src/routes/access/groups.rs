@@ -369,7 +369,9 @@ realm's per-user group quota, from which WRITE on the realm group-admin path exe
 
 **Limits**
 - The name is trimmed and must be 1 to 256 bytes.
-- Names need not be unique."#,
+- Names need not be unique.
+- Only an account of this realm can own a group. A login of another realm that is linked to none is
+  refused."#,
     request_body(
         content = CreateGroupRequest,
         description = "Display name for the new group. It is stored as given and need not be unique.",
@@ -411,7 +413,7 @@ realm's per-user group quota, from which WRITE on the realm group-admin path exe
             })
         ),
         (status = 400, description = "Malformed request body, or a name that is empty, blank or longer than 256 bytes once trimmed; the name is checked here, so a user node refuses it without forwarding", body = ErrorResponse),
-        (status = 403, description = "Token belongs to another realm, or is path-restricted", body = ErrorResponse),
+        (status = 403, description = "Token belongs to another realm or is path-restricted, or the caller is an account of another realm", body = ErrorResponse),
         (status = 409, description = "The caller's group quota is exhausted, or a concurrent create conflicted; the latter is retryable unchanged", body = ErrorResponse),
         (status = 503, description = "No eligible realm peer accepted the create forwarded from a user node; retryable, the response carries Retry-After", body = ErrorResponse)
     ),
@@ -528,6 +530,7 @@ pub async fn create_group(
             ServerError::Conflict("concurrent group creation conflict; retry".to_string())
         }
         CreateGroupError::InvalidDisplayName => ServerError::BadRequest,
+        CreateGroupError::ForeignOwner => ServerError::Forbidden,
         other => ServerError::InternalError(other.into()),
     })?;
     create_span.record("group_id", field::display(result.0.group_id));

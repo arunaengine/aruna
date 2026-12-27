@@ -9,7 +9,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use aruna_core::telemetry::{LatencyAggregator, duration_ms};
-use commonstorage::{Database, Error};
+use commonstorage::{Database, Error, ErrorKind};
 use tokio::sync::Notify;
 use tracing::error;
 
@@ -41,6 +41,11 @@ pub(super) fn record_storage_call(
     }
 }
 
+tokio::task_local! {
+    /// Set once storage left a call of the watched request without an answer.
+    pub(super) static UNANSWERED: Arc<AtomicBool>;
+}
+
 #[derive(Debug, Default)]
 pub(super) struct StorageMetrics {
     pub(super) requests_total: AtomicU64,
@@ -53,6 +58,8 @@ pub(super) struct StorageMetrics {
     pub(super) channel_closed: Arc<AtomicBool>,
     /// Latched once the database refuses writes until it reopens, as after a failed commit.
     pub(super) writes_refused: AtomicBool,
+    /// Whether a write found the disk full and none was stored since.
+    pub(super) disk_full: AtomicBool,
     /// Latched once the node found a sync database of an earlier release beside its own.
     pub(super) old_stores: AtomicBool,
     pub(super) call_clock: CallClock,
@@ -76,8 +83,11 @@ pub(super) struct StorageMetrics {
 }
 
 impl StorageMetrics {
-    /// Latches the refusal once `database` takes no writes after `error`; others change nothing.
+    /// Latches the refusal once `database` takes no writes after `error`, and notes a full disk.
     pub(super) fn refuse_writes(&self, database: &Database, error: &Error) {
+        if error.kind() == ErrorKind::OutOfSpace {
+            self.disk_full.store(true, Ordering::Relaxed);
+        }
         if database.is_refused() && !self.writes_refused.swap(true, Ordering::Relaxed) {
             error!(
                 event = "storage.writes.refused",
@@ -87,13 +97,34 @@ impl StorageMetrics {
         }
     }
 
+    /// Notes a stored write, which a full disk would have refused.
+    pub(super) fn note_stored(&self) {
+        if self.disk_full.load(Ordering::Relaxed) {
+            self.disk_full.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Why storage takes no writes; its reads go on.
+    pub(super) fn refused(&self) -> Option<StorageFault> {
+        let disk_full = self.disk_full.load(Ordering::Relaxed);
+        match self.writes_refused.load(Ordering::Relaxed) {
+            true if disk_full => Some(StorageFault::DiskFull),
+            true => Some(StorageFault::WritesRefused),
+            false => disk_full.then_some(StorageFault::SpaceNeeded),
+        }
+    }
+
     /// Reads flags only, so a probe never waits for the storage thread or the disk.
     pub(super) fn fault_at(&self, now: Instant) -> Option<StorageFault> {
         if self.channel_closed.load(Ordering::Relaxed) {
             return Some(StorageFault::WorkerDead);
         }
-        if self.writes_refused.load(Ordering::Relaxed) {
-            return Some(StorageFault::WritesRefused);
+        // A database that goes on once some space is free needs no restart.
+        if let Some(refused) = self
+            .refused()
+            .filter(|fault| *fault != StorageFault::SpaceNeeded)
+        {
+            return Some(refused);
         }
         if self.old_stores.load(Ordering::Relaxed) {
             return Some(StorageFault::OldStores);
@@ -112,6 +143,18 @@ pub enum StorageFault {
     WorkerDead,
     #[error("storage refuses writes after a failed flush or sync; restart the node")]
     WritesRefused,
+    #[error(
+        "storage refuses writes since the disk is full; free some space, then restart the node"
+    )]
+    DiskFull,
+    /// The database goes on by itself once a write fits again.
+    #[error("storage takes no writes while the disk is full; free some space, then try again")]
+    SpaceNeeded,
+    /// Only the fault of one request; the storage itself may work.
+    #[error(
+        "storage did not answer in time; a change may have been stored, so look before you repeat it"
+    )]
+    Unanswered,
     #[error("storage worker stuck in one call for {} s; restart the node", .0.as_secs())]
     WorkerStuck(Duration),
     #[error(

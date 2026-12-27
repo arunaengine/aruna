@@ -59,6 +59,7 @@ impl FjallStorage {
         match tx.commit() {
             Ok(()) => {
                 Span::current().record("commit_ms", duration_ms(commit_started.elapsed()));
+                self.metrics.note_stored();
                 Ok(())
             }
             Err(error) if error.is_conflict() => {

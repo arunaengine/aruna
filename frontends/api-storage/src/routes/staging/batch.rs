@@ -140,7 +140,7 @@ route, and sending `prefixes` additionally requires READ on the group's data pat
     responses(
         (
             status = 200,
-            description = "One result per staged object plus one per prefix that could not be expanded, in that order",
+            description = "One result per staged object plus one per prefix that could not be expanded, also one that is not a confined relative path, in that order",
             body = StageBatchResponse,
             example = json!({
                 "results": [
@@ -158,7 +158,7 @@ route, and sending `prefixes` additionally requires READ on the group's data pat
                 ]
             })
         ),
-        (status = 400, description = "Malformed body, the group or connector id does not parse, `node_id` names another node, a prefix is not a confined relative path, or the batch would exceed 1000 objects", body = ErrorResponse),
+        (status = 400, description = "Malformed body, the group or connector id does not parse, `node_id` names another node, or the batch would exceed 1000 objects", body = ErrorResponse),
         (status = 403, description = "Token from another realm, or prefixes were given and the caller has no READ on the group's data path", body = ErrorResponse),
         (status = 501, description = "The `sync` strategy is declared but not implemented", body = ErrorResponse)
     ),

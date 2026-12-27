@@ -43,6 +43,8 @@ for.
 - `downloads` are remote versions a folder has decided to fetch but has not written to disk yet.
 - A `running` upload is being pulled by its realm node; `bytes_done` counts the bytes that node has
   received so far. Queued, retrying and failed uploads and all downloads report 0.
+- A download is `queued` or `failed` and names no next attempt. `attempts` counts the tries of a
+  retrying or running upload; a failed upload reports 0.
 - The list is node-local and answers while the realm is unreachable."#,
     responses(
         (status = 200, description = "The uploads not yet pulled and the downloads not yet written", body = DeviceTransferList,
@@ -66,11 +68,10 @@ for.
                     "path": "notes/reads.fastq",
                     "bucket": "lab-data",
                     "key": "ada/notes/reads.fastq",
-                    "state": "running",
+                    "state": "queued",
                     "bytes_total": 1048576,
                     "bytes_done": 0,
-                    "attempts": 1,
-                    "next_attempt_ms": 1775748191000_i64
+                    "attempts": 0
                 }],
             })),
         (status = 404, description = "This node is not a user node and serves no device plane", body = ErrorResponse),

@@ -3,11 +3,13 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{backend_key, record_writes};
+use crate::groups::fence::group_fence_key;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::keyspaces::STORAGE_BACKEND_KEYSPACE;
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::values;
+use aruna_core::structs::identity::group_delete::{GroupWriteError, check_group_write};
 use aruna_core::structs::storage::group_backend::GroupStorage;
 use aruna_core::types::GroupId;
 use std::time::{Duration, SystemTime};
@@ -20,6 +22,8 @@ pub enum SetDisabledError {
     StorageError(#[from] StorageError),
     #[error(transparent)]
     Conversion(#[from] ConversionError),
+    #[error(transparent)]
+    GroupWrite(#[from] GroupWriteError),
     #[error("storage backend not found")]
     NotFound,
     #[error("SetDisabled failed")]
@@ -64,6 +68,7 @@ impl SetDisabledOperation {
     fn handle_record(
         &mut self,
         value: Option<aruna_core::types::Value>,
+        fence: Option<aruna_core::types::Value>,
     ) -> Result<Next<GroupStorage>, SetDisabledError> {
         let record = value
             .map(|value| GroupStorage::from_bytes(value.as_ref()))
@@ -72,6 +77,10 @@ impl SetDisabledOperation {
             .ok_or(SetDisabledError::NotFound)?;
         if record.disabled == self.disabled {
             return Ok(Next::Done(record));
+        }
+        // A group that is being deleted confirmed that no storage of it takes writes.
+        if !self.disabled {
+            check_group_write(fence.as_deref())?;
         }
 
         // The stamp is what removal waits on: a writer that resolved the
@@ -101,13 +110,14 @@ impl Operation for SetDisabledOperation {
 
     fn first(&mut self) -> Result<Next<GroupStorage>, SetDisabledError> {
         let row = (STORAGE_BACKEND_KEYSPACE, backend_key(self.backend_id));
-        Ok(Next::Call(IoCall::Read(vec![row])))
+        let fence = group_fence_key(self.group_id);
+        Ok(Next::Call(IoCall::Read(vec![row, fence])))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<GroupStorage>, SetDisabledError> {
         let Some(updated) = self.updated.take() else {
-            let [value] = values::<1>(result)?;
-            return self.handle_record(value);
+            let [value, fence] = values::<2>(result)?;
+            return self.handle_record(value, fence);
         };
         result.done()?;
         Ok(Next::Done(updated))
@@ -120,6 +130,9 @@ mod pure_tests {
     use aruna_core::calls::{IoCall, IoResult, Next};
     use aruna_core::keyspaces::{BACKEND_INDEX_KEYSPACE, STORAGE_BACKEND_KEYSPACE};
     use aruna_core::operation::{Operation, TransactionMode};
+    use aruna_core::structs::identity::group_delete::{
+        GroupDeletePhase, GroupDeleteRecord, GroupWriteError,
+    };
     use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage};
     use std::collections::HashMap;
     use std::time::SystemTime;
@@ -154,7 +167,7 @@ mod pure_tests {
     }
 
     fn read_result(stored: GroupStorage) -> IoResult {
-        IoResult::Values(vec![Some(stored.to_bytes().unwrap().into())])
+        IoResult::Values(vec![Some(stored.to_bytes().unwrap().into()), None])
     }
 
     /// Answers the write and returns the output.
@@ -220,6 +233,24 @@ mod pure_tests {
         let mut operation = reading(group_id, false);
         operation.next(read_result(record(group_id, true))).unwrap();
         assert!(!written(&mut operation).disabled);
+    }
+
+    #[test]
+    fn frozen_enable_refused() {
+        let plan = crate::testing::GroupSeed::new(&[1]).plan;
+        let group_id = plan.group_id;
+        let fence = GroupDeleteRecord {
+            plan,
+            phase: GroupDeletePhase::Preparing,
+            deleted_by: None,
+            event: None,
+        };
+        let stored = record(group_id, true).to_bytes().unwrap().into();
+        let rows = vec![Some(stored), Some(fence.to_bytes().unwrap().into())];
+        assert_eq!(
+            reading(group_id, false).next(IoResult::Values(rows)),
+            Err(SetDisabledError::GroupWrite(GroupWriteError::Frozen))
+        );
     }
 
     #[test]

@@ -580,10 +580,11 @@ pub(super) fn load_oidc_providers(
         return Ok(Vec::new());
     };
 
+    let mut seen = BTreeSet::new();
     provider_ids
         .split(',')
         .map(str::trim)
-        .filter(|provider_id| !provider_id.is_empty())
+        .filter(|provider_id| !provider_id.is_empty() && seen.insert(*provider_id))
         .map(|provider_id| {
             let env_prefix = provider_id.to_ascii_uppercase().replace('-', "_");
             Ok(OidcProviderConfig {

@@ -121,7 +121,8 @@ surface never confirms that somebody else's job exists.
 - `scope=family` pages the request family the alias resolves to; `scope=submission` also pages the
   idempotency conflicts of the same submission, each record marked with `conflicting_family`.
 - Every alternative execution and every output any partition produced is listed, not only the
-  canonical one: at-least-once execution means duplicates are normal and stay auditable forever.
+  canonical one: at-least-once execution means duplicates are normal. They stay auditable until the
+  retention of the job ends.
 - Records are projected, never returned raw: signatures, envelopes and the node identities of
   publishers, schedulers and executors are omitted.
 - `conflicts` lists records refused under a key another record already held and is reported with
@@ -195,6 +196,7 @@ surface never confirms that somebody else's job exists.
         (status = 400, description = "Unknown `scope`, a cursor that is not a record key of this log, or a `limit` outside 1..=64", body = ErrorResponse),
         (status = 403, description = "The token is path-restricted or belongs to another realm", body = ErrorResponse),
         (status = 404, description = "Unknown, unparseable or foreign job id, or a responder that never held the family; page the node that accepted the submission", body = ErrorResponse),
+        (status = 410, description = "The job's records were pruned on this node after its retention", body = ErrorResponse),
         (status = 503, description = "The log could not be reduced here; retryable, the caller may page again", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))

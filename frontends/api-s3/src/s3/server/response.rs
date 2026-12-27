@@ -64,6 +64,19 @@ pub(super) fn long_expiry_response() -> Result<HttpResponse, HttpError> {
     .map_err(|error| HttpError::from_std_error(Box::new(error)))
 }
 
+/// Names the `fault` of the storage that let a write fail. Clients repeat a 503 as they do a 500.
+pub(super) fn name_fault(
+    method: &Method,
+    fault: impl std::fmt::Display,
+    response: &mut HttpResponse,
+) {
+    let failed = response.status() == StatusCode::INTERNAL_SERVER_ERROR
+        && !matches!(*method, Method::GET | Method::HEAD);
+    if failed && let Ok(refused) = s3_error!(ServiceUnavailable, "{}", fault).to_http_response() {
+        *response = refused;
+    }
+}
+
 pub(super) fn slow_down_response(retry_after: u64) -> HttpResponse {
     const SLOW_DOWN_BODY: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>SlowDown</Code><Message>Reduce your request rate.</Message></Error>";
     let mut response = http::Response::builder()
@@ -280,6 +293,27 @@ mod tests {
             response.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
             "etag"
         );
+    }
+
+    // Only a write is told so: a read that failed has another cause.
+    #[test]
+    fn failed_write_named() {
+        let answer = |method: Method, error: s3s::S3Error| {
+            let mut response = error.to_http_response().unwrap();
+            name_fault(&method, "the disk is full", &mut response);
+            response.status()
+        };
+        let failed = || s3_error!(InternalError);
+        assert_eq!(
+            answer(Method::PUT, failed()),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            answer(Method::GET, failed()),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let missing = s3_error!(NoSuchKey);
+        assert_eq!(answer(Method::PUT, missing), StatusCode::NOT_FOUND);
     }
 
     #[test]

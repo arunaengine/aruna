@@ -300,7 +300,7 @@ impl ProviderWrite {
                 if !document.oidc_providers.iter().any(|p| p.id == *id) {
                     return Err(SetProviderError::UnknownProvider);
                 }
-                if document.oidc_providers.len() == 1 {
+                if document.oidc_providers.iter().all(|p| p.id == *id) {
                     return Err(SetProviderError::LastProvider);
                 }
                 AdminDocumentOperation::OidcProviderRemoved {
@@ -586,6 +586,11 @@ mod tests {
         let last = ProviderChange::Remove("main".to_string());
         assert_eq!(
             written(last, vec![main.clone()]),
+            Err(SetProviderError::LastProvider)
+        );
+        let twice = ProviderChange::Remove("main".to_string());
+        assert_eq!(
+            written(twice, vec![main.clone(), main.clone()]),
             Err(SetProviderError::LastProvider)
         );
         let unknown = ProviderChange::Remove("ls".to_string());

@@ -148,9 +148,8 @@ pub async fn export_provenance(
         bearer,
         recheck: Arc::new(|state, bearer| {
             Box::pin(async move {
-                bearer_auth(&state, bearer.as_str())
-                    .await
-                    .map(|(auth, _)| auth)
+                let checked = bearer_auth(&state, bearer.as_str()).await;
+                checked.ok().flatten().map(|(auth, _)| auth)
             })
         }),
     };

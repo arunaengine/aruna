@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::auth::{
-    CACHE_TTL_SECS, OidcValidator, REFRESH_COOLDOWN_SECS, blob_permission_path,
-    extract_auth_context, extract_auth_parts, handle_token,
+    CACHE_TTL_SECS, OidcValidator, REFRESH_COOLDOWN_SECS, ValidatedBearer, auth_middleware,
+    bearer_auth_time, blob_permission_path, extract_auth_context, extract_auth_parts, handle_token,
 };
 use crate::error::{OidcError, ServerError, TokenError};
 use crate::server::state::ServerState;
@@ -14,7 +14,7 @@ use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::keys::generate_signing_key;
-use aruna_core::keyspaces::AUTH_KEYSPACE;
+use aruna_core::keyspaces::{AUTH_KEYSPACE, REALM_CONFIG_KEYSPACE};
 use aruna_core::structs::identity::auth::{Actor, NodeCapabilities, TokenClaims};
 use aruna_core::structs::identity::realm::OidcProviderConfig;
 use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmId};
@@ -29,10 +29,14 @@ use aruna_ops_identity::users::oidc_user::{ResolveOidcInput, ResolveOidcOperatio
 use aruna_p2p::NetHandle;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::write_value;
 use aruna_scheduler::TaskHandle;
 use aruna_storage::storage;
+use aruna_storage::storage::{faults::Fault, memory::MemoryStorage};
 use axum::Json;
-use axum::http::{HeaderMap, header};
+use axum::body::Body;
+use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::middleware::from_fn_with_state;
 use axum::routing::get;
 use axum::{Router, extract::State};
 use base64::Engine;
@@ -48,6 +52,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, RwLock};
+use tower::ServiceExt;
 use ulid::Ulid;
 
 #[test]
@@ -374,16 +379,18 @@ async fn valid_token_required() {
     .await
     .unwrap();
     let capabilities = NodeCapabilities::management_node(realm_signing_key).unwrap();
-    let state = ServerState::new(
-        driver_ctx.clone(),
-        realm_id,
-        node_id,
-        capabilities.clone(),
-        false,
-        None,
-        aruna_runner::jobs::runtime::JobsRuntime::new(),
-    )
-    .await;
+    let state = Arc::new(
+        ServerState::new(
+            driver_ctx.clone(),
+            realm_id,
+            node_id,
+            capabilities.clone(),
+            false,
+            None,
+            aruna_runner::jobs::runtime::JobsRuntime::new(),
+        )
+        .await,
+    );
     let token = drive(
         CreateTokenOperation::new(CreateTokenConfig {
             time: chrono::Utc::now().timestamp() as u64,
@@ -411,9 +418,44 @@ async fn valid_token_required() {
         headers
     };
 
-    let (auth, carrier) = extract_auth_parts(&state, &headers_for(&token)).await;
+    let (auth, carrier) = extract_auth_parts(&state, &headers_for(&token))
+        .await
+        .unwrap();
     assert_eq!(auth.unwrap().user_id, user_id);
     assert_eq!(carrier.unwrap().as_str(), token);
+
+    // While the revoked tokens cannot be read, a token gets 503 and never reaches the handler. A
+    // call without one needs no storage and goes on.
+    let router = Router::new()
+        .route("/", get(|| async { "handled" }))
+        .layer(from_fn_with_state(state.clone(), auth_middleware));
+    let storage = &driver_ctx.storage_handle;
+    let row = (REALM_CONFIG_KEYSPACE, ByteView::from(*realm_id.as_bytes()));
+    let config = MemoryStorage::rows(storage)[&row].to_vec();
+    // A stored config leaves the cache, so the next check reads it again and gets no answer.
+    let lose_read = async || {
+        MemoryStorage::watch(storage, None);
+        write_value(storage, row.0, row.1.to_vec(), config.clone()).await;
+        MemoryStorage::watch(storage, Some((0, Fault::Lost { applied: false })));
+    };
+    for (headers, status) in [
+        (headers_for(&token), StatusCode::SERVICE_UNAVAILABLE),
+        (HeaderMap::new(), StatusCode::OK),
+    ] {
+        lose_read().await;
+        let mut request = Request::new(Body::empty());
+        *request.headers_mut() = headers.clone();
+        let answer = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), status);
+    }
+    lose_read().await;
+    let bearer = ValidatedBearer::new_for_test(token.clone());
+    let unread = bearer_auth_time(&state, Some(bearer)).await;
+    assert!(matches!(
+        unread,
+        Err(ServerError::ServiceUnavailableReason(_))
+    ));
+    MemoryStorage::watch(storage, None);
 
     revoke(
         &driver_ctx,
@@ -425,7 +467,9 @@ async fn valid_token_required() {
         &token,
     )
     .await;
-    let (auth, carrier) = extract_auth_parts(&state, &headers_for(&token)).await;
+    let (auth, carrier) = extract_auth_parts(&state, &headers_for(&token))
+        .await
+        .unwrap();
     assert!(auth.is_none());
     assert!(carrier.is_none());
 
@@ -439,11 +483,15 @@ async fn valid_token_required() {
         Algorithm::EdDSA,
         None,
     );
-    let (auth, carrier) = extract_auth_parts(&state, &headers_for(&oidc_token)).await;
+    let (auth, carrier) = extract_auth_parts(&state, &headers_for(&oidc_token))
+        .await
+        .unwrap();
     assert!(auth.is_none());
     assert!(carrier.is_none());
 
-    let (auth, carrier) = extract_auth_parts(&state, &headers_for("not-a-jwt")).await;
+    let (auth, carrier) = extract_auth_parts(&state, &headers_for("not-a-jwt"))
+        .await
+        .unwrap();
     assert!(auth.is_none());
     assert!(carrier.is_none());
 }

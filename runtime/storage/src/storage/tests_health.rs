@@ -201,6 +201,40 @@ mod refused {
         .await;
     }
 
+    // A database that goes on by itself needs only space until its next stored write. One that
+    // refuses writes from then on also needs a restart, and later writes still name the disk.
+    #[tokio::test]
+    async fn full_disk_named() {
+        every_kind(async |kind| {
+            let (_dir, handle) = failing(kind).await;
+            let full = || Error::new(ErrorKind::OutOfSpace, "no space");
+            let database = handle.database().unwrap();
+            let call = || handle.watch_request(handle.send_storage_effect(write(b"full")));
+            database.fail_next(Failure::Unapplied, full());
+            assert_eq!(call().await.1, Some(StorageFault::SpaceNeeded));
+            assert_eq!(handle.fault(), None);
+            assert_eq!(call().await.1, None);
+            database.fail_next(Failure::BeforeChange, full());
+            assert_eq!(call().await.1, Some(StorageFault::DiskFull));
+            assert_eq!(call().await.1, Some(StorageFault::DiskFull));
+            assert_eq!(handle.fault(), Some(StorageFault::DiskFull));
+        })
+        .await;
+    }
+
+    // A request learns that one of its own calls got no answer, and only then.
+    #[tokio::test]
+    async fn unanswered_call_told() {
+        use crate::storage::{faults::Fault, memory::MemoryStorage};
+        let handle = MemoryStorage::open();
+        let call = || handle.watch_request(handle.send_storage_effect(write(b"late")));
+        assert_eq!(call().await.1, None);
+        MemoryStorage::watch(&handle, Some((0, Fault::Lost { applied: true })));
+        assert_eq!(call().await.1, Some(StorageFault::Unanswered));
+        assert_eq!(call().await.1, None);
+        assert_eq!(handle.fault(), None);
+    }
+
     // An idle node writes nothing, so the write check of `/readyz` finds the fault.
     #[tokio::test]
     async fn write_check_latches() {

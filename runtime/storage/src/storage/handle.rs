@@ -31,7 +31,7 @@ use ulid::Ulid;
 
 use super::hot_cache::{HotCache, Row, cached_slot};
 use super::joined::join_call;
-use super::metrics::{InFlightGuard, StorageMetrics, StorageMetricsSnapshot};
+use super::metrics::{InFlightGuard, StorageMetrics, StorageMetricsSnapshot, UNANSWERED};
 use super::owner::TransactionOwner;
 use super::policies::PolicyPrograms;
 use super::queue_fronts::{first_page, scanned_queue};
@@ -1120,6 +1120,9 @@ impl StorageHandle {
 
         if matches!(error, StorageError::ChannelClosed) {
             self.metrics.channel_closed.store(true, Ordering::Relaxed);
+        }
+        if matches!(error, StorageError::Timeout) {
+            let _ = UNANSWERED.try_with(|late| late.store(true, Ordering::Relaxed));
         }
     }
 }

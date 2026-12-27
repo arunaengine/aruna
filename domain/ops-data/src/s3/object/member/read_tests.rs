@@ -592,6 +592,35 @@ fn rest_retries_outage() {
     assert_eq!(stream.holder, Some(node(2)));
 }
 
+// A part, a shared download and an archive read a named version through here, so one that has not
+// arrived yet is asked for at the coordinator. One that lies here is read here.
+#[test]
+fn missing_version_forwards() {
+    let caught = |head: Result<HeadObjectResult, HeadObjectError>| {
+        let mut read = read(Some(Ulid::from_bytes([5; 16])));
+        read.first().unwrap();
+        let catching = child::<_, GuardError>(Ok(ReadRoute::Local { catching_up: true }));
+        read.next(catching).unwrap();
+        let turn = read.next(child(head));
+        (read, turn)
+    };
+    let (mut read, _) = caught(Err(HeadObjectError::NoSuchVersion));
+    read.next(at_coordinator(Some((range(), node(2))))).unwrap();
+    assert!(matches!(
+        read.next(answered()),
+        Ok(Next::Done(MemberRead::Remote { stale: None, .. }))
+    ));
+    let (mut read, _) = caught(Err(HeadObjectError::NoSuchVersion));
+    read.next(at_coordinator(Some((range(), node(2))))).unwrap();
+    assert_eq!(
+        read.next(refused(503, Some("RangeNotHeld"))),
+        Ok(Next::Done(MemberRead::Local(Some(range()))))
+    );
+
+    let (_, turn) = caught(Err(HeadObjectError::DeleteMarker));
+    assert_eq!(turn, Ok(Next::Done(MemberRead::Local(None))));
+}
+
 #[test]
 fn catching_up_forwards() {
     // A catching-up member asks the coordinator for the current version, as its own copy may be

@@ -288,6 +288,7 @@ pub(crate) async fn acquire_with_storage(
             return cleanup_stop_outcome(acquired.cleanup(shutdown_grace_env()).await);
         }
         Err(error) => {
+            error!(error = %error, "The node could not start");
             on_drain();
             let cleanup = acquired.cleanup(shutdown_grace_env()).await;
             if !cleanup.complete() {
@@ -302,6 +303,9 @@ pub(crate) async fn acquire_with_storage(
     match fill(&config, &vfs, &mut acquired, stop, &mut checkpoint).await {
         Ok(()) => Ok(Some(acquired.finish(config, vfs))),
         Err(error) => {
+            if !error.is::<StartupStopped>() {
+                error!(error = %error, "The node could not start");
+            }
             on_drain();
             let cleanup = acquired.cleanup(shutdown_grace_env()).await;
             match error.downcast::<StartupStopped>() {

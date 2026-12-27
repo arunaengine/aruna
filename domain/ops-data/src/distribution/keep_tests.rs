@@ -38,6 +38,14 @@ fn location(seed: u8, size: u64) -> BackendLocation {
     }
 }
 
+/// The claim the fill with id 9 took under `key`.
+fn held(key: Vec<u8>) -> HeldClaim {
+    HeldClaim {
+        key,
+        claim_id: id(9),
+    }
+}
+
 fn cached(seed: u8, size: u64, capacity: u64) -> KeptCopy {
     KeptCopy {
         kind: KeptKind::Cache,
@@ -47,7 +55,7 @@ fn cached(seed: u8, size: u64, capacity: u64) -> KeptCopy {
         blake3: [seed; 32],
         size,
         location: location(seed, size),
-        claim_key: claim_key(KeptKind::Cache, id(1), id(seed), [seed; 32]),
+        claim: held(claim_key(KeptKind::Cache, id(1), id(seed), [seed; 32])),
         capacity,
         order: id(seed),
         member_id: id(1),
@@ -68,7 +76,12 @@ async fn attached(handle: &StorageHandle, seed: u8) -> KeptCopy {
     KeptCopy {
         kind: KeptKind::Attachment,
         set_id: snapshot.set_id(),
-        claim_key: claim_key(KeptKind::Attachment, snapshot.set_id(), id(3), [3; 32]),
+        claim: held(claim_key(
+            KeptKind::Attachment,
+            snapshot.set_id(),
+            id(3),
+            [3; 32],
+        )),
         member_id: member(seed),
         ..cached(3, 10, 0)
     }
@@ -157,7 +170,7 @@ fn claim_calls() {
 async fn publishes_attachment() {
     let (_dir, handle) = open();
     let copy = attached(&handle, 1).await;
-    let claim = copy.claim_key.clone();
+    let claim = copy.claim.key.clone();
     let claimed = FillClaim {
         claim_id: id(9),
         claimed_at_ms: 1,
@@ -184,6 +197,35 @@ async fn publishes_attachment() {
         copy.location
     );
     assert_eq!(get(&handle, FILL_CLAIM_KEYSPACE, claim).await, None);
+}
+
+// A fill that outlived its claim still keeps its copy, and leaves the claim of the next fill alone.
+#[tokio::test]
+async fn overtaken_claim_stays() {
+    let (_dir, handle) = open();
+    let slow = held(b"fill".to_vec());
+    let copy = KeptCopy {
+        claim: slow.clone(),
+        ..attached(&handle, 1).await
+    };
+    assert_eq!(claim(&handle, 9, 1_000).await, Claimed::Claimed);
+    let later = 1_000 + CLAIM_TTL_MS;
+    assert_eq!(claim(&handle, 2, later).await, Claimed::Claimed);
+
+    let published = publish(&handle, copy).await;
+    assert_eq!(published, Published::Kept { evicted: vec![] });
+    assert_eq!(claim(&handle, 3, later).await, Claimed::Busy);
+    let node = context(&handle);
+    let free = |claim: HeldClaim| drive(FreeClaimOperation::new(claim), &node);
+    free(slow.clone()).await.unwrap();
+    assert_eq!(claim(&handle, 3, later).await, Claimed::Busy);
+
+    let next = HeldClaim {
+        claim_id: id(2),
+        ..slow
+    };
+    free(next).await.unwrap();
+    assert_eq!(claim(&handle, 3, later).await, Claimed::Claimed);
 }
 
 // A full cache evicts its oldest entries until the new one fits, and keeps its totals exact.

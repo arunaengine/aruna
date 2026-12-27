@@ -307,6 +307,7 @@ impl FjallStorage {
             self.note_config_change();
         }
         let Err(error) = outcome else {
+            self.metrics.note_stored();
             self.commits += 1;
             return StorageEvent::TransactionCommitted {
                 txn_id,

@@ -190,15 +190,15 @@ fn literal_path(pattern: &str) -> Option<String> {
     (!has_glob).then_some(literal)
 }
 
-/// Splits patterns into the allowed and denied roots at or below `root`. A
-/// pattern that covers `root` itself contributes `root`.
+/// Splits patterns into the allowed and denied roots at or below `root`; one that covers `root`
+/// contributes `root`. The flag of a pattern says that it names one path only, and a deny keeps it.
 fn split_roots<'a>(
-    patterns: impl IntoIterator<Item = (&'a str, &'a Permission)>,
+    patterns: impl IntoIterator<Item = (&'a str, &'a Permission, bool)>,
     root: &str,
-) -> (Vec<String>, Vec<String>) {
+) -> (Vec<String>, Vec<(String, bool)>) {
     let mut allowed = Vec::new();
     let mut denied = Vec::new();
-    for (pattern, permission) in patterns {
+    for (pattern, permission, exact) in patterns {
         let covered = if permission_pattern_matches(pattern, root) {
             Some(root.to_string())
         } else {
@@ -208,7 +208,7 @@ fn split_roots<'a>(
             continue;
         };
         match permission {
-            Permission::DENY => denied.push(covered),
+            Permission::DENY => denied.push((covered, exact)),
             _ => allowed.push(covered),
         }
     }
@@ -223,10 +223,11 @@ pub fn readable_roots(
     restrictions: Option<&[PathRestriction]>,
     root: &str,
 ) -> Vec<String> {
+    let exact = |pattern: &str| literal_path(pattern).is_some();
     let (mut allowed, mut denied) = split_roots(
         granted
             .iter()
-            .map(|(pattern, permission)| (pattern.as_str(), permission)),
+            .map(|(pattern, permission)| (pattern.as_str(), permission, exact(pattern))),
         root,
     );
     if let Some(restrictions) = restrictions {
@@ -234,17 +235,18 @@ pub fn readable_roots(
             .map(|restriction| bind_wildcards(&restriction.pattern, root))
             .collect();
         let (restricted, restricted_denied) = split_roots(
-            (bound.iter().map(|pattern| pattern.as_ref())).zip(
-                restrictions
-                    .iter()
-                    .map(|restriction| &restriction.permission),
-            ),
+            (bound.iter().zip(restrictions))
+                .map(|(pattern, held)| (pattern.as_ref(), &held.permission, exact(&held.pattern))),
             root,
         );
         allowed = narrow_roots(&allowed, &restricted);
         denied.extend(restricted_denied);
     }
-    allowed.retain(|candidate| !denied.iter().any(|deny| path_within(candidate, deny)));
+    // A deny without wildcards closes its own path and nothing below it.
+    allowed.retain(|candidate| {
+        !(denied.iter())
+            .any(|(deny, exact)| candidate == deny || !exact && path_within(candidate, deny))
+    });
     allowed.sort();
     allowed.dedup();
     allowed
