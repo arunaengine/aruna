@@ -15,9 +15,8 @@ use aruna_core::compute::runtimes::SESSION_SOCKET_PATH;
 use aruna_core::compute::{
     AdoptableEvidence, ArtifactEvidence, AttemptPhase, AttemptStatus, BackendError, CancelEvidence,
     ExecutorKind, FenceContext, GrantedResources, LogLimits, LogTails, MAX_OUTPUT_MATCHES,
-    NetworkAccess, OutputMatcher, ReconcileEvidence, ResourceEnvelope, ResumePoint, StagingMode,
-    TaskOutput, TaskSpec, TombstoneEvidence, TombstoneSpec, UserSpec, literal_prefix,
-    normalize_container_path,
+    NetworkAccess, OutputMatcher, ReconcileEvidence, ResumePoint, StagingMode, TaskOutput,
+    TaskSpec, TombstoneEvidence, TombstoneSpec, UserSpec, literal_prefix, normalize_container_path,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -125,7 +124,7 @@ impl ApptainerBackend {
         let directory = self.state.attempt_dir(context);
         let (guard, temp) = stage_attempt(&directory, context.controller_generation, guard).await?;
         let layout_digest = plan.layout.digest();
-        let binds = stage_files(&temp, plan).await?;
+        let binds = stage_files(&temp, &directory, plan).await?;
         let argv = command_argv(spec, &metadata)?;
         let record = AttemptRecord {
             attempt_epoch: context.attempt_epoch,
@@ -296,7 +295,7 @@ impl ExecutorBackend for ApptainerBackend {
     }
 
     fn capabilities(&self) -> BackendCaps {
-        host_capabilities(diskless(self.config.envelope))
+        host_capabilities(self.config.envelope)
     }
 
     fn granted(&self, spec: &TaskSpec) -> Result<GrantedResources, BackendError> {
@@ -304,6 +303,7 @@ impl ExecutorBackend for ApptainerBackend {
         Ok(GrantedResources {
             nano_cpus: Some(cores * 1_000_000_000),
             ram_bytes: Some(memory),
+            // Apptainer cannot limit the disk space of a job, so a request for it is no promise.
             disk_bytes: None,
             workspace_bytes: None,
             walltime_ms: spec
@@ -738,14 +738,6 @@ fn check_identity(run_as: UserSpec, process: UserSpec) -> Result<(), BackendErro
     Ok(())
 }
 
-/// The offered ceilings: no disk size at all, since `validate_spec` refuses every one.
-fn diskless(envelope: ResourceEnvelope) -> ResourceEnvelope {
-    ResourceEnvelope {
-        max_disk_bytes: Some(0),
-        ..envelope
-    }
-}
-
 fn validate_spec(context: &FenceContext, spec: &TaskSpec) -> Result<(), BackendError> {
     if context.attempt != spec.attempt {
         return Err(BackendError::InvalidSpec(
@@ -778,11 +770,6 @@ fn validate_spec(context: &FenceContext, spec: &TaskSpec) -> Result<(), BackendE
                 "S3 mounts are supported only by Kubernetes".to_string(),
             ));
         }
-    }
-    if spec.resources.disk_bytes.is_some() {
-        return Err(BackendError::InvalidSpec(
-            "Apptainer cannot enforce a per-attempt disk ceiling".to_string(),
-        ));
     }
     if let Some(extension) = spec.resources.backend_extensions.keys().next() {
         return Err(BackendError::InvalidSpec(format!(
@@ -822,8 +809,15 @@ fn check_bind_path(path: &Path) -> Result<(), BackendError> {
     Ok(())
 }
 
-async fn stage_files(directory: &Path, plan: StagePlan) -> Result<Vec<BindMount>, BackendError> {
-    let root = directory.join("workspace/root");
+/// Writes the inputs and output folders below `temp`. The binds name `directory`, the folder that
+/// `commit_attempt` renames `temp` to before the job starts.
+async fn stage_files(
+    temp: &Path,
+    directory: &Path,
+    plan: StagePlan,
+) -> Result<Vec<BindMount>, BackendError> {
+    let root = temp.join("workspace/root");
+    let bound = directory.join("workspace/root");
     let mut binds = Vec::new();
     for mut entry in plan.entries {
         let host = host_path(&root, &entry.path);
@@ -856,7 +850,7 @@ async fn stage_files(directory: &Path, plan: StagePlan) -> Result<Vec<BindMount>
             .await
             .map_err(io_error)?;
         binds.push(BindMount {
-            host,
+            host: host_path(&bound, &entry.path),
             container: entry.path,
             writable: false,
         });
@@ -868,7 +862,7 @@ async fn stage_files(directory: &Path, plan: StagePlan) -> Result<Vec<BindMount>
             .await
             .map_err(io_error)?;
         binds.push(BindMount {
-            host,
+            host: host_path(&bound, &output),
             container: output,
             writable: true,
         });
