@@ -225,7 +225,9 @@ impl Operation for OpenBlobOperation {
         if !self.copied {
             self.copied = true;
             let own = result.child::<Option<StoredObject>, GitError>()??;
-            let here = (self.object.node_id == node).then(|| self.object.clone());
+            // Without a known group only the exact read below can decide, also on this node.
+            let known = self.object.node_id == node && self.object.group_id.is_some();
+            let here = known.then(|| self.object.clone());
             if let Some(own) = own.or(here) {
                 return self.read_local(&own, node);
             }
@@ -237,8 +239,9 @@ impl Operation for OpenBlobOperation {
                 key: object.key.clone(),
                 version: object.version_id,
             });
+            // This node is asked too: its member of a distributed bucket may hold the version.
             let others = (self.holders.iter())
-                .filter(|holder| **holder != node && **holder != object.node_id)
+                .filter(|holder| **holder != object.node_id)
                 .map(|holder| (*holder, BaoReadTarget::Blake3(object.blake3)));
             self.sources = std::iter::once((object.node_id, exact))
                 .chain(others)
