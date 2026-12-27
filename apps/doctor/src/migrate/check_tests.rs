@@ -4,9 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::super::compare::{Comparison, OpenShards};
-use super::super::decide::tests::decided;
-use super::super::export::tests::states_of;
-use super::super::take::{TakeRequest, take_decision};
+use super::super::meeting_tests::{decided, take};
 use super::super::tests::OldFolder;
 use super::super::{MigrateRequest, migrate};
 use super::*;
@@ -237,10 +235,7 @@ fn migrated_node_agrees() {
         assert_eq!(of_kind(&found.expected, "metadata_holders: ").len(), 1);
         assert!(found.to_string().contains("\nYES: "), "{found}");
         let waits = format!("after, this node, {NOT_READY}");
-        assert_eq!(
-            of_kind(&found.notes, "after, this node, not ready"),
-            [waits]
-        );
+        assert_eq!(of_kind(&found.notes, "after, this node, waits"), [waits]);
     }
 }
 
@@ -939,13 +934,9 @@ async fn expects_the_decision() {
         path
     };
     let mut files = Vec::new();
-    for (number, (folder, _)) in nodes.iter().enumerate() {
+    for (number, folder) in nodes.iter().enumerate() {
         files.push(check(&folder.from, format!("before-{number}")));
-        let database_path = folder.to.clone();
-        let cut = cut.clone();
-        take_decision(TakeRequest { database_path, cut })
-            .await
-            .unwrap();
+        take(&folder.to, &cut).await.unwrap();
         files.push(check(&folder.to, format!("after-{number}")));
     }
 
@@ -964,7 +955,7 @@ async fn expects_the_decision() {
 }
 
 /// The whole way of one node: its new rows, what the migration told, and the comparison of the node
-/// before and after it. The realm can decide with the node afterwards.
+/// before and after it.
 fn whole_way(node: Checked) -> (NodeRows, Vec<String>, Comparison) {
     let before = node.check(&node.old.from, "before.json");
     let output = node.old.run(false).unwrap();
@@ -972,8 +963,7 @@ fn whole_way(node: Checked) -> (NodeRows, Vec<String>, Comparison) {
     let after = node.check(&node.old.to, "after.json");
     let found = Comparison::read(&[before, after]).unwrap();
     assert!(found.to_string().contains("\nYES: "), "{found}");
-    let (folder, _) = states_of(node.old);
-    (node_rows(&folder.to), output.notes, found)
+    (node_rows(&node.old.to), output.notes, found)
 }
 
 /// Opens and seals the links of the old node.

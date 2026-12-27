@@ -2,33 +2,36 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::announce::tests::nodes::{
+use super::announce::tests::nodes::{
     admit, check_folder, hand_over, meet, stored_config, wait_until, write_rows,
 };
-use super::super::compare::Comparison;
-use super::super::decide::realm_key;
-use super::super::decide::tests::{decided, decided_by};
-use super::super::export::tests::states_of;
-use super::super::rows::decode;
-use super::super::tests::OldFolder;
-use super::*;
+use super::compare::Comparison;
+use super::meeting_tests::{decided, decided_by, migrated, part_of, realm_key, take};
+use super::node_part::store_part;
+use super::rows::decode;
+use super::tests::OldFolder;
 use crate::bundle::tests::insert;
 use crate::copy::tests::{NodeRows, node_rows};
 use crate::migrate::peer_tests::Peer;
+use crate::repair::node_layout::open_stopped;
 use crate::tests::fixtures::{named_kind, open_database};
 use aruna_core::admin_documents::AdminDocumentTarget;
-use aruna_core::document::DocumentTarget;
+use aruna_core::document::{
+    DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget, ShardManifestEntry,
+};
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, DISTRIBUTION_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE, DOCUMENT_STATE_KEYSPACE,
     FEDERATION_KEYSPACE, GROUP_DELETE_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEY,
-    NODE_STATS_KEYSPACE, OWNER_INDEX_KEYSPACE, REALM_CONFIG_KEYSPACE, SUBJECT_CLAIMS_KEYSPACE,
-    SUBJECT_INDEX_KEYSPACE, SYNC_OUTBOX_KEYSPACE, USER_KEYSPACE,
+    NODE_STATE_KEYSPACE, NODE_STATS_KEYSPACE, OWNER_INDEX_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    SHARD_MANIFEST_KEYSPACE, SUBJECT_CLAIMS_KEYSPACE, SUBJECT_INDEX_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
+    USER_KEYSPACE, VAULT_RETIRED_KEYSPACE, VAULT_REVISION_KEYSPACE,
 };
 use aruna_core::placement::target_placement_ref;
 use aruna_core::storage_entries::reducer_state_key;
 use aruna_core::structs::identity::auth::NodeCapabilities;
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::group_delete::{GroupDeletePhase, GroupDeleteRecord};
+use aruna_core::structs::identity::node_layout::MIGRATION_ROW;
 use aruna_core::structs::identity::node_state::PersistedNodeState;
 use aruna_core::structs::identity::realm::{
     RealmAuthorizationDocument, RealmConfigDocument, RealmId, RealmNodeKind,
@@ -37,10 +40,13 @@ use aruna_core::structs::identity::user::User;
 use aruna_core::structs::identity::user::vault::{VaultRevision, head_rows};
 use aruna_ops_identity::groups::deletion::coordinator::InstallOnboardingOperation;
 use aruna_ops_identity::onboarding::issue_ticket::{IssueSyncInput, IssueSyncOperation};
-use commonstorage::KeyspaceOptions;
+use aruna_runner::driver::drive;
+use commonstorage::{KeyspaceOptions, OpenOptions};
 use serde::de::DeserializeOwned;
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use tokio::runtime::Runtime;
+use ulid::Ulid;
 
 /// The rows in which all nodes of a realm have to agree.
 const SHARED: [&str; 11] = [
@@ -61,30 +67,23 @@ const SHARED: [&str; 11] = [
 async fn nodes_agree_afterwards() {
     let (nodes, cut) = decided([1, 2, 3]);
     let mut taken = Vec::new();
-    for (folder, _) in &nodes {
-        let request = TakeRequest {
-            database_path: folder.to.clone(),
-            cut: cut.clone(),
-        };
+    for folder in &nodes {
         let before = node_rows(&folder.to);
-        let documents = take(&request).await.unwrap();
+        take(&folder.to, &cut).await.unwrap();
         let rows = node_rows(&folder.to);
-        only_adds(&before, &rows, RealmCut::open(&cut).unwrap().realm_id);
+        only_adds(&before, &rows, cut.payload.realm_id);
         let open = (NODE_STATE_KEYSPACE.to_string(), MIGRATION_ROW.to_vec());
         assert!(!rows.contains_key(&open), "the node may start");
-        let again = take(&request).await.unwrap_err().to_string();
-        assert!(again.contains("does not wait for a decision"), "{again}");
-        taken.push((documents, shared(&rows)));
+        taken.push(shared(&rows));
     }
     let (first, others) = taken.split_first().unwrap();
-    for (documents, rows) in others {
-        assert_eq!(*documents, first.0);
-        let keys: BTreeSet<_> = rows.keys().chain(first.1.keys()).collect();
+    for rows in others {
+        let keys: BTreeSet<_> = rows.keys().chain(first.keys()).collect();
         let differ = keys
             .into_iter()
-            .filter(|key| rows.get(*key) != first.1.get(*key));
+            .filter(|key| rows.get(*key) != first.get(*key));
         let differ = differ.map(|(space, key)| {
-            let held = [&first.1, rows].map(|rows| {
+            let held = [first, rows].map(|rows| {
                 let row = rows.get(&(space.clone(), key.clone()));
                 row.map(|value| (value.len(), blake3::hash(value).to_hex()[..8].to_string()))
             });
@@ -142,10 +141,7 @@ fn store_saves(folder: &OldFolder, saves: [&VaultRevision; 2], stores: bool) {
 
 /// Lets the second and the third node replace the first save of a vault with another one, and that
 /// with the deletion by its user. Without `stores` they keep only the marks of both.
-pub(in crate::migrate) fn replace_saves(
-    folders: &[OldFolder; 3],
-    stores: bool,
-) -> [VaultRevision; 3] {
+pub(super) fn replace_saves(folders: &[OldFolder; 3], stores: bool) -> [VaultRevision; 3] {
     let (key, first) = first_save(folders);
     let second = next_save(&key, &first, first.payload.as_deref());
     let deletion = next_save(&key, &second, None);
@@ -186,11 +182,10 @@ async fn last_save_stays() {
     let [first, ..] = replace_saves(&folders, false);
     let (nodes, cut) = decided_by(folders.map(|folder| {
         assert_eq!(folder.run(false).unwrap().problems, Vec::<String>::new());
-        states_of(folder)
+        folder
     }));
-    let database_path = nodes[0].0.to.clone();
-    take(&TakeRequest { database_path, cut }).await.unwrap();
-    let rows = node_rows(&nodes[0].0.to);
+    take(&nodes[0].to, &cut).await.unwrap();
+    let rows = node_rows(&nodes[0].to);
     assert_eq!(heads(&rows, &first), [first.revision_id]);
     let key = first.target().storage_key().to_vec();
     let told = told_saves(&rows).into_iter().filter(|told| *told == key);
@@ -205,8 +200,8 @@ fn marks_need_proof() {
     let folder = &folders[1];
     folder.run(false).unwrap();
     let marks = || {
-        let node = NodeStates::read(&open_database(&folder.to)).unwrap();
-        node.replaced_saves.len()
+        store_part(&open_database(&folder.to), Vec::new(), true).unwrap();
+        part_of(&folder.to).replaced_saves.len()
     };
     let before = marks();
     let rows = node_rows(&folder.to);
@@ -258,8 +253,8 @@ fn proof_needs_head() {
     let deletion = next_save(&key, &separate, None);
     store_saves(folder, [&second, &deletion], true);
     folder.run(false).unwrap();
+    let proven = part_of(&folder.to).replaced_saves;
     let database = open_database(&folder.to);
-    let proven = NodeStates::read(&database).unwrap().replaced_saves;
     assert!(proven.contains(&first.target()) && !proven.contains(&second.target()));
 
     let saves = database.keyspace(VAULT_REVISION_KEYSPACE, KeyspaceOptions::default());
@@ -270,7 +265,9 @@ fn proof_needs_head() {
             None => saves.remove(key.clone()).unwrap(),
             Some(other) => saves.insert(key.clone(), other).unwrap(),
         }
-        let error = NodeStates::read(&database).unwrap_err().to_string();
+        let error = store_part(&database, Vec::new(), true)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains(&second.revision_id.to_string()), "{error}");
         assert!(error.contains(&second.user_id.to_string()), "{error}");
     }
@@ -300,7 +297,7 @@ fn stale_announcements_go() {
         insert(&database, SYNC_OUTBOX_KEYSPACE, &key, &value);
     }
     assert_eq!(folder.run(false).unwrap().problems, Vec::<String>::new());
-    let proven = NodeStates::read(&open_database(&folder.to)).unwrap();
+    let proven = part_of(&folder.to);
     for save in [first, second] {
         assert!(proven.replaced_saves.contains(&save.target()));
     }
@@ -314,16 +311,12 @@ async fn deleted_saves_stay() {
     let [first, second, deletion] = replace_saves(&folders, true);
     let (nodes, cut) = decided_by(folders.map(|folder| {
         assert_eq!(folder.run(false).unwrap().problems, Vec::<String>::new());
-        states_of(folder)
+        folder
     }));
-    let held = heads(&node_rows(&nodes[0].0.to), &first);
+    let held = heads(&node_rows(&nodes[0].to), &first);
     assert_eq!(held, [first.revision_id]);
-    for (number, (folder, _)) in (1..).zip(&nodes) {
-        let request = TakeRequest {
-            database_path: folder.to.clone(),
-            cut: cut.clone(),
-        };
-        take(&request).await.unwrap();
+    for (number, folder) in (1..).zip(&nodes) {
+        take(&folder.to, &cut).await.unwrap();
         let rows = node_rows(&folder.to);
         // The first node learns of the deletion from the announcements of the others.
         let expected: &[Ulid] = match number {
@@ -341,9 +334,7 @@ async fn deleted_saves_stay() {
         let mut told = told_saves(&rows).into_iter();
         assert!(told.all(|key| !gone.contains(&key)), "node {number}");
     }
-    let folders = nodes
-        .iter()
-        .flat_map(|(folder, _)| [&folder.from, &folder.to]);
+    let folders = nodes.iter().flat_map(|folder| [&folder.from, &folder.to]);
     let files: Vec<_> = folders.map(|folder| check_folder(folder)).collect();
     let mut found = Comparison::read(&files).unwrap();
     found.expected.retain(|text| text.starts_with("vault "));
@@ -358,37 +349,24 @@ async fn deleted_saves_stay() {
     assert_eq!(found.differences, Vec::<String>::new());
 }
 
+// A decision that did not know the present part of a node changes nothing there.
 #[tokio::test]
-async fn refuses_other_nodes() {
+async fn refuses_other_parts() {
     let (nodes, cut) = decided([1, 2, 3]);
-    let refusal = async |database_path: PathBuf, cut: PathBuf| {
-        let error = take(&TakeRequest { database_path, cut }).await.unwrap_err();
-        error.to_string()
-    };
-    let foreign = cut.with_file_name("foreign");
-    let mut other = RealmCut::open(&cut).unwrap();
-    other.realm_id = RealmId([9; 32]);
-    other.write(&foreign).unwrap();
-    let refused = refusal(nodes[0].0.to.clone(), foreign).await;
-    assert!(refused.contains("another realm"), "{refused}");
-    let without = cut.with_file_name("without");
-    let mut other = RealmCut::open(&cut).unwrap();
-    other
-        .nodes
-        .retain(|(_, sum)| *sum != NodeStates::open(&nodes[0].1).unwrap().sum().unwrap());
-    other.write(&without).unwrap();
-    let refused = refusal(nodes[0].0.to.clone(), without).await;
-    assert!(refused.contains("had no part"), "{refused}");
-    // The sum in the decision names what the node held at its export.
-    let changed = cut.with_file_name("changed");
-    let mut other = RealmCut::open(&cut).unwrap();
-    other.nodes.iter_mut().for_each(|(_, sum)| sum[0] ^= 1);
-    other.write(&changed).unwrap();
-    let refused = refusal(nodes[0].0.to.clone(), changed).await;
-    assert!(refused.contains("changed after its export"), "{refused}");
-    // A file of states is no decision.
-    let refused = refusal(nodes[0].0.to.clone(), nodes[0].1.clone()).await;
-    assert!(refused.contains("not the kind of file"), "{refused}");
+    let folder = &nodes[0].to;
+    store_part(&open_database(folder), Vec::new(), true).unwrap();
+    let before = node_rows(folder);
+    let changed = part_of(folder);
+    let refused = take(folder, &cut).await;
+    // Its open changes are missing now, unless it had none.
+    if changed != part_of(&migrated(1).to) {
+        let refused = refused.unwrap_err().to_string();
+        assert!(
+            refused.contains("earlier migration of this node"),
+            "{refused}"
+        );
+        assert_eq!(node_rows(folder), before);
+    }
 }
 
 /// Whether two rows hold the same. The old release wrote sets, maps and logins in no order.
@@ -434,6 +412,8 @@ fn only_adds(before: &NodeRows, after: &NodeRows, realm: RealmId) {
         GROUP_KEYSPACE,
         OWNER_INDEX_KEYSPACE,
         SYNC_OUTBOX_KEYSPACE,
+        // Here stands the decision.
+        NODE_STATE_KEYSPACE,
         // The node counts its share of a distributed bucket anew.
         NODE_STATS_KEYSPACE,
     ];
@@ -468,22 +448,15 @@ fn joined_node_learns() {
         // The management node stopped before it heard that the others finished the deletion.
         assert_eq!(folder.add_deleted(number != 1), group_id);
         assert_eq!(folder.run(false).unwrap().problems, Vec::<String>::new());
-        states_of(folder)
+        folder
     }));
     let (kind, runtime) = (named_kind(), Runtime::new().unwrap());
     let (mut nodes, mut realm) = (Vec::new(), None);
-    let mut roots: Vec<PathBuf> = folders
-        .iter()
-        .map(|(folder, _)| folder.to.clone())
-        .collect();
+    let mut roots: Vec<PathBuf> = folders.iter().map(|folder| folder.to.clone()).collect();
     let read_only = OpenOptions::new().read_only(true);
-    let (signer, _) = realm_key(&open_stopped(&roots[0], read_only).unwrap()).unwrap();
+    let signer = realm_key(&open_stopped(&roots[0], read_only).unwrap()).unwrap();
     for root in &roots {
-        let request = TakeRequest {
-            database_path: root.clone(),
-            cut: cut.clone(),
-        };
-        runtime.block_on(take(&request)).unwrap();
+        runtime.block_on(take(root, &cut)).unwrap();
         let rows = node_rows(root);
         let state = &rows[&(NODE_STATE_KEYSPACE.to_string(), NODE_STATE_KEY.to_vec())];
         let state: PersistedNodeState = decode(state).unwrap();
@@ -501,7 +474,7 @@ fn joined_node_learns() {
         |node: &&Peer| config.node_kind(&node.net.node_id()) == Some(&RealmNodeKind::Management);
     let management = nodes.iter().find(is_management).unwrap();
     // The groups and users have shards of their own.
-    let decided = RealmCut::open(&cut).unwrap().events.into_iter();
+    let decided = cut.payload.events.into_iter();
     let documents = decided.map(|event| event.payload.sync_target());
     let shards = documents.filter(DocumentTarget::uses_shard_topic);
     let shards = shards.map(|target| target_placement_ref(&config, &target, Default::default()));
