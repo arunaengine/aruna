@@ -5,7 +5,7 @@
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::StorageError;
 use aruna_core::keyspaces::DELETE_TRAIL_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::storage::delete_audit::bucket_prefix;
 use aruna_core::types::Key;
 use thiserror::Error;
@@ -64,6 +64,11 @@ impl DropTrailOperation {
 impl Operation for DropTrailOperation {
     type Output = ();
     type Error = TrailError;
+
+    /// A trail row is written once and its incarnation is gone; each page starts over.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, TrailError> {
         Ok(self.read_page())

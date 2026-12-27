@@ -12,7 +12,6 @@ use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 #[cfg(test)]
 use aruna_core::keyspaces::DOCUMENT_STATE_KEYSPACE;
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::reducer::paths::{CONFIG_QUOTA_PATH, CONFIG_REPLICAS_PATH};
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 #[cfg(test)]
 use aruna_core::storage_entries::reducer_state_key;
@@ -253,17 +252,11 @@ impl QuotaWrite {
             .unwrap_or_else(|| AdminDocumentState::new(target));
         let admin_event = reducer_state.apply_operation(
             &self.config.actor,
-            AdminDocumentOperation::ConfigQuotaSet {
+            AdminDocumentOperation::ConfigQuotaReplaced {
                 quota: self.config.quota.clone(),
-            },
-            self.write.ids.mint(self.write.now_ms),
-        )?;
-        let replicas_event = reducer_state.apply_operation(
-            &self.config.actor,
-            AdminDocumentOperation::ConfigReplicasSet {
                 replicas: self.config.replicas.clone(),
             },
-            self.write.ids.mint(self.write.now_ms),
+            self.write.ids.mint_event(self.write.now_ms),
         )?;
         // Materialized reducer state keeps local and replicated quota conflict outcomes equal.
         apply_reducer_quota(&mut document, &reducer_state);
@@ -280,18 +273,16 @@ impl QuotaWrite {
             ),
             reducer_state_entry(&reducer_state)?,
         ];
-        for event in [admin_event, replicas_event] {
-            let record = new_identified_record(
-                event.event_id,
-                self.config.actor.node_id,
-                document_target.clone(),
-                Vec::new(),
-                DocumentOutboxEvent::admin(event),
-                placement,
-                false,
-            );
-            writes.push(outbox_write_entry(&record).map_err(ConversionError::from)?);
-        }
+        let record = new_identified_record(
+            admin_event.event_id,
+            self.config.actor.node_id,
+            document_target,
+            Vec::new(),
+            DocumentOutboxEvent::admin(admin_event),
+            placement,
+            false,
+        );
+        writes.push(outbox_write_entry(&record).map_err(ConversionError::from)?);
         writes.extend(conflict_write_entries(&reducer_state)?);
 
         self.document = Some(document.clone());
@@ -308,17 +299,12 @@ impl QuotaWrite {
 }
 
 /// Overlays the reducer's materialized quota onto the config document, mirroring
-/// `net::irokle`: only a non-conflicted materialized value updates the stored quota,
-/// so a conflicted path leaves the last agreed quota untouched.
+/// the replicated materialization in `net::irokle`.
 fn apply_reducer_quota(document: &mut RealmConfigDocument, reducer_state: &AdminDocumentState) {
-    if !reducer_state.conflicts.contains_key(CONFIG_QUOTA_PATH)
-        && let Some(quota) = reducer_state.materialized_realm_quota()
-    {
+    if let Some(quota) = reducer_state.materialized_realm_quota() {
         document.quota = quota;
     }
-    if !reducer_state.conflicts.contains_key(CONFIG_REPLICAS_PATH)
-        && let Some(replicas) = reducer_state.materialized_realm_replicas()
-    {
+    if let Some(replicas) = reducer_state.materialized_realm_replicas() {
         document.replica_quota = replicas;
     }
 }

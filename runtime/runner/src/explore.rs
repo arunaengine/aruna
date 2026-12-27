@@ -117,6 +117,10 @@ async fn run_case(
             () = action => {}
             () = MemoryStorage::crashed(&storage) => {}
         }
+        // The next node opens the same graphs, which a late thread of this one may still hold.
+        if let Some(graph) = &context.graph_handle {
+            graph.close().await.expect("the graph store closes");
+        }
         (MemoryStorage::watched(&storage), answer)
     });
     let acknowledged = matches!(answer, Some(Ok(())));

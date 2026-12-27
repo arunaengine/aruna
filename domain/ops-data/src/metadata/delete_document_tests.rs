@@ -1,19 +1,18 @@
-//! Tests the document delete calls: tombstones, fences, PID read denial and error mapping.
+//! Tests the document delete calls: what it had seen, the hidden rows, fences and error mapping.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
 use aruna_core::document::DocumentChangeKind;
 use aruna_core::keyspaces::{
-    DOCUMENT_LIFECYCLE_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE, METADATA_AUDIT_KEYSPACE,
+    GRAPH_LIFECYCLE_KEYSPACE, HIDDEN_RECORD_KEYSPACE, ID_MAPPING_KEYSPACE, METADATA_AUDIT_KEYSPACE,
     PRUNE_JOB_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
-use aruna_core::structs::execution::job::identity::JobId;
+use aruna_core::metadata::{MetadataBatchSource, MetadataEventPayload, MetadataEventRecord};
+use aruna_core::storage_entries::registry_delete_entries;
 use aruna_core::structs::identity::realm::{RealmId, RealmNodeKind};
-use aruna_core::structs::persistent_id::PersistentIdStatus;
 use aruna_core::structs::placement::record::PlacementStrategy;
-
-use aruna_core::types::Value;
+use aruna_core::testing::batch_payload;
 
 type Rows = Vec<(KeySpace, Key, Value)>;
 
@@ -104,19 +103,88 @@ fn operation(actor: &Actor, record: &MetadataRegistryRecord) -> DeleteDocumentOp
     delete
 }
 
-/// Answers the registry read with `record` and the config read with `config` and
-/// `mapping`; returns the next turn.
+/// Answers the registry read with `record` and the next one with `config` and `earlier`; returns the
+/// next turn.
 fn after_reads(
     operation: &mut DeleteDocumentOperation,
     record: &MetadataRegistryRecord,
     config: Option<Value>,
-    mapping: Option<Value>,
+    earlier: Option<Value>,
 ) -> DeleteTurn {
-    operation.first().unwrap();
+    let key = metadata_registry_key(record.group_id, record.document_id);
+    let row = vec![(METADATA_INDEX_KEYSPACE, key)];
+    assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(row))));
     operation
         .next(IoResult::Values(vec![encoded(record)]))
         .unwrap();
-    operation.next(IoResult::Values(vec![config, mapping]))
+    operation.next(IoResult::Values(vec![config, earlier, None]))
+}
+
+/// The page of the log that a delete of `record` asks for.
+fn log_page(record: &MetadataRegistryRecord, after: Option<Key>) -> DeleteTurn {
+    Ok(Next::Call(IoCall::Page {
+        space: EVENT_LOG_KEYSPACE,
+        prefix: event_log_prefix(record.document_id),
+        after,
+        limit: LOG_PAGE_SIZE,
+    }))
+}
+
+/// Answers the log with the create alone.
+fn after_log(operation: &mut DeleteDocumentOperation, record: &MetadataRegistryRecord) -> Rows {
+    written(operation.next(logged(&[create(record)], None)))
+}
+
+fn logged(events: &[MetadataEventRecord], next: Option<Key>) -> IoResult {
+    let row = |event| (Key::from(vec![1]), encoded(event).unwrap());
+    IoResult::Page {
+        rows: events.iter().map(row).collect(),
+        next,
+    }
+}
+
+fn create(record: &MetadataRegistryRecord) -> MetadataEventRecord {
+    MetadataEventRecord {
+        event_id: record.establishing_event_id,
+        record: record.clone(),
+        user_id: actor().user_id,
+        node_id: actor().node_id,
+        payload: MetadataEventPayload::RoCrate {
+            jsonld: "{}".to_string(),
+        },
+        occurred_at_ms: 1,
+    }
+}
+
+/// The change `counter` of `author`.
+fn edit(record: &MetadataRegistryRecord, author: u8, counter: u64) -> MetadataEventRecord {
+    let jsonld = "{}".to_string();
+    let mut payload = batch_payload(MetadataBatchSource::UpsertDataEntity { jsonld });
+    if let MetadataEventPayload::ApplyBatch { batch, .. } = &mut payload {
+        (batch.actor, batch.counter) = ([author; 32], counter);
+    }
+    MetadataEventRecord {
+        event_id: Ulid::from_parts(20 + counter, u128::from(author)),
+        payload,
+        ..create(record)
+    }
+}
+
+/// The deletion that `rows` store and send, which are the same.
+fn deletion(rows: &Rows) -> SeenDelete {
+    let stored = rows_in(rows, DOCUMENT_LIFECYCLE_KEYSPACE)[0];
+    let [outbox] = &outboxes(rows)[..] else {
+        panic!("one record goes to the holders");
+    };
+    let DocumentOutboxEvent::Upsert { bytes, change } = &outbox.event else {
+        panic!("expected a lifecycle upsert");
+    };
+    assert_eq!(stored.as_ref(), bytes.as_slice());
+    assert_eq!(change.kind, DocumentChangeKind::Delete);
+    match postcard::from_bytes(stored).unwrap() {
+        MetadataLifecycleRecord::DeleteSeen { delete } => *delete,
+        other => panic!("expected a deletion with what it had seen, got {other:?}"),
+    }
 }
 
 fn written(turn: DeleteTurn) -> Rows {
@@ -142,90 +210,72 @@ fn outboxes(rows: &Rows) -> Vec<DocumentOutboxRecord> {
 
 #[test]
 fn delete_runs_ordered() {
-    // One transaction reads the row, the config and the mapping, writes, then deletes;
-    // the prune queue, graph prune and sync drain follow the commit.
+    // One transaction reads the row, the config with the earlier deletions and the log, writes, then
+    // deletes; the sync drain follows the commit. Graph, postings and persistent id stay.
     let actor = actor();
     let record = record(&actor);
     let mut operation = operation(&actor, &record);
     assert_eq!(operation.transaction(), TransactionMode::Write);
-    let key = metadata_registry_key(record.group_id, record.document_id);
-    assert_eq!(
-        operation.first(),
-        Ok(Next::Call(IoCall::Read(vec![(
-            METADATA_INDEX_KEYSPACE,
-            key
-        )])))
-    );
-    let reads = vec![
-        (
-            REALM_CONFIG_KEYSPACE,
-            ByteView::from(*record.realm_id.as_bytes()),
-        ),
-        (
-            ID_MAPPING_KEYSPACE,
-            ByteView::from(persistent_id_key(record.document_id)),
-        ),
-    ];
-    assert_eq!(
-        operation.next(IoResult::Values(vec![encoded(&record)])),
-        Ok(Next::Call(IoCall::Read(reads)))
-    );
-    let rows = written(operation.next(IoResult::Values(vec![None, None])));
+    let log = after_reads(&mut operation, &record, None, None);
+    assert_eq!(log, log_page(&record, None));
+    let rows = after_log(&mut operation, &record);
     for space in [
         GRAPH_LIFECYCLE_KEYSPACE,
-        PRUNE_JOB_KEYSPACE,
         DOCUMENT_LIFECYCLE_KEYSPACE,
         SYNC_REVISION_KEYSPACE,
         METADATA_AUDIT_KEYSPACE,
+        SYNC_OUTBOX_KEYSPACE,
     ] {
         assert_eq!(rows_in(&rows, space).len(), 1, "{space}");
     }
-    assert_eq!(outboxes(&rows).len(), 3);
+    for space in [PRUNE_JOB_KEYSPACE, ID_MAPPING_KEYSPACE] {
+        assert!(rows_in(&rows, space).is_empty(), "{space}");
+    }
+    let mark: GraphLifecycleRecord =
+        postcard::from_bytes(rows_in(&rows, GRAPH_LIFECYCLE_KEYSPACE)[0]).unwrap();
+    assert!(mark.is_deleted() && !mark.is_final());
+    // The record lies aside, with who is told if the document returns.
+    let user_id = encoded(&actor.user_id).unwrap();
+    let aside = [encoded(&record).unwrap(), user_id];
+    assert_eq!(rows_in(&rows, HIDDEN_RECORD_KEYSPACE), aside.each_ref());
     assert_eq!(
         operation.next(IoResult::Done),
         Ok(Next::Call(IoCall::Delete(registry_delete_entries(&record))))
     );
-    let prune = MetadataEffect::DeleteGraph {
-        graph_iri: record.graph_iri.clone(),
-    };
     assert_eq!(
         operation.next(IoResult::Done),
         Ok(Next::Then {
             output: (),
             calls: vec![
-                IoCall::Effect(Box::new(schedule_prune_drain())),
-                metadata_call(prune),
+                metadata_call(MetadataEffect::UncacheRecord {
+                    document_id: record.document_id,
+                }),
                 IoCall::Effect(Box::new(schedule_drain_effect())),
             ],
         })
     );
 }
 
+// The delete names each change in the log, page after page, whether it is built or not.
 #[test]
-fn delete_writes_tombstones() {
-    // The lifecycle tombstone follows the stored row, and the prune job starts fresh.
+fn delete_names_seen() {
     let actor = actor();
     let mut stored = record(&actor);
     stored.last_event_id = Ulid::from_parts(8, 8);
-    let rows = written(after_reads(
-        &mut operation(&actor, &stored),
-        &stored,
-        None,
-        None,
-    ));
-    let job: GraphPruneRecord =
-        postcard::from_bytes(rows_in(&rows, PRUNE_JOB_KEYSPACE)[0]).unwrap();
-    assert_eq!(job.graph_iri, stored.graph_iri);
-    assert_eq!(job.attempts, 0);
-    assert_eq!(job.due_at_ms, fixed_ms());
-    let lifecycle: MetadataLifecycleRecord =
-        postcard::from_bytes(rows_in(&rows, DOCUMENT_LIFECYCLE_KEYSPACE)[0]).unwrap();
-    let MetadataLifecycleRecord::Delete { event } = lifecycle else {
-        panic!("expected a delete lifecycle record");
-    };
-    assert_eq!(event.deleted_after_id, stored.last_event_id);
-    assert_eq!(event.event_id, fixed_id());
-    assert_eq!(event.tombstone.updated_at_ms, fixed_ms());
+    let mut operation = operation(&actor, &stored);
+    after_reads(&mut operation, &stored, None, None).unwrap();
+    let events = [create(&stored), edit(&stored, 1, 1), edit(&stored, 2, 7)];
+    let after = Some(Key::from(vec![9]));
+    let next = operation.next(logged(&events[..2], after.clone()));
+    assert_eq!(next, log_page(&stored, after));
+    let rows = written(operation.next(logged(&events[2..], None)));
+    let delete = deletion(&rows);
+    assert_eq!(delete.newest.deleted_after_id, stored.last_event_id);
+    assert_eq!(delete.newest.event_id, fixed_id());
+    assert_eq!(delete.newest.tombstone.updated_at_ms, fixed_ms());
+    assert!(events.iter().all(|event| !delete.misses(event)));
+    assert!(delete.misses(&edit(&stored, 2, 8)));
+    assert!(delete.misses(&edit(&stored, 3, 1)));
     let document = &outboxes(&rows)[0];
     assert_eq!(
         document.target,
@@ -233,11 +283,47 @@ fn delete_writes_tombstones() {
             document_id: stored.document_id
         }
     );
-    let DocumentOutboxEvent::Upsert { change, .. } = &document.event else {
-        panic!("expected a lifecycle upsert");
-    };
-    assert_eq!(change.kind, DocumentChangeKind::Delete);
     assert_eq!(document.peers, vec![actor.node_id]);
+}
+
+// A dataset that outlived a deletion is deleted again: the new one adds to what the first had seen.
+// It is the newest one also when the first came from a clock ahead of this one, since a known id is
+// never sent again.
+#[test]
+fn delete_joins_earlier() {
+    let actor = actor();
+    let stored = record(&actor);
+    let mut seen = SeenChanges::default();
+    seen.take(&edit(&stored, 3, 4));
+    let ahead_ms = fixed_ms() + 5_000;
+    let mut newest = MetadataDeleteRecord {
+        event_id: Ulid::from_parts(ahead_ms, 1),
+        tombstone: GraphLifecycleRecord::deleted(
+            stored.graph_iri.clone(),
+            stored.realm_id,
+            stored.group_id,
+            stored.document_id,
+            ahead_ms,
+        ),
+        deleted_after_id: stored.last_event_id,
+    };
+    newest.tombstone = newest.tombstone.hidden();
+    let first = newest.event_id;
+    let seen = [(first, seen)].into();
+    let first_delete = Box::new(SeenDelete { newest, seen });
+    let earlier = encoded(&MetadataLifecycleRecord::DeleteSeen {
+        delete: first_delete,
+    });
+    let mut operation = operation(&actor, &stored);
+    after_reads(&mut operation, &stored, None, earlier).unwrap();
+    let delete = deletion(&after_log(&mut operation, &stored));
+    let second = delete.newest.event_id;
+    assert_eq!(second.timestamp_ms(), ahead_ms + 1);
+    // What each author had seen stays apart, since each deletion is judged on its own.
+    assert!(delete.seen[&second].misses(&edit(&stored, 3, 4)));
+    assert!(delete.seen[&first].misses(&create(&stored)));
+    assert!(!delete.misses(&edit(&stored, 3, 4)));
+    assert!(!delete.misses(&create(&stored)));
 }
 
 // The clock of this node is behind the last change. The delete covers that change all the same, so
@@ -248,12 +334,9 @@ fn delete_covers_record() {
     let mut stored = record(&actor);
     stored.updated_at_ms = fixed_ms() + 1_000;
     stored.last_event_id = Ulid::from_parts(stored.updated_at_ms, 1);
-    let rows = written(after_reads(
-        &mut operation(&actor, &stored),
-        &stored,
-        None,
-        None,
-    ));
+    let mut operation = operation(&actor, &stored);
+    after_reads(&mut operation, &stored, None, None).unwrap();
+    let rows = after_log(&mut operation, &stored);
     let tombstone: GraphLifecycleRecord =
         postcard::from_bytes(rows_in(&rows, GRAPH_LIFECYCLE_KEYSPACE)[0]).unwrap();
     assert!(tombstone.updated_at_ms >= stored.updated_at_ms);
@@ -266,22 +349,51 @@ fn delete_covers_record() {
     assert_eq!(id_ms, stored.updated_at_ms + 1);
 }
 
-// Every record of a document rides the bucket its create stamped, so the lifecycle
-// tombstones land on the document's own topic and the registry one on the registry's.
+// A change from a clock ahead of this one is logged but not projected yet. The holders compare the
+// newest revision, so the delete comes after that one too.
+#[test]
+fn delete_follows_log() {
+    let actor = actor();
+    let stored = record(&actor);
+    let mut waiting = edit(&stored, 4, 1);
+    waiting.record.updated_at_ms = fixed_ms() + 9_000;
+    let mut operation = operation(&actor, &stored);
+    after_reads(&mut operation, &stored, None, None).unwrap();
+    let rows = written(operation.next(logged(&[create(&stored), waiting.clone()], None)));
+    let newest = deletion(&rows).newest;
+    assert_eq!(
+        newest.tombstone.updated_at_ms,
+        waiting.record.updated_at_ms + 1
+    );
+}
+
+// A group that is deleted, or about to be, takes no deletion of a dataset either.
+#[test]
+fn group_fence_holds() {
+    let actor = actor();
+    let stored = record(&actor);
+    let broken = Some(Value::from(vec![0xff]));
+    let mut operation = operation(&actor, &stored);
+    operation.first().unwrap();
+    let row = IoResult::Values(vec![encoded(&stored)]);
+    let Ok(Next::Call(IoCall::Read(reads))) = operation.next(row) else {
+        panic!("the transaction reads the fences");
+    };
+    assert_eq!(reads[2], group_fence_key(stored.group_id));
+    let fenced = operation.next(IoResult::Values(vec![None, None, broken]));
+    assert!(matches!(fenced, Err(DeleteDocumentError::SyncDelete(_))));
+}
+
+// The deletion rides the bucket the create stamped, so it lands on the document's own topic and
+// reaches its holders only.
 #[test]
 fn delete_rides_stored() {
     let actor = actor();
     let mut stored = record(&actor);
     let config = config(&mut stored, &actor, false);
-    let rows = written(after_reads(
-        &mut operation(&actor, &stored),
-        &stored,
-        Some(config.clone()),
-        None,
-    ));
-    let decoded: RealmConfigDocument = postcard::from_bytes(&config).unwrap();
-    let registry_ref = registry_placement(&decoded, &stored);
-    assert_ne!(registry_ref, stored.placement);
+    let mut operation = operation(&actor, &stored);
+    after_reads(&mut operation, &stored, Some(config), None).unwrap();
+    let rows = after_log(&mut operation, &stored);
     let placements: Vec<_> = outboxes(&rows)
         .into_iter()
         .map(|outbox| match outbox.event {
@@ -291,16 +403,13 @@ fn delete_rides_stored() {
             other => panic!("unexpected outbox event {other:?}"),
         })
         .collect();
-    assert_eq!(
-        placements,
-        vec![stored.placement, stored.placement, registry_ref]
-    );
+    assert_eq!(placements, [stored.placement]);
 }
 
 #[test]
 fn delete_takes_fence() {
-    // An admitted delete stamps the generation it resolved at onto every tombstone row,
-    // so the drain can bound the predecessor set.
+    // An admitted delete stamps the generation it resolved at onto its outbox row, so the drain
+    // can bound the predecessor set.
     let actor = actor();
     let mut stored = record(&actor);
     let config = config(&mut stored, &actor, true);
@@ -310,8 +419,9 @@ fn delete_takes_fence() {
     else {
         panic!("the transaction reads the bucket fences");
     };
-    let rows = written(operation.next(IoResult::Values(vec![None; fences.len()])));
-    for outbox in outboxes(&rows) {
+    let log = operation.next(IoResult::Values(vec![None; fences.len()]));
+    assert_eq!(log, log_page(&stored, None));
+    for outbox in outboxes(&after_log(&mut operation, &stored)) {
         assert_eq!(outbox.generation, 1);
     }
 }
@@ -339,66 +449,30 @@ fn fence_rejects_delete() {
 fn missing_row_fails() {
     let actor = actor();
     let stored = record(&actor);
-    let mut operation = operation(&actor, &stored);
-    operation.first().unwrap();
+    let mut absent = operation(&actor, &stored);
+    absent.first().unwrap();
     assert_eq!(
-        operation.next(IoResult::Values(vec![None])),
+        absent.next(IoResult::Values(vec![None])),
         Err(DeleteDocumentError::DocumentNotFound)
     );
-}
-
-// The PID tombstone is part of the delete: a crash after the commit must not leave a
-// deleted document's mapping active. Without a minted pid nothing is written for it.
-#[test]
-fn delete_tombstones_minted() {
-    let actor = actor();
-    let stored = record(&actor);
-    let unminted = written(after_reads(
-        &mut operation(&actor, &stored),
-        &stored,
-        None,
-        None,
-    ));
-    assert!(rows_in(&unminted, ID_MAPPING_KEYSPACE).is_empty());
-
-    let revision = aruna_core::structs::persistent_id::PersistentIdRevision {
-        event_id: Ulid::from_parts(17, 17),
-        actor: actor.node_id,
-        occurred_at_ms: 1,
-    };
-    let mut minted = PersistentIdMapping::requested(
-        stored.document_id,
-        false,
-        actor.user_id,
-        JobId::from_bytes([7; 16]),
-        stored.public,
-        stored.permission_path.clone(),
-        revision,
+    // A final deletion is never replaced by one that a change can outlive.
+    let gone = encoded(&MetadataLifecycleRecord::Delete {
+        event: MetadataDeleteRecord {
+            event_id: Ulid::from_parts(3, 3),
+            tombstone: GraphLifecycleRecord::deleted(
+                stored.graph_iri.clone(),
+                stored.realm_id,
+                stored.group_id,
+                stored.document_id,
+                3,
+            ),
+            deleted_after_id: stored.last_event_id,
+        },
+    });
+    assert_eq!(
+        after_reads(&mut operation(&actor, &stored), &stored, None, gone),
+        Err(DeleteDocumentError::DocumentNotFound)
     );
-    assert!(minted.activate(actor.user_id, revision));
-    let mapping = Some(Value::from(minted.to_bytes().unwrap()));
-    let rows = written(after_reads(
-        &mut operation(&actor, &stored),
-        &stored,
-        None,
-        mapping,
-    ));
-    let tombstoned = PersistentIdMapping::from_bytes(rows_in(&rows, ID_MAPPING_KEYSPACE)[0])
-        .expect("mapping decodes");
-    assert_eq!(tombstoned.target, stored.document_id);
-    assert_eq!(tombstoned.status, PersistentIdStatus::Tombstoned);
-}
-
-#[test]
-fn pid_read_denied() {
-    // A mapping that does not decode fails the delete before any write.
-    let actor = actor();
-    let stored = record(&actor);
-    let garbage = Some(Value::from(vec![0xff, 0x00, 0xff]));
-    assert!(matches!(
-        after_reads(&mut operation(&actor, &stored), &stored, None, garbage),
-        Err(DeleteDocumentError::SyncDelete(_))
-    ));
 }
 
 /// The delete samples its identity and phase time from the injected source, and a retry
@@ -407,18 +481,17 @@ fn pid_read_denied() {
 fn delete_trace_pinned() {
     let actor = actor();
     let stored = record(&actor);
-    let first = written(after_reads(
-        &mut operation(&actor, &stored),
-        &stored,
-        None,
-        None,
-    ));
+    let mut first = operation(&actor, &stored);
+    after_reads(&mut first, &stored, None, None).unwrap();
     // The runner stamps and seeds a retry like any run; pinned inputs give the same rows.
     let mut retried = operation(&actor, &stored).fresh_copy();
     retried.stamp(fixed_ms());
     retried.seed(ENTROPY);
-    let second = written(after_reads(&mut retried, &stored, None, None));
-    assert_eq!(first, second);
+    after_reads(&mut retried, &stored, None, None).unwrap();
+    assert_eq!(
+        after_log(&mut first, &stored),
+        after_log(&mut retried, &stored)
+    );
 }
 
 #[test]

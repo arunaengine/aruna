@@ -13,7 +13,7 @@ use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::git::{GitNode, StoredObject};
 use aruna_core::keyspaces::APPLETS_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::{SourceEvent, journal_entries};
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission};
 use aruna_core::structs::identity::features::Feature;
@@ -178,6 +178,11 @@ impl IntakeOperation {
 impl Operation for IntakeOperation {
     type Output = StoredObject;
     type Error = AppletError;
+
+    /// The receipt and its event are new rows of this hand-in.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

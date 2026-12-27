@@ -121,6 +121,11 @@ impl Operation for PruneNotificationsOperation {
     type Output = NotificationPruneOutcome;
     type Error = PruneError;
 
+    /// A record's expiry never changes, so an expired one may go at any later time.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Turn {
         self.page(PruneState::IndexPage, PRUNE_INDEX_KEYSPACE, None)
     }
@@ -382,6 +387,11 @@ enum RestoreState {
 impl Operation for RestorePruneOperation {
     type Output = ();
     type Error = IoError;
+
+    /// Only a row with a malformed key is deleted, and nobody writes those.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
         Ok(Next::Call(IoCall::Page {

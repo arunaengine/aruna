@@ -19,7 +19,7 @@ use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     BUCKET_ENCRYPTION_KEYSPACE, DISTRIBUTION_KEYSPACE, S3_BUCKET_KEYSPACE,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::read_row;
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::checksum::HASH_BLAKE3;
@@ -581,6 +581,11 @@ pub(super) struct ReleaseClaimOperation {
 impl Operation for ReleaseClaimOperation {
     type Output = ();
     type Error = IoError;
+
+    /// A claim only saves a second fill; a fill checks what it keeps when it stores it.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
         let free = FreeClaimOperation::new(self.claim.clone());

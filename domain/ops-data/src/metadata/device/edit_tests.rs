@@ -65,7 +65,7 @@ async fn device() -> (
         dir.path().join("metadata"),
         node(1),
         None,
-        None,
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default()
             .with_search_storage(aruna_rdf_graph::MetadataSearchStorage::Memory),
     )
@@ -300,6 +300,22 @@ async fn refresh_keeps_count() {
     assert_eq!((stored.last_synced_ms, stored.pending_edits), (Some(9), 1));
 }
 
+// A row that was deselected while the edit was made comes back, but only for its owner.
+#[tokio::test]
+async fn returned_row_private() {
+    use crate::device::replica_store::read_replica;
+    let (_dir, context, record) = device().await;
+    let owner = UserId::local(Ulid::generate(), record.realm_id);
+    let mut read = replica(&record);
+    read.record.as_mut().unwrap().public = true;
+    let edit = apply_local_edit(owner, node(1), &read, contact("ada"), 0);
+    drive(edit, &context).await.expect("edit applies");
+    let stored = drive(read_replica(record.document_id), &context).await;
+    let stored = stored.unwrap().expect("the row is back");
+    assert_eq!(stored.pending_edits, 1);
+    assert!(!stored.record.unwrap().public);
+}
+
 #[tokio::test]
 async fn queue_preserves_graph() {
     // Planning must not expose an edit that cannot enter the durable queue.
@@ -451,6 +467,50 @@ fn plan_refusal_surfaces() {
     };
     let answer = edit.next(metadata(refused));
     assert_eq!(answer, Err(DeviceEditError::Invalid("bad".to_string())));
+}
+
+// A refresh can bring a private text after the edit read the replica, and it stays private.
+#[test]
+fn newer_record_kept() {
+    use crate::device::replica_store::store_replica;
+    use aruna_core::calls::{ChildOutcome, IoCall, IoError, Next};
+    use aruna_core::operation::Operation;
+    let begun = || {
+        let mut edit = editing(true);
+        edit.record.as_mut().unwrap().public = true;
+        edit.step = EditStep::Current;
+        edit.batch = Some(MetadataBatch {
+            graph_iri: record().graph_iri,
+            actor: [7u8; 32],
+            counter: 1,
+            base_clock: VectorClock::default(),
+            ops: Vec::new(),
+            timestamp_millis: 9,
+        });
+        edit
+    };
+    // Without the stored row nothing is written, since its readers are not known.
+    let mut unread = begun();
+    let failed = Err::<Option<ReplicaRecord>, _>(IoError::Conflict);
+    let turn = unread.next(IoResult::Child(ChildOutcome::new(failed)));
+    assert!(turn.is_ok() && unread.step == EditStep::Arm);
+    let mut edit = begun();
+    let mut current = edit.replica.clone();
+    current.record.as_mut().unwrap().public = false;
+    let read = Ok::<_, IoError>(Some(current.clone()));
+    edit.next(IoResult::Child(ChildOutcome::new(read))).unwrap();
+    let text = Ok::<_, DeviceEditError>("{}".to_string());
+    let stored = edit.next(IoResult::Child(ChildOutcome::new(text)));
+    current
+        .local_clock
+        .advance(craqle::ActorId::from_bytes([7; 32]), 1);
+    current.displayed_jsonld = "{}".to_string();
+    let canonical = craqle::canonicalize_jsonld("{}").ok();
+    current.dataset_digest = canonical.map(|canonical| canonical.digest);
+    assert_eq!(
+        stored,
+        Ok(Next::Call(IoCall::child(store_replica(&current))))
+    );
 }
 
 // A refused edit without an actor row changes nothing.

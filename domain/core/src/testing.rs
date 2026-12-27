@@ -11,13 +11,19 @@ use serde_json::{Value, json};
 use ulid::Ulid;
 
 use crate::admin_documents::AdminDocumentDot;
+use crate::document::{AppliedStep, DocumentChange, DocumentEvent, DocumentTarget};
+use crate::document_apply::events::ApplyEventPlan;
+use crate::document_apply::followups::{FollowUpNode, QueuedApply};
+use crate::id::NodeId;
 use crate::metadata::{MetadataBatch, MetadataBatchSource, MetadataEventPayload};
 use crate::reducer::{AdminConflict, AdminConflictValue};
 use crate::structs::execution::job::identity::JobId;
 use crate::structs::execution::job::input::{ImportReportDetail, ImportReportRow, ReasonCode};
+use crate::structs::identity::auth::NodeCapabilities;
 use crate::structs::identity::realm::{OidcProviderConfig, RealmId};
 use crate::structs::placement::record::{FIRST_GRANTABLE_HANDLE, PlacementRef};
 use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
+use crate::structs::sync_quarantine::SyncQuarantineIdentity;
 use crate::structured_id::{BucketId, PlacementHandle};
 
 /// A job id at `timestamp_ms` in the first grantable handle and bucket 0.
@@ -78,6 +84,14 @@ pub fn batch_payload(authored: MetadataBatchSource) -> MetadataEventPayload {
     }
 }
 
+/// The realm whose key comes from `seed`, and what a management node of it signs with.
+pub fn realm_signer(seed: u8) -> (RealmId, NodeCapabilities) {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+    let realm_id = RealmId::from_bytes(key.verifying_key().to_bytes());
+    let capabilities = NodeCapabilities::management_node(key);
+    (realm_id, capabilities.expect("the realm key encodes"))
+}
+
 /// An admin document dot of the node with key seed `seed`.
 pub fn admin_dot(seed: u8) -> AdminDocumentDot {
     AdminDocumentDot {
@@ -133,6 +147,45 @@ pub fn registry_record(document_path: &str) -> MetadataRegistryRecord {
         updated_at_ms: 0,
         establishing_event_id: Ulid::nil(),
         last_event_id: Ulid::nil(),
+    }
+}
+
+/// The apply on the node `local` of a snapshot that `node_id` published to `target` in its `series`.
+pub fn snapshot_apply(
+    (local, node_id): (NodeId, NodeId),
+    (realm_id, target): (RealmId, DocumentTarget),
+    (bytes, change): (Vec<u8>, DocumentChange),
+    series: u32,
+) -> QueuedApply<ApplyEventPlan> {
+    let topic_id = target.sync_topic_id(realm_id, &PlacementRef::NIL);
+    let peer = irokle::PeerId::from_bytes(*node_id.as_bytes());
+    let actor_id = irokle::actor_id_for(topic_id, peer).in_series(series);
+    let identity = SyncQuarantineIdentity {
+        topic: topic_id,
+        actor: actor_id,
+        actor_seq: 1,
+        position: 0,
+    };
+    let event = DocumentEvent::Upsert {
+        event_id: change.current.event_id,
+        target,
+        bytes,
+        change,
+    };
+    QueuedApply {
+        plan: ApplyEventPlan {
+            topic_id,
+            actor_id,
+            realm_id,
+            identity,
+            event,
+        },
+        node: FollowUpNode {
+            node_id: local,
+            realm_id,
+            from: AppliedStep::Metadata,
+        },
+        identity,
     }
 }
 

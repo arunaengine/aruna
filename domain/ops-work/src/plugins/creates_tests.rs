@@ -11,10 +11,10 @@ use aruna_runner::driver::drive;
 use super::*;
 use crate::plugins::cleanup::sweep_events;
 use aruna_core::metadata::api::CreateDocumentPayload;
-use aruna_test_harness::plugins::Fixture;
 use aruna_test_harness::plugins::artifacts::installed;
 use aruna_test_harness::plugins::flows::matcher::config;
 use aruna_test_harness::plugins::rows::Txn;
+use aruna_test_harness::plugins::{Fixture, edit_config};
 
 fn pinned(fixture: &Fixture, name: &str) -> PinnedCreate {
     PinnedCreate {
@@ -135,6 +135,25 @@ async fn removal_drops_keys() {
     assert!(left.is_empty());
 }
 
+// An install that arrived after the sweep's list was read keeps its keys, so a repeated create
+// adopts the first one.
+#[tokio::test]
+async fn late_install_keeps() {
+    let fixture = Fixture::new().await;
+    let install = installed(&fixture).await;
+    let mut listed = config(&fixture).await;
+    listed.installs.clear();
+    let first = pinned(&fixture, "a");
+    drive(claim_key((&install, "7"), first.clone()), &fixture.ctx)
+        .await
+        .unwrap();
+    let now = unix_timestamp_millis();
+    assert_eq!(drive(sweep_events(&listed, now), &fixture.ctx).await, Ok(0));
+    let edited = pinned(&fixture, "b");
+    let again = drive(claim_key((&install, "7"), edited), &fixture.ctx).await;
+    assert_eq!(again, Ok((first, Claim::Earlier)));
+}
+
 #[tokio::test]
 async fn reinstall_starts_fresh() {
     // A removal the receiver never saw as removing still drops the keys once the install is gone,
@@ -153,8 +172,8 @@ async fn reinstall_starts_fresh() {
     let claimed = drive(claim_key((&reinstalled, "9"), fresh.clone()), &fixture.ctx).await;
     assert_eq!(claimed, Ok((fresh, Claim::Fresh)));
 
-    let mut config = config(&fixture).await;
-    config.installs.clear();
+    edit_config(&fixture, |config| config.installs.clear()).await;
+    let config = config(&fixture).await;
     let now = unix_timestamp_millis();
     assert_eq!(drive(sweep_events(&config, now), &fixture.ctx).await, Ok(1));
     let again = drive(claim_key((&reinstalled, "9"), first.clone()), &fixture.ctx).await;

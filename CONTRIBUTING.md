@@ -51,6 +51,7 @@ See [REPO_STRUCTURE.md](REPO_STRUCTURE.md) for the full map.
 | `just lint` | Runs style checker self-tests, style checks, `rustfmt`, and Clippy (matching CI) |
 | `just check` | Compiles all supported feature combinations |
 | `just test` | Runs nextest and doctest suites (requires `cargo-nextest`) |
+| `just test-databases` | Runs the nextest suite on Fjall and SQLite at the same time and prints one summary |
 
 - While working locally, run focused checks for the behavior you changed, then run `just lint`.
 - Avoid running the general test suite on every edit or commit.

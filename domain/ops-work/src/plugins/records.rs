@@ -287,7 +287,7 @@ impl InstallEntryOperation {
         let event = reducer_state.apply_operation(
             &self.config.actor,
             operation,
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?;
         document.installs = reducer_state.materialized_installs();
         let document_target = self.document();

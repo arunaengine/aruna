@@ -41,6 +41,7 @@ use aruna_plugin_contract::recipe::Recipe;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::seed_bucket;
 use aruna_test_harness::plugins::rows::Txn;
+use futures_util::{StreamExt, TryStreamExt, stream};
 use serde_json::json;
 use ulid::Ulid;
 
@@ -400,15 +401,18 @@ async fn paged_marked_input() -> TestResult<()> {
     let ctx = receiver.context.as_ref();
     // Long keys make the input list large; each path segment stays a valid file name.
     let padding = vec!["r".repeat(120); 5].join("/");
-    let mut marked = None;
-    for index in 0..200 {
+    let place = (realm.realm_id, install.group_id, receiver.node_id());
+    let puts = (0..200).map(|index| {
         let key = format!("big/{padding}-{index:03}.fastq");
-        let place = (realm.realm_id, install.group_id, receiver.node_id());
-        let put = put_config(place.0, place.1, place.2, "results", &key, b"ACGT");
-        let version = drive(PutObjectOperation::new(put), ctx).await?.version_id;
-        marked.get_or_insert((key, version));
-    }
-    let (key, version) = marked.ok_or("no object")?;
+        async move {
+            let put = put_config(place.0, place.1, place.2, "results", &key, b"ACGT");
+            let stored = drive(PutObjectOperation::new(put), ctx).await?;
+            TestResult::Ok((key, stored.version_id))
+        }
+    });
+    // The objects do not depend on each other, so several are written at the same time.
+    let stored: Vec<_> = stream::iter(puts).buffered(16).try_collect().await?;
+    let (key, version) = stored.into_iter().next().ok_or("no object")?;
     let mark = Mark {
         install_id: install.install_id,
         work_id: Ulid::generate(),
@@ -445,6 +449,7 @@ async fn resends_stored_request() -> TestResult<()> {
     let (realm, install) = installed().await?;
     let (work_id, holders) = foreign_work(&realm, &install, 0);
     for holder in &holders {
+        realm.limit_dials(*holder).await;
         let _ = realm.find(*holder).net.shutdown().await;
     }
     let row = sent(&realm, &install, work_id).await?;

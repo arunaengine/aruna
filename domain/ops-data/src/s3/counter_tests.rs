@@ -9,7 +9,9 @@ use crate::s3::summary_refresh::RefreshUsageOperation;
 use crate::s3::usage_rebuild::{RebuildStatsError, RebuildStatsOperation, RebuildStatsState};
 use crate::usage_publish::{ClearMarkersOperation, PublishUsageOperation, PublishedUsage};
 use aruna_core::calls::ChildOutcome;
-use aruna_core::document::DocumentOutboxRecord;
+use aruna_core::document::{
+    DocumentChange, DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget,
+};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
 use aruna_core::keyspaces::{
@@ -18,6 +20,7 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::operation_check::sample_events;
 use aruna_core::placement::plan_target_placement;
+use aruna_core::row_plan::PlanOperation;
 use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::execution::source_connector::SourceConnectorKind;
 use aruna_core::structs::execution::staging::{
@@ -41,6 +44,7 @@ use aruna_core::structs::storage::usage::{BucketCounters, global_shard_index};
 use aruna_core::structs::storage::usage::{
     SUMMARY_GLOBAL_KEY, global_shard_keys, usage_global_key, usage_snapshot_key, usage_summary_key,
 };
+use aruna_core::testing::snapshot_apply;
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::testing::{memory_context, scan_prefix};
@@ -1420,6 +1424,106 @@ async fn publish_consumes_markers() {
     )
     .unwrap();
     assert_eq!(group.counters.logical_bytes, 10);
+}
+
+// The full publish of a start waits before one of its calls while a change of the counters comes and
+// is published too. Whoever writes last, the snapshot shows the newer counters.
+#[tokio::test(start_paused = true)]
+async fn newest_reading_stays() {
+    for at in 0.. {
+        let ctx = memory_context();
+        let group_id = Ulid::from_bytes([5; 16]);
+        write_counters(&ctx, usage_group_key(group_id), logical(3)).await;
+        let publish = |full| publish_usage_snapshots(&ctx, node(1), RealmId([4; 32]), full);
+        let pause = MemoryStorage::pause(&ctx.storage_handle, at);
+        let mut start = std::pin::pin!(publish(true));
+        tokio::select! {
+            biased;
+            _ = &mut start => {
+                assert!(at > 5, "the publish makes too few calls");
+                break;
+            }
+            () = pause.reached() => {}
+        }
+        write_counters(&ctx, usage_group_key(group_id), logical(7)).await;
+        write_node_stat(&ctx, dirty_group_key(group_id), vec![1]).await;
+        let mut change = std::pin::pin!(publish(false));
+        // Paused time passes only when nothing can go on, so by then this one has ended or waits.
+        let second = std::time::Duration::from_secs(1);
+        let ended = tokio::time::timeout(second, &mut change).await;
+        pause.resume();
+        start.await.unwrap();
+        if ended.is_err() {
+            change.await.unwrap();
+        }
+        let snapshot = read_node_stat(&ctx, usage_snapshot_key(group_id, node(1))).await;
+        let snapshot = NodeUsageSnapshot::from_bytes(&snapshot.unwrap()).unwrap();
+        assert_eq!(snapshot.counters.logical_bytes, 7, "call {at}");
+    }
+}
+
+/// The usage snapshot of the group announced last, as the outbox holds it.
+async fn announced_usage(ctx: &DriverContext) -> (Vec<u8>, DocumentChange) {
+    let rows = scan_prefix(&ctx.storage_handle, SYNC_OUTBOX_KEYSPACE, b"").await;
+    let announced = rows.iter().map(|(_, value)| {
+        let record: DocumentOutboxRecord = postcard::from_bytes(value).unwrap();
+        match record.event {
+            DocumentOutboxEvent::Upsert { bytes, change } => (bytes, change),
+            event => panic!("not a snapshot: {event:?}"),
+        }
+    });
+    let newest = announced.max_by_key(|(_, change)| change.current.generation);
+    newest.expect("an announced snapshot")
+}
+
+// A restored node gets back a snapshot from before its restore, which replaces the newer one. That
+// leads to one new announcement. When that one comes back itself, nothing follows any more.
+#[tokio::test]
+async fn returned_usage_settles() {
+    let (realm_id, node_id, group_id) = (RealmId([4; 32]), node(1), Ulid::from_bytes([5; 16]));
+    let ctx = DriverContext::storage_and_tasks(MemoryStorage::open());
+    let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+    config.seed_default_placement();
+    for holder in [node_id, node(2)] {
+        config.ensure_node(holder, RealmNodeKind::Server);
+    }
+    let actor = Actor {
+        node_id,
+        user_id: UserId::nil(realm_id),
+        realm_id,
+    };
+    let key = realm_id.as_bytes().to_vec();
+    let row = config.to_bytes(&actor).unwrap();
+    write_stat(&ctx, REALM_CONFIG_KEYSPACE, key, row).await;
+    write_counters(&ctx, usage_group_key(group_id), logical(7)).await;
+    write_node_stat(&ctx, dirty_group_key(group_id), vec![1]).await;
+    let publish = async || {
+        let published = publish_usage_snapshots(&ctx, node_id, realm_id, false).await;
+        published.unwrap().groups
+    };
+    let apply = async |event: (Vec<u8>, DocumentChange), series: u32| {
+        let target = DocumentTarget::NodeUsage {
+            realm_id,
+            node_id,
+            group_id: Some(group_id),
+        };
+        let apply = snapshot_apply((node_id, node_id), (realm_id, target), event, series);
+        drive(PlanOperation::new(apply), &ctx).await.unwrap();
+    };
+    assert_eq!(publish().await, [group_id]);
+
+    let (bytes, mut change) = announced_usage(&ctx).await;
+    let mut before = NodeUsageSnapshot::from_bytes(&bytes).unwrap();
+    before.counters = logical(3);
+    change.current.generation += 1_000;
+    apply((before.to_bytes().unwrap(), change), 0).await;
+    for announced in [vec![group_id], Vec::new(), Vec::new()] {
+        assert_eq!(publish().await, announced);
+        let newest = announced_usage(&ctx).await;
+        assert_eq!(newest.0, bytes);
+        assert!(newest.1.current.generation > change.current.generation);
+        apply(newest, 7).await;
+    }
 }
 
 #[tokio::test]

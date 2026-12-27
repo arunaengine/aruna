@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_installs::PluginInstall;
 use aruna_core::plugin_runs::{CallIntent, StateRefusal, StateRemoval, StateWrite};
 use aruna_core::structs::execution::source_access::SourceMetadata;
@@ -148,6 +148,11 @@ fn unknown_outcome(reason: String) -> CallFailure {
 impl Operation for RecordCall {
     type Output = String;
     type Error = CallFailure;
+
+    /// The row of a begun call belongs to the one attempt that began it.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<String>, CallFailure> {
         match self.outcome.take().ok_or(IoError::Unfinished)? {

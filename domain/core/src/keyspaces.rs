@@ -25,10 +25,21 @@ pub const IRI_INDEX_KEYSPACE: &str = "metadata_iri_reference_index";
 pub const DATA_LINK_KEYSPACE: &str = "metadata_data_links";
 /// The same postings by document first, so a materialization replaces exactly its own rows.
 pub const DOCUMENT_LINK_KEYSPACE: &str = "metadata_document_links";
-pub const METADATA_HOLDERS_KEYSPACE: &str = "metadata_holders";
-/// Time-ordered index of registry records by `updated_at_ms`, for OAI-PMH
-/// datestamp enumeration (#320). Written atomically with each registry record.
-pub const UPDATED_INDEX_KEYSPACE: &str = "metadata_updated_index";
+/// Registry records of documents whose shard this node left, by shard and document. They are
+/// entered again when the node holds the shard once more.
+pub const LEFT_RECORD_KEYSPACE: &str = "metadata_left_records";
+/// Registry records of hidden documents, by document, and below each who deleted it on this node.
+/// The record returns with a change that no deletion had seen, and those users are told once.
+pub const HIDDEN_RECORD_KEYSPACE: &str = "metadata_hidden_records";
+/// One small row per registry record by group and time of its last change, with its shard and
+/// whether everybody may read it. Lists of one group by time and all counts rest on it.
+pub const GROUP_UPDATED_KEYSPACE: &str = "metadata_group_updated";
+/// One row without a value per registry record by the time of its last change, so the list of the
+/// latest documents of all groups reads no group on its own.
+pub const RECENT_INDEX_KEYSPACE: &str = "metadata_recent_index";
+/// The documents that claim a path, by group and path, each with the event that made the claim.
+/// A create claims its path as soon as this node accepts it.
+pub const PATH_CLAIM_KEYSPACE: &str = "metadata_path_claims";
 /// Generation-scoped, timestamp-ordered index of the records an anonymous caller
 /// is currently authorized to read, so OAI-PMH enumeration never scans the
 /// registry. Maintained out of band; readers re-check authorization per record.
@@ -37,8 +48,9 @@ pub const VISIBILITY_INDEX_KEYSPACE: &str = "metadata_visibility_index";
 /// or not-ready means anonymous enumeration fails closed.
 pub const VISIBILITY_STATE_KEYSPACE: &str = "metadata_visibility_state";
 pub const METADATA_AUDIT_KEYSPACE: &str = "metadata_audit";
+/// The events of each document: its create under the document id, later ones by document and event.
 pub const EVENT_LOG_KEYSPACE: &str = "metadata_event_log";
-/// The origin and encoded size of each logged event, keyed like the event log.
+/// The origin and encoded size of each event after the create, keyed like the event log.
 pub const EVENT_SIZE_KEYSPACE: &str = "metadata_event_sizes";
 /// One row per metadata checkpoint, keyed by document and event; the last row starts
 /// the document's current history window.
@@ -51,22 +63,22 @@ pub const METADATA_ACTOR_KEYSPACE: &str = "metadata_actors";
 pub const GIT_RECORD_KEYSPACE: &str = "git_records";
 /// Git pack bytes by document and SHA-256; packs stay small because large files use LFS.
 pub const GIT_PACK_KEYSPACE: &str = "git_packs";
-pub const CREATE_ACCEPTANCE_KEYSPACE: &str = "metadata_create_acceptance";
 pub const PENDING_PROJECTION_KEYSPACE: &str = "metadata_pending_projection";
+/// The delete of each deleted document, by document; a live document has no row.
 pub const DOCUMENT_LIFECYCLE_KEYSPACE: &str = "metadata_document_lifecycle";
 pub const GRAPH_LIFECYCLE_KEYSPACE: &str = "metadata_graph_lifecycle";
 pub const PRUNE_JOB_KEYSPACE: &str = "metadata_graph_prune_jobs";
 pub const MATERIALIZATION_STATUS_KEYSPACE: &str = "metadata_materialization_status";
 pub const VALIDATION_STATUS_KEYSPACE: &str = "metadata_profile_validation_status";
 pub const RAW_REVISION_KEYSPACE: &str = "metadata_raw_revisions";
-pub const RAW_BUDGET_KEYSPACE: &str = "metadata_raw_budgets";
 pub const MATERIALIZATION_JOB_KEYSPACE: &str = "metadata_materialization_jobs";
 pub const DOCUMENT_JOB_KEYSPACE: &str = "metadata_materialization_document_jobs";
 pub const DEAD_LETTER_KEYSPACE: &str = "metadata_materialization_dead_letters";
 /// Jobs that published a Git snapshot whose graph their finish batch has not stored yet, and
 /// the ready capture marks the Git capture drain takes in sequence order.
 pub const MATERIALIZATION_CAPTURE_KEYSPACE: &str = "metadata_materialization_captures";
-/// The next capture sequence of each document, counted by the finishes that ready its marks.
+/// The next capture sequence of each document, counted by the finishes that ready its marks. A
+/// document whose create alone was captured has none.
 pub const CAPTURE_SEQUENCE_KEYSPACE: &str = "metadata_capture_sequences";
 pub const MATERIALIZATION_PRUNE_KEYSPACE: &str = "metadata_materialization_prunes";
 pub const DOCUMENT_STATE_KEYSPACE: &str = "admin_document_state";
@@ -76,6 +88,9 @@ pub const DISTRIBUTION_KEYSPACE: &str = "distribution_records";
 pub const DISTRIBUTION_ACCEPT_KEYSPACE: &str = "distribution_accepted";
 /// The installed head revision of each set by publisher then set id, for removal cutoffs.
 pub const DISTRIBUTION_PUBLISHER_KEYSPACE: &str = "distribution_publishers";
+/// Admin events that name events this node has not taken in yet, by document, origin node, number
+/// and event id. Each leaves its row when it is applied or refused.
+pub const ADMIN_WAITING_KEYSPACE: &str = "admin_waiting_events";
 /// Snapshots whose publisher the realm config does not know yet, by publisher and set id.
 pub const DISTRIBUTION_PARKED_KEYSPACE: &str = "distribution_parked";
 /// The revision number of each parked snapshot, so the bound is counted without the bodies.
@@ -112,6 +127,10 @@ pub const CACHE_ORDER_KEYSPACE: &str = "distribution_cache_order";
 pub const FILL_CLAIM_KEYSPACE: &str = "distribution_fill_claims";
 pub const DOCUMENT_CONFLICT_KEYSPACE: &str = "admin_document_conflicts";
 pub const APPLIED_OPS_KEYSPACE: &str = "document_sync_applied_ops";
+/// What the names of the keyspaces that document sync keeps in the node database begin with.
+pub const SYNC_SPACE_PREFIX: &str = "sync/";
+/// What the names of the keyspaces that the graph store keeps in the node database begin with.
+pub const GRAPH_SPACE_PREFIX: &str = "graph/";
 pub const SYNC_OUTBOX_KEYSPACE: &str = "document_sync_outbox";
 /// Applied document reconciles whose follow-ups the node drain still runs, by reconcile id.
 pub const APPLIED_SYNC_KEYSPACE: &str = "document_applied_sync";
@@ -611,10 +630,12 @@ pub const NODE_STATE_KEY: &[u8] = b"node_state";
 pub const PROMOTED_KEY_ROW: &[u8] = b"promoted_realm_key";
 pub const ONBOARDING_KEYSPACE: &str = "onboarding";
 pub const DHT_KEYSPACE: &str = "dht_v2";
-pub const CRAQLE_TERMS_KEYSPACE: &str = "terms";
-pub const CRAQLE_QUADS_KEYSPACE: &str = "quads";
-pub const CRAQLE_GRAPHS_KEYSPACE: &str = "graphs";
-pub const CRAQLE_LOG_KEYSPACE: &str = "log";
+pub const CRAQLE_TERMS_KEYSPACE: &str = "graph/terms";
+pub const CRAQLE_QUADS_KEYSPACE: &str = "graph/quads";
+pub const CRAQLE_GRAPHS_KEYSPACE: &str = "graph/graphs";
+pub const CRAQLE_LOG_KEYSPACE: &str = "graph/log";
+/// Small graphs, one row each with everything the other keyspaces hold of a larger one.
+pub const CRAQLE_ROWS_KEYSPACE: &str = "graph/graph_rows";
 /// The local fence row of each distributed bucket set by set id; publication transactions read it.
 pub const DISTRIBUTION_FENCE_KEYSPACE: &str = "distribution_fences";
 /// Sets whose record holds open lifecycle work for this node, by set id, until it is settled.
@@ -626,7 +647,8 @@ pub const SOURCE_ROOT_KEYSPACE: &str = "distribution_source_roots";
 /// The source roots stored versions name by digest: kind, public settings and login namespace,
 /// kept once per node instead of in every version.
 pub const ROOT_RECORD_KEYSPACE: &str = "source_root_records";
-/// IRI index postings by document first, so a materialization replaces exactly its own rows.
+/// The IRI index postings of each document, listed in rows of many, so a materialization replaces
+/// exactly its own.
 pub const DOCUMENT_IRI_KEYSPACE: &str = "metadata_document_iris";
 /// Head changes of distributed buckets waiting for the range search indexes, by head position.
 pub const SEARCH_FEED_KEYSPACE: &str = "distribution_search_feed";
@@ -684,6 +706,14 @@ pub const APPLETS_KEYSPACE: &str = "applets";
 /// Applet hosts and verified custom domains by normalized host name, naming their applet.
 pub const APPLET_HOSTS_KEYSPACE: &str = "applet_hosts";
 
+/// Keyspaces that earlier builds of the current layout wrote with every metadata document and that
+/// no code reads any more. A store with rows there holds documents this build would not find.
+pub const RETIRED_KEYSPACES: &[&str] = &[
+    "metadata_create_acceptance",
+    "metadata_raw_budgets",
+    "metadata_updated_index",
+];
+
 /// Every keyspace this crate defines, so tooling reports a missing one without
 /// maintaining its own copy of the list.
 pub const KEYSPACE_CATALOG: &[&str] = &[
@@ -697,8 +727,11 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     IRI_INDEX_KEYSPACE,
     DATA_LINK_KEYSPACE,
     DOCUMENT_LINK_KEYSPACE,
-    METADATA_HOLDERS_KEYSPACE,
-    UPDATED_INDEX_KEYSPACE,
+    LEFT_RECORD_KEYSPACE,
+    HIDDEN_RECORD_KEYSPACE,
+    GROUP_UPDATED_KEYSPACE,
+    RECENT_INDEX_KEYSPACE,
+    PATH_CLAIM_KEYSPACE,
     VISIBILITY_INDEX_KEYSPACE,
     VISIBILITY_STATE_KEYSPACE,
     METADATA_AUDIT_KEYSPACE,
@@ -709,7 +742,6 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     COMMIT_MESSAGE_KEYSPACE,
     GIT_RECORD_KEYSPACE,
     GIT_PACK_KEYSPACE,
-    CREATE_ACCEPTANCE_KEYSPACE,
     PENDING_PROJECTION_KEYSPACE,
     DOCUMENT_LIFECYCLE_KEYSPACE,
     GRAPH_LIFECYCLE_KEYSPACE,
@@ -717,7 +749,6 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     MATERIALIZATION_STATUS_KEYSPACE,
     VALIDATION_STATUS_KEYSPACE,
     RAW_REVISION_KEYSPACE,
-    RAW_BUDGET_KEYSPACE,
     MATERIALIZATION_JOB_KEYSPACE,
     DOCUMENT_JOB_KEYSPACE,
     DEAD_LETTER_KEYSPACE,
@@ -728,6 +759,7 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     DISTRIBUTION_KEYSPACE,
     DISTRIBUTION_ACCEPT_KEYSPACE,
     DISTRIBUTION_PUBLISHER_KEYSPACE,
+    ADMIN_WAITING_KEYSPACE,
     DISTRIBUTION_PARKED_KEYSPACE,
     PARKED_INDEX_KEYSPACE,
     INVENTORY_KEYSPACE,
@@ -976,6 +1008,7 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     CRAQLE_QUADS_KEYSPACE,
     CRAQLE_GRAPHS_KEYSPACE,
     CRAQLE_LOG_KEYSPACE,
+    CRAQLE_ROWS_KEYSPACE,
     TRANSITION_KEYSPACE,
     TRANSITION_QUEUE_KEYSPACE,
     TRANSITION_CLEANUP_KEYSPACE,

@@ -378,18 +378,23 @@ pub async fn test_add_role() {
     let documents = add_role_operation.next(IoResult::Values(vec![Some(
         group.to_bytes(&actor).unwrap().into(),
     )]));
+    let [nodes, rights] = crate::auth::known_clocks::clock_reads(realm_id);
     assert_eq!(
         documents,
         Ok(Next::Call(IoCall::Read(vec![
             (AUTH_KEYSPACE, group_id.to_bytes().into()),
             (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target),),
             (REALM_CONFIG_KEYSPACE, realm_id.as_bytes().to_vec().into(),),
+            nodes,
+            rights,
         ])))
     );
 
     let turn = add_role_operation.next(IoResult::Values(vec![
         Some(auth_doc.to_bytes(&actor).unwrap().into()),
         Some(postcard::to_allocvec(&previous_state).unwrap().into()),
+        None,
+        None,
         None,
     ]));
 
@@ -609,6 +614,8 @@ fn step_to_fence(
         Some(auth_doc.to_bytes(actor).unwrap().into()),
         None,
         Some(config.to_bytes(actor).unwrap().into()),
+        None,
+        None,
     ];
     operation.next(IoResult::Values(rows)).unwrap();
     let Ok(Next::Call(IoCall::Read(reads))) = operation.next(IoResult::Done) else {

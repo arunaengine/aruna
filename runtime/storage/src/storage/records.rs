@@ -8,7 +8,7 @@ use aruna_core::effects::{IterEnd, IterStart, StorageEffect};
 use aruna_core::errors::StorageError;
 use aruna_core::events::StorageEvent;
 use byteview::ByteView;
-use fjall::{OptimisticTxKeyspace, Readable};
+use commonstorage::{Keyspace, Readable, Snapshot, WriteTransaction};
 use ulid::Ulid;
 
 use super::worker::{
@@ -30,7 +30,7 @@ impl FjallStorage {
     }
 
     /// The open write transaction `txn_id`; a read still running in it holds it back.
-    fn write_txn(&mut self, txn_id: Ulid) -> Result<&mut fjall::OptimisticWriteTx, StorageError> {
+    fn write_txn(&mut self, txn_id: Ulid) -> Result<&mut WriteTransaction, StorageError> {
         match self.txns.get_mut(&txn_id) {
             Some(Txn::Write(txn)) => Arc::get_mut(txn).ok_or(StorageError::TransactionConflict),
             _ => Err(StorageError::TransactionNotFound),
@@ -38,7 +38,7 @@ impl FjallStorage {
     }
 
     /// The snapshot of a usage rebuild's view, which reads rows as the rebuild began.
-    fn view(&self, txn_id: Option<Ulid>) -> Option<&fjall::Snapshot> {
+    fn view(&self, txn_id: Option<Ulid>) -> Option<&Snapshot> {
         let txn_id = txn_id.filter(|txn_id| self.usage_views.contains(txn_id))?;
         match self.txns.get(&txn_id) {
             Some(Txn::Read(snapshot)) => Some(snapshot),
@@ -375,7 +375,7 @@ fn read_keyspace(
     store: &Store,
     txn: Option<&Txn>,
     key_space: &str,
-) -> Result<Option<OptimisticTxKeyspace>, StorageError> {
+) -> Result<Option<Keyspace>, StorageError> {
     match txn {
         Some(Txn::Write(_)) => store.resolve_keyspace(key_space).map(Some),
         _ => store.existing_keyspace(key_space),
@@ -401,13 +401,10 @@ fn read_row(store: &Store, txn: Option<&Txn>, key_space: &str, key: ByteView) ->
     let value = match txn {
         Some(Txn::Read(snapshot)) => snapshot.get(keyspace, &key),
         Some(Txn::Write(txn)) => txn.get(keyspace, &key),
-        None => return store_read(store, keyspace, key),
+        None => return store_read(keyspace, key),
     };
     match value {
-        Ok(value) => StorageEvent::ReadResult {
-            key,
-            value: value.map(Into::into),
-        },
+        Ok(value) => StorageEvent::ReadResult { key, value },
         Err(error) => StorageEvent::Error {
             error: StorageError::ReadError(error.to_string()),
         },
@@ -468,7 +465,7 @@ fn range_rows(
     page_event(match txn {
         Some(Txn::Read(snapshot)) => range_page(snapshot, &keyspace, start, end, budget),
         Some(Txn::Write(txn)) => range_page(txn.as_ref(), &keyspace, start, end, budget),
-        None => range_page(&store.db.read_tx(), &keyspace, start, end, budget),
+        None => range_page(&store.db.snapshot(), &keyspace, start, end, budget),
     })
 }
 

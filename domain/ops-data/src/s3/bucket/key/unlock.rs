@@ -118,6 +118,11 @@ impl Operation for UnlockBucketOperation {
     type Output = UnlockStatus;
     type Error = UnlockError;
 
+    /// Only a new audit row is written here.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn seed(&mut self, entropy: u128) {
         self.ids = IdMint::new(entropy);
     }

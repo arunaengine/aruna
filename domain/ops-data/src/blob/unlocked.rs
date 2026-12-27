@@ -12,7 +12,7 @@ use aruna_core::keyspaces::{
     BLOB_QUARANTINE_KEYSPACE, BLOB_VERSIONS_KEYSPACE, PENDING_CLAIM_KEYSPACE,
     PENDING_LOCATION_KEYSPACE, S3_BUCKET_KEYSPACE,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{PrefixPages, read_row, values};
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::identity::realm::RealmId;
@@ -199,6 +199,11 @@ enum DropStep {
 impl Operation for DropReceivedOperation {
     type Output = usize;
     type Error = PromoteError;
+
+    /// The quarantine record stands on its own; its owners are rejected in a child transaction.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> DropTurn {
         if let Some(claimed) = self.claimed {

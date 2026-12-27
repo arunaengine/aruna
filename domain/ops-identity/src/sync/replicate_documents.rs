@@ -9,13 +9,14 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::{Event, SubOperationEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::SYNC_PLACEMENT_KEYSPACE;
-use aruna_core::operation::{Operation, boxed_suboperation};
+use aruna_core::operation::{Operation, TransactionMode, boxed_suboperation};
 use aruna_core::placement::plan_target_placement;
 use aruna_core::placement::resolver::document_class;
-use aruna_core::rows::{encoded_row, read_row, values};
+use aruna_core::rows::{HeldChange, encoded_row, read_row, values};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::{DocumentClass, PlacementRef};
 use aruna_core::task::TaskEvent;
+use aruna_core::types::Value;
 use thiserror::Error;
 use tracing::warn;
 
@@ -70,6 +71,10 @@ pub struct ReplicateDocumentsOperation {
     phase: Phase,
     pending_documents: Vec<DocumentTarget>,
     realm_config: Option<RealmConfigDocument>,
+    /// The realm config row as it was read.
+    config_row: Option<Value>,
+    /// The placement whose pending record is being deleted.
+    settled: Option<PlacementRef>,
     placement_action: Option<PlacementAction>,
     retry_needed: bool,
     /// Fail when a document was not handed to the outbox instead of deferring it.
@@ -95,6 +100,11 @@ impl Operation for ReplicateDocumentsOperation {
     type Output = ();
     type Error = ReplicateDocumentsError;
 
+    /// Publishes in between; a pending record goes only while the config is the one read.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }
@@ -111,6 +121,7 @@ impl Operation for ReplicateDocumentsOperation {
         match self.phase {
             Phase::LoadRealmConfig => {
                 let [value] = values::<1>(result)?;
+                self.config_row = value.clone();
                 self.realm_config = value
                     .map(|value| RealmConfigDocument::from_bytes(&value))
                     .transpose()?;
@@ -121,7 +132,16 @@ impl Operation for ReplicateDocumentsOperation {
                 self.published(published)
             }
             Phase::StorePlacement => {
-                result.done()?;
+                match self.settled.take() {
+                    // A config changed meanwhile may name other holders, so the shard waits for
+                    // the reconciler.
+                    Some(placement) => {
+                        if !result.child::<bool, IoError>()?? {
+                            return self.keep_pending(placement);
+                        }
+                    }
+                    None => result.done()?,
+                }
                 if !self.retry_needed {
                     return self.emit_next_publish();
                 }
@@ -142,6 +162,8 @@ impl ReplicateDocumentsOperation {
             config,
             phase: Phase::LoadRealmConfig,
             realm_config: None,
+            config_row: None,
+            settled: None,
             placement_action: None,
             retry_needed: false,
             strict: false,
@@ -282,8 +304,18 @@ impl ReplicateDocumentsOperation {
             }
             PlacementAction::Delete(placement) => {
                 self.retry_needed = false;
-                let key = placement_key(self.config.realm_id, &placement);
-                IoCall::Delete(vec![(SYNC_PLACEMENT_KEYSPACE, key)])
+                self.settled = Some(placement);
+                let config = DocumentTarget::RealmConfig {
+                    realm_id: self.config.realm_id,
+                };
+                let (space, key) = (config.storage_keyspace(), config.storage_key());
+                let pending = placement_key(self.config.realm_id, &placement);
+                let change = HeldChange {
+                    held: vec![(space, key, self.config_row.clone())],
+                    deletes: vec![(SYNC_PLACEMENT_KEYSPACE, pending)],
+                    ..HeldChange::default()
+                };
+                change.into_call()
             }
         };
         Ok(Next::Call(call))
@@ -298,8 +330,15 @@ impl ReplicateDocumentsOperation {
             PlacementAction::Delete(placement) => placement,
         };
         warn!(placement = ?placement, error = %error, "Document sync failed; queued shard placement retry");
-        // Re-queue the shard with no selected co-holders so the placement
-        // reconciler re-resolves and re-ensures topic membership.
+        self.keep_pending(placement)
+    }
+
+    /// Queues the shard with no selected co-holders, so the placement reconciler resolves it
+    /// again and ensures its topic membership.
+    fn keep_pending(
+        &mut self,
+        placement: PlacementRef,
+    ) -> Result<Next<()>, ReplicateDocumentsError> {
         self.placement_action = Some(PlacementAction::Write(new_placement(
             self.config.realm_id,
             placement,
@@ -375,6 +414,7 @@ mod pure_tests {
     use aruna_core::structs::identity::realm::RealmNodeKind;
     use aruna_core::structs::placement::record::PlacementStrategy;
     use aruna_core::task::TaskEvent;
+    use aruna_core::types::Value;
     use ulid::Ulid;
 
     fn synced(result: Result<(), &str>) -> IoResult {
@@ -525,12 +565,25 @@ mod pure_tests {
             Some(PlacementAction::Delete(_))
         ));
         assert!(matches!(next, Ok(Next::Call(IoCall::Child(_)))));
-        // A published document clears its satisfied placement.
+        // A published document clears its satisfied placement, unless the config changed.
+        let settled = |unchanged| {
+            let answer = Ok::<_, IoError>(unchanged);
+            IoResult::Child(aruna_core::calls::ChildOutcome::new(answer))
+        };
+        operation.config_row = Some(Value::from(vec![1]));
+        let Ok(Next::Call(clear)) = operation.next(synced(Ok(()))) else {
+            panic!("expected the placement delete");
+        };
+        let moved = |_: &Value| Some(Value::from(vec![2]));
+        let changes = aruna_runner::testing::child_changes(clear, moved);
+        assert_eq!(changes, Default::default());
         assert!(matches!(
-            operation.next(synced(Ok(()))),
-            Ok(Next::Call(IoCall::Delete(_)))
+            operation.next(settled(false)),
+            Ok(Next::Call(IoCall::Write(_)))
         ));
-        assert_eq!(operation.next(IoResult::Done), Ok(Next::Done(())));
+        operation.settled = Some(PlacementRef::NIL);
+        operation.retry_needed = false;
+        assert_eq!(operation.next(settled(true)), Ok(Next::Done(())));
     }
 
     #[test]

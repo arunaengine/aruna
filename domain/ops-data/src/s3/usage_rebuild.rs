@@ -583,7 +583,7 @@ impl UsageWalkOperation {
         let (walk, scope, start) = self.following();
         let start = start.map(|start| match start {
             IterStart::At(key) => (key.to_vec(), true),
-            IterStart::After(key) => (key.to_vec(), false),
+            IterStart::After(key) | IterStart::Before(key) => (key.to_vec(), false),
         });
         let progress = RebuildProgress {
             generation,

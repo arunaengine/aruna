@@ -3,10 +3,12 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use crate::plugins::rows::seen_delete;
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::operation::{HoldScope, Operation, TransactionMode};
+use aruna_core::rows::SettleRowsOperation;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -30,8 +32,8 @@ use super::check::{CallError, CheckCall, RunScope};
 use super::matcher::event_trigger;
 use super::replay::{COVERAGE_ROW, CoverageRow, row_key};
 use super::rows::{
-    Row, Rows, Scan, StoreError, all_values, decode, delete_call, done, encode, page_call, page_of,
-    read_call, row as row_of, unexpected, values,
+    Row, Rows, Scan, StoreError, all_values, decode, done, encode, page_call, page_of, read_call,
+    row as row_of, unexpected, values,
 };
 use super::runs::{Admission, RunError, event_run};
 use aruna_core::metadata::protocol::MetadataReadError;
@@ -310,7 +312,7 @@ impl Operation for PruneSeen {
 
     fn next(&mut self, answer: IoResult) -> Result<Next<usize>, StoreError> {
         if let Some(next) = self.deleting.take() {
-            done(answer)?;
+            self.pruned += answer.child::<usize, IoError>()??;
             return Ok(match next {
                 Some(key) => {
                     self.after = Some(key);
@@ -326,11 +328,10 @@ impl Operation for PruneSeen {
                     self.now_ms > seen.anchor_ms.saturating_add(DEDUP_RETENTION_MS)
                 })
             })
-            .map(|(key, _)| (PLUGIN_SEEN_KEYSPACE, key))
+            .map(|(key, seen)| seen_delete(PLUGIN_SEEN_KEYSPACE, key, seen))
             .collect();
-        self.pruned += old.len();
         self.deleting = Some(next);
-        Ok(Next::Call(delete_call(old)))
+        Ok(Next::Call(SettleRowsOperation::new(old).counted()))
     }
 }
 

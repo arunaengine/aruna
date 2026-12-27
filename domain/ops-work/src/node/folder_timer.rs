@@ -260,7 +260,7 @@ impl Operation for FolderTimerOperation {
                 };
                 self.step = TimerStep::NoteDoc;
                 let call = NoteSyncOperation::new(note, self.now_ms);
-                Ok(Next::Call(IoCall::child(call)))
+                Ok(Next::Call(IoCall::retry(call, b"sync-note")))
             }
             TimerStep::NoteDoc => {
                 if let Err(error) = result.child::<(), NoteError>()? {
@@ -272,7 +272,7 @@ impl Operation for FolderTimerOperation {
                 if result.child::<usize, IoError>()?.unwrap_or(0) > 0 {
                     self.step = TimerStep::NoteReplica;
                     let note = NoteSyncOperation::new(SyncNote::Finished, self.now_ms);
-                    return Ok(Next::Call(IoCall::child(note)));
+                    return Ok(Next::Call(IoCall::retry(note, b"sync-note")));
                 }
                 self.finish()
             }

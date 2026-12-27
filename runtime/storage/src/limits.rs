@@ -3,8 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-/// Containers often start with a soft limit of 1024, which fjall, tantivy and the
-/// listeners exhaust. Raises it to the hard limit, never lowers it, and never fails.
+/// Containers often start with a soft limit of 1024, which the database, tantivy and
+/// the listeners exhaust. Raises it to the hard limit, never lowers it, and never fails.
 #[cfg(unix)]
 pub fn raise_open_files() {
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};

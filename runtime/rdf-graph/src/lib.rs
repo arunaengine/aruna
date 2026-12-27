@@ -2,23 +2,29 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+// The proofs that the graph and node databases may cross threads exceed the default limit.
+#![recursion_limit = "256"]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use std::time::Duration;
 
+use aruna_core::handle::StoragePort;
 use aruna_core::id::NodeId;
+use aruna_core::keyspaces::GRAPH_SPACE_PREFIX;
 use aruna_core::metadata::{MetadataError, MetadataGraphPolicy};
 use aruna_core::profile_shapes::ProfileShaclError;
 use craqle::{
     ActorId, AllowAllAuthorizer, CraqleError, CraqleIrokleOptions, CraqleNode, CraqleOptions,
-    GraphId,
+    GraphId, SharedStore,
 };
 use tokio::sync::{OwnedMutexGuard, Semaphore};
 
-use crate::convert::{error_from_craqle, fjall_persist_mode, irokle_peer_id, policy_from_craqle};
-use crate::persist::flush_metadata_persistence;
+use crate::caches::AppliedWrite;
+use crate::convert::{error_from_craqle, irokle_peer_id, persist_mode, policy_from_craqle};
+use crate::persist::flush_database;
 
 mod caches;
 mod convert;
@@ -27,9 +33,11 @@ pub mod merge;
 mod persist;
 mod profiles;
 pub mod read;
+mod record_gate;
 mod run;
 mod scope_reads;
 pub mod shacl;
+pub mod staged;
 mod summaries;
 
 use crate::shacl::ProfileShaclEngine;
@@ -87,30 +95,30 @@ pub struct GraphHandle {
 }
 
 struct GraphInner {
-    node: CraqleNode,
-    document_sync_db: Option<fjall::OptimisticTxDatabase>,
-    sync_all: bool,
+    /// `None` once the store is closed. Every call holds it shared, so closing waits for them.
+    node: RwLock<Option<CraqleNode>>,
+    storage: Arc<dyn StoragePort>,
     write_permits: Arc<Semaphore>,
     read_permits: Arc<Semaphore>,
+    /// One for each staged transaction, until it ends.
+    staged_permits: Arc<Semaphore>,
     deferred_persist_requested: AtomicBool,
     deferred_persist_running: AtomicBool,
     profile_shacl: Option<Arc<ProfileShaclEngine>>,
-    /// RO-Crate summaries by graph and document cursor.
-    summaries: crate::summaries::MetadataSummaryCache,
     /// Shape sources of the Profile revisions this node fetched.
     profiles: crate::profiles::ProfileCache,
     /// Striped holds that serialize this node's writes to one document.
     document_holds: [Arc<tokio::sync::Mutex<()>>; DOCUMENT_HOLDS],
-    /// The registry snapshot and graph deletion states the read paths decide visibility from.
-    visibility: crate::caches::VisibilityCache,
+    /// The graph deletion states, the kept counts and the generation of the registry records.
+    visibility: Arc<crate::caches::VisibilityCache>,
     /// SPARQL results by caller scope.
-    queries: crate::caches::QueryCache,
+    queries: Arc<crate::caches::QueryCache>,
     /// Where creates wait while this node cannot keep up.
     creates: crate::create_gate::CreateGate,
 }
 
-/// Stripes of the document write holds.
-const DOCUMENT_HOLDS: usize = 64;
+/// Stripes of the document write holds: a prime, as the ids of documents mostly end in zeros.
+const DOCUMENT_HOLDS: usize = 61;
 
 impl std::fmt::Debug for GraphHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -119,33 +127,47 @@ impl std::fmt::Debug for GraphHandle {
 }
 
 impl GraphHandle {
-    /// Opens the store under `path`, writing as `node_id` and syncing through
-    /// `document_sync_node` when one is given.
+    /// Opens the store in the node database behind `storage`, with its search files under `path`,
+    /// writing as `node_id` and syncing through `document_sync_node` when one is given.
     pub fn open(
         path: impl AsRef<Path>,
         node_id: NodeId,
-        document_sync_node: Option<irokle::Irokle<irokle::FjallStorage>>,
-        document_sync_db: Option<fjall::OptimisticTxDatabase>,
+        document_sync_node: Option<irokle::Irokle<irokle::DatabaseStorage>>,
+        storage: impl Into<Arc<dyn StoragePort>>,
         options: GraphOptions,
     ) -> Result<Self, MetadataError> {
         let path = path.as_ref();
+        let storage: Arc<dyn StoragePort> = storage.into();
+        let Some(database) = storage.database() else {
+            let message = "the graph store needs the database of the node";
+            return Err(MetadataError::Backend(message.to_string()));
+        };
+        let kind = database.kind();
+        // Restored nodes count their graph changes in a new series too.
+        let series = (document_sync_node.as_ref()).map_or(0, |node| node.author_series());
+        let actor = irokle::ActorId::from_bytes(*node_id.as_bytes()).in_series(series);
         let craqle_options = CraqleOptions::new()
-            .with_actor(ActorId::from_bytes(*node_id.as_bytes()))
+            .with_actor(ActorId::from_bytes(*actor.as_bytes()))
             .with_search_storage(options.search_storage.into())
-            .with_graph_store_persist_mode(fjall_persist_mode(options.sync_all));
+            .with_graph_store_persist_mode(persist_mode(options.sync_all));
         let craqle_options = match document_sync_node {
             Some(document_sync_node) => {
                 craqle_options.with_irokle(document_sync_node, CraqleIrokleOptions::new())
             }
             None => craqle_options,
         };
-        let node = CraqleNode::open_with_options(path, craqle_options)
+        let shared = SharedStore {
+            database,
+            prefix: GRAPH_SPACE_PREFIX,
+            search_folder: &path.join("search"),
+        };
+        let node = CraqleNode::open_shared(shared, craqle_options)
             .map_err(|error| MetadataError::Backend(error.to_string()))?;
         let profile_shacl = if options.profile_validation_disabled {
             None
         } else {
             Some(Arc::new(
-                ProfileShaclEngine::open(&path.join("profile-validation"))
+                ProfileShaclEngine::open(&path.join("profile-validation"), kind)
                     .map_err(|error| MetadataError::Backend(error.to_string()))?,
             ))
         };
@@ -157,23 +179,18 @@ impl GraphHandle {
         });
         Ok(Self {
             inner: Arc::new(GraphInner {
-                node,
-                document_sync_db,
-                sync_all: options.sync_all,
+                node: RwLock::new(Some(node)),
+                storage,
                 write_permits: Arc::new(Semaphore::new(pool_size)),
                 read_permits: Arc::new(Semaphore::new(pool_size)),
+                staged_permits: Arc::new(Semaphore::new(crate::staged::STAGED_LIMIT)),
                 deferred_persist_requested: AtomicBool::new(false),
                 deferred_persist_running: AtomicBool::new(false),
                 profile_shacl,
                 profiles: crate::profiles::ProfileCache::new(),
-                summaries: crate::summaries::MetadataSummaryCache::new(
-                    crate::summaries::SUMMARY_CACHE_ENTRIES,
-                    crate::summaries::SUMMARY_CACHE_BYTES,
-                    crate::summaries::SUMMARY_CACHE_TTL,
-                ),
                 document_holds: std::array::from_fn(|_| Arc::default()),
-                visibility: crate::caches::VisibilityCache::new(),
-                queries: crate::caches::QueryCache::new(),
+                visibility: Arc::new(crate::caches::VisibilityCache::new()),
+                queries: Arc::new(crate::caches::QueryCache::new()),
                 creates: crate::create_gate::CreateGate::new(),
             }),
         })
@@ -187,13 +204,19 @@ impl GraphHandle {
 
     /// Waits for the write hold of one document; the caller keeps it until it drops the guard.
     pub async fn hold_document(&self, document_id: ulid::Ulid) -> OwnedMutexGuard<()> {
-        let stripe = usize::from(document_id.to_bytes()[15]) % DOCUMENT_HOLDS;
+        let stripe = hold_stripe(document_id);
         self.inner.document_holds[stripe].clone().lock_owned().await
     }
 
-    /// The store's Fjall database, for consistent read snapshots such as live backups.
-    pub fn store_database(&self) -> fjall::Database {
-        self.inner.node.store_database()
+    /// Ends the store once its running calls returned: its threads stop and nothing it does
+    /// commits any more. Later calls fail, and the database can be synced for the last time.
+    pub async fn close(&self) -> Result<(), MetadataError> {
+        let inner = self.inner.clone();
+        let closing = tokio::task::spawn_blocking(move || {
+            let mut node = inner.node.write().unwrap_or_else(PoisonError::into_inner);
+            drop(node.take());
+        });
+        (closing.await).map_err(|error| MetadataError::TaskJoin(error.to_string()))
     }
 
     /// Whether `graph_iri` holds a graph.
@@ -208,24 +231,19 @@ impl GraphHandle {
     /// Removes the local copy of one graph.
     pub async fn delete_graph(&self, graph_iri: String) -> Result<(), MetadataError> {
         let graph = graph_iri.clone();
+        let applied = AppliedWrite::new(&self.inner.queries, Some(vec![graph_iri.clone()]));
         self.blocking(move |node| {
+            let _applied = applied;
             node.delete_graph(&AllowAllAuthorizer, &GraphId::new(&graph))
                 .map_err(Box::new)
         })
-        .await?;
-        self.inner.summaries.remove(&graph_iri);
-        self.inner.queries.bump_apply();
-        Ok(())
+        .await
     }
 
     /// The IRIs of every graph in the store.
     pub async fn graphs(&self) -> Result<Vec<String>, MetadataError> {
-        let inner = self.inner.clone();
-        let graphs = tokio::task::spawn_blocking(move || inner.node.graphs().map_err(Box::new))
-            .await
-            .map_err(|error| MetadataError::TaskJoin(error.to_string()))?
-            .map_err(|error| MetadataError::Backend(error.to_string()))?;
-        Ok(graphs
+        let graphs = self.blocking(|node| node.graphs().map_err(Box::new)).await;
+        Ok(graphs?
             .iter()
             .map(|graph| graph.as_str().to_string())
             .collect())
@@ -250,21 +268,26 @@ impl GraphHandle {
     /// Applies document sync updates that arrived from peers; returns the changed graphs.
     pub async fn reconcile(&self) -> Result<Vec<String>, MetadataError> {
         let inner = self.inner.clone();
-        let applied =
-            tokio::task::spawn_blocking(move || inner.node.reconcile_irokle().map_err(Box::new))
-                .await
-                .map_err(|error| MetadataError::TaskJoin(error.to_string()))?
-                .map_err(|error| MetadataError::Backend(error.to_string()))?;
-        // Peer sync invalidates summaries because their cursor may precede newly applied content.
+        let applied = tokio::task::spawn_blocking(move || {
+            // Which graphs a pass changes shows only at its end, and a failed one names none.
+            let _write = AppliedWrite::new(&inner.queries, None);
+            inner.with_node(|node| {
+                let applied = node.reconcile_irokle();
+                applied.map_err(|error| MetadataError::Backend(error.to_string()))
+            })
+        })
+        .await
+        .map_err(|error| MetadataError::TaskJoin(error.to_string()));
+        // Peer sync invalidates summaries because their cursor may precede newly applied content. A
+        // pass that failed may have changed any graph before.
+        let summaries = &self.inner.queries.summaries;
+        let applied = applied.flatten().inspect_err(|_| summaries.clear())?;
         let applied: Vec<String> = applied
             .iter()
             .map(|graph| graph.as_str().to_string())
             .collect();
         for graph in &applied {
-            self.inner.summaries.remove(graph);
-        }
-        if !applied.is_empty() {
-            self.inner.queries.bump_apply();
+            summaries.remove(graph);
         }
         Ok(applied)
     }
@@ -326,20 +349,21 @@ impl GraphHandle {
             .await
     }
 
-    /// Writes the store and the document sync journal to disk.
+    /// Writes the node database, which holds the store, as far to disk as the store asks for.
     pub async fn flush_persistence(&self) -> Result<(), MetadataError> {
         let inner = self.inner.clone();
-        tokio::task::spawn_blocking(move || flush_metadata_persistence(&inner, "shutdown", None))
+        tokio::task::spawn_blocking(move || flush_database(&inner, "flush", None))
             .await
             .map_err(|error| MetadataError::TaskJoin(error.to_string()))?
     }
 
     /// Builds the query indexes so the first query after boot finds them warm.
     pub async fn ensure_query_indexes(&self) -> Result<(), MetadataError> {
-        let inner = self.inner.clone();
-        tokio::task::spawn_blocking(move || inner.node.ensure_query_indexes())
-            .await
-            .map_err(|error| MetadataError::TaskJoin(error.to_string()))
+        self.blocking(|node| {
+            node.ensure_query_indexes();
+            Ok(())
+        })
+        .await
     }
 
     pub(crate) async fn run_profile_shacl<T, F>(&self, work: F) -> Result<T, ProfileShaclError>
@@ -367,24 +391,104 @@ impl GraphHandle {
         F: FnOnce(&CraqleNode) -> Result<T, Box<CraqleError>> + Send + 'static,
     {
         let inner = self.inner.clone();
-        tokio::task::spawn_blocking(move || work(&inner.node))
-            .await
+        let work =
+            move || inner.with_node(|node| work(node).map_err(|error| error_from_craqle(*error)));
+        (tokio::task::spawn_blocking(work).await)
             .map_err(|error| MetadataError::TaskJoin(error.to_string()))?
-            .map_err(|error| error_from_craqle(*error))
     }
+}
+
+impl GraphInner {
+    /// Runs `work` on the store, which stays open meanwhile, or fails once it is closed.
+    fn with_node<T>(
+        &self,
+        work: impl FnOnce(&CraqleNode) -> Result<T, MetadataError>,
+    ) -> Result<T, MetadataError> {
+        let node = self.node.read().unwrap_or_else(PoisonError::into_inner);
+        node.as_ref()
+            .map_or(Err(MetadataError::ChannelClosed), work)
+    }
+}
+
+/// The write hold of a document, from all bits of its id.
+fn hold_stripe(document_id: ulid::Ulid) -> usize {
+    (document_id.0 % DOCUMENT_HOLDS as u128) as usize
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craqle::CraqleFjallPersistMode;
+    use aruna_core::effects::StorageEffect;
+    use aruna_core::errors::StorageError;
+    use aruna_core::events::Event;
+    use aruna_core::handle::TransactionOwner;
+    use aruna_core::structured_id::{BucketId, MetaResourceId, PlacementHandle, StructuredId};
+    use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions};
+    use craqle::CraqlePersistMode;
+    use std::pin::Pin;
 
     fn node_id(seed: u8) -> NodeId {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
     }
 
+    const CRATE: &str = r#"{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
+        {"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+         "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"}, "about": {"@id": "ROOT"}},
+        {"@id": "ROOT", "@type": "Dataset", "name": "A", "description": "B",
+         "datePublished": "2026-12-23",
+         "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"}}]}"#;
+
+    /// The storage of a node that has only its database.
+    #[derive(Debug)]
+    pub(crate) struct Port(pub(crate) Database);
+
+    type Answer<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+    impl StoragePort for Port {
+        fn send_storage_effect<'a: 'b, 'b>(&'a self, _: StorageEffect) -> Answer<'b, Event> {
+            unreachable!("the graph store sends no storage effect")
+        }
+
+        fn start_transaction<'a: 'b, 'b>(
+            &'a self,
+            _: bool,
+        ) -> Answer<'b, Result<TransactionOwner, StorageError>> {
+            unreachable!("the graph store starts no transaction")
+        }
+
+        fn database(&self) -> Option<Database> {
+            Some(self.0.clone())
+        }
+
+        fn config_changes(&self) -> u64 {
+            0
+        }
+    }
+
+    fn port() -> Arc<dyn StoragePort> {
+        Arc::new(Port(Database::memory()))
+    }
+
     fn memory_options() -> GraphOptions {
         GraphOptions::default().with_search_storage(MetadataSearchStorage::Memory)
+    }
+
+    // Writes to documents that are created one after another do not wait for each other.
+    #[test]
+    fn holds_spread() {
+        let handle = PlacementHandle::new(1).expect("a handle");
+        let stripes = (0..1_000_u64).map(|number| {
+            let bucket = BucketId::new((number % 64) as u16).expect("a bucket");
+            let id =
+                MetaResourceId::from_parts(1_700_000_000_000 + number * 300, handle, bucket, 0);
+            hold_stripe(id.expect("an id").as_ulid())
+        });
+        let mut used = [0; DOCUMENT_HOLDS];
+        stripes.for_each(|stripe| used[stripe] += 1);
+        assert!(
+            used.iter().all(|count| (1..100).contains(count)),
+            "{used:?}"
+        );
     }
 
     #[test]
@@ -447,7 +551,7 @@ mod tests {
     #[tokio::test]
     async fn summary_follows_cursor() {
         let dir = tempfile::tempdir().expect("graph dir");
-        let graph = GraphHandle::open(dir.path(), node_id(1), None, None, memory_options())
+        let graph = GraphHandle::open(dir.path(), node_id(1), None, port(), memory_options())
             .expect("graph opens");
         let graph_iri = "https://w3id.org/aruna/summary".to_string();
         let cursor = ulid::Ulid::from_parts(1, 1);
@@ -455,19 +559,17 @@ mod tests {
             graph_iri: graph_iri.clone(),
             cursor,
         };
-        (graph.inner.summaries).insert(
-            &graph_iri,
+        let keep = aruna_core::metadata::MetadataEffect::KeepSummary {
+            graph_iri: graph_iri.clone(),
             cursor,
-            "{\"cached\":true}",
-            std::time::Instant::now(),
-        );
-        assert_eq!(
-            graph.run(at(cursor)).await,
-            aruna_core::metadata::MetadataEvent::RoCrateSummaryResult {
-                graph_iri: graph_iri.clone(),
-                jsonld: "{\"cached\":true}".to_string(),
-            }
-        );
+            jsonld: "{\"cached\":true}".to_string(),
+        };
+        // The read whose answer is checked and kept.
+        let summaries = &graph.inner.queries.summaries;
+        let number = summaries.begin(&graph_iri);
+        summaries.finish(&graph_iri, number, "{\"cached\":true}");
+        let kept = graph.run(keep).await;
+        assert_eq!(graph.run(at(cursor)).await, kept);
         let stale = graph.run(at(ulid::Ulid::from_parts(2, 2))).await;
         assert!(!matches!(
             stale,
@@ -484,7 +586,7 @@ mod tests {
         };
 
         let dir = tempfile::tempdir().expect("graph dir");
-        let graph = GraphHandle::open(dir.path(), node_id(1), None, None, memory_options())
+        let graph = GraphHandle::open(dir.path(), node_id(1), None, port(), memory_options())
             .expect("graph opens");
         let graph_iri = "https://w3id.org/aruna/orphans".to_string();
         let root = format!("<{graph_iri}>");
@@ -534,30 +636,23 @@ mod tests {
         assert_eq!(links, [("_:part", "urn:part")]);
     }
 
-    // Content that merges under an unchanged cursor shows at once.
+    // Content that merges under an unchanged cursor shows at once, also when a reader keeps the
+    // summary of the content before only after the merge.
     #[tokio::test]
     async fn merge_drops_summary() {
         use aruna_core::metadata::{
             ApplyRoCrateRequest, MetadataEffect, MetadataEvent, MetadataRequestDurability,
         };
         let dir = tempfile::tempdir().expect("graph dir");
-        let graph = GraphHandle::open(dir.path(), node_id(1), None, None, memory_options())
+        let graph = GraphHandle::open(dir.path(), node_id(1), None, port(), memory_options())
             .expect("graph opens");
         let graph_iri = "https://w3id.org/aruna/merged".to_string();
         let cursor = ulid::Ulid::from_parts(1, 1);
-        for name in ["one", "two"] {
-            let jsonld = format!(
-                r#"{{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
-                {{"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
-                  "conformsTo": {{"@id": "https://w3id.org/ro/crate/1.2"}},
-                  "about": {{"@id": "{graph_iri}"}}}},
-                {{"@id": "{graph_iri}", "@type": "Dataset", "name": "{name}",
-                  "description": "A crate", "datePublished": "2026-12-25",
-                  "license": {{"@id": "https://creativecommons.org/licenses/by/4.0/"}}}}]}}"#
-            );
+        let merge = async |name: &str| {
+            let jsonld = CRATE.replace("ROOT", &graph_iri);
             let request = ApplyRoCrateRequest {
                 graph_iri: graph_iri.clone(),
-                jsonld,
+                jsonld: jsonld.replace("\"A\"", &format!("\"{name}\"")),
                 policy: MetadataGraphPolicy {
                     public: true,
                     permission_paths: vec!["/a".to_string()],
@@ -566,29 +661,66 @@ mod tests {
                 deterministic_actor: None,
             };
             let merged = graph.run(MetadataEffect::ApplyRoCrate { request }).await;
-            assert!(
-                matches!(merged, MetadataEvent::ApplyRoCrateResult { .. }),
-                "{merged:?}"
-            );
-            let read = MetadataEffect::ExportSummaryAt {
-                graph_iri: graph_iri.clone(),
+            assert!(matches!(merged, MetadataEvent::ApplyRoCrateResult { .. }));
+        };
+        let summary = async || {
+            let graph_iri = graph_iri.clone();
+            let read = MetadataEffect::ExportSummaryAt { graph_iri, cursor };
+            match graph.run(read).await {
+                MetadataEvent::RoCrateSummaryResult { jsonld, .. } => jsonld,
+                other => panic!("the summary is read: {other:?}"),
+            }
+        };
+        let keep = async |jsonld: String| {
+            let graph_iri = graph_iri.clone();
+            let keep = MetadataEffect::KeepSummary {
+                graph_iri,
                 cursor,
+                jsonld,
             };
-            let MetadataEvent::RoCrateSummaryResult { jsonld, .. } = graph.run(read).await else {
-                panic!("the summary is read");
-            };
-            assert!(jsonld.contains(name), "{jsonld}");
-        }
+            graph.run(keep).await;
+        };
+        merge("one").await;
+        keep(summary().await).await;
+        merge("two").await;
+        let read = summary().await;
+        assert!(read.contains("\"two\""), "{read}");
+        merge("three").await;
+        keep(read).await;
+        let read = summary().await;
+        assert!(read.contains("\"three\""), "{read}");
+    }
+
+    // The write goes on after its caller left, so results cached before it must not stay valid.
+    #[tokio::test]
+    async fn abandoned_write_counted() {
+        use aruna_core::metadata::MetadataEffect;
+        let dir = tempfile::tempdir().expect("graph dir");
+        let graph = GraphHandle::open(dir.path(), node_id(1), None, port(), memory_options())
+            .expect("graph opens");
+        let before = graph.inner.queries.stamp(0);
+        let mut write = Box::pin(graph.run(MetadataEffect::DeleteGraph {
+            graph_iri: "https://w3id.org/aruna/abandoned".to_string(),
+        }));
+        assert!(futures_util::poll!(&mut write).is_pending());
+        drop(write);
+        let counted = async {
+            while graph.inner.queries.stamp(0) == before {
+                tokio::task::yield_now().await;
+            }
+        };
+        let counted = tokio::time::timeout(Duration::from_secs(60), counted).await;
+        assert!(counted.is_ok(), "the write left the cached results valid");
     }
 
     #[tokio::test]
     async fn query_refusals_typed() {
         // A query over the row limit never passes, while one out of time may pass on another node.
         let dir = tempfile::tempdir().expect("graph dir");
-        let graph = GraphHandle::open(dir.path(), node_id(1), None, None, memory_options())
+        let graph = GraphHandle::open(dir.path(), node_id(1), None, port(), memory_options())
             .expect("graph opens");
         let query = async |sparql: String, timeout| {
-            let scope = crate::read::ReadScope::Visible(Arc::new(|_| true));
+            let scope = crate::read::ReadScope::Visible(Arc::new(|_, _| true));
             (graph.query(scope, sparql, timeout, &tracing::Span::none())).await
         };
         let values = (0..=100)
@@ -611,45 +743,84 @@ mod tests {
     #[tokio::test]
     async fn flush_without_sync() {
         let dir = tempfile::tempdir().expect("graph dir");
-        let graph = GraphHandle::open(dir.path(), node_id(1), None, None, memory_options())
+        let graph = GraphHandle::open(dir.path(), node_id(1), None, port(), memory_options())
             .expect("graph store opens");
 
-        assert_eq!(
-            graph.inner.node.graph_store_persist_mode(),
-            CraqleFjallPersistMode::Buffer
-        );
+        assert_eq!(persist_mode_of(&graph), CraqlePersistMode::Buffer);
         graph
             .flush_persistence()
             .await
             .expect("graph persistence flushes");
     }
 
-    #[tokio::test]
-    async fn flush_with_sync() {
-        let dir = tempfile::tempdir().expect("graph dir");
-        let sync_dir = tempfile::tempdir().expect("document sync dir");
-        let sync_db = fjall::OptimisticTxDatabase::builder(
-            sync_dir.path().to_str().expect("document sync path"),
-        )
-        .manual_journal_persist(true)
-        .open()
-        .expect("document sync db opens");
-        let graph = GraphHandle::open(
-            dir.path(),
-            node_id(2),
-            None,
-            Some(sync_db),
-            memory_options().with_sync_all(true),
-        )
-        .expect("graph store opens");
+    fn persist_mode_of(graph: &GraphHandle) -> CraqlePersistMode {
+        let mode = |node: &CraqleNode| Ok(node.graph_store_persist_mode());
+        graph.inner.with_node(mode).expect("the store is open")
+    }
 
-        assert_eq!(
-            graph.inner.node.graph_store_persist_mode(),
-            CraqleFjallPersistMode::SyncAll
+    // The store lives in the database of the node, which one flush syncs once. A closed store
+    // fails every call and leaves the database free for the next start.
+    #[tokio::test]
+    async fn closes_shared_database() {
+        for kind in DatabaseKind::DURABLE {
+            let dir = tempfile::tempdir().expect("node dir");
+            for _ in 0..2 {
+                let db = Database::open(*kind, dir.path(), OpenOptions::new()).expect("opens");
+                let options = memory_options().with_sync_all(true);
+                let port: Arc<dyn StoragePort> = Arc::new(Port(db.clone()));
+                let graph =
+                    GraphHandle::open(dir.path().join("craqle"), node_id(2), None, port, options)
+                        .expect("graph store opens");
+                assert_eq!(persist_mode_of(&graph), CraqlePersistMode::SyncAll);
+                let rows = db.keyspace("node", KeyspaceOptions::default());
+                let rows = rows.expect("rows open");
+                // The index thread of the store syncs its own commits now and then, so the
+                // quietest of a few flushes tells what one flush syncs.
+                let mut syncs = Vec::new();
+                for flush in ["first", "second", "third", "fourth", "fifth"] {
+                    rows.insert("key", flush).expect("a row");
+                    let before = db.sync_count();
+                    graph.flush_persistence().await.expect("the store flushes");
+                    syncs.push(db.sync_count() - before);
+                }
+                assert_eq!(syncs.iter().min(), Some(&1), "{syncs:?}");
+                let names = db.keyspace_names().expect("names read");
+                assert!(
+                    names
+                        .iter()
+                        .all(|name| name == "node" || name.starts_with(GRAPH_SPACE_PREFIX))
+                );
+                assert!(!dir.path().join("craqle/store").exists());
+
+                graph.close().await.expect("the store closes");
+                assert_eq!(graph.graphs().await, Err(MetadataError::ChannelClosed));
+            }
+        }
+    }
+
+    // A deletion whose caller has gone still makes the cached results invalid.
+    #[tokio::test]
+    async fn abandoned_delete_counted() {
+        let dir = tempfile::tempdir().expect("graph dir");
+        let graph = GraphHandle::open(dir.path(), node_id(1), None, port(), memory_options())
+            .expect("graph opens");
+        let before = graph.inner.queries.stamp(0);
+        {
+            // The deletion waits for the store until its caller has gone.
+            let _held = graph.inner.node.write().unwrap();
+            let write = graph.delete_graph("https://w3id.org/aruna/abandoned".to_string());
+            assert!(futures_util::FutureExt::now_or_never(write).is_none());
+            assert_eq!(graph.inner.queries.stamp(0), before);
+        }
+        let counted = async {
+            while graph.inner.queries.stamp(0) == before {
+                tokio::task::yield_now().await;
+            }
+        };
+        let counted = tokio::time::timeout(Duration::from_secs(60), counted).await;
+        assert!(
+            counted.is_ok(),
+            "abandoned delete_graph left cached results valid"
         );
-        graph
-            .flush_persistence()
-            .await
-            .expect("graph and document sync persistence flush");
     }
 }

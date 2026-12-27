@@ -8,7 +8,7 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::errors::ConversionError;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{DEVICE_GRAPH_KEYSPACE, DEVICE_REPLICA_KEYSPACE};
-use aruna_core::operation::{HoldScope, Operation};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::rows::read_row;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::{GroupId, Key, Value};
@@ -45,8 +45,7 @@ pub enum ReplicaState {
     LocalOnly,
     /// The replica agrees with what the realm last served.
     Synced,
-    /// The merged state fails profile validation; the last valid render is
-    /// still what this device displays.
+    /// The merged state, which this device displays, fails profile validation.
     Invalid,
     /// The last refresh did not complete. The replica keeps serving.
     Failed,
@@ -74,12 +73,14 @@ pub struct ReplicaRecord {
     /// The registry record the last refresh carried, so a local read answers
     /// the same shape a holder would.
     pub record: Option<Box<MetadataRegistryRecord>>,
-    /// The last valid render of the merged graph, which is what this device
-    /// displays and exports.
+    /// The render of the merged graph, which is what this device displays and exports. A row from
+    /// before with `findings` may hold an older one.
     pub displayed_jsonld: String,
     pub dataset_digest: Option<[u8; 32]>,
     /// Profile findings the last refresh reported for the merged state.
     pub findings: u32,
+    /// Whether the local graph took an edit that `displayed_jsonld` does not show yet.
+    pub render_behind: bool,
 }
 
 impl ReplicaRecord {
@@ -110,6 +111,7 @@ impl ReplicaRecord {
             displayed_jsonld: String::new(),
             dataset_digest: None,
             findings: 0,
+            render_behind: false,
         }
     }
 
@@ -121,9 +123,10 @@ impl ReplicaRecord {
         Ok(postcard::from_bytes(bytes)?)
     }
 
-    /// Whether a local read may be answered from this replica alone.
+    /// Whether a local read may be answered from this replica alone. A render that is behind is
+    /// made from the graph.
     pub fn serves_reads(&self) -> bool {
-        self.record.is_some() && !self.displayed_jsonld.is_empty()
+        self.record.is_some() && (self.render_behind || !self.displayed_jsonld.is_empty())
     }
 }
 
@@ -264,6 +267,11 @@ impl Operation for DeselectDocumentOperation {
         Some(HoldScope::DocumentWrite(self.document_id))
     }
 
+    /// Every change of the row happens under the hold.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<ReplicaRecord>, SelectionError> {
         Ok(Next::Call(read_call(self.document_id)))
     }
@@ -309,6 +317,15 @@ impl TrackCreatedOperation {
 impl Operation for TrackCreatedOperation {
     type Output = ();
     type Error = SelectionError;
+
+    /// Every change of the row happens under this hold, such as an edit counted onto it.
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::DocumentWrite(self.replica.document_id))
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, SelectionError> {
         Ok(Next::Call(read_call(self.replica.document_id)))
@@ -431,10 +448,11 @@ impl Operation for CacheUsageOperation {
     }
 }
 
-/// Records that this device now holds an edit the realm has not seen.
+/// Records that this device now holds an edit the realm has not seen, merged into its graph.
 pub fn mark_edited(replica: &mut ReplicaRecord) {
     replica.pending_edits = replica.pending_edits.saturating_add(1);
     replica.selected = true;
+    replica.render_behind = true;
 }
 
 /// The bytes one replica record takes, its render included.
@@ -654,6 +672,7 @@ mod pure_tests {
         expected.origin = ReplicaOrigin::Device;
         expected.state = ReplicaState::LocalOnly;
         let mut track = make();
+        assert_eq!(track.hold_scope(), Some(HoldScope::DocumentWrite(id)));
         assert_eq!(track.first(), Ok(Next::Call(read_call(id))));
         let write = IoCall::Write(vec![replica_entry(&expected).unwrap()]);
         assert_eq!(track.next(stored(None)), Ok(Next::Call(write)));

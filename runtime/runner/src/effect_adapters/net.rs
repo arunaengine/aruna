@@ -107,6 +107,7 @@ pub(super) async fn dispatch_net(effect: NetEffect, context: &DriverContext) -> 
                     DocumentNetEvent::DocumentsPublished {
                         targets: publication_targets(&documents),
                         lineages: vec![None; documents.len()],
+                        settled: Vec::new(),
                     },
                 ))
             }

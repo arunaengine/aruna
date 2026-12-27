@@ -21,7 +21,8 @@ use super::bucket_page::{
 use super::distributed::record_bucket_result;
 use super::fanout_types::{MetadataFanoutOperation, MetadataFanoutScope, fanout_bearer};
 use super::node_fanout::{
-    FanoutParts, NodeCalls, NodeFanoutOperation, child_part, peer_answer, peer_request,
+    FanoutParts, NodeAsk, NodeCalls, NodeFanoutOperation, NodePart, child_part, peer_answer,
+    peer_request,
 };
 use super::search_types::{BucketSearchExecution, BucketSearchRequest};
 use super::{ApiQueryMode, MetadataApiError, MetadataReadError};
@@ -146,10 +147,10 @@ impl BucketCalls {
 impl NodeCalls for BucketCalls {
     type Part = BucketPage;
 
-    fn local(&self, node: NodeId) -> Effect {
+    fn local(&self, ask: &NodeAsk) -> Effect {
         let input = SearchBucketsInput {
-            node_id: node,
-            start_after: self.start(node).map(Into::into),
+            node_id: ask.node,
+            start_after: self.start(ask.node).map(Into::into),
             ..self.input.clone()
         };
         let search = LocalBucketSearch::new(input);
@@ -158,7 +159,7 @@ impl NodeCalls for BucketCalls {
         }))
     }
 
-    fn remote(&self, node: NodeId, timeout: Duration) -> Effect {
+    fn remote(&self, ask: &NodeAsk, timeout: Duration) -> Effect {
         let input = &self.input;
         let message = MetadataTransportMessage::SearchBuckets {
             auth_token: self.auth_token.clone(),
@@ -167,10 +168,10 @@ impl NodeCalls for BucketCalls {
             extras: input.extras.clone(),
             limit: input.limit,
             group_id: input.group_id,
-            start_after: self.start(node),
+            start_after: self.start(ask.node),
             database: input.database,
         };
-        peer_request(node, &message, timeout)
+        peer_request(ask, &message, timeout)
     }
 
     fn read(
@@ -178,12 +179,14 @@ impl NodeCalls for BucketCalls {
         node: NodeId,
         local: bool,
         event: Event,
-    ) -> Result<BucketPage, MetadataReadError> {
+    ) -> Result<NodePart<BucketPage>, MetadataReadError> {
         if local {
             return child_part::<BucketPage, SearchBucketsError>(event);
         }
         match peer_answer(node, event)? {
-            MetadataTransportMessage::BucketSearchResults { result } => result,
+            (MetadataTransportMessage::BucketSearchResults { result }, refused) => {
+                Ok((result?, refused))
+            }
             _ => Err(MetadataReadError::Unavailable),
         }
     }
@@ -292,8 +295,12 @@ mod call_tests {
             },
             positions: Vec::new(),
         };
+        let ask = NodeAsk {
+            node: node(2),
+            shards: None,
+        };
         let Effect::Net(NetEffect::MetadataRequest(request)) =
-            calls.remote(node(2), Duration::from_secs(2))
+            calls.remote(&ask, Duration::from_secs(2))
         else {
             panic!("expected a metadata request");
         };

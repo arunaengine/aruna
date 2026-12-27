@@ -84,7 +84,13 @@ fn node(seed: u8) -> NodeId {
 
 #[test]
 fn logs_event_size() {
-    let event = create_event(Ulid::from(1), Ulid::from(2));
+    let mut event = create_event(Ulid::from(1), Ulid::from(2));
+    let create = crate::storage_entries::logged_event_entries(&event).expect("entries");
+    let [(_, create_key, _)] = create.as_slice() else {
+        panic!("a create has no size row");
+    };
+    assert_eq!(create_key.as_ref(), event.record.document_id.to_bytes());
+    event.payload = MetadataEventPayload::Checkpoint { snapshot: None };
     let entries = crate::storage_entries::logged_event_entries(&event).expect("entries");
     let [(log_space, log_key, log), (size_space, size_key, size)] = entries.as_slice() else {
         panic!("an event log row and a size row");
@@ -95,6 +101,27 @@ fn logs_event_size() {
     let size: super::EventSize = postcard::from_bytes(size).expect("size decodes");
     assert_eq!(size.node_id, event.node_id);
     assert_eq!(size.bytes, log.len() as u64);
+}
+
+// A lookup by event id finds the create and a later event, and no other event in their place.
+#[test]
+fn finds_logged_events() {
+    use crate::storage_entries::{create_event_entry, logged_event_reads, logged_event_value};
+    let create = create_event(Ulid::from(1), Ulid::from(2));
+    let mut later = create_event(Ulid::from(1), Ulid::from(3));
+    later.payload = MetadataEventPayload::Checkpoint { snapshot: None };
+    let rows = [&create, &later].map(|event| create_event_entry(event).unwrap());
+    let find = |event_id: u128| {
+        let reads = logged_event_reads(Ulid::from(1), Ulid::from(event_id));
+        let mut values = reads.into_iter().map(|(space, key)| {
+            let row = rows.iter().find(|row| (row.0, &row.1) == (space, &key));
+            row.map(|row| row.2.clone())
+        });
+        logged_event_value(Ulid::from(event_id), &mut values)
+    };
+    assert_eq!(find(2).as_ref(), Some(&rows[0].2));
+    assert_eq!(find(3).as_ref(), Some(&rows[1].2));
+    assert_eq!(find(4), None);
 }
 
 fn create_event(document_id: Ulid, event_id: Ulid) -> MetadataEventRecord {
@@ -275,6 +302,7 @@ fn raw_revision_replays() {
     assert_eq!(revision.winning_event_id, data_id);
 }
 
+// The event id orders the texts as it orders the graph, also if the clock of its author was behind.
 #[test]
 fn raw_uses_lww() {
     let document_id = Ulid::generate();
@@ -293,7 +321,7 @@ fn raw_uses_lww() {
             newer_id,
             10,
             MetadataEventPayload::RoCrate {
-                jsonld: document("winner"),
+                jsonld: document("earlier event"),
             },
         ),
         raw_event(
@@ -301,7 +329,7 @@ fn raw_uses_lww() {
             later_id,
             9,
             batch_payload(MetadataBatchSource::ReplaceRoCrate {
-                jsonld: document("later event"),
+                jsonld: document("winner"),
             }),
         ),
     ];
@@ -309,12 +337,12 @@ fn raw_uses_lww() {
     let revision = resolve_raw_revision(&events).unwrap().unwrap();
     let raw: serde_json::Value = serde_json::from_str(&revision.jsonld).unwrap();
     assert_eq!(raw["@graph"][0]["name"], "winner");
-    assert_eq!(revision.winning_event_id, newer_id);
+    assert_eq!(revision.winning_event_id, later_id);
 
     // Whether the text is private follows the event that it comes from and the changes after it.
     for (first, second, private) in [
         (true, true, false),
-        (false, true, true),
+        (false, true, false),
         (true, false, true),
     ] {
         let mut events = events.clone();

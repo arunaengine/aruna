@@ -91,17 +91,16 @@ fn settled(preflight: &mut LocalPreflightOperation, statuses: usize) -> Referenc
     let values = IoResult::Values(vec![None; statuses]);
     assert!(matches!(
         preflight.next(values),
-        Ok(Next::Call(IoCall::Child(_)))
-    ));
-    let pending: Result<PendingRecords, MetadataApiError> = Ok(HashMap::new());
-    assert!(matches!(
-        preflight.next(child(pending)),
         Ok(Next::Call(IoCall::Page { .. }))
     ));
     let empty = || IoResult::Page {
         rows: Vec::new(),
         next: None,
     };
+    assert!(matches!(
+        preflight.next(empty()),
+        Ok(Next::Call(IoCall::Page { .. }))
+    ));
     assert!(matches!(
         preflight.next(empty()),
         Ok(Next::Call(IoCall::Page { .. }))
@@ -185,12 +184,11 @@ fn unreadable_document_hidden() {
     assert_eq!(rows.len(), 1);
     let values = IoResult::Values(vec![None]);
     preflight.next(values).unwrap();
-    let pending: Result<PendingRecords, MetadataApiError> = Ok(HashMap::new());
-    preflight.next(child(pending)).unwrap();
     let empty = || IoResult::Page {
         rows: Vec::new(),
         next: None,
     };
+    preflight.next(empty()).unwrap();
     preflight.next(empty()).unwrap();
     let Ok(Next::Done(execution)) = preflight.next(empty()) else {
         panic!("expected the node's answer");
@@ -257,12 +255,11 @@ fn walks_past_limit() {
     };
     assert_eq!(rows.len(), 3);
     preflight.next(IoResult::Values(vec![None; 3])).unwrap();
-    let pending: Result<PendingRecords, MetadataApiError> = Ok(HashMap::new());
-    preflight.next(child(pending)).unwrap();
     let empty = || IoResult::Page {
         rows: Vec::new(),
         next: None,
     };
+    preflight.next(empty()).unwrap();
     preflight.next(empty()).unwrap();
     let Ok(Next::Call(IoCall::Group(_))) = preflight.next(empty()) else {
         panic!("expected the title lookup");

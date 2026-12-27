@@ -41,8 +41,8 @@ use url::Url;
 use crate::document_repository::GetConfigOperation;
 use crate::groups::add_member::{AddUserInput, AddUserOperation};
 use crate::groups::add_role::{AddRoleConfig, AddRoleOperation};
+use crate::groups::applied_rights_tests::remove;
 use crate::groups::join_request::{GroupJoinInput, GroupJoinOperation, JoinAction};
-use crate::groups::remove_member::{RemoveFromInput, RemoveFromOperation};
 use crate::groups::remove_role::{RemoveGroupConfig, RemoveGroupOperation};
 use crate::groups::set_policies::{SetGroupConfig, SetGroupOperation};
 use crate::groups::update_group::{GroupChange, UpdateGroupConfig, UpdateGroupOperation};
@@ -157,15 +157,6 @@ fn add_member(
     })
 }
 
-fn remove_member(actor: &Actor, group_id: GroupId, user_id: UserId) -> RemoveFromOperation {
-    RemoveFromOperation::new(RemoveFromInput {
-        actor: actor.clone(),
-        group_id,
-        user_id,
-        role_ids: None,
-    })
-}
-
 async fn state_of(context: &DriverContext, target: &AdminDocumentTarget) -> AdminDocumentState {
     let key = reducer_state_key(target).to_vec();
     let stored = read_value(&context.storage_handle, DOCUMENT_STATE_KEYSPACE, key).await;
@@ -220,13 +211,14 @@ fn batch(actor: &Actor, record: &DocumentOutboxRecord) -> ApplyBatchOperation {
         },
         actor: irokle::actor_id_for(topic, peer),
         actor_seq: 1,
+        position: 0,
         publisher_allowed: true,
     };
     ApplyBatchOperation::new(topic, actor.realm_id, vec![received], Vec::new())
 }
 
-// A received change passes its check, then its author loses the right to it here. It must not
-// count any more when it is installed: a member change, a config change and a run of them.
+// A received change passes its check, then its author loses the right to it here. A config change
+// must not count any more; a member change does, as its author had not seen the loss.
 #[tokio::test]
 async fn lost_right_refused() {
     let (base, first, second, group_id, role_id) = two_admins().await;
@@ -245,7 +237,7 @@ async fn lost_right_refused() {
     let run = config_change(&base, &second, aborted).await;
 
     let (removed, left) = (copy_of(&base).await, copy_of(&base).await);
-    let removal = remove_member(&first, group_id, second.user_id);
+    let removal = remove(&first, group_id, second.user_id);
     drive(removal, &removed).await.unwrap();
     let node_id = second.node_id.to_string();
     set_nodes(&left, &first, |config| {
@@ -282,7 +274,7 @@ async fn lost_right_refused() {
             counted.push(name);
         }
     }
-    assert_eq!(counted, Vec::<&str>::new(), "changes without a right");
+    assert_eq!(counted, ["member"], "changes made before a known loss");
 }
 
 // A pass that lost its last commit reads its events again. A revocation that is stored counts
@@ -382,7 +374,7 @@ async fn late_change_refused() {
     let realm_admin = realm_admin.roles.into_keys().collect();
 
     let grant = add_member(&actor, group_id, asking.user_id, admin);
-    let removal = remove_member(&actor, group_id, second.user_id);
+    let removal = remove(&actor, group_id, second.user_id);
     let extra = new_role(&actor, role(&format!("{group_id}/data/**")));
     let role_removal = RemoveGroupOperation::new(RemoveGroupConfig {
         auth_context: auth_context.clone(),

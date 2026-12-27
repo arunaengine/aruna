@@ -1,22 +1,29 @@
-//! Keeps this node's registry snapshot, graph deletion states and query results in memory.
+//! Keeps graph deletion states, query results and the counts of the registry in memory.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aruna_core::metadata::MetadataQueryResults;
-use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
-use aruna_core::types::GroupId;
+use aruna_core::metadata::record_counts::RecordCounts;
 use lru::LruCache;
-use tracing::warn;
-use ulid::Ulid;
 
-/// How long a registry snapshot or deletion state counts as fresh.
+use crate::summaries::{
+    MetadataSummaryCache, SUMMARY_CACHE_BYTES, SUMMARY_CACHE_ENTRIES, SUMMARY_CACHE_TTL,
+};
+
+/// How long a deletion state counts as fresh.
 const VISIBILITY_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Deletion states kept at once; any other is read from its row again.
+const DELETED_KEPT: usize = 1024;
+/// Kept counts are renewed at the earliest after this long, or after so many times the time their
+/// scan took, so counting a large node takes little of it.
+const COUNTS_TTL: Duration = Duration::from_secs(5);
+const COUNTS_REST: u32 = 20;
 /// Backstop staleness of a cached result; matches the visibility TTL so a query never promises
 /// fresher data than the listing path does.
 const QUERY_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -24,37 +31,12 @@ const CACHE_MAX_ENTRIES: usize = 512;
 const CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 const ENTRY_OVERHEAD: usize = 64;
 
-/// The registry rows and graph deletion states the read paths decide visibility from, with a
-/// generation that every change advances so a fill started before it is refused.
+/// The graph deletion states and the kept counts of the registry, with a generation that every
+/// change of a registry record or a deletion state advances. Query results rest on it.
 pub(crate) struct VisibilityCache {
-    registry: Mutex<Option<RegistryEntry>>,
     lifecycle_deleted: Mutex<HashMap<String, DeletedEntry>>,
     generation: AtomicU64,
-}
-
-struct RegistryEntry {
-    records: BTreeMap<Ulid, MetadataRegistryRecord>,
-    snapshot: Option<Arc<Vec<MetadataRegistryRecord>>>,
-    group_snapshots: HashMap<GroupId, Arc<Vec<MetadataRegistryRecord>>>,
-    expires_at: Instant,
-}
-
-impl RegistryEntry {
-    fn snapshot(&mut self) -> Arc<Vec<MetadataRegistryRecord>> {
-        let records = &self.records;
-        let snapshot =
-            (self.snapshot).get_or_insert_with(|| Arc::new(records.values().cloned().collect()));
-        snapshot.clone()
-    }
-
-    fn group_snapshot(&mut self, group_id: GroupId) -> Arc<Vec<MetadataRegistryRecord>> {
-        let records = &self.records;
-        let snapshot = self.group_snapshots.entry(group_id).or_insert_with(|| {
-            let group = (records.values()).filter(|record| record.group_id == group_id);
-            Arc::new(group.cloned().collect())
-        });
-        snapshot.clone()
-    }
+    counts: Mutex<Option<(Arc<RecordCounts>, Instant)>>,
 }
 
 struct DeletedEntry {
@@ -69,9 +51,9 @@ fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl VisibilityCache {
     pub(crate) fn new() -> Self {
         Self {
-            registry: Mutex::new(None),
             lifecycle_deleted: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
+            counts: Mutex::new(None),
         }
     }
 
@@ -79,58 +61,21 @@ impl VisibilityCache {
         self.generation.load(Ordering::Acquire)
     }
 
-    fn advance_generation(&self) {
+    /// Takes note that registry records changed, so no query result from before is used again.
+    pub(crate) fn records_changed(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// The registry snapshot, expired ones included, and whether it is still fresh.
-    pub(crate) fn registry_records_any(&self) -> Option<(Arc<Vec<MetadataRegistryRecord>>, bool)> {
-        let now = Instant::now();
-        let mut registry = locked(&self.registry);
-        registry
-            .as_mut()
-            .map(|entry| (entry.snapshot(), entry.expires_at > now))
+    /// The kept counts, old ones included, and whether they are still fresh.
+    pub(crate) fn kept_counts(&self) -> Option<(Arc<RecordCounts>, bool)> {
+        let counts = locked(&self.counts);
+        (counts.as_ref()).map(|(counts, expires_at)| (counts.clone(), *expires_at > Instant::now()))
     }
 
-    pub(crate) fn records_group_any(
-        &self,
-        group_id: GroupId,
-    ) -> Option<(Arc<Vec<MetadataRegistryRecord>>, bool)> {
-        let now = Instant::now();
-        let mut registry = locked(&self.registry);
-        registry
-            .as_mut()
-            .map(|entry| (entry.group_snapshot(group_id), entry.expires_at > now))
-    }
-
-    /// Stores a full fill unless anything changed since `fill_generation`.
-    pub(crate) fn store_fill(
-        &self,
-        records: Vec<MetadataRegistryRecord>,
-        lifecycle_entries: Vec<(String, bool)>,
-        fill_generation: u64,
-    ) -> bool {
-        if self.current_generation() != fill_generation {
-            return false;
-        }
-        let map: BTreeMap<_, _> = (records.iter())
-            .map(|record| (record.document_id, record.clone()))
-            .collect();
-        let now = Instant::now();
-        let expires_at = now + VISIBILITY_CACHE_TTL;
-        let mut registry = locked(&self.registry);
-        let mut lifecycle = locked(&self.lifecycle_deleted);
-        if self.current_generation() != fill_generation {
-            return false;
-        }
-        Self::store_states(&mut lifecycle, lifecycle_entries, now);
-        *registry = Some(RegistryEntry {
-            records: map,
-            snapshot: Some(Arc::new(records)),
-            group_snapshots: HashMap::new(),
-            expires_at,
-        });
-        true
+    /// Keeps the counts of a scan that took `took`.
+    pub(crate) fn keep_counts(&self, counts: Arc<RecordCounts>, took: Duration) {
+        let rest = took.saturating_mul(COUNTS_REST).max(COUNTS_TTL);
+        *locked(&self.counts) = Some((counts, Instant::now() + rest));
     }
 
     /// The cached deletion state of one graph, expired ones included, and its freshness.
@@ -142,9 +87,14 @@ impl VisibilityCache {
 
     pub(crate) fn store_lifecycle_deleted(&self, graph_iri: String, deleted: bool) {
         let mut lifecycle = locked(&self.lifecycle_deleted);
-        self.advance_generation();
+        self.records_changed();
         let now = Instant::now();
         lifecycle.retain(|_, entry| entry.expires_at > now);
+        if lifecycle.len() >= DELETED_KEPT
+            && let Some(evicted) = lifecycle.keys().next().cloned()
+        {
+            lifecycle.remove(&evicted);
+        }
         let expires_at = now + VISIBILITY_CACHE_TTL;
         lifecycle.insert(
             graph_iri,
@@ -155,112 +105,10 @@ impl VisibilityCache {
         );
     }
 
-    /// Re-stamps the deletion states a read resolved, unless anything changed since
-    /// `fill_generation`.
-    pub(crate) fn refresh_if_current(
-        &self,
-        entries: Vec<(String, bool)>,
-        fill_generation: u64,
-    ) -> bool {
-        if self.current_generation() != fill_generation {
-            return false;
-        }
-        let mut lifecycle = locked(&self.lifecycle_deleted);
-        if self.current_generation() != fill_generation {
-            return false;
-        }
-        Self::store_states(&mut lifecycle, entries, Instant::now());
-        true
-    }
-
-    fn store_states(
-        lifecycle: &mut HashMap<String, DeletedEntry>,
-        entries: Vec<(String, bool)>,
-        now: Instant,
-    ) {
-        let expires_at = now + VISIBILITY_CACHE_TTL;
-        for (graph_iri, deleted) in entries {
-            lifecycle.insert(
-                graph_iri,
-                DeletedEntry {
-                    deleted,
-                    expires_at,
-                },
-            );
-        }
-        lifecycle.retain(|_, entry| entry.expires_at > now);
-    }
-
-    /// Keeps the cached registry usable under writes; an older row never replaces a newer one. Once
-    /// anything changed since `expected_generation`, only a newer row of a cached document counts,
-    /// since a missing one may be deleted.
-    pub(crate) fn upsert_at(
-        &self,
-        updates: &[MetadataRegistryRecord],
-        expected_generation: Option<u64>,
-    ) {
-        if updates.is_empty() {
-            return;
-        }
-        let mut registry = locked(&self.registry);
-        let late =
-            expected_generation.is_some_and(|generation| self.current_generation() != generation);
-        self.advance_generation();
-        let Some(entry) = registry.as_mut() else {
-            return;
-        };
-        let counts = |update: &&MetadataRegistryRecord| {
-            let cached = entry.records.get(&update.document_id);
-            cached.map_or(!late, |cached| match late {
-                true => cached.freshness() < update.freshness(),
-                false => cached.freshness() <= update.freshness(),
-            })
-        };
-        let updates: Vec<_> = updates.iter().filter(counts).collect();
-        let mut touched_groups = HashSet::new();
-        for update in updates {
-            entry.records.insert(update.document_id, update.clone());
-            touched_groups.insert(update.group_id);
-        }
-        for group_id in touched_groups {
-            entry.group_snapshots.remove(&group_id);
-        }
-        entry.snapshot = None;
-    }
-
-    pub(crate) fn remove_registry_record(&self, document_id: Ulid) {
-        let mut registry = locked(&self.registry);
-        self.advance_generation();
-        let Some(entry) = registry.as_mut() else {
-            return;
-        };
-        if let Some(removed) = entry.records.remove(&document_id) {
-            entry.group_snapshots.remove(&removed.group_id);
-            entry.snapshot = None;
-        }
-    }
-
-    /// Forgets a deleted graph's rows and deletion state.
+    /// Forgets the deletion state of a graph.
     pub(crate) fn remove_graph(&self, graph_iri: &str) {
-        {
-            let mut registry = locked(&self.registry);
-            self.advance_generation();
-            if let Some(entry) = registry.as_mut() {
-                let removed_groups = (entry.records.values())
-                    .filter(|record| record.graph_iri == graph_iri)
-                    .map(|record| record.group_id)
-                    .collect::<HashSet<_>>();
-                if !removed_groups.is_empty() {
-                    (entry.records).retain(|_, record| record.graph_iri != graph_iri);
-                    for group_id in removed_groups {
-                        entry.group_snapshots.remove(&group_id);
-                    }
-                    entry.snapshot = None;
-                }
-            }
-        }
         let mut lifecycle = locked(&self.lifecycle_deleted);
-        self.advance_generation();
+        self.records_changed();
         lifecycle.remove(graph_iri);
     }
 
@@ -269,12 +117,129 @@ impl VisibilityCache {
         let expired = Instant::now()
             .checked_sub(Duration::from_secs(1))
             .unwrap_or_else(Instant::now);
-        if let Some(entry) = locked(&self.registry).as_mut() {
-            entry.expires_at = expired;
+        if let Some((_, expires_at)) = locked(&self.counts).as_mut() {
+            *expires_at = expired;
         }
         for entry in locked(&self.lifecycle_deleted).values_mut() {
             entry.expires_at = expired;
         }
+    }
+}
+
+/// What a write does to the callers who may read its graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Readers {
+    Same,
+    /// Only the registry tells.
+    Unknown,
+    Others,
+}
+
+/// One write of `graphs`, or of graphs nobody knows yet, from before its commit until it drops.
+/// The call that commits holds it, so it also ends when the caller is gone or the call failed.
+pub(crate) struct AppliedWrite {
+    queries: Arc<QueryCache>,
+    graphs: Option<Vec<(String, Readers)>>,
+}
+
+impl AppliedWrite {
+    pub(crate) fn new(queries: &Arc<QueryCache>, graphs: Option<Vec<String>>) -> Self {
+        queries.begin_apply(graphs.as_deref());
+        let unknown = |graph_iri| (graph_iri, Readers::Unknown);
+        Self {
+            queries: queries.clone(),
+            graphs: graphs.map(|graphs| graphs.into_iter().map(unknown).collect()),
+        }
+    }
+
+    /// Notes before the commit what the write does to the readers of each graph.
+    pub(crate) fn set_readers(&mut self, readers: impl Fn(&str) -> Readers) {
+        for (graph_iri, known) in self.graphs.iter_mut().flatten() {
+            *known = readers(graph_iri);
+        }
+    }
+}
+
+impl Drop for AppliedWrite {
+    fn drop(&mut self) {
+        self.queries.end_apply(self.graphs.take());
+    }
+}
+
+/// Graphs whose last change [`Recent`] remembers.
+const CHANGES_KEPT: usize = 8192;
+
+/// The count of applied writes after the last change of each graph.
+#[derive(Default)]
+struct Recent {
+    counts: HashMap<String, u64>,
+    /// Changes up to this count may be forgotten.
+    forgotten: u64,
+}
+
+impl Recent {
+    fn note(&mut self, graph_iri: String, count: u64) {
+        self.counts.insert(graph_iri, count);
+        if self.counts.len() > CHANGES_KEPT {
+            let mut counts: Vec<u64> = self.counts.values().copied().collect();
+            let (_, middle, _) = counts.select_nth_unstable(CHANGES_KEPT / 2);
+            self.forgotten = self.forgotten.max(*middle);
+            let forgotten = self.forgotten;
+            self.counts.retain(|_, count| *count > forgotten);
+        }
+    }
+
+    fn since(&self, graph_iri: &str, since: u64) -> bool {
+        let count = self.counts.get(graph_iri);
+        since < self.forgotten || count.is_some_and(|count| *count > since)
+    }
+
+    /// The graphs of `read` changed after the count `since`, or `None` once some are forgotten.
+    fn among(&self, read: impl Fn(&str) -> bool, since: u64) -> Option<Vec<String>> {
+        let changed = |(graph_iri, count): &(&String, &u64)| **count > since && read(graph_iri);
+        let graphs = self.counts.iter().filter(changed);
+        (since >= self.forgotten).then(|| graphs.map(|(graph_iri, _)| graph_iri.clone()).collect())
+    }
+}
+
+/// Which graphs change now and which did lately, so a read that began before a write can tell.
+#[derive(Default)]
+struct ChangeLog {
+    running: HashMap<String, usize>,
+    /// Running writes of graphs nobody knows yet.
+    unknown: usize,
+    /// Changes that may have come with other readers.
+    unsure: Recent,
+    /// Changes that did come with other readers.
+    moved: Recent,
+}
+
+impl ChangeLog {
+    fn end(&mut self, graphs: Option<Vec<(String, Readers)>>, count: u64) {
+        let Some(graphs) = graphs else {
+            self.unknown = self.unknown.saturating_sub(1);
+            self.unsure.forgotten = count;
+            return;
+        };
+        for (graph_iri, readers) in graphs {
+            if let Some(writes) = self.running.get_mut(&graph_iri) {
+                *writes -= 1;
+                if *writes == 0 {
+                    self.running.remove(&graph_iri);
+                }
+            }
+            match readers {
+                Readers::Same => {}
+                Readers::Unknown => self.unsure.note(graph_iri, count),
+                Readers::Others => self.moved.note(graph_iri, count),
+            }
+        }
+    }
+
+    fn is_unsure(&self, graph_iri: &str, since: u64) -> bool {
+        self.unknown > 0
+            || self.running.contains_key(graph_iri)
+            || self.unsure.since(graph_iri, since)
     }
 }
 
@@ -295,8 +260,11 @@ struct QueryState {
 /// same scope. An entry holds only while its stamp, the visibility generation and the count of
 /// applied graph writes, is the current one.
 pub(crate) struct QueryCache {
+    /// RO-Crate summaries by graph and document cursor; a write forgets those of its graphs.
+    pub(crate) summaries: MetadataSummaryCache,
     state: Mutex<QueryState>,
     applies: AtomicU64,
+    changes: Mutex<ChangeLog>,
     ttl: Duration,
     max_bytes: usize,
 }
@@ -309,23 +277,87 @@ impl QueryCache {
     fn with_limits(max_entries: usize, max_bytes: usize, ttl: Duration) -> Self {
         let capacity = NonZeroUsize::new(max_entries).unwrap_or(NonZeroUsize::MIN);
         Self {
+            summaries: MetadataSummaryCache::new(
+                SUMMARY_CACHE_ENTRIES,
+                SUMMARY_CACHE_BYTES,
+                SUMMARY_CACHE_TTL,
+            ),
             state: Mutex::new(QueryState {
                 entries: LruCache::new(capacity),
                 bytes: 0,
             }),
             applies: AtomicU64::new(0),
+            changes: Mutex::default(),
             ttl,
             max_bytes,
         }
     }
 
-    /// Marks every cached result stale after a graph-mutating effect applied.
-    pub(crate) fn bump_apply(&self) {
-        self.applies.fetch_add(1, Ordering::AcqRel);
+    fn begin_apply(&self, graphs: Option<&[String]>) {
+        let mut changes = locked(&self.changes);
+        match graphs {
+            None => changes.unknown += 1,
+            Some(graphs) => {
+                for graph_iri in graphs {
+                    *changes.running.entry(graph_iri.clone()).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    /// Marks every cached result stale after a write that may have changed `graphs`.
+    fn end_apply(&self, graphs: Option<Vec<(String, Readers)>>) {
+        for (graph_iri, _) in graphs.iter().flatten() {
+            self.summaries.remove(graph_iri);
+        }
+        let mut changes = locked(&self.changes);
+        let count = self.applies.fetch_add(1, Ordering::AcqRel) + 1;
+        changes.end(graphs, count);
+    }
+
+    /// Whether one of `graph_iris` got other readers after the count `since`, and which of them
+    /// may have or may be getting them now.
+    pub(crate) fn changed(&self, mut graph_iris: Vec<String>, since: u64) -> (bool, Vec<String>) {
+        let changes = locked(&self.changes);
+        let moved = |graph_iri: &String| changes.moved.since(graph_iri, since);
+        let moved = graph_iris.iter().any(moved);
+        graph_iris.retain(|graph_iri| changes.is_unsure(graph_iri, since));
+        (moved, graph_iris)
+    }
+
+    /// As [`Self::changed`] for a read too large to name its graphs. The second answer is `None`
+    /// when every one of them may have changed.
+    pub(crate) fn changed_among(
+        &self,
+        read: impl Fn(&str) -> bool,
+        since: u64,
+    ) -> (bool, Option<Vec<String>>) {
+        let changes = locked(&self.changes);
+        let moved = changes.moved.among(&read, since);
+        let mut unsure = match changes.unknown {
+            0 => changes.unsure.among(&read, since),
+            _ => None,
+        };
+        if let Some(unsure) = &mut unsure {
+            let running = changes.running.keys().filter(|graph_iri| read(graph_iri));
+            unsure.extend(running.cloned());
+        }
+        (moved.is_none_or(|moved| !moved.is_empty()), unsure)
+    }
+
+    /// The count of applied graph writes.
+    pub(crate) fn applied_writes(&self) -> u64 {
+        self.applies.load(Ordering::Acquire)
+    }
+
+    /// Whether a write runs. Its commit may be there while the results from before it are.
+    fn is_changing(&self) -> bool {
+        let changes = locked(&self.changes);
+        changes.unknown > 0 || !changes.running.is_empty()
     }
 
     pub(crate) fn stamp(&self, generation: u64) -> [u64; 2] {
-        [generation, self.applies.load(Ordering::Acquire)]
+        [generation, self.applied_writes()]
     }
 
     pub(crate) fn get(
@@ -334,6 +366,9 @@ impl QueryCache {
         stamp: [u64; 2],
         now: Instant,
     ) -> Option<(MetadataQueryResults, usize)> {
+        if self.is_changing() {
+            return None;
+        }
         let (results, nodes_queried) = {
             let mut state = locked(&self.state);
             let entry = state.entries.get(key)?;
@@ -449,56 +484,34 @@ impl crate::GraphHandle {
                 stamp: queries.stamp(generation()),
                 entry: None,
             },
+            MetadataEffect::ChangedGraphs { graph_iris, since } => {
+                let (moved, graph_iris) = queries.changed(graph_iris, since);
+                MetadataEvent::ChangedGraphs { moved, graph_iris }
+            }
             MetadataEffect::CacheGeneration => MetadataEvent::CacheGeneration {
                 generation: generation(),
             },
-            MetadataEffect::CacheRecords {
-                records,
-                generation: expected,
-            } => {
-                visibility.upsert_at(&records, expected);
+            MetadataEffect::CacheRecords { records, .. } => {
+                if !records.is_empty() {
+                    visibility.records_changed();
+                }
                 MetadataEvent::CacheGeneration {
                     generation: generation(),
                 }
             }
-            MetadataEffect::UncacheRecord { document_id } => {
-                visibility.remove_registry_record(document_id);
+            MetadataEffect::UncacheRecord { .. } => {
+                visibility.records_changed();
                 MetadataEvent::CacheGeneration {
                     generation: generation(),
                 }
             }
-            MetadataEffect::CachedGroup { group_id } => {
-                let records = match visibility.records_group_any(group_id) {
-                    Some((records, true)) => Some(records.as_ref().clone()),
-                    _ => None,
-                };
-                MetadataEvent::CachedGroup { records }
-            }
-            MetadataEffect::RegistrySnapshot => {
-                let generation = generation();
-                let (records, fresh) = match visibility.registry_records_any() {
-                    Some((records, fresh)) => (Some(records), fresh),
-                    None => (None, false),
-                };
-                MetadataEvent::RegistrySnapshot {
-                    records,
-                    fresh,
-                    generation,
-                }
-            }
-            MetadataEffect::StoreRegistry {
-                records,
-                lifecycle,
-                generation,
-            } => MetadataEvent::RegistryStored {
-                accepted: visibility.store_fill(records, lifecycle, generation),
+            MetadataEffect::RecordCounts => MetadataEvent::RecordCounts {
+                counts: visibility.kept_counts(),
             },
-            MetadataEffect::RefreshLifecycle {
-                lifecycle,
-                generation,
-            } => MetadataEvent::RegistryStored {
-                accepted: visibility.refresh_if_current(lifecycle, generation),
-            },
+            MetadataEffect::KeepCounts { counts, took_ms } => {
+                visibility.keep_counts(counts, Duration::from_millis(took_ms));
+                MetadataEvent::CountsKept
+            }
             MetadataEffect::DeletionMark { graph_iri } => MetadataEvent::DeletionMark {
                 deleted: matches!(
                     visibility.lifecycle_deleted_any(&graph_iri),
@@ -518,66 +531,9 @@ impl crate::GraphHandle {
         })
     }
 
-    /// Marks every registry and deletion entry expired, so the next read takes the stale path.
+    /// Marks the kept counts and deletion states expired, so the next read takes the stale path.
     pub fn expire_caches(&self) {
         self.inner.visibility.expire_now();
-    }
-
-    /// Warns about registry records and stored graphs that disagree, before a registry fill is
-    /// kept: graphs without a record, records without a graph, and stale graph policies.
-    pub async fn warn_unprojected(&self, records: &[MetadataRegistryRecord]) {
-        let projected = records
-            .iter()
-            .map(|record| record.graph_iri.clone())
-            .collect::<BTreeSet<_>>();
-        let policies = match self.graph_policies().await {
-            Ok(policies) => policies,
-            Err(error) => {
-                warn!(
-                    event = "metadata.authorization.graph_scan_failed",
-                    error = %error,
-                    "Could not audit metadata graphs against the authorization projection"
-                );
-                return;
-            }
-        };
-        let graphs = policies.keys().cloned().collect::<BTreeSet<_>>();
-        let missing = graphs.difference(&projected).cloned().collect::<Vec<_>>();
-        if !missing.is_empty() {
-            warn!(
-                event = "metadata.authorization.projection_missing",
-                count = missing.len() as u64,
-                sample_graph_iris = ?missing.iter().take(8).collect::<Vec<_>>(),
-                "excluding metadata graphs missing from the authorization projection"
-            );
-        }
-        let unmaterialized = projected.difference(&graphs).cloned().collect::<Vec<_>>();
-        if !unmaterialized.is_empty() {
-            warn!(
-                event = "metadata.authorization.graph_missing",
-                count = unmaterialized.len() as u64,
-                sample_graph_iris = ?unmaterialized.iter().take(8).collect::<Vec<_>>(),
-                "metadata authorization projection references graphs missing from Craqle"
-            );
-        }
-        let stale = records
-            .iter()
-            .filter(|record| {
-                policies.get(&record.graph_iri).is_some_and(|policy| {
-                    policy.public != record.public
-                        || policy.permission_paths != [record.permission_path.clone()]
-                })
-            })
-            .map(|record| record.graph_iri.as_str())
-            .collect::<Vec<_>>();
-        if !stale.is_empty() {
-            warn!(
-                event = "metadata.authorization.projection_stale",
-                count = stale.len() as u64,
-                sample_graph_iris = ?stale.iter().take(8).collect::<Vec<_>>(),
-                "metadata authorization projection disagrees with Craqle graph policy"
-            );
-        }
     }
 }
 

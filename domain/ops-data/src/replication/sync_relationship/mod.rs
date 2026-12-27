@@ -16,7 +16,7 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::keyspaces::{
     RELATIONSHIP_IN_KEYSPACE, RELATIONSHIP_OUT_KEYSPACE, SYNC_REFERENCE_KEYSPACE,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::PrefixPages;
 use aruna_core::structs::sync_relationship::{
     SyncRelationship, SyncState, sync_relationship_key, sync_relationship_prefix,
@@ -92,6 +92,11 @@ struct ClearFingerprintsOperation {
 impl Operation for ClearFingerprintsOperation {
     type Output = ();
     type Error = SyncRelationshipError;
+
+    /// A fingerprint only saves a repeated transfer, so one written meanwhile changes no outcome.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, SyncRelationshipError> {
         Ok(Next::Call(self.pages.call()))

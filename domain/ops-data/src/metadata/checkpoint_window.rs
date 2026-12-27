@@ -7,11 +7,13 @@ use std::collections::BTreeMap;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, IterStart, StorageEffect};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{EVENT_SIZE_KEYSPACE, METADATA_CHECKPOINT_KEYSPACE};
-use aruna_core::metadata::{EVENT_LIMIT, EventSize};
+use aruna_core::keyspaces::{
+    EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE, METADATA_CHECKPOINT_KEYSPACE,
+};
+use aruna_core::metadata::{EVENT_LIMIT, EventSize, MetadataEventRecord};
 use aruna_core::operation::Operation;
-use aruna_core::rows::decode;
-use aruna_core::storage_entries::event_log_prefix;
+use aruna_core::rows::{decode, read_row};
+use aruna_core::storage_entries::{create_event_key, event_log_prefix};
 use aruna_core::types::{Key, Value};
 use ulid::Ulid;
 
@@ -30,18 +32,38 @@ pub fn due(used: (u64, u64), share: (u64, u64), first: bool) -> bool {
 #[derive(Debug, PartialEq)]
 pub struct CheckpointWindowOperation {
     document_id: Ulid,
-    sizes: bool,
+    /// The size of the create, which counts until the first checkpoint and has no size row.
+    create: Option<EventSize>,
+    step: WindowStep,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum WindowStep {
+    Checkpoint,
+    Create,
     /// Whether the window starts at a checkpoint.
-    opened: bool,
+    Sizes(bool),
 }
 
 impl CheckpointWindowOperation {
-    pub fn new(document_id: Ulid) -> Self {
+    /// Without `create` the operation reads the create event for its size.
+    pub fn new(document_id: Ulid, create: Option<EventSize>) -> Self {
         Self {
             document_id,
-            sizes: false,
-            opened: false,
+            create,
+            step: WindowStep::Checkpoint,
         }
+    }
+
+    fn sizes(&mut self, checkpoint: Option<Key>) -> Result<Next<(u64, u64)>, IoError> {
+        self.step = WindowStep::Sizes(checkpoint.is_some());
+        Self::storage(StorageEffect::Iter {
+            key_space: EVENT_SIZE_KEYSPACE,
+            prefix: Some(event_log_prefix(self.document_id)),
+            start: checkpoint.map(IterStart::At),
+            limit: EVENT_LIMIT as usize,
+            txn_id: None,
+        })
     }
 
     fn storage(effect: StorageEffect) -> Result<Next<(u64, u64)>, IoError> {
@@ -51,11 +73,15 @@ impl CheckpointWindowOperation {
     }
 }
 
-// Size rows carry each event's origin and size, so no event is decoded here.
-fn busiest_origin(values: &[(Key, Value)]) -> Result<(u64, u64), IoError> {
+// Size rows carry each event's origin and size, so no later event is decoded here.
+fn busiest_origin(
+    create: Option<EventSize>,
+    values: &[(Key, Value)],
+) -> Result<(u64, u64), IoError> {
     let mut used: BTreeMap<NodeId, (u64, u64)> = BTreeMap::new();
-    for (_, value) in values {
-        let size: EventSize = decode(value)?;
+    let later = values.iter().map(|(_, value)| decode::<EventSize>(value));
+    for size in create.map(Ok).into_iter().chain(later) {
+        let size = size?;
         let entry = used.entry(size.node_id).or_default();
         entry.0 += 1;
         entry.1 += size.bytes;
@@ -78,28 +104,45 @@ impl Operation for CheckpointWindowOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<(u64, u64)>, IoError> {
-        let (values, _) = result.page()?;
-        if self.sizes {
-            // A checkpoint alone asks for no other one, however large it is.
-            let alone = self.opened && values.len() == 1;
-            let used = busiest_origin(&values)?;
-            return Ok(Next::Done(if alone { (0, 0) } else { used }));
+        match self.step {
+            WindowStep::Checkpoint => {
+                let (values, _) = result.page()?;
+                if let Some((checkpoint, _)) = values.into_iter().next() {
+                    self.create = None;
+                    return self.sizes(Some(checkpoint));
+                }
+                if self.create.is_some() {
+                    return self.sizes(None);
+                }
+                self.step = WindowStep::Create;
+                let key = create_event_key(self.document_id);
+                Ok(Next::Call(read_row(EVENT_LOG_KEYSPACE, key)))
+            }
+            WindowStep::Create => {
+                let create = (result.value()?)
+                    .map(|value| decode::<MetadataEventRecord>(&value))
+                    .transpose()?;
+                self.create = (create.as_ref())
+                    .map(EventSize::of)
+                    .transpose()
+                    .map_err(|error| IoError::Codec(error.to_string()))?;
+                self.sizes(None)
+            }
+            WindowStep::Sizes(opened) => {
+                let (values, _) = result.page()?;
+                // A checkpoint alone asks for no other one, however large it is.
+                let alone = opened && values.len() == 1;
+                let used = busiest_origin(self.create, &values)?;
+                Ok(Next::Done(if alone { (0, 0) } else { used }))
+            }
         }
-        self.sizes = true;
-        self.opened = !values.is_empty();
-        Self::storage(StorageEffect::Iter {
-            key_space: EVENT_SIZE_KEYSPACE,
-            prefix: Some(event_log_prefix(self.document_id)),
-            start: values.first().map(|(key, _)| IterStart::At(key.clone())),
-            limit: EVENT_LIMIT as usize,
-            txn_id: None,
-        })
     }
 }
 
 #[cfg(test)]
 mod call_tests {
     use super::*;
+    use crate::metadata::raw_revision::tests::test_event;
     use aruna_core::errors::StorageError;
     use aruna_core::events::{Event, StorageEvent};
 
@@ -109,6 +152,13 @@ mod call_tests {
 
     fn node(seed: u8) -> NodeId {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
+    }
+
+    fn small() -> EventSize {
+        EventSize {
+            node_id: node(1),
+            bytes: 1,
+        }
     }
 
     fn size_row(node_id: NodeId, bytes: u64) -> (Key, Value) {
@@ -158,7 +208,11 @@ mod call_tests {
         // checkpoint alone counts for nobody.
         for (later, used) in [(0, (0, 0)), (1, (2, 90)), (2, (2, 100))] {
             let checkpoint: Key = vec![1, 2, 3].into();
-            let mut operation = CheckpointWindowOperation::new(document());
+            let create = EventSize {
+                node_id: node(1),
+                bytes: 1000,
+            };
+            let mut operation = CheckpointWindowOperation::new(document(), Some(create));
             assert_eq!(operation.first(), last_call());
             let last = iter_result(vec![(checkpoint.clone(), Vec::<u8>::new().into())]);
             assert_eq!(
@@ -177,13 +231,23 @@ mod call_tests {
 
     #[test]
     fn window_without_checkpoint() {
-        let mut operation = CheckpointWindowOperation::new(document());
-        operation.first().unwrap();
-        assert_eq!(operation.next(iter_result(Vec::new())), sizes_call(None));
-        assert_eq!(
-            operation.next(iter_result(Vec::new())),
-            Ok(Next::Done((0, 0)))
-        );
+        // Until the first checkpoint the create counts, read from the log unless it is given.
+        let event = test_event(Ulid::from_parts(1, 1), 1);
+        let create = EventSize::of(&event).unwrap();
+        let later = || iter_result(vec![size_row(create.node_id, 5)]);
+        let counted = Ok(Next::Done((2, create.bytes + 5)));
+        let mut given = CheckpointWindowOperation::new(document(), Some(create));
+        given.first().unwrap();
+        assert_eq!(given.next(iter_result(Vec::new())), sizes_call(None));
+        assert_eq!(given.next(later()), counted);
+
+        let mut read = CheckpointWindowOperation::new(document(), None);
+        read.first().unwrap();
+        let call = read_row(EVENT_LOG_KEYSPACE, create_event_key(document()));
+        assert_eq!(read.next(iter_result(Vec::new())), Ok(Next::Call(call)));
+        let row = Some(postcard::to_allocvec(&event).unwrap().into());
+        assert_eq!(read.next(IoResult::Values(vec![row])), sizes_call(None));
+        assert_eq!(read.next(later()), counted);
     }
 
     #[test]
@@ -194,7 +258,7 @@ mod call_tests {
             })))
         };
         for read_sizes in [false, true] {
-            let mut operation = CheckpointWindowOperation::new(document());
+            let mut operation = CheckpointWindowOperation::new(document(), Some(small()));
             operation.first().unwrap();
             if read_sizes {
                 operation.next(iter_result(Vec::new())).unwrap();
@@ -208,7 +272,7 @@ mod call_tests {
 
     #[test]
     fn broken_size_fails() {
-        let mut operation = CheckpointWindowOperation::new(document());
+        let mut operation = CheckpointWindowOperation::new(document(), Some(small()));
         operation.first().unwrap();
         operation.next(iter_result(Vec::new())).unwrap();
         let broken = iter_result(vec![(Vec::<u8>::new().into(), vec![0xff].into())]);
@@ -217,7 +281,7 @@ mod call_tests {
 
     #[test]
     fn rejects_other_results() {
-        let mut operation = CheckpointWindowOperation::new(document());
+        let mut operation = CheckpointWindowOperation::new(document(), Some(small()));
         operation.first().unwrap();
         assert!(matches!(
             operation.next(IoResult::Done),

@@ -7,13 +7,18 @@ use crate::metadata::projection::ProjectEventsOperation;
 use crate::metadata::revision_read::RawViewOperation;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    DOCUMENT_IRI_KEYSPACE, IRI_INDEX_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE,
-    RAW_REVISION_KEYSPACE,
+    DOCUMENT_IRI_KEYSPACE, EVENT_LOG_KEYSPACE, IRI_INDEX_KEYSPACE, LINK_CHANGE_KEYSPACE,
+    MATERIALIZATION_CAPTURE_KEYSPACE, RAW_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::{
-    MetadataRawRevision, MetadataRequestDurability, deterministic_materialization_actor,
+    MetadataBatchSource, MetadataRequestDurability, deterministic_materialization_actor,
 };
-use aruna_core::storage_entries::{create_event_entry, materialization_job_key, raw_revision_key};
+use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
+use aruna_core::repository::link::{link_change_document, link_key};
+use aruna_core::storage_entries::{
+    create_event_entry, create_event_key, document_event_key, materialization_job_key,
+    raw_revision_key,
+};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -21,13 +26,15 @@ use aruna_core::testing::batch_payload;
 use aruna_runner::driver::{DriverContext, drive, drive_retry};
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
+use aruna_storage::storage::worker::FjallStorage;
+use craqle::commonstorage::DatabaseKind;
 use std::collections::BTreeSet;
 use std::thread;
 
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::StorageEvent;
 use aruna_core::time::unix_timestamp_millis;
-use aruna_runner::testing::{read_value, write_entries};
+use aruna_runner::testing::{assert_serial, read_value, scan_prefix, write_entries};
 use aruna_test_harness::metadata::process_materialization_batch;
 
 use crate::stepper::Stepper;
@@ -89,8 +96,10 @@ pub(super) fn save(
     });
     if let MetadataEventPayload::ApplyBatch { batch, .. } = &mut event.payload {
         batch.actor = [node; 32];
-        let known = known.iter().map(|node| ActorId::from_bytes([*node; 32]));
-        batch.base_clock = VectorClock(known.map(|node| (node, 1)).collect());
+        let known = known
+            .iter()
+            .map(|node| craqle::ActorId::from_bytes([*node; 32]));
+        batch.base_clock = craqle::VectorClock(known.map(|node| (node, 1)).collect());
     }
     event
 }
@@ -136,7 +145,8 @@ async fn finish_chunk(
     chunk: Vec<FinishedMaterializationJob>,
 ) -> Result<(), MetadataMaterializationError> {
     let build = move || CommitFinishOperation::new(chunk.clone());
-    drive_retry(build, context, b"materialization-finish").await
+    let finished = drive_retry(build, context, b"materialization-finish").await;
+    finished.map(|_| ())
 }
 
 // The entry of the newest change is there before an older change arrives late. Whatever the older
@@ -190,7 +200,7 @@ async fn newest_event_decides() {
                 document_job_key(document_id, event.event_id).to_vec(),
                 Some(materialization_success_status(&job, event, None, 3)),
             );
-            stored.public = event.record.public;
+            stored.opens = event.record.public;
             let chunk = vec![FinishedMaterializationJob::Completed(stored)];
             finish_chunk(&context, chunk).await.unwrap();
             let expected = newest_open && event.event_id == newest.event_id;
@@ -220,7 +230,7 @@ async fn finish_racing(
         }
         effects = run.step(storage.send_storage_effect(effect).await);
     }
-    run.finish()
+    run.finish().map(|_| ())
 }
 
 async fn stored_status(storage: &StorageHandle, document_id: Ulid) -> Option<Status> {
@@ -236,10 +246,7 @@ async fn finish_completed_jobs(
 ) -> Result<(), MetadataMaterializationError> {
     let mut finished = finished.into_iter().peekable();
     while finished.peek().is_some() {
-        let chunk = finished
-            .by_ref()
-            .take(MATERIALIZATION_FINISH_CHUNK)
-            .collect();
+        let chunk = finished.by_ref().take(SET_DOCUMENTS).collect();
         finish_chunk(context, chunk).await?;
     }
     Ok(())
@@ -366,7 +373,8 @@ async fn older_exists(
         parks: 0,
     };
     let pending = older_candidates(&group, &job, advanced);
-    drive(OlderJobOperation::new(pending), &context).await
+    let older = drive(OlderJobOperation::new(pending), &context).await?;
+    Ok(older.is_some())
 }
 
 async fn index_job_keys(storage: &StorageHandle) -> Vec<(u64, Ulid, Ulid)> {
@@ -505,6 +513,59 @@ async fn corrupt_global_job() {
             .await
             .unwrap()
     );
+}
+
+// A job or dead letter stored again over an unreadable row while that row is dropped stays.
+#[tokio::test]
+async fn restored_rows_stay() {
+    let (document_id, event_id) = (Ulid::from_parts(1, 1), Ulid::from_parts(2, 2));
+    let job = MetadataMaterializationRecord {
+        document_id,
+        event_id,
+        due_at_ms: 5,
+        attempts: 0,
+        failures: 0,
+        parks: 0,
+    };
+    let letter = DeadLetterRecord {
+        job: job.clone(),
+        last_error: String::new(),
+        parked_at_ms: 5,
+        parks: 1,
+        requeue_at_ms: u64::MAX,
+    };
+    let broken = |(space, key, _): (&'static str, ByteView, ByteView)| (space, key, vec![].into());
+    let store = |row: (&'static str, ByteView, ByteView)| {
+        async move |context: DriverContext| {
+            write_entries(&context.storage_handle, vec![row.clone()]).await;
+        }
+    };
+    let load = async |context: DriverContext| {
+        drive(GroupJobsOperation::new(document_id), &context)
+            .await
+            .unwrap();
+    };
+    let row = document_job_entry(&job).unwrap();
+    assert_serial(&[broken(row.clone())], load, store(row)).await;
+    let requeue = async |context: DriverContext| {
+        drive(RequeueParkedOperation::new(), &context)
+            .await
+            .unwrap();
+    };
+    let row = dead_letter_entry(&letter).unwrap();
+    assert_serial(&[broken(row.clone())], requeue, store(row)).await;
+
+    // A probe that met an index row without its job never drops the row of a new job.
+    let index = materialization_job_entry(&job).unwrap();
+    let probe = async |context: DriverContext| {
+        // The event of the job is not logged here, so a probe that finds the job prunes it.
+        drive(JobsExistOperation::new(), &context).await.unwrap();
+    };
+    let entries = vec![index.clone(), document_job_entry(&job).unwrap()];
+    let queue = async |context: DriverContext| {
+        write_entries(&context.storage_handle, entries.clone()).await;
+    };
+    assert_serial(&[index], probe, queue).await;
 }
 
 #[tokio::test]
@@ -1190,7 +1251,10 @@ async fn deadletter_drops_superseded() {
     let old_event_id = Ulid::from_parts(1, 1);
     let newer_event_id = Ulid::from_parts(2, 1);
     let old_event = create_event(document_id, old_event_id, "old");
-    let newer_event = create_event(document_id, newer_event_id, "newer");
+    let newer_event = with_payload(
+        create_event(document_id, newer_event_id, "newer"),
+        MetadataEventPayload::Checkpoint { snapshot: None },
+    );
     let newer_status = materialized_status(document_id, &newer_event);
     let due = DeadLetterRecord {
         job: MetadataMaterializationRecord {
@@ -1267,12 +1331,16 @@ fn requeue_reads_guard() {
     assert_eq!(
         requeue.first(),
         Ok(Next::Call(IoCall::Read(vec![
-            event_read(document_id, event_id),
             status_read(document_id),
+            (
+                EVENT_LOG_KEYSPACE,
+                document_event_key(document_id, event_id)
+            ),
+            (EVENT_LOG_KEYSPACE, create_event_key(document_id)),
         ])))
     );
     let event_row = create_event_entry(&event).unwrap().2;
-    let written = requeue.next(IoResult::Values(vec![Some(event_row), None]));
+    let written = requeue.next(IoResult::Values(vec![None, None, Some(event_row)]));
     let Ok(Next::Call(IoCall::Write(rows))) = written else {
         panic!("expected the requeue rows, got {written:?}");
     };
@@ -1294,6 +1362,37 @@ fn requeue_reads_guard() {
         )])))
     );
     assert_eq!(requeue.next(IoResult::Done), Ok(Next::Done(true)));
+}
+
+// A retry of a job that the document has moved past takes its hold on the Git view along.
+#[tokio::test]
+async fn superseded_retry_releases() {
+    let storage = MemoryStorage::open();
+    let document_id = Ulid::from_bytes([56u8; 16]);
+    let event = create_event(document_id, Ulid::from_parts(1, 1), "old");
+    let newer = create_event(document_id, Ulid::from_parts(2, 1), "newer");
+    let status = materialized_status(document_id, &newer);
+    let job = MetadataMaterializationRecord::new(&event, 1);
+    let hold = document_job_key(document_id, event.event_id);
+    let rows = vec![
+        materialization_status_entry(&status).unwrap(),
+        (
+            MATERIALIZATION_CAPTURE_KEYSPACE,
+            hold.clone(),
+            Vec::new().into(),
+        ),
+    ];
+    write_entries(&storage, rows).await;
+    let failure = application_failure();
+    let retry =
+        defer_materialization_job(&materialization_job_key(&job), &job, &event, &failure, 5);
+    assert!(matches!(
+        retry,
+        FinishedMaterializationJob::Rescheduled { .. }
+    ));
+    let context = aruna_runner::testing::test_context(storage.clone());
+    finish_chunk(&context, vec![retry]).await.unwrap();
+    assert!(!storage_key_exists(&storage, MATERIALIZATION_CAPTURE_KEYSPACE, hold.to_vec()).await);
 }
 
 #[tokio::test]
@@ -1352,7 +1451,7 @@ fn effect_uses_event() {
     let event = create_event(document_id, event_id, "deterministic");
     let deterministic_actor = Some(deterministic_materialization_actor(event_id));
 
-    match graph_materialization_effect(&event, None, false) {
+    match graph_materialization_effect(&event) {
         MetadataEffect::CreateCrate { request } => {
             assert_eq!(
                 request.durability,
@@ -1369,27 +1468,8 @@ fn effect_uses_event() {
             jsonld: "{}".to_string(),
         },
     );
-    match graph_materialization_effect(&rocrate, None, false) {
+    match graph_materialization_effect(&rocrate) {
         MetadataEffect::ApplyRoCrate { request } => {
-            assert_eq!(
-                request.durability,
-                MetadataRequestDurability::WalAlreadyDurable
-            );
-            assert_eq!(request.deterministic_actor, deterministic_actor);
-        }
-        other => panic!("unexpected materialization effect: {other:?}"),
-    }
-
-    let raw_revision = MetadataRawRevision {
-        jsonld: r#"{"@context":"https://w3id.org/ro/crate/1.2/context","@graph":[]}"#.to_string(),
-        winning_event_id: event_id,
-        context_digest: [1; 32],
-        dataset_digest: Some([2; 32]),
-        merged: None,
-    };
-    match graph_materialization_effect(&rocrate, Some(&raw_revision), true) {
-        MetadataEffect::ApplyRoCrate { request } => {
-            assert_eq!(request.jsonld, raw_revision.jsonld);
             assert_eq!(
                 request.durability,
                 MetadataRequestDurability::WalAlreadyDurable
@@ -1414,8 +1494,8 @@ fn replaying_same_event() {
 
     for event in [event, data] {
         assert_eq!(
-            graph_materialization_effect(&event, None, false),
-            graph_materialization_effect(&event, None, false)
+            graph_materialization_effect(&event),
+            graph_materialization_effect(&event)
         );
     }
 }
@@ -1562,7 +1642,7 @@ async fn finish_commits_chunks() {
     // More jobs than one chunk holds still resolve completely, and they do
     // so in several transactions so a late failure cannot undo early work.
     let storage = MemoryStorage::open();
-    let count = MATERIALIZATION_FINISH_CHUNK + 3;
+    let count = SET_DOCUMENTS + 3;
     let finished = reschedule_batch(&storage, count).await;
 
     let before = storage.snapshot_metrics().requests_total;
@@ -1616,7 +1696,10 @@ async fn finish_keeps_newer() {
     let old_event_id = Ulid::from_parts(1, 1);
     let newer_event_id = Ulid::from_parts(2, 1);
     let old_event = create_event(document_id, old_event_id, "old");
-    let newer_event = create_event(document_id, newer_event_id, "newer");
+    let newer_event = with_payload(
+        create_event(document_id, newer_event_id, "newer"),
+        MetadataEventPayload::Checkpoint { snapshot: None },
+    );
     let old_job = MetadataMaterializationRecord {
         document_id,
         event_id: old_event_id,
@@ -1650,7 +1733,8 @@ async fn finish_keeps_newer() {
             raw_state_write: None,
             validation_write: None,
             merge: false,
-            public: false,
+            opens: false,
+            held: true,
             capture: None,
             create_ms: None,
         },
@@ -1695,6 +1779,81 @@ async fn finish_keeps_newer() {
     );
 }
 
+/// A finished job of each document from 1 to `count`, which gives it a new status.
+fn stored_graphs(count: u64) -> Vec<FinishedMaterializationJob> {
+    let finished = (1..=count).map(|number| {
+        let (document_id, event_id) = (Ulid::from_parts(number, 1), Ulid::from_parts(1, 1));
+        let event = create_event(document_id, event_id, "linked");
+        let job = MetadataMaterializationRecord::new(&event, 1);
+        let job_key = materialization_job_key(&job).to_vec();
+        let sidecar = document_job_key(document_id, event_id).to_vec();
+        let mut done = CompletedMaterializationJob::without_rows(job_key, sidecar, None);
+        done.status = Some(materialization_success_status(&job, &event, None, 5));
+        FinishedMaterializationJob::Completed(done)
+    });
+    finished.collect()
+}
+
+/// A stored repository link of `document_id`; the finish only asks whether there is one.
+fn link_row(document_id: Ulid) -> (&'static str, ByteView, ByteView) {
+    let key = link_key(document_id, Ulid::from_parts(8, 8));
+    (
+        REPOSITORY_LINK_KEYSPACE,
+        key.into(),
+        b"link".to_vec().into(),
+    )
+}
+
+/// The documents with a change for the link drain.
+async fn marked_documents(storage: &StorageHandle) -> Vec<Ulid> {
+    let rows = scan_prefix(storage, LINK_CHANGE_KEYSPACE, b"").await;
+    let documents = rows.iter().filter_map(|(key, _)| link_change_document(key));
+    let documents: BTreeSet<Ulid> = documents.collect();
+    documents.into_iter().collect()
+}
+
+// The first link of a node, stored while a finish without marks is on its way, makes that finish
+// lose its commit. It runs again and leaves the mark, so no change is missed.
+#[tokio::test]
+async fn first_link_conflicts() {
+    for kind in DatabaseKind::DURABLE.iter().copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, policy) = (dir.path().to_str().unwrap(), FjallPersistPolicy::default());
+        let storage = FjallStorage::open_database(kind, path, policy, CACHE_BYTES, SLOW_CALL);
+        let storage = storage.unwrap();
+        let document_id = Ulid::from_parts(1, 1);
+        let racing = vec![link_row(document_id)];
+        let lost = finish_racing(&storage, stored_graphs(1), racing).await;
+        let conflict = lost.is_err_and(|error| CommitFinishOperation::is_conflict(&error));
+        assert!(conflict, "{kind}: a finish passed over a new link");
+        assert!(marked_documents(&storage).await.is_empty());
+
+        let context = aruna_runner::testing::test_context(storage.clone());
+        finish_chunk(&context, stored_graphs(1)).await.unwrap();
+        assert_eq!(marked_documents(&storage).await, [document_id], "{kind}");
+    }
+}
+
+// With any link on the node every document of a set gets its mark, also one without a link of its
+// own. Without a link none does.
+#[tokio::test]
+async fn links_mark_all() {
+    for linked in [false, true] {
+        let storage = MemoryStorage::open();
+        if linked {
+            write_entries(&storage, vec![link_row(Ulid::from_parts(77, 1))]).await;
+        }
+        let context = aruna_runner::testing::test_context(storage.clone());
+        finish_chunk(&context, stored_graphs(5)).await.unwrap();
+        let all: Vec<Ulid> = (1..=5).map(|number| Ulid::from_parts(number, 1)).collect();
+        let expected = if linked { all.clone() } else { Vec::new() };
+        assert_eq!(marked_documents(&storage).await, expected);
+        for document_id in all {
+            assert!(stored_status(&storage, document_id).await.is_some());
+        }
+    }
+}
+
 // The closing of another node is stored here while the finish of an opening reads what closed the
 // document, before the opening in the log or behind it. The finish runs again and opens nothing.
 #[tokio::test]
@@ -1707,7 +1866,7 @@ async fn stored_closing_counts() {
         document_job_key(document_id, opening.event_id).to_vec(),
         Some(materialization_success_status(&job, &opening, None, 3)),
     );
-    stored.public = true;
+    stored.opens = true;
     let finished = vec![FinishedMaterializationJob::Completed(stored)];
     let mut row = opening.record.clone();
     row.public = false;
@@ -1757,7 +1916,7 @@ async fn finish_not_regress() {
         updated_at_ms: 7,
     };
     let (_, old_job_key, _) = materialization_job_entry(&old_job).unwrap();
-    let stale_index_key = vec![9u8; 16];
+    let index_key = vec![9u8; 16];
     let raw_state_key = raw_revision_key(document_id);
     write_entries(
         &storage,
@@ -1785,7 +1944,7 @@ async fn finish_not_regress() {
                 )),
                 iri_index_writes: vec![(
                     IRI_INDEX_KEYSPACE,
-                    ByteView::from(stale_index_key.clone()),
+                    ByteView::from(index_key.clone()),
                     ByteView::from(vec![1]),
                 )],
                 link_deletes: Vec::new(),
@@ -1796,7 +1955,8 @@ async fn finish_not_regress() {
                 )),
                 validation_write: None,
                 merge: false,
-                public: false,
+                opens: false,
+                held: true,
                 capture: None,
                 create_ms: None,
             },
@@ -1811,8 +1971,9 @@ async fn finish_not_regress() {
             .unwrap(),
         Some(newer_status)
     );
-    assert!(!storage_key_exists(&storage, IRI_INDEX_KEYSPACE, stale_index_key,).await);
-    assert!(!storage_key_exists(&storage, RAW_REVISION_KEYSPACE, raw_state_key.to_vec(),).await);
+    // The graph is the one of the older event until the newer one is there, and so are its rows.
+    assert!(storage_key_exists(&storage, IRI_INDEX_KEYSPACE, index_key).await);
+    assert!(storage_key_exists(&storage, RAW_REVISION_KEYSPACE, raw_state_key.to_vec()).await);
     match storage
         .send_storage_effect(StorageEffect::Read {
             key_space: MATERIALIZATION_JOB_KEYSPACE,
@@ -1884,7 +2045,8 @@ async fn finish_stores_merge() {
         )),
         validation_write: None,
         merge: true,
-        public: false,
+        opens: false,
+        held: true,
         capture: Some(CaptureMark {
             event_id: late_event.event_id,
             jsonld: "{}".to_string(),
@@ -1943,14 +2105,14 @@ async fn late_merges_chain() {
     ];
     let prepare = crate::metadata::raw_revision::tests::prepare_merged_event;
     let mut fresh = RawStateCache::default();
-    let stored = prepare(&context, &newer, renders[0].clone(), 0, &mut fresh)
+    let stored = prepare(&context, &newer, renders[0].clone(), &mut fresh)
         .await
         .unwrap();
     let newer_status = materialized_status(document_id, &newer);
     write_entries(
         &storage,
         vec![
-            stored.state_write,
+            stored.state_write.unwrap(),
             materialization_status_entry(&newer_status).unwrap(),
         ],
     )
@@ -1960,7 +2122,7 @@ async fn late_merges_chain() {
     let mut finished = Vec::new();
     for (index, render) in renders[1..].iter().enumerate() {
         let late = create_event(document_id, Ulid::from_parts(index as u64 + 1, 1), "late");
-        let plan = prepare(&context, &late, render.clone(), 0, &mut cache)
+        let plan = prepare(&context, &late, render.clone(), &mut cache)
             .await
             .unwrap();
         plan.cache(&mut cache);
@@ -1985,10 +2147,11 @@ async fn late_merges_chain() {
                 )),
                 iri_index_writes: Vec::new(),
                 link_deletes: Vec::new(),
-                raw_state_write: Some(plan.state_write),
+                raw_state_write: plan.state_write,
                 validation_write: None,
                 merge: true,
-                public: false,
+                opens: false,
+                held: true,
                 capture: None,
                 create_ms: None,
             },
@@ -2183,7 +2346,8 @@ async fn supersedes_prior_rows() {
             )),
             validation_write: None,
             merge: false,
-            public: false,
+            opens: false,
+            held: true,
             capture: None,
             create_ms: None,
         }
@@ -2210,19 +2374,20 @@ async fn supersedes_prior_rows() {
             .as_ref()
             .to_vec()
     };
-    let document_row = |object: &str| {
-        aruna_core::structs::storage::data::link::document_key(document_id, &key_of(object))
-    };
     assert!(
         !storage_key_exists(&storage, IRI_INDEX_KEYSPACE, key_of("o1")).await,
         "prior revision rows must be removed"
     );
-    assert!(!storage_key_exists(&storage, DOCUMENT_IRI_KEYSPACE, document_row("o1")).await);
     assert!(
         storage_key_exists(&storage, IRI_INDEX_KEYSPACE, key_of("o2")).await,
         "current revision rows must remain"
     );
-    assert!(storage_key_exists(&storage, DOCUMENT_IRI_KEYSPACE, document_row("o2")).await);
+    let prefix = document_id.to_bytes().to_vec();
+    let lists = scan_prefix(&storage, DOCUMENT_IRI_KEYSPACE, &prefix).await;
+    let [(_, list)] = lists.as_slice() else {
+        panic!("the document lists its postings in one row, got {lists:?}");
+    };
+    assert_eq!(list.as_ref(), &key_of("o2")[..64]);
     match storage
         .send_storage_effect(StorageEffect::Read {
             key_space: RAW_REVISION_KEYSPACE,
@@ -2531,15 +2696,15 @@ async fn holds_creates(graph: &aruna_rdf_graph::GraphHandle) -> bool {
 async fn only_built_counts() {
     // Every event is from 1970, so each one that counts holds the creates of this node back.
     let temp = tempfile::tempdir().unwrap();
+    let storage = MemoryStorage::open();
     let graph = aruna_rdf_graph::GraphHandle::open(
         temp.path(),
         node(1),
         None,
-        None,
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .unwrap();
-    let storage = MemoryStorage::open();
     let mut context = context(&storage);
     context.graph_handle = Some(graph.clone());
     let local = GitNode {

@@ -8,9 +8,9 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::Effect;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::SCHEDULE_INDEX_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::identity::{
-    DUE_INDEX_PREFIX, JobExecutionClass, JobId, LEASE_INDEX_PREFIX,
+    DUE_INDEX_PREFIX, EXTERNAL_DUE_PREFIX, JobExecutionClass, JobId, LEASE_INDEX_PREFIX,
 };
 use aruna_core::structs::execution::job::local::{
     JobError, JobRecord, lease_index_key, parse_schedule_key,
@@ -26,8 +26,15 @@ use super::store::row_calls::{SchedulePage, first_schedule_entry, read_job_recor
 use super::store::store_call::RowBatch;
 use super::{DRAIN_BATCH_SIZE, JOB_RECONCILE_REARM};
 
-/// Per-class claim budget. Both classes share one due index, so a saturated class
-/// must be skipped during the scan rather than claimed and released again.
+/// The due queue of each class. Each is scanned only while its class has a free slot, so a pass
+/// never steps over jobs it cannot start.
+const DUE_QUEUES: [(JobExecutionClass, &[u8]); 2] = [
+    (JobExecutionClass::InProcess, DUE_INDEX_PREFIX),
+    (JobExecutionClass::ExternalAttempt, EXTERNAL_DUE_PREFIX),
+];
+
+/// Per-class claim budget. A job of a saturated class stays queued rather than being claimed
+/// and released again.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct JobClassBudget {
     pub in_process: usize,
@@ -47,10 +54,6 @@ impl JobClassBudget {
             JobExecutionClass::InProcess => self.in_process = self.in_process.saturating_sub(1),
             JobExecutionClass::ExternalAttempt => self.external = self.external.saturating_sub(1),
         }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.in_process == 0 && self.external == 0
     }
 }
 
@@ -96,6 +99,8 @@ pub struct DrainJobsOperation {
     now_ms: u64,
     result: JobDrainResult,
     step: DrainStep,
+    /// The queue the pass scans now, by its place in `DUE_QUEUES`.
+    queue: usize,
     /// Rows of the current page still to judge, the next one last.
     rows: Vec<(Key, Value)>,
     next_page: Option<Key>,
@@ -110,13 +115,23 @@ pub struct DrainJobsOperation {
 enum DrainStep {
     DuePage,
     DueDrop(&'static str),
-    DueRecord { key: Key, job_id: JobId },
-    DueClaim { key: Key, job_id: JobId },
+    DueRecord {
+        key: Key,
+        job_id: JobId,
+    },
+    DueClaim {
+        key: Key,
+        job_id: JobId,
+    },
     LeasePage,
     LeaseDrop,
-    Requeue { ts: u64, job_id: JobId },
+    Requeue {
+        ts: u64,
+        job_id: JobId,
+    },
     LeaseOrphan,
-    DueHead,
+    /// The first row of a due queue, with the wait of the queues before it.
+    DueHead(usize, Option<Duration>),
     LeaseHead(Option<Duration>),
 }
 
@@ -126,12 +141,13 @@ impl Operation for DrainJobsOperation {
     type Output = JobDrainResult;
     type Error = DrainError;
 
+    /// A schedule row goes only when its job is gone or foreign, and both are final.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> DrainNext {
-        if self.budget.is_empty() {
-            self.result.deferred_saturated = true;
-            return self.sweep();
-        }
-        self.due_page(None)
+        self.next_queue()
     }
 
     fn next(&mut self, result: IoResult) -> DrainNext {
@@ -182,11 +198,13 @@ impl Operation for DrainJobsOperation {
                 Ok(()) => self.next_requeue(),
                 Err(error) => self.stop("Failed to drop orphaned job lease index row", error),
             },
-            DrainStep::DueHead => match schedule_head(result)? {
+            DrainStep::DueHead(queue, before) => match schedule_head(result)? {
                 Ok(head) => {
-                    let due = head.map(|(ts, _)| delay(ts, self.now_ms));
-                    let lease = first_schedule_entry(LEASE_INDEX_PREFIX);
-                    self.call(DrainStep::LeaseHead(due), IoCall::child(lease))
+                    let wait = head.map(|(ts, _)| delay(ts, self.now_ms));
+                    let saturated = (DUE_QUEUES.get(queue))
+                        .is_some_and(|(class, _)| self.budget.remaining(*class) == 0);
+                    self.result.deferred_saturated |= saturated && wait == Some(Duration::ZERO);
+                    self.due_head(queue + 1, min_delay(before, wait))
                 }
                 Err(error) => self.heads_failed(error),
             },
@@ -209,6 +227,7 @@ impl DrainJobsOperation {
             now_ms,
             result: JobDrainResult::default(),
             step: DrainStep::DuePage,
+            queue: 0,
             rows: Vec::new(),
             next_page: None,
             expired: Vec::new(),
@@ -230,8 +249,28 @@ impl DrainJobsOperation {
         self.read_heads()
     }
 
-    fn due_page(&mut self, after: Option<Key>) -> DrainNext {
-        let page = schedule_page(DUE_INDEX_PREFIX, after, DRAIN_BATCH_SIZE);
+    /// Scans the queue the pass is at, or the next one whose class has a free slot, and sweeps
+    /// the leases after the last.
+    fn next_queue(&mut self) -> DrainNext {
+        self.rows.clear();
+        self.next_page = None;
+        while let Some((class, prefix)) = DUE_QUEUES.get(self.queue) {
+            if self.budget.remaining(*class) > 0 {
+                return self.due_page(prefix, None);
+            }
+            self.queue += 1;
+        }
+        self.lease_page(None)
+    }
+
+    /// Leaves the queue the pass is at, which holds nothing more to claim.
+    fn leave_queue(&mut self) -> DrainNext {
+        self.queue += 1;
+        self.next_queue()
+    }
+
+    fn due_page(&mut self, prefix: &[u8], after: Option<Key>) -> DrainNext {
+        let page = schedule_page(prefix, after, DRAIN_BATCH_SIZE);
         self.call(DrainStep::DuePage, IoCall::child(page))
     }
 
@@ -245,7 +284,7 @@ impl DrainJobsOperation {
             Err(error) => return self.stop("Failed to page due jobs", error),
         };
         if rows.is_empty() {
-            return self.sweep();
+            return self.leave_queue();
         }
         rows.reverse();
         self.rows = rows;
@@ -258,25 +297,25 @@ impl DrainJobsOperation {
     }
 
     fn next_due(&mut self) -> DrainNext {
-        let Some((key, _)) = self.rows.pop() else {
-            return match self.next_page.take() {
-                Some(next) => self.due_page(Some(next)),
-                None => self.sweep(),
+        if let Some((key, _)) = self.rows.pop() {
+            let (ts, job_id) = match parse_schedule_key(key.as_ref()) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    warn!(error = %error, "Deleting malformed job due index row");
+                    return self.drop_due(key, "Failed to drop malformed job due index row");
+                }
             };
-        };
-        let (ts, job_id) = match parse_schedule_key(key.as_ref()) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                warn!(error = %error, "Deleting malformed job due index row");
-                return self.drop_due(key, "Failed to drop malformed job due index row");
+            // The index is timestamp-ordered, so the first future row ends the scan.
+            if ts > self.now_ms {
+                return self.leave_queue();
             }
-        };
-        // The index is timestamp-ordered, so the first future row ends the scan.
-        if ts > self.now_ms {
-            return self.sweep();
+            let read = IoCall::child(read_job_record(job_id));
+            return self.call(DrainStep::DueRecord { key, job_id }, read);
         }
-        let read = IoCall::child(read_job_record(job_id));
-        self.call(DrainStep::DueRecord { key, job_id }, read)
+        match (self.next_page.take(), DUE_QUEUES.get(self.queue)) {
+            (Some(next), Some((_, prefix))) => self.due_page(prefix, Some(next)),
+            _ => self.leave_queue(),
+        }
     }
 
     fn due_record(&mut self, key: Key, job_id: JobId, record: JobRecord) -> DrainNext {
@@ -305,10 +344,10 @@ impl DrainJobsOperation {
             Ok(ClaimOutcome::Claimed(record)) => {
                 self.budget.take(record.execution_class);
                 self.result.claimed.push(record);
-                if self.budget.is_empty() {
-                    return self.sweep();
+                match DUE_QUEUES.get(self.queue) {
+                    Some((class, _)) if self.budget.remaining(*class) > 0 => self.next_due(),
+                    _ => self.leave_queue(),
                 }
-                self.next_due()
             }
             Ok(ClaimOutcome::CancelledFresh(record)) => {
                 self.result.cancelled_fresh = self.result.cancelled_fresh.saturating_add(1);
@@ -327,12 +366,6 @@ impl DrainJobsOperation {
                 self.read_heads()
             }
         }
-    }
-
-    fn sweep(&mut self) -> DrainNext {
-        self.rows.clear();
-        self.next_page = None;
-        self.lease_page(None)
     }
 
     fn lease_page(&mut self, after: Option<Key>) -> DrainNext {
@@ -413,8 +446,16 @@ impl DrainJobsOperation {
     }
 
     fn read_heads(&mut self) -> DrainNext {
-        let head = first_schedule_entry(DUE_INDEX_PREFIX);
-        self.call(DrainStep::DueHead, IoCall::child(head))
+        self.due_head(0, None)
+    }
+
+    /// Reads the first row of a due queue, and after the last queue the first lease.
+    fn due_head(&mut self, queue: usize, before: Option<Duration>) -> DrainNext {
+        let (step, prefix) = match DUE_QUEUES.get(queue) {
+            Some((_, prefix)) => (DrainStep::DueHead(queue, before), *prefix),
+            None => (DrainStep::LeaseHead(before), LEASE_INDEX_PREFIX),
+        };
+        self.call(step, IoCall::child(first_schedule_entry(prefix)))
     }
 
     fn finish(mut self_result: JobDrainResult, next: Option<Duration>) -> DrainNext {
@@ -433,11 +474,13 @@ impl DrainJobsOperation {
     }
 }
 
-/// Moves the drain timer up to the earliest `due/` or `lease/` head; never later.
+/// Moves the drain timer up to the earliest due or lease head; never later.
 #[derive(Debug, PartialEq)]
 pub struct DrainTimerOperation {
     now_ms: u64,
-    due: Option<Option<Duration>>,
+    /// The queue whose first row is read now, by its place in `DUE_QUEUES`, then the leases.
+    queue: usize,
+    due: Option<Duration>,
 }
 
 impl Operation for DrainTimerOperation {
@@ -445,8 +488,8 @@ impl Operation for DrainTimerOperation {
     type Error = IoError;
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
-        let head = first_schedule_entry(DUE_INDEX_PREFIX);
-        Ok(Next::Call(IoCall::child(head)))
+        let prefix = (DUE_QUEUES.get(self.queue)).map_or(LEASE_INDEX_PREFIX, |(_, prefix)| *prefix);
+        Ok(Next::Call(IoCall::child(first_schedule_entry(prefix))))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
@@ -457,13 +500,13 @@ impl Operation for DrainTimerOperation {
                 return Ok(Next::Done(()));
             }
         };
-        let Some(due) = self.due else {
-            self.due = Some(head.map(|(ts, _)| delay(ts, self.now_ms)));
-            let lease = first_schedule_entry(LEASE_INDEX_PREFIX);
-            return Ok(Next::Call(IoCall::child(lease)));
-        };
+        if self.queue < DUE_QUEUES.len() {
+            self.queue += 1;
+            self.due = min_delay(self.due, head.map(|(ts, _)| delay(ts, self.now_ms)));
+            return self.first();
+        }
         let lease = head.map(|(ts, _)| lease_delay(ts, self.now_ms));
-        let Some(after) = min_delay(due, lease) else {
+        let Some(after) = min_delay(self.due, lease) else {
             return Ok(Next::Done(()));
         };
         let timer = Effect::Task(TaskEffect::ShortenTimer {
@@ -479,7 +522,11 @@ impl Operation for DrainTimerOperation {
 
 impl DrainTimerOperation {
     pub fn new(now_ms: u64) -> Self {
-        Self { now_ms, due: None }
+        Self {
+            now_ms,
+            queue: 0,
+            due: None,
+        }
     }
 }
 

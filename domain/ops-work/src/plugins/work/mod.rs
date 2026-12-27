@@ -752,6 +752,11 @@ impl Operation for PruneWork {
     type Output = usize;
     type Error = StoreError;
 
+    /// A settled work never opens again, and a removed run never comes back.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<usize>, StoreError> {
         match &self.phase {
             PrunePhase::Scanning(scan) => Ok(Next::Call(scan.ask())),

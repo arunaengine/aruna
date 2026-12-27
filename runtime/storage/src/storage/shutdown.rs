@@ -60,8 +60,13 @@ impl StorageHandle {
         self.metrics.fault_at(Instant::now())
     }
 
+    /// Fails the health of a node that found databases of an earlier release beside its own.
+    pub fn report_old_stores(&self) {
+        self.metrics.old_stores.store(true, Ordering::Relaxed);
+    }
+
     /// Runs the work of one request and tells why a write of it failed, if storage is the cause: it
-    /// takes no more writes, or it left a call of this work without an answer.
+    /// takes no writes, or it left a call of this work without an answer.
     pub async fn watch_request<T>(
         &self,
         work: impl Future<Output = T>,
@@ -69,7 +74,12 @@ impl StorageHandle {
         let unanswered = Arc::new(AtomicBool::new(false));
         let done = UNANSWERED.scope(unanswered.clone(), work).await;
         let late = unanswered.load(Ordering::Relaxed);
-        let fault = (self.metrics.refused()).or(late.then_some(StorageFault::Unanswered));
+        let late = late.then_some(StorageFault::Unanswered);
+        let fault = match self.metrics.refused() {
+            // Another request may have found the disk full, and this change may be stored.
+            Some(StorageFault::SpaceNeeded) if late.is_some() => late,
+            refused => refused.or(late),
+        };
         (done, fault)
     }
 

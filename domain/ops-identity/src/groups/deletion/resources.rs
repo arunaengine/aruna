@@ -14,7 +14,9 @@ use aruna_core::keyspaces::*;
 use aruna_core::metadata::MetadataEventRecord;
 use aruna_core::rows::PrefixPages;
 use aruna_core::secret_registers::{SecretDocument, SecretOwner, current_entry, owner_prefix};
-use aruna_core::storage_entries::reducer_state_key;
+use aruna_core::storage_entries::{
+    logged_event_reads, logged_event_value, pending_projection_target, reducer_state_key,
+};
 use aruna_core::structs::execution::job::family::{
     JobFamilyRecord, JobRecordEnvelope, PhysicalExecutionState,
 };
@@ -30,6 +32,7 @@ use aruna_core::structs::storage::cleanup::CleanupStrategy;
 use aruna_core::structs::storage::group_backend::GroupStorage;
 use aruna_core::structs::storage::routing::GroupStorageRouting;
 use aruna_core::types::{GroupId, Key, Value};
+use ulid::Ulid;
 
 use crate::secrets::owner::WriterView;
 
@@ -73,6 +76,8 @@ pub(super) struct EmptyCheck {
     pages: PrefixPages,
     /// Set while the rows are read that decide about the rows of the last page.
     pending: bool,
+    /// The events of a pending projection page while their event log rows are read.
+    events: Vec<Ulid>,
     /// Every secret write of the group; the current ones are known once all are read.
     secrets: Vec<SecretDocument>,
     /// The records of the job family that the last page may have cut.
@@ -108,6 +113,7 @@ impl EmptyCheck {
             table: 0,
             pages: table_pages(0, group_id),
             pending: false,
+            events: Vec::new(),
             secrets: Vec::new(),
             family: Vec::new(),
             found: Vec::new(),
@@ -136,9 +142,13 @@ impl EmptyCheck {
                 .map_err(|_| GroupDeletionError::Unavailable("invalid resource scan".into()))?;
             if space == PENDING_PROJECTION_KEYSPACE && !rows.is_empty() {
                 self.pending = true;
-                let reads = (rows.into_iter())
-                    .map(|(key, _)| (EVENT_LOG_KEYSPACE, key))
-                    .collect();
+                let mut reads = Vec::with_capacity(rows.len().saturating_mul(2));
+                for (key, _) in rows {
+                    let (document_id, event_id) =
+                        pending_projection_target(&key).ok_or_else(missing_event)?;
+                    reads.extend(logged_event_reads(document_id, event_id));
+                    self.events.push(event_id);
+                }
                 return Ok(Some(IoCall::Read(reads)));
             }
             if space == OWNER_SECRETS_KEYSPACE {
@@ -179,10 +189,9 @@ impl EmptyCheck {
                 "invalid pending metadata read".into(),
             ));
         };
-        for value in values {
-            let value = value.ok_or_else(|| {
-                GroupDeletionError::Unavailable("pending metadata event is missing".into())
-            })?;
+        let mut values = values.into_iter();
+        for event_id in std::mem::take(&mut self.events) {
+            let value = logged_event_value(event_id, &mut values).ok_or_else(missing_event)?;
             let record: MetadataEventRecord = postcard::from_bytes(&value)
                 .map_err(|error| GroupDeletionError::Unavailable(error.to_string()))?;
             if record.record.group_id == self.group_id {
@@ -339,6 +348,10 @@ impl EmptyCheck {
             hidden: 0,
         })
     }
+}
+
+fn missing_event() -> GroupDeletionError {
+    GroupDeletionError::Unavailable("pending metadata event is missing".into())
 }
 
 /// Joins the kinds and puts the visible bucket names and the hidden count after `S3 buckets`.

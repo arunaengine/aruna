@@ -4,19 +4,50 @@
 
 use super::*;
 use crate::shutdown::MIN_SHUTDOWN_GRACE;
-use aruna_core::effects::StorageEffect;
+use crate::startup::layout::old_stores;
+use aruna_core::admin_documents::AdminDocumentTarget;
+use aruna_core::document::{
+    DocumentChange, DocumentChangeKind, DocumentEffect, DocumentSyncPublish, DocumentSyncRevision,
+    DocumentTarget, shard_topic_id,
+};
+use aruna_core::document_apply::reconcile::ReconcileTopicsOperation;
+use aruna_core::effects::{Effect, NetEffect, StorageEffect};
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
-use aruna_core::keyspaces::USAGE_STATS_KEYSPACE;
+use aruna_core::handle::Handle;
+use aruna_core::keyspaces::{
+    DOCUMENT_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE, SYNC_QUARANTINE_KEYSPACE, USAGE_STATS_KEYSPACE,
+};
+use aruna_core::placement::transition::{TransitionRequest, plan_transition};
+use aruna_core::reducer::AdminDocumentState;
+use aruna_core::reducer::placement::overlay_placement;
+use aruna_core::storage_entries::reducer_state_key;
+use aruna_core::structs::identity::auth::Actor;
+use aruna_core::structs::identity::node_state::PersistedNodeState;
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
+use aruna_core::structs::placement::record::{PlacementRef, PlacementStrategy};
+use aruna_core::structs::placement::transition::{DrainLimit, ProofClaim, TransitionLimits};
 use aruna_core::structs::storage::usage::{UsageCounters, global_shard_keys};
+use aruna_core::structs::sync_quarantine::SyncQuarantineRecord;
+use aruna_core::user::id::UserId;
 use aruna_ops_work::node::counter_check::CounterCheckError;
-use aruna_runner::testing::test_context;
+use aruna_runner::testing::{local_net, test_context};
 use aruna_storage::storage::handle::StorageHandle;
+use aruna_storage::storage::memory::MemoryStorage;
+use commonstorage::{Database, DatabaseKind, OpenOptions};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use tempfile::tempdir;
+use ulid::Ulid;
 
 fn open_storage(dir: &tempfile::TempDir) -> StorageHandle {
     aruna_storage::storage::worker::FjallStorage::open(dir.path().to_str().expect("utf8 path"))
         .expect("storage opens")
+}
+
+/// The database that [`open_storage`] opens, for the settings of a node.
+fn named_database() -> String {
+    std::env::var("ARUNA_DATABASE").unwrap_or_else(|_| DatabaseKind::default().to_string())
 }
 
 async fn read_usage(storage_handle: &StorageHandle, key: Vec<u8>) -> Option<Vec<u8>> {
@@ -339,7 +370,9 @@ async fn stage_failure_releases() {
         let path = temp.path().to_str().expect("utf8 path").to_string();
         let map: std::collections::BTreeMap<String, String> = [
             ("DATABASE_DIR".to_string(), path.clone()),
+            ("ARUNA_DATABASE".to_string(), named_database()),
             ("SOCKET_ADDRESS".to_string(), "127.0.0.1:0".to_string()),
+            ("OPS_SOCKET_ADDRESS".to_string(), "127.0.0.1:0".to_string()),
             ("P2P_SOCKET_ADDRESS".to_string(), "127.0.0.1:0".to_string()),
             ("S3_HOST".to_string(), "127.0.0.1:0".to_string()),
             ("S3_ADDRESS".to_string(), "127.0.0.1:0".to_string()),
@@ -390,6 +423,7 @@ async fn cancelled_startup_skips() {
     let path = temp.path().to_str().expect("utf8 path").to_string();
     let map: std::collections::BTreeMap<String, String> = [
         ("DATABASE_DIR".to_string(), path.clone()),
+        ("ARUNA_DATABASE".to_string(), named_database()),
         ("SOCKET_ADDRESS".to_string(), "127.0.0.1:0".to_string()),
         ("P2P_SOCKET_ADDRESS".to_string(), "127.0.0.1:0".to_string()),
         ("S3_HOST".to_string(), "127.0.0.1:0".to_string()),
@@ -430,6 +464,7 @@ async fn cancelled_startup_skips() {
 fn reopen_settings(path: &str) -> Settings {
     let map: std::collections::BTreeMap<String, String> = [
         ("DATABASE_DIR", path),
+        ("ARUNA_DATABASE", named_database().as_str()),
         ("SOCKET_ADDRESS", "127.0.0.1:0"),
         ("S3_HOST", "127.0.0.1:0"),
         ("S3_ADDRESS", "127.0.0.1:0"),
@@ -440,6 +475,171 @@ fn reopen_settings(path: &str) -> Settings {
     .map(|(key, value)| (key.to_string(), value.to_string()))
     .collect();
     aruna_config::settings::read_settings_from(&map).expect("settings parse")
+}
+
+/// Every file and folder below `root`, files with their bytes.
+fn folder_files(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    for entry in std::fs::read_dir(root).expect("folder lists") {
+        let path = entry.expect("entry reads").path();
+        let bytes = match path.is_dir() {
+            true => {
+                found.append(&mut folder_files(&path));
+                None
+            }
+            false => Some(std::fs::read(&path).expect("file reads")),
+        };
+        found.insert(path, bytes);
+    }
+    found
+}
+
+// The database folder is checked before it is opened, and a refused start writes nothing.
+#[test]
+fn refuses_other_database() {
+    let kinds = [DatabaseKind::Fjall, DatabaseKind::Sqlite];
+    for (held, named) in [(kinds[0], kinds[1]), (kinds[1], kinds[0])] {
+        let temp = tempdir().expect("temp dir");
+        drop(Database::open(held, temp.path(), OpenOptions::new()).expect("database opens"));
+        let before = folder_files(temp.path());
+        let mut settings = reopen_settings(temp.path().to_str().expect("utf8 path"));
+        settings.database = named;
+
+        let refused = super::open_storage(&settings).expect_err("start refused");
+
+        let refused = refused.to_string();
+        let folder = temp.path().display();
+        for part in [
+            format!("The folder {folder} holds a {held} database"),
+            format!("Set ARUNA_DATABASE={held} to start"),
+            format!("--to <new folder> --database {named}`"),
+        ] {
+            assert!(refused.contains(&part), "{part:?} is missing in {refused}");
+        }
+        let unchanged = folder_files(temp.path()) == before;
+        assert!(unchanged, "the refused start wrote below {folder}");
+    }
+}
+
+// The copy command names a metadata folder outside the node folder.
+#[test]
+fn refusal_names_paths() {
+    let temp = tempdir().expect("temp dir");
+    let place = |name: &str| temp.path().join(name);
+    let mut settings = reopen_settings(place("node").to_str().expect("utf8 path"));
+    settings.metadata_storage_path = place("graph").to_str().expect("utf8 path").to_string();
+    settings.database = DatabaseKind::Sqlite;
+    let held = place("node");
+    drop(Database::open(DatabaseKind::Fjall, &held, OpenOptions::new()).expect("database opens"));
+
+    let refused = super::open_storage(&settings).expect_err("start refused");
+
+    let refused = refused.to_string();
+    for part in [
+        format!("The folder {} holds a fjall database", held.display()),
+        format!("--craqle-path {}", place("graph").display()),
+    ] {
+        assert!(refused.contains(&part), "{part:?} is missing in {refused}");
+    }
+    assert!(!place("graph").exists(), "the refused start made a folder");
+}
+
+// Databases of an earlier release are found beside the node database or where the settings name
+// them. The node then stays up, fails its health check with the reason, and starts nothing.
+#[tokio::test]
+async fn old_stores_hold() {
+    for kind in [DatabaseKind::Fjall, DatabaseKind::Sqlite] {
+        let temp = tempdir().expect("temp dir");
+        let mut settings = reopen_settings(temp.path().to_str().expect("utf8 path"));
+        let find = |settings: &Settings| old_stores(settings).expect("folders read");
+        let place = |folder: &str| {
+            let folder = temp.path().join(folder);
+            drop(Database::open(kind, &folder, OpenOptions::new()).expect("database opens"));
+            folder
+        };
+        assert_eq!(find(&settings), Vec::<PathBuf>::new());
+        let graph = [place("craqle/store")];
+        assert_eq!(find(&settings), graph);
+        let both = [vec![place("document-sync")], graph.to_vec()].concat();
+        assert_eq!(find(&settings), both);
+        let moved = [place("moved"), place("graphs/store")];
+        settings.old_sync_path = Some(moved[0].clone());
+        let graphs = temp.path().join("graphs");
+        settings.metadata_storage_path = graphs.to_str().expect("utf8 path").to_string();
+        assert_eq!(find(&settings), moved);
+
+        let storage = super::open_storage(&settings).expect("the node database opens");
+        let acquired = Acquired::new(storage, TaskHandle::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("port binds");
+        let health = format!("http://{}/healthz", listener.local_addr().expect("address"));
+        let stop = tokio_util::sync::CancellationToken::new();
+        let mut drained = false;
+        let mut on_drain = || drained = true;
+        let held = hold_start(listener, &moved, acquired, &stop, &mut on_drain);
+        let probe = async {
+            let answer = reqwest::get(health).await.expect("the ops server answers");
+            let status = answer.status().as_u16();
+            let reason = answer.text().await.expect("the answer has a body");
+            stop.cancel();
+            (status, reason)
+        };
+        let (held, (status, reason)) = tokio::join!(held, probe);
+        assert_eq!(status, 503);
+        for part in ["3.0.0-alpha.159", "aruna-doctor migrate"] {
+            assert!(reason.contains(part), "{part:?} is missing in {reason}");
+        }
+        assert!(matches!(held, Ok(None)) && drained);
+    }
+}
+
+// The setting of the old sync folder refuses the start once no database is there.
+#[test]
+fn unused_folder_refused() {
+    let temp = tempdir().expect("temp dir");
+    let mut settings = reopen_settings(temp.path().to_str().expect("utf8 path"));
+    settings.old_sync_path = Some(temp.path().join("sync"));
+    let refused = super::open_storage(&settings).expect_err("start refused");
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("DOCUMENT_SYNC_STORAGE_PATH names"),
+        "{refused}"
+    );
+    assert!(refused.contains("Remove it"), "{refused}");
+}
+
+// The named database holds every store of the node, and a restart finds the node's identity in it.
+#[tokio::test]
+async fn setting_reaches_stores() {
+    for kind in [DatabaseKind::Fjall, DatabaseKind::Sqlite] {
+        let temp = tempdir().expect("temp dir");
+        let first = start_stores(kind, temp.path()).await;
+        assert_eq!(start_stores(kind, temp.path()).await, first, "{kind}");
+    }
+}
+
+/// Starts a node on `kind` below `root` until its stores are open, stops it, and answers the
+/// identity it started with.
+async fn start_stores(kind: DatabaseKind, root: &Path) -> PersistedNodeState {
+    let mut settings = reopen_settings(root.to_str().expect("utf8 path"));
+    settings.database = kind;
+    settings.p2p_addr = "127.0.0.1:0".parse().expect("loopback address");
+    let (config, storage) = resolve_settings(settings).await.expect("settings resolve");
+    let identity = config.node_state.clone();
+    let opened = acquire_resources(config, storage, TaskHandle::new(), |stage| match stage {
+        StartupStage::Metadata => Err("every store is open".into()),
+        _ => Ok(()),
+    })
+    .await;
+    assert!(opened.is_err_and(|error| error.to_string() == "every store is open"));
+    for (store, held) in [
+        ("", Some(kind)),
+        ("craqle/store", None),
+        ("document-sync", None),
+    ] {
+        let found = DatabaseKind::detect(root.join(store)).expect("folder reads");
+        assert_eq!(found, held, "{store:?}");
+    }
+    identity
 }
 
 // A persisted identity loads unchanged from a reopened store on the repeat boot.
@@ -522,6 +722,277 @@ async fn fence_retries_timeouts() {
     let raised = raise_fence(&context, node_id, realm_id).await;
     assert_eq!(raised, Err(IoError::Storage(StorageError::ChannelClosed)));
     assert_eq!(closed.get_errors(), 1, "only the first try ran");
+}
+
+// The node takes streams of its peers before the realm step of the start runs, which can wait for a
+// long replay. What a former holder wrote after its report is refused in that time too.
+#[tokio::test]
+async fn start_knows_limits() {
+    let temp = tempdir().expect("temp dir");
+    let (config, storage) = resolved_store(&temp).await;
+    let (realm_id, topic) = (config.realm_id, store_moved_shard(&config, &storage).await);
+    let started = acquire_resources(config, storage.clone(), TaskHandle::new(), |_| Ok(())).await;
+    let started = started.expect("the node starts");
+    let pass = ReconcileTopicsOperation::new(realm_id, vec![topic]);
+    drive(pass, &started.driver_ctx)
+        .await
+        .expect("the pass ends");
+    let page = storage.send_storage_effect(StorageEffect::Iter {
+        key_space: SYNC_QUARANTINE_KEYSPACE,
+        prefix: None,
+        start: None,
+        limit: 8,
+        txn_id: None,
+    });
+    let Event::Storage(StorageEvent::IterResult { values, .. }) = page.await else {
+        panic!("the refused changes read");
+    };
+    let refused: Vec<SyncQuarantineRecord> = (values.iter())
+        .map(|(_, value)| postcard::from_bytes(value).expect("the row decodes"))
+        .collect();
+    let reasons: Vec<_> = refused.iter().map(|row| row.reason.as_str()).collect();
+    assert_eq!(
+        reasons,
+        ["shard publisher is outside the current holder set"]
+    );
+    started.net_handle.shutdown().await;
+}
+
+// A server comes up all the same when the state with the reports cannot be read.
+#[tokio::test]
+async fn start_survives_state() {
+    let temp = tempdir().expect("temp dir");
+    let (config, storage) = resolved_store(&temp).await;
+    store_moved_shard(&config, &storage).await;
+    let realm_id = config.realm_id;
+    let key = reducer_state_key(&AdminDocumentTarget::RealmConfig { realm_id }).to_vec();
+    write_row(&storage, DOCUMENT_STATE_KEYSPACE, key, vec![0xff]).await;
+    let started = acquire_resources(config, storage, TaskHandle::new(), |_| Ok(())).await;
+    let started = started.expect("the node starts");
+    started.net_handle.shutdown().await;
+}
+
+/// The settings and the open store of a new node below `temp`.
+async fn resolved_store(temp: &tempfile::TempDir) -> (Config, StorageHandle) {
+    let mut settings = reopen_settings(temp.path().to_str().expect("utf8 path"));
+    settings.p2p_addr = "127.0.0.1:0".parse().expect("loopback address");
+    settings.ops_socket_addr = "127.0.0.1:0".parse().expect("loopback address");
+    resolve_settings(settings).await.expect("settings resolve")
+}
+
+async fn write_row(storage: &StorageHandle, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
+    let written = storage.send_storage_effect(StorageEffect::Write {
+        key_space,
+        key: key.into(),
+        value: value.into(),
+        txn_id: None,
+    });
+    let written = written.await;
+    assert!(matches!(
+        written,
+        Event::Storage(StorageEvent::WriteResult { .. })
+    ));
+}
+
+async fn open_net(secret: iroh::SecretKey, realm_id: RealmId, storage: StorageHandle) -> NetHandle {
+    let config = NetConfig {
+        secret_key: Some(secret),
+        realm_id,
+        ..local_net()
+    };
+    NetHandle::new(config, storage)
+        .await
+        .expect("the net opens")
+}
+
+/// The key of the node that gave its only shard to the starting node and reported.
+const FORMER: [u8; 32] = [5; 32];
+
+/// Stores a realm in which this node of `config` took the only shard over from [`FORMER`], whose
+/// report names no change at all, and leaves a change of that node unused in the log. Answers the
+/// topic of the shard.
+async fn store_moved_shard(config: &Config, storage: &StorageHandle) -> irokle::TopicId {
+    use aruna_core::admin_documents::AdminDocumentOperation as Op;
+    let (realm_id, former) = (config.realm_id, iroh::SecretKey::from_bytes(&FORMER));
+    let mut realm = RealmConfigDocument::new(realm_id, Vec::new(), 3);
+    let strategy_id = Ulid::from_bytes([9; 16]);
+    let strategy = PlacementStrategy {
+        strategy_id,
+        name: "default".to_string(),
+        replica_count: None,
+        distinct_locations: false,
+        affinity: Vec::new(),
+        shard_count: 1,
+    };
+    realm.strategies = vec![strategy.clone()];
+    realm.ensure_node(former.public(), RealmNodeKind::Server);
+    let first = realm.freeze_map(1);
+    realm.nodes.clear();
+    realm.ensure_node(config.node_id, RealmNodeKind::Management);
+    let second = realm.freeze_map(2);
+    realm.ensure_node(former.public(), RealmNodeKind::Server);
+
+    let topic = shard_topic_id(
+        realm_id,
+        &PlacementRef {
+            strategy_id,
+            shard: 0,
+        },
+    );
+    let own = open_net(config.net_secret_key.clone(), realm_id, storage.clone()).await;
+    own.ensure_sync_topics(&[topic], vec![former.public()])
+        .await
+        .unwrap();
+    let sender = open_net(former.clone(), realm_id, MemoryStorage::open()).await;
+    let bring = |from: &NetHandle, to: &NetHandle| {
+        let ops = irokle::oplog::topological(from.document_sync_node().storage(), &topic).unwrap();
+        let peer = irokle::PeerId::from_bytes(*from.node_id().as_bytes());
+        let data = irokle::sync::SyncData {
+            topic_id: topic,
+            ops,
+        };
+        (to.document_sync_node()
+            .receive_sync_data_from_evicting(peer, data))
+        .unwrap();
+    };
+    bring(&own, &sender);
+    let genesis = own.own_position(topic).unwrap().unwrap().genesis;
+    let last = irokle::ActorClock::new();
+    let limit = postcard::to_allocvec(&DrainLimit { genesis, last }).unwrap();
+
+    let target = AdminDocumentTarget::RealmConfig { realm_id };
+    let mut state = AdminDocumentState::new(target.clone());
+    let mut make = |realm: &mut RealmConfigDocument, node_id, op| {
+        let actor = Actor {
+            node_id,
+            user_id: UserId::nil(realm_id),
+            realm_id,
+        };
+        state.apply_operation(&actor, op, Ulid::generate()).unwrap();
+        overlay_placement(realm, &state, 0);
+    };
+    make(
+        &mut realm,
+        config.node_id,
+        Op::PlacementStrategyUpserted { strategy },
+    );
+    make(
+        &mut realm,
+        config.node_id,
+        Op::CandidateMapPublished { map: first },
+    );
+    let initialized = Op::ConfigActivationsInitialized {
+        strategy_id,
+        candidate_map_epoch: 1,
+    };
+    make(&mut realm, config.node_id, initialized);
+    make(
+        &mut realm,
+        config.node_id,
+        Op::CandidateMapPublished { map: second },
+    );
+    let request = TransitionRequest {
+        transition_id: Ulid::generate(),
+        strategy_id,
+        buckets: vec![0],
+        target_map_epoch: 2,
+        limits: TransitionLimits {
+            max_incomplete_buckets: 1,
+            grace_ms: 0,
+        },
+        created_by: config.node_id,
+        created_at_ms: 1,
+    };
+    let transition_id = request.transition_id;
+    let plan = plan_transition(&realm, request).unwrap();
+    make(
+        &mut realm,
+        config.node_id,
+        Op::ConfigTransitionStarted { plan },
+    );
+    let barrier = Op::TransitionBarrierReported {
+        transition_id,
+        bucket: 0,
+        reported_by: former.public(),
+        frontier: Vec::new(),
+    };
+    make(&mut realm, former.public(), barrier);
+    let claim = ProofClaim {
+        realm_id,
+        transition_id,
+        strategy_id,
+        bucket: 0,
+        old_activation_epoch: 1,
+        target_map_epoch: 2,
+        barrier_digest: realm.transition(&transition_id).unwrap().barrier_digest(0),
+        checkpoint_root: [7; 32],
+        holder: config.node_id,
+    };
+    let proof = claim.sign(&config.net_secret_key);
+    let proved = Op::TransitionProofSubmitted {
+        transition_id,
+        strategy_id,
+        proof,
+    };
+    make(&mut realm, config.node_id, proved);
+    let left = Op::TransitionDrainCounted {
+        transition_id,
+        bucket: 0,
+        reported_by: former.public(),
+        limit,
+    };
+    make(&mut realm, former.public(), left);
+
+    let document_id = Ulid::from_parts(1, 1);
+    let change = DocumentChange {
+        base: None,
+        current: DocumentSyncRevision {
+            generation: 1,
+            event_id: Ulid::from_parts(2, 1),
+            actor: former.public(),
+            updated_at_ms: 1,
+        },
+        kind: DocumentChangeKind::Delete,
+        placement: PlacementRef {
+            strategy_id,
+            shard: 0,
+        },
+    };
+    let late = DocumentSyncPublish::Delete {
+        event_id: change.current.event_id,
+        target: DocumentTarget::MetadataDocumentLifecycle { document_id },
+        change,
+        allow_genesis: false,
+    };
+    let publish = DocumentEffect::PublishDocuments {
+        documents: vec![late],
+        peers: Vec::new(),
+        expected: Vec::new(),
+        rows: Vec::new(),
+    };
+    sender
+        .send_effect(Effect::Net(NetEffect::DocumentSync(publish)))
+        .await;
+    bring(&sender, &own);
+    sender.shutdown().await;
+    own.shutdown().await;
+
+    let rows = [
+        (
+            REALM_CONFIG_KEYSPACE,
+            realm_id.as_bytes().to_vec(),
+            postcard::to_allocvec(&realm),
+        ),
+        (
+            DOCUMENT_STATE_KEYSPACE,
+            reducer_state_key(&target).to_vec(),
+            postcard::to_allocvec(&state),
+        ),
+    ];
+    for (key_space, key, value) in rows {
+        write_row(storage, key_space, key, value.unwrap()).await;
+    }
+    topic
 }
 
 // Managed startup seals pending holders with published keys; lookup failures keep startup open.

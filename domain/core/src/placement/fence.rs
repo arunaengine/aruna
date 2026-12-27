@@ -3,7 +3,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::id::NodeId;
 use crate::keyspaces::WRITE_FENCE_KEYSPACE;
+use crate::placement::holds_placement;
 use crate::storage_entries::placement_fence_key;
 use crate::structs::identity::realm::{RealmConfigDocument, RealmId};
 use crate::structs::placement::record::PlacementRef;
@@ -27,6 +29,14 @@ pub fn fence_read(realm_id: &RealmId, placement: &PlacementRef) -> (&'static str
         WRITE_FENCE_KEYSPACE,
         placement_fence_key(realm_id, placement),
     )
+}
+
+/// The read of the second fence of a bucket, which a former holder closes for changes of documents
+/// before it reports its last one. What it passes on, such as changes of groups, goes on.
+pub fn document_fence_read(realm_id: &RealmId, placement: &PlacementRef) -> (&'static str, Key) {
+    let mut key = placement_fence_key(realm_id, placement).to_vec();
+    key.push(b'd');
+    (WRITE_FENCE_KEYSPACE, key.into())
 }
 
 /// The generation the stored fence value closes, or `None` when the bytes do
@@ -58,6 +68,8 @@ pub fn admits(value: Option<&Value>, generation: u64) -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriteFence {
     buckets: Vec<(RealmId, PlacementRef, u64)>,
+    /// Buckets of documents that this node does not hold any more.
+    left: Vec<(RealmId, PlacementRef, u64)>,
 }
 
 impl WriteFence {
@@ -84,16 +96,35 @@ impl WriteFence {
         }
     }
 
+    /// Adds the bucket of a document that `node_id` changes, with its second fence if the node left
+    /// the bucket.
+    pub fn add_document(
+        &mut self,
+        realm_id: RealmId,
+        config: &RealmConfigDocument,
+        node_id: NodeId,
+        placement: PlacementRef,
+    ) {
+        self.add(realm_id, config, [placement]);
+        let generation = write_generation(config, &placement);
+        if let Some(generation) =
+            generation.filter(|_| !holds_placement(config, &placement, node_id))
+        {
+            self.left.push((realm_id, placement, generation));
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.buckets.is_empty()
     }
 
     /// Fence reads to append to a batch read inside the write transaction.
     pub fn reads(&self) -> Vec<(&'static str, Key)> {
-        self.buckets
-            .iter()
-            .map(|(realm_id, placement, _)| fence_read(realm_id, placement))
-            .collect()
+        let buckets = self.buckets.iter();
+        let buckets = buckets.map(|(realm_id, placement, _)| fence_read(realm_id, placement));
+        let left = self.left.iter();
+        let left = left.map(|(realm_id, placement, _)| document_fence_read(realm_id, placement));
+        buckets.chain(left).collect()
     }
 
     /// Generation to stamp on a row publishing onto `placement`.
@@ -107,10 +138,8 @@ impl WriteFence {
     /// Whether every bucket still admits the write, given the fence values in
     /// `reads` order. A short or long answer is never admitted.
     pub fn admits(&self, values: &[(Key, Option<Value>)]) -> bool {
-        values.len() == self.buckets.len()
-            && self
-                .buckets
-                .iter()
+        values.len() == self.buckets.len() + self.left.len()
+            && (self.buckets.iter().chain(&self.left))
                 .zip(values)
                 .all(|((_, _, generation), (_, value))| admits(value.as_ref(), *generation))
     }

@@ -10,6 +10,7 @@ use aruna_core::id::NodeId;
 use aruna_core::metadata::{AuthToken, MetadataError, MetadataQueryResults, MetadataSearchHit};
 use aruna_core::node::state::{NodeInfoError, ReadInfoOperation};
 use aruna_core::operation::Operation;
+use aruna_core::placement::cover::ShardSet;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::BucketInfo;
@@ -19,26 +20,37 @@ use aruna_core::structs::storage::release::HolderAnswer;
 use super::ServeNode;
 use crate::metadata::api::MetadataApiError;
 use crate::metadata::api::links::local::{LinksLocalOperation, SetPreviewOperation};
+use crate::metadata::api::path::LocalPathOperation;
 use crate::metadata::api::preflight::local::references_preflight_local;
+use crate::metadata::api::public_page::PublicPageOperation;
+use crate::metadata::api::references::ReferencesOperation;
+use crate::metadata::api::shard_count::DocumentCountOperation;
+use crate::metadata::api::shard_page::{DocumentPageOperation, SummariesOperation};
 use crate::metadata::forward::write::read_error;
 use crate::metadata::identifier_lookup::{IdentifierLookupOperation, IdentifierQuery};
 use crate::metadata::local_query::LocalQueryOperation;
 use crate::metadata::read_peer::{PeerReader, ReadPeerOperation, SearchPeerOperation};
+use crate::metadata::record_reads::DocumentRecordOperation;
 use crate::metadata::search_cursor::SEARCH_DEPTH;
 use crate::metadata::text_search::LocalSearchOperation;
+use crate::metadata::visibility_index::VisibilityError;
 use crate::s3::bucket::local_search::LocalBucketSearch;
 use crate::s3::bucket::search::{SearchBucketsError, SearchBucketsInput};
 use crate::s3::object::search::{SearchObjectsError, SearchObjectsInput};
 use crate::transfer::release::publish::{HolderAnswerOperation, PublishError};
 use crate::transfer::search_scan::SearchObjectsOperation;
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
+use aruna_core::errors::StorageReadError;
 use aruna_core::metadata::api::{
-    IdentifierMatch, LinkNodePage, ReferenceNodeExecution, ReferenceNodeRequest, SetPreviewPage,
+    DocumentCounts, DocumentNodePage, IdentifierMatch, LinkNodePage, MetadataReferencesExecution,
+    PublicNodePage, ReferenceNodeExecution, ReferenceNodeRequest, SetPreviewPage,
 };
 use aruna_core::metadata::protocol::{
-    MetadataReadError, MetadataTransportMessage as Message, metadata_read_error,
+    MetadataPathCandidate, MetadataReadError, MetadataTransportMessage as Message,
+    metadata_read_error,
 };
 use aruna_core::search::{BucketPage, SearchNodePage};
+use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 
 type ReadTurn = Result<Next<Message>, IoError>;
 
@@ -55,6 +67,13 @@ pub enum ReadReply {
     Buckets,
     Objects,
     Release,
+    List,
+    Summaries,
+    Public,
+    Count,
+    Path,
+    Record,
+    References,
 }
 
 impl ReadReply {
@@ -71,6 +90,13 @@ impl ReadReply {
             Message::SearchBuckets { .. } => Self::Buckets,
             Message::SearchObjects { .. } => Self::Objects,
             Message::ReleaseHolder { .. } => Self::Release,
+            Message::ListDocuments { .. } => Self::List,
+            Message::SummarizeDocuments { .. } => Self::Summaries,
+            Message::ListPublic { .. } => Self::Public,
+            Message::CountDocuments { .. } => Self::Count,
+            Message::ForwardPathLookup { .. } => Self::Path,
+            Message::ReadRecord { .. } => Self::Record,
+            Message::ListReferences { .. } => Self::References,
             _ => return None,
         })
     }
@@ -85,6 +111,30 @@ impl ReadReply {
         }
     }
 
+    /// Whether the read reads the documents of some shards, so `ReadShards` may carry it.
+    pub fn by_shard(self) -> bool {
+        matches!(
+            self,
+            Self::Identifier
+                | Self::Links
+                | Self::Preview
+                | Self::Query
+                | Self::Search
+                | Self::List
+                | Self::Public
+                | Self::Count
+                | Self::Path
+                | Self::Record
+                | Self::References
+        )
+    }
+
+    // A count or a record ignores the caller's rights and a path claim names hidden documents,
+    // so only a peer that may vouch for users gets them.
+    fn trusted(self) -> bool {
+        matches!(self, Self::Count | Self::Path | Self::Record)
+    }
+
     pub fn refused(self, error: MetadataReadError) -> Message {
         match self {
             Self::Identifier => Message::IdentifierMatches { result: Err(error) },
@@ -97,6 +147,13 @@ impl ReadReply {
             Self::Buckets => Message::BucketSearchResults { result: Err(error) },
             Self::Objects => Message::ObjectSearchResults { result: Err(error) },
             Self::Release => Message::ReleaseHolderResults { result: Err(error) },
+            Self::List => Message::ListedDocuments { result: Err(error) },
+            Self::Summaries => Message::DocumentSummaries { result: Err(error) },
+            Self::Public => Message::ListedPublic { result: Err(error) },
+            Self::Count => Message::CountedDocuments { result: Err(error) },
+            Self::Path => Message::ForwardedPathLookup { result: Err(error) },
+            Self::Record => Message::RecordRead { result: Err(error) },
+            Self::References => Message::ListedReferences { result: Err(error) },
         }
     }
 
@@ -144,6 +201,37 @@ impl ReadReply {
                 result: (result.child::<SearchNodePage, SearchObjectsError>()?)
                     .map_err(unavailable),
             },
+            Self::List => Message::ListedDocuments {
+                result: (result.child::<DocumentNodePage, MetadataApiError>()?)
+                    .map(Box::new)
+                    .map_err(read_error),
+            },
+            Self::Summaries => Message::DocumentSummaries {
+                result: (result.child::<Vec<Option<String>>, MetadataApiError>()?)
+                    .map_err(read_error),
+            },
+            Self::Public => Message::ListedPublic {
+                result: (result.child::<PublicNodePage, VisibilityError>()?)
+                    .map(Box::new)
+                    .map_err(unavailable),
+            },
+            Self::Count => Message::CountedDocuments {
+                result: (result.child::<DocumentCounts, MetadataApiError>()?).map_err(read_error),
+            },
+            Self::References => Message::ListedReferences {
+                result: (result.child::<MetadataReferencesExecution, MetadataApiError>()?)
+                    .map(Box::new)
+                    .map_err(read_error),
+            },
+            Self::Record => Message::RecordRead {
+                result: (result.child::<Option<MetadataRegistryRecord>, StorageReadError>()?)
+                    .map(|record| record.map(Box::new))
+                    .map_err(unavailable),
+            },
+            Self::Path => Message::ForwardedPathLookup {
+                result: (result.child::<Vec<MetadataPathCandidate>, MetadataApiError>()?)
+                    .map_err(read_error),
+            },
             Self::Release => Message::ReleaseHolderResults {
                 result: (result.child::<HolderAnswer, PublishError>()?).map_err(
                     |error| match error {
@@ -164,6 +252,8 @@ pub struct CallerReadOperation {
     node: ServeNode,
     request: Option<Message>,
     reply: ReadReply,
+    /// The shards the read is limited to.
+    shards: Option<ShardSet>,
     stage: ReadStage,
 }
 
@@ -191,7 +281,10 @@ impl Operation for CallerReadOperation {
         let token = self.request.as_mut().and_then(take_token);
         let check = match self.reply.reader() {
             Some(reader) => IoCall::child(SearchPeerOperation::new(caller, token, reader)),
-            None => IoCall::child(ReadPeerOperation::new(caller, token, false)),
+            None => {
+                let trusted = self.reply.trusted();
+                IoCall::child(ReadPeerOperation::new(caller, token, trusted))
+            }
         };
         Ok(Next::Call(check))
     }
@@ -234,8 +327,15 @@ impl CallerReadOperation {
             node,
             request: Some(request),
             reply,
+            shards: None,
             stage: ReadStage::Check,
         }
+    }
+
+    /// Reads only the documents of `shards`.
+    pub fn within(mut self, shards: ShardSet) -> Self {
+        self.shards = Some(shards);
+        self
     }
 
     fn refused(&self, error: MetadataReadError) -> ReadTurn {
@@ -252,7 +352,38 @@ impl CallerReadOperation {
             expected: "a forwarded read",
             got: "none",
         })?;
+        let shards = self.shards.take();
         let call = match (request, auth) {
+            (Message::ListDocuments { request, .. }, auth) => {
+                let page = DocumentPageOperation::new((realm_id, auth), *request, shards);
+                IoCall::child(page)
+            }
+            (Message::SummarizeDocuments { documents, .. }, auth) => {
+                IoCall::child(SummariesOperation::new((realm_id, auth), documents))
+            }
+            (Message::ListPublic { request }, _) => {
+                IoCall::child(PublicPageOperation::new(request, shards))
+            }
+            (Message::ListReferences { request, .. }, auth) => {
+                IoCall::child(ReferencesOperation::new((realm_id, auth), *request, shards))
+            }
+            (Message::ReadRecord { document_id }, _) => {
+                IoCall::child(DocumentRecordOperation::new(document_id))
+            }
+            (Message::CountDocuments { group_id }, _) => {
+                IoCall::child(DocumentCountOperation::new(group_id, shards))
+            }
+            (
+                Message::ForwardPathLookup {
+                    group_id,
+                    document_path,
+                    ..
+                },
+                auth,
+            ) => {
+                let path = (group_id, document_path.as_str());
+                IoCall::child(LocalPathOperation::new(realm_id, path, auth, shards))
+            }
             (
                 Message::LookupIdentifier {
                     kind,
@@ -267,27 +398,29 @@ impl CallerReadOperation {
                     value,
                     endpoint,
                 };
-                IoCall::child(IdentifierLookupOperation::new(realm_id, auth, query))
+                let lookup = IdentifierLookupOperation::new(realm_id, auth, query);
+                IoCall::child(lookup.within(shards))
             }
             (Message::DataLinks { request, .. }, auth) => {
-                IoCall::child(LinksLocalOperation::new(realm_id, auth, *request))
+                let links = LinksLocalOperation::new(realm_id, auth, *request);
+                IoCall::child(links.within(shards))
             }
             (Message::BucketOwner { bucket, .. }, Some(_)) => {
                 IoCall::child(GetBucketOperation::new(bucket))
             }
-            (Message::SetPreview { set_id, limit, .. }, auth) => IoCall::child(
-                SetPreviewOperation::new((realm_id, auth), set_id, None, limit),
-            ),
+            (Message::SetPreview { set_id, limit, .. }, auth) => {
+                let preview = SetPreviewOperation::new((realm_id, auth), set_id, None, limit);
+                IoCall::child(preview.within(shards))
+            }
             (
                 Message::QueryGraphs {
                     graph_iris, sparql, ..
                 },
                 auth,
-            ) => IoCall::child(LocalQueryOperation::new(
-                (realm_id, auth),
-                graph_iris,
-                sparql,
-            )),
+            ) => {
+                let query = LocalQueryOperation::new((realm_id, auth), graph_iris, sparql);
+                IoCall::child(query.within(shards))
+            }
             (
                 Message::SearchGraphs {
                     graph_iris,
@@ -301,9 +434,8 @@ impl CallerReadOperation {
             ) => {
                 let ask = (query, limit.clamp(1, SEARCH_DEPTH));
                 let scope = (graph_iris, group_id);
-                IoCall::child(
-                    LocalSearchOperation::new((realm_id, auth), scope, ask, None).after(watermark),
-                )
+                let search = LocalSearchOperation::new((realm_id, auth), scope, ask, None);
+                IoCall::child(search.after(watermark).within(shards))
             }
             (
                 Message::FilteredSearchGraphs {
@@ -321,10 +453,8 @@ impl CallerReadOperation {
                 let ask = (query, limit.clamp(1, SEARCH_DEPTH));
                 let scope = (graph_iris, group_id);
                 let reference = Some((predicate_iri, object_iri));
-                IoCall::child(
-                    LocalSearchOperation::new((realm_id, auth), scope, ask, reference)
-                        .after(watermark),
-                )
+                let search = LocalSearchOperation::new((realm_id, auth), scope, ask, reference);
+                IoCall::child(search.after(watermark).within(shards))
             }
             (Message::ReferencePreflight { request, .. }, auth) => {
                 self.stage = ReadStage::Endpoint(auth, request);
@@ -401,6 +531,10 @@ fn unavailable<E>(_: E) -> MetadataReadError {
 fn take_token(request: &mut Message) -> Option<AuthToken> {
     match request {
         Message::LookupIdentifier { auth_token, .. }
+        | Message::ListDocuments { auth_token, .. }
+        | Message::ListReferences { auth_token, .. }
+        | Message::SummarizeDocuments { auth_token, .. }
+        | Message::ForwardPathLookup { auth_token, .. }
         | Message::DataLinks { auth_token, .. }
         | Message::BucketOwner { auth_token, .. }
         | Message::SetPreview { auth_token, .. }

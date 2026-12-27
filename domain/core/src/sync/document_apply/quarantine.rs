@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use byteview::ByteView;
 use tracing::warn;
 
+use super::cursor::moved_cursor;
 use super::registry::Row;
 use super::{ApplyError, Step, invalid};
 use crate::document::DocumentTarget;
@@ -90,6 +91,7 @@ pub fn quarantine_entries(
                     topic_id = %rejection.identity.topic,
                     actor_id = %rejection.identity.actor,
                     actor_seq = rejection.identity.actor_seq,
+                    position = rejection.identity.position,
                     records = usage.records,
                     bytes = usage.bytes,
                     "Holding the sync cursor: the quarantine store is at capacity"
@@ -120,7 +122,7 @@ pub(super) fn superseded_by(record: &SyncQuarantineRecord, plan: &SupersededInfo
     };
     earlier.topic == later.topic
         && earlier.actor == later.actor
-        && earlier.actor_seq < later.actor_seq
+        && (earlier.actor_seq, earlier.position) < (later.actor_seq, later.position)
         && target == plan.target
         && !rejected.supersedes(&current)
 }
@@ -207,7 +209,7 @@ impl RowPlan for CursorEvidencePlan {
         let Some(mut writes) = quarantine_entries(rows, &self.rejections)? else {
             return Ok(Planned::output(false));
         };
-        writes.push(self.cursor.clone());
+        writes.push(moved_cursor(rows, &self.cursor)?);
         Ok(Planned::changes(true, Vec::new(), writes))
     }
 }

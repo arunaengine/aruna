@@ -287,11 +287,14 @@ impl MemberRemoval {
 
         // A group must always retain at least one admin, otherwise nobody
         // could manage it anymore. This also applies to self-leave.
+        // The reducer keeps the last one, so its user is still assigned after the removal.
         if guarded_admin_roles.iter().any(|role_id| {
-            auth_doc
-                .roles
-                .get(role_id)
-                .is_some_and(|role| role.assigned_users.is_empty())
+            let role = auth_doc.roles.get(role_id);
+            role_ids.contains(role_id)
+                && role.is_some_and(|role| {
+                    let users = &role.assigned_users;
+                    users.is_empty() || users.contains(&self.input.user_id)
+                })
         }) {
             return Err(RemoveFromError::LastAdmin);
         }
@@ -328,7 +331,7 @@ impl MemberRemoval {
                 self.input.actor.node_id,
                 document_target.clone(),
                 Vec::new(),
-                DocumentOutboxEvent::admin(event.clone()),
+                DocumentOutboxEvent::known_admin(event.clone(), &self.write.known_clocks),
                 placement,
                 false,
             )
@@ -447,7 +450,7 @@ fn apply_reducer_updates(
             let event = state.apply_operation(
                 actor,
                 AdminDocumentOperation::GroupRoleAdded { role_id: *role_id },
-                ids.mint(now_ms),
+                ids.mint_event(now_ms),
             )?;
             admin_events.push(event);
         }
@@ -457,7 +460,7 @@ fn apply_reducer_updates(
                 role_id: *role_id,
                 user_id,
             },
-            ids.mint(now_ms),
+            ids.mint_event(now_ms),
         )?;
         admin_events.push(event);
     }

@@ -3,9 +3,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::rows::HeldChange;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::compute::valid_vault_env;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
@@ -525,7 +526,7 @@ impl Operation for StartRunOperation {
                 Err(error)
             }
             AdmitStep::Rollback(error) => {
-                result.done()?;
+                result.child::<bool, IoError>()??;
                 Err(error)
             }
         }
@@ -1504,18 +1505,10 @@ impl StartRunOperation {
                 Ok(Next::Call(change_call(run_id, vec![change])))
             }
             Err(error @ SubmitJobError::ActiveJobLimit { .. }) => {
-                let mut drops = vec![
-                    (WORKFLOW_RUN_KEYSPACE, run_key(record.run_id)),
-                    (RUN_EVENT_KEYSPACE, event_key(record.run_id, 1)),
-                ];
-                if let Some(index_key) = record.visitor_index_key() {
-                    drops.push((APPLETS_KEYSPACE, index_key));
-                }
-                if let Some(key) = self.request.idempotency_key.as_deref() {
-                    drops.push((RUN_IDEMPOTENCY_KEYSPACE, self.key_row(key)));
-                }
+                let key = self.request.idempotency_key.as_deref();
+                let drop = drop_run(&record, key.map(|key| self.key_row(key)))?;
                 self.step = AdmitStep::Rollback(CatalogError::Capacity(error.to_string()));
-                Ok(Next::Call(IoCall::Delete(drops)))
+                Ok(Next::Call(drop))
             }
             Err(error) => {
                 let message = format!("the run could not be queued: {error}");
@@ -1904,7 +1897,7 @@ impl Operation for ReconcileRunOperation {
                 }))
             }
             ReconcileStep::Rollback => {
-                result.done()?;
+                result.child::<bool, IoError>()??;
                 Ok(Next::Done(ReconciledRun::Capacity))
             }
         }
@@ -2014,18 +2007,9 @@ impl ReconcileRunOperation {
                 Ok(Next::Done(ReconciledRun::Capacity))
             }
             Err(SubmitJobError::ActiveJobLimit { .. }) => {
-                let mut drops = vec![
-                    (WORKFLOW_RUN_KEYSPACE, run_key(record.run_id)),
-                    (RUN_EVENT_KEYSPACE, event_key(record.run_id, 1)),
-                ];
-                if let Some(index_key) = record.visitor_index_key() {
-                    drops.push((APPLETS_KEYSPACE, index_key));
-                }
-                if let Some(key) = self.idempotency_row.take() {
-                    drops.push((RUN_IDEMPOTENCY_KEYSPACE, key));
-                }
+                let drop = drop_run(&record, self.idempotency_row.take())?;
                 self.step = ReconcileStep::Rollback;
-                Ok(Next::Call(IoCall::Delete(drops)))
+                Ok(Next::Call(drop))
             }
             Err(
                 SubmitJobError::Storage(_)
@@ -2043,6 +2027,27 @@ impl ReconcileRunOperation {
             }
         }
     }
+}
+
+/// Deletes a run no job was queued for, with its idempotency `key`. A repeat of the request may
+/// have queued the run since `record` was stored; then it stays.
+fn drop_run(record: &WorkflowRunRecord, key: Option<Key>) -> Result<IoCall, CatalogError> {
+    let run = (WORKFLOW_RUN_KEYSPACE, run_key(record.run_id));
+    let stored = record.to_bytes()?.into();
+    let index = record.visitor_index_key();
+    let deletes = [
+        run.clone(),
+        (RUN_EVENT_KEYSPACE, event_key(record.run_id, 1)),
+    ];
+    let change = HeldChange {
+        held: vec![(run.0, run.1, Some(stored))],
+        deletes: (deletes.into_iter())
+            .chain(index.map(|index| (APPLETS_KEYSPACE, index)))
+            .chain(key.map(|key| (RUN_IDEMPOTENCY_KEYSPACE, key)))
+            .collect(),
+        ..HeldChange::default()
+    };
+    Ok(change.into_call())
 }
 
 #[derive(Debug, PartialEq)]

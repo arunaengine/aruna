@@ -3,10 +3,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::admin_documents::KnownClocks;
 use aruna_core::calls::{IoCall, IoError, IoResult};
 use aruna_core::errors::StorageError;
 use aruna_core::placement::fence::WriteFence;
-use aruna_core::rows::values;
 use aruna_core::types::{GroupId, Key, KeySpace, Value};
 
 use crate::auth::epoch_due::DueMarks;
@@ -38,6 +38,8 @@ pub struct FencedStage {
     deletes: Vec<(KeySpace, Key)>,
     /// Bucket the authorization rows publish onto, read inside the write transaction.
     pub fence: WriteFence,
+    /// What the author of the change knows, from the same read as the documents.
+    pub known_clocks: KnownClocks,
     pub marks: DueMarks,
 }
 
@@ -47,6 +49,7 @@ impl FencedStage {
             stage: Stage::Read,
             deletes: Vec::new(),
             fence: Default::default(),
+            known_clocks: Default::default(),
             marks: DueMarks::new(Some(group_id), 0),
         }
     }
@@ -60,7 +63,11 @@ impl FencedStage {
     /// The step after `result`; a failed epoch mark is a storage write error.
     pub fn step(&mut self, result: IoResult) -> Result<FencedStep, IoError> {
         match self.stage {
-            Stage::Read => Ok(FencedStep::Read(values::<3>(result)?)),
+            Stage::Read => {
+                let (documents, known) = super::member_rows(result)?;
+                self.known_clocks = known;
+                Ok(FencedStep::Read(documents))
+            }
             Stage::Write if !self.deletes.is_empty() => {
                 result.done()?;
                 self.stage = Stage::Delete;

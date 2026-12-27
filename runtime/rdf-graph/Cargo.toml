@@ -16,8 +16,8 @@ workspace = true
 [dependencies]
 aruna-core = { workspace = true }
 chrono = { workspace = true }
+commonstorage = { workspace = true }
 craqle = { workspace = true }
-fjall = { workspace = true }
 futures-util = { workspace = true }
 irokle = { workspace = true }
 lru = { workspace = true }

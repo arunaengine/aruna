@@ -76,6 +76,11 @@ impl Operation for QueueFamiliesOperation {
     type Output = ();
     type Error = IoError;
 
+    /// A completed cutover stays, and each family is queued in a transaction of its own.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> QueueNext {
         Ok(Next::Call(self.pages.call()))
     }

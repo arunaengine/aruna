@@ -317,6 +317,12 @@ pub(super) enum DecodedValue {
     CraqleGraphMeta {
         data: JsonGraphMeta,
     },
+    CraqleGraphClock {
+        data: JsonVectorClock,
+    },
+    CraqleGraphRow {
+        data: JsonGraphRow,
+    },
     #[serde(rename = "CraqleGraphDirtyToken")]
     GraphDirtyToken {
         data: u64,
@@ -349,6 +355,7 @@ pub(super) struct JsonQuadKey {
 #[serde(tag = "kind")]
 pub(super) enum JsonGraphKey {
     Meta { graph: String },
+    Clock { graph: String },
     Dirty { graph: String, subject: String },
     Reindex { graph: String },
 }
@@ -395,6 +402,21 @@ pub(super) struct JsonGraphMeta {
     pub(super) graph: String,
     pub(super) policy: JsonGraphPolicy,
     pub(super) clock: JsonVectorClock,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub(super) struct JsonGraphRow {
+    pub(super) meta: Option<JsonGraphMeta>,
+    pub(super) heads: Vec<JsonCraqleDot>,
+    pub(super) quads: Vec<JsonRowQuad>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub(super) struct JsonRowQuad {
+    pub(super) subject: String,
+    pub(super) predicate: String,
+    pub(super) object: String,
+    pub(super) dots: Vec<JsonCraqleDot>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]

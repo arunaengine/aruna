@@ -7,7 +7,7 @@ use aruna_core::effects::StagingSourceEffect;
 use aruna_core::errors::StagingSourceError;
 use aruna_core::events::StagingSourceEvent;
 use aruna_core::keyspaces::{NODE_STATE_KEYSPACE, SYNC_BASE_KEYSPACE};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{PrefixPages, read_row};
 use aruna_core::structs::synced_folder::SyncBase;
 use aruna_core::types::{Key, Value};
@@ -67,6 +67,11 @@ type GuardTurn = Result<Next<()>, OfferError>;
 impl Operation for GuardRootOperation {
     type Output = ();
     type Error = OfferError;
+
+    /// Only a pass writes the row, under the scope of its folder.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> GuardTurn {
         Ok(Next::Call(root_call(&self.root)))

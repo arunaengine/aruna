@@ -20,12 +20,8 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_ops_data::metadata::api::MetadataApiError;
 use aruna_ops_data::metadata::api::export_types::ExportMetadataRequest;
+use aruna_ops_data::metadata::api::public_page::{EarliestPublicOperation, PublicListOperation};
 use aruna_ops_data::metadata::forward::routed::export::RoutedExportOperation;
-use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
-use aruna_ops_data::metadata::visibility_index::{
-    AnonReadableOperation, EarliestVisibleOperation, EffectiveDatestampOperation, VisibilityError,
-    VisiblePageOperation,
-};
 use aruna_ops_work::harvest::oai_pmh::mapping::jsonld_to_dc;
 use aruna_ops_work::harvest::oai_pmh::request::format_from;
 use aruna_runner::driver::DriverContext;
@@ -241,7 +237,7 @@ async fn dispatch(
     let ctx = state.get_ctx();
     let realm_id = state.get_realm_id();
     let outcome = match params.verb.as_deref() {
-        Some("Identify") => identify(ctx.as_ref(), &base_url).await,
+        Some("Identify") => identify(ctx.as_ref(), realm_id, &base_url).await,
         Some("ListMetadataFormats") => {
             metadata_formats(ctx.as_ref(), realm_id, params.identifier.as_deref()).await
         }
@@ -378,13 +374,18 @@ fn validate_pairs(pairs: &[(String, String)]) -> Result<OaiParams, OaiFault> {
     Ok(params)
 }
 
-async fn identify(ctx: &DriverContext, base_url: &str) -> Result<String, OaiFault> {
-    let earliest = match drive(EarliestVisibleOperation::new(), ctx).await {
+async fn identify(
+    ctx: &DriverContext,
+    realm_id: RealmId,
+    base_url: &str,
+) -> Result<String, OaiFault> {
+    let earliest = EarliestPublicOperation::new(realm_id, ctx.node_id());
+    let earliest = match drive(earliest, ctx).await {
         Ok(Some(updated_at_ms)) => {
             format_from(updated_at_ms).unwrap_or_else(|| EARLIEST_FALLBACK.to_string())
         }
         Ok(None) => EARLIEST_FALLBACK.to_string(),
-        Err(error) => return Err(visibility_fault(error)),
+        Err(_) => return Err(OaiFault::Unavailable),
     };
     Ok(format!(
         "<Identify><repositoryName>{REPOSITORY_NAME}</repositoryName>\
@@ -419,13 +420,6 @@ fn list_metadata_formats() -> String {
         .to_string()
 }
 
-fn visibility_fault(error: VisibilityError) -> OaiFault {
-    match error {
-        VisibilityError::Unavailable => OaiFault::Unavailable,
-        VisibilityError::Storage(_) => OaiFault::Internal,
-    }
-}
-
 async fn list(
     state: &ServerState,
     ctx: &Arc<DriverContext>,
@@ -436,8 +430,11 @@ async fn list(
     let (from_ms, until_ms, start_cursor) = resolve_window(params)?;
     // One entry beyond the page is the visible lookahead: a token is only issued
     // when another record actually exists.
-    let page = VisiblePageOperation::new((from_ms, until_ms), start_cursor, PAGE_SIZE + 1);
-    let page = drive(page, ctx.as_ref()).await.map_err(visibility_fault)?;
+    let node = (realm_id, ctx.node_id());
+    let page = PublicListOperation::new(node, (from_ms, until_ms), start_cursor, PAGE_SIZE + 1);
+    let page = drive(page, ctx.as_ref())
+        .await
+        .map_err(|_| OaiFault::Unavailable)?;
     // Empty partial batches continue; only an exhausted initial window yields `noRecordsMatch`.
     // An emptied continuation closes with a terminal token to preserve the partial harvest.
     if page.entries.is_empty() && !page.more && params.resumption_token.is_none() {
@@ -665,19 +662,15 @@ async fn get_record(
     let Some(identifier) = params.identifier.as_deref() else {
         return Err(protocol("badArgument", "identifier is required"));
     };
-    let mut record = readable_record(ctx.as_ref(), realm_id, identifier).await?;
-    let datestamp = EffectiveDatestampOperation::new(record.clone());
-    record.updated_at_ms = drive(datestamp, ctx.as_ref())
-        .await
-        .map_err(visibility_fault)?;
+    let record = readable_record(ctx.as_ref(), realm_id, identifier).await?;
     Ok(format!(
         "<GetRecord>{}</GetRecord>",
         render_record(state, ctx, realm_id, &record).await?
     ))
 }
 
-/// The record `identifier` names in this realm when an anonymous caller may read it; to that
-/// caller every other identifier does not exist.
+/// The record `identifier` names in this realm with its published datestamp, when an anonymous
+/// caller may read it; to that caller every other identifier does not exist.
 async fn readable_record(
     ctx: &DriverContext,
     realm_id: RealmId,
@@ -685,27 +678,13 @@ async fn readable_record(
 ) -> Result<MetadataRegistryRecord, OaiFault> {
     let unknown = || protocol("idDoesNotExist", "Unknown identifier");
     let document_id = parse_identifier(identifier).ok_or_else(unknown)?;
-    let record = drive(DocumentRecordOperation::new(document_id), ctx)
-        .await
-        .map_err(|_| OaiFault::Internal)?
-        // A record from another realm is not this repository's to serve, and a
-        // public flag alone never crosses that boundary.
-        .filter(|record| record.realm_id == realm_id && record.document_id == document_id);
-    let record = record.ok_or_else(unknown)?;
-    match anon_can_read(ctx, &record).await? {
-        true => Ok(record),
-        false => Err(unknown()),
-    }
-}
-
-/// Whether an anonymous caller may read this record, evaluated through the same
-/// seam the visibility index is built on.
-async fn anon_can_read(
-    ctx: &DriverContext,
-    record: &MetadataRegistryRecord,
-) -> Result<bool, OaiFault> {
-    let readable = AnonReadableOperation::new(record.clone());
-    drive(readable, ctx).await.map_err(visibility_fault)
+    let read = PublicListOperation::document((realm_id, ctx.node_id()), document_id);
+    let page = drive(read, ctx).await.map_err(|_| OaiFault::Unavailable)?;
+    // A record from another realm is not this repository's to serve, and a public flag alone
+    // never crosses that boundary.
+    (page.entries.into_iter().map(|(_, record)| record))
+        .find(|record| record.realm_id == realm_id && record.document_id == document_id)
+        .ok_or_else(unknown)
 }
 
 fn render_header(record: &MetadataRegistryRecord) -> String {

@@ -11,7 +11,7 @@ use aruna_core::applet::usage::{usage_ended, usage_prefix};
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::APPLETS_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::types::Key;
 use tracing::warn;
@@ -69,6 +69,11 @@ enum Phase {
 impl Operation for UpkeepOperation {
     type Output = UpkeepReport;
     type Error = AppletError;
+
+    /// Ended counters and old notices are told by their key; nobody writes them again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<UpkeepReport>, AppletError> {
         Ok(Next::Call(self.records(None)))

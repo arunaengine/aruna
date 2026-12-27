@@ -9,6 +9,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::metadata::{AuthToken, MetadataError, MetadataQueryResults};
 use aruna_core::operation::Operation;
+use aruna_core::placement::try_resolve_holders;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use tracing::warn;
@@ -17,9 +18,8 @@ use super::fanout::ensure_query_form;
 use super::fanout_types::MetadataFanoutStats;
 use super::read_types::{ApiQueryMode, DocumentQueryRequest, MetadataQueryExecution};
 use super::readable::RecordReadableOperation;
-use super::{
-    MetadataApiError, MetadataReadError, map_query_error, map_read_error, replica_query_nodes,
-};
+use super::{MetadataApiError, MetadataReadError, map_query_error, map_read_error};
+use crate::metadata::create_document::resolve_metadata_id;
 use crate::metadata::live_records::{LiveRecordOperation, LiveRecordsError};
 use crate::metadata::local_query::LocalQueryOperation;
 use crate::metadata::record_reads::RecordMaterializedOperation;
@@ -49,6 +49,8 @@ pub struct DocumentQueryOperation {
     remote_auth: Option<AuthToken>,
     config_digest: [u8; 32],
     stats: MetadataFanoutStats,
+    /// Replicas that know no such document, or none the caller may read.
+    missing: usize,
     auth_error: Option<MetadataApiError>,
 }
 
@@ -80,8 +82,13 @@ impl Operation for DocumentQueryOperation {
 
     fn first(&mut self) -> QueryTurn {
         ensure_query_form(&self.request.query)?;
-        let record = LiveRecordOperation::new(self.request.document_id);
-        Ok(Next::Call(IoCall::child(record)))
+        if self.request.mode == Some(ApiQueryMode::Local) {
+            return self.local_record(LocalRole::Only);
+        }
+        self.stage = QueryStage::Config;
+        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
+            self.realm_id,
+        ))))
     }
 
     fn next(&mut self, result: IoResult) -> QueryTurn {
@@ -89,26 +96,23 @@ impl Operation for DocumentQueryOperation {
             QueryStage::Record => {
                 let record =
                     result.child::<Option<MetadataRegistryRecord>, LiveRecordsError>()??;
-                let record = record.ok_or(MetadataApiError::NotFound)?;
+                let Some(record) = record else {
+                    return self.absent();
+                };
                 let auth = self.request.auth.clone();
                 let readable = RecordReadableOperation::new(self.realm_id, auth, record.clone());
                 self.record = Some(record);
                 self.stage = QueryStage::Readable;
                 Ok(Next::Call(IoCall::child(readable)))
             }
-            QueryStage::Readable => {
-                result.child::<(), MetadataApiError>()??;
-                if self.request.mode == Some(ApiQueryMode::Local) {
-                    return self.materialized(LocalRole::Only);
-                }
-                self.stage = QueryStage::Config;
-                Ok(Next::Call(IoCall::child(GetConfigOperation::new(
-                    self.realm_id,
-                ))))
-            }
+            QueryStage::Readable => match result.child::<(), MetadataApiError>()? {
+                Ok(()) => self.materialized(),
+                Err(MetadataApiError::NotFound) => self.absent(),
+                Err(error) => Err(error),
+            },
             QueryStage::Config => match result.child::<RealmConfigDocument, GetConfigError>()? {
                 Ok(config) => self.configured(config),
-                Err(_) if self.request.allow_partial => self.materialized(LocalRole::Fallback),
+                Err(_) if self.request.allow_partial => self.local_record(LocalRole::Fallback),
                 Err(_) => Err(MetadataApiError::ServiceUnavailable),
             },
             QueryStage::Materialized => match (materialized(result), &self.role) {
@@ -143,6 +147,7 @@ impl DocumentQueryOperation {
             remote_auth: None,
             config_digest: [0; 32],
             stats: MetadataFanoutStats::default(),
+            missing: 0,
             auth_error: None,
         }
     }
@@ -151,8 +156,24 @@ impl DocumentQueryOperation {
         (self.record.as_ref()).ok_or_else(|| MetadataApiError::Internal("no record".to_string()))
     }
 
-    fn materialized(&mut self, role: LocalRole) -> QueryTurn {
+    /// Reads this node's own record of the document, for the role its answer plays.
+    fn local_record(&mut self, role: LocalRole) -> QueryTurn {
         self.role = role;
+        self.stage = QueryStage::Record;
+        let record = LiveRecordOperation::new(self.request.document_id);
+        Ok(Next::Call(IoCall::child(record)))
+    }
+
+    /// A document that is missing or hidden here. Both take the same way, so the other replicas
+    /// are asked either way and the answer does not tell which it was.
+    fn absent(&mut self) -> QueryTurn {
+        match self.role {
+            LocalRole::Replica => self.answered(self.local_node, Err(MetadataReadError::NotFound)),
+            LocalRole::Only | LocalRole::Fallback => Err(MetadataApiError::NotFound),
+        }
+    }
+
+    fn materialized(&mut self) -> QueryTurn {
         self.stage = QueryStage::Materialized;
         let check = RecordMaterializedOperation::new(self.record()?);
         Ok(Next::Call(IoCall::child(check)))
@@ -172,7 +193,10 @@ impl DocumentQueryOperation {
         self.config_digest = config
             .digest()
             .map_err(|_| MetadataApiError::ServiceUnavailable)?;
-        let mut holders = replica_query_nodes(Some(&config), self.record()?, self.local_node);
+        let placement = resolve_metadata_id(&config, self.realm_id, None, self.request.document_id)
+            .map_err(|_| MetadataApiError::NotFound)?;
+        let mut holders = try_resolve_holders(&config, &placement)
+            .map_err(MetadataApiError::PlacementUnavailable)?;
         if let Some(index) = holders.iter().position(|holder| *holder == self.local_node) {
             holders.swap(0, index);
         }
@@ -188,11 +212,17 @@ impl DocumentQueryOperation {
 
     fn next_holder(&mut self) -> QueryTurn {
         let Some(holder) = self.holders.pop_front() else {
-            return Err((self.auth_error.take()).unwrap_or(MetadataApiError::ServiceUnavailable));
+            return Err(match self.auth_error.take() {
+                Some(error) => error,
+                None if self.missing > 0 && self.stats.nodes_failed == 0 => {
+                    MetadataApiError::NotFound
+                }
+                None => MetadataApiError::ServiceUnavailable,
+            });
         };
         self.stats.nodes_queried += 1;
         if holder == self.local_node {
-            return self.materialized(LocalRole::Replica);
+            return self.local_record(LocalRole::Replica);
         }
         let message = MetadataTransportMessage::QueryDocument {
             auth_token: self.remote_auth.clone(),
@@ -228,7 +258,7 @@ impl DocumentQueryOperation {
             Err(MetadataReadError::Forbidden) => {
                 (self.auth_error).get_or_insert(MetadataApiError::Forbidden);
             }
-            Err(MetadataReadError::NotFound) => {}
+            Err(MetadataReadError::NotFound) => self.missing += 1,
             // Every replica holds the same graph and would refuse the query too.
             Err(error @ MetadataReadError::Refused) => return Err(map_read_error(error)),
             Err(MetadataReadError::Unavailable | MetadataReadError::TooLarge) => {

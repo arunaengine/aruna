@@ -6,142 +6,10 @@ use super::super::DocumentSyncService;
 use super::*;
 use crate::test_support::sync_options;
 use aruna_core::document::{DocumentNetEvent, DocumentSyncPublish};
-use aruna_core::id::NodeId;
 use aruna_core::keyspaces::APPLIED_OPS_KEYSPACE;
 use aruna_core::metadata::MetadataBatchSource;
 use aruna_core::testing::batch_payload;
 use std::collections::BTreeSet;
-
-#[tokio::test]
-async fn stale_registry_skipped() {
-    let (_dir, storage) = test_storage();
-    let group_id = Ulid::from_parts(1, 1);
-    let document_id = Ulid::from_parts(2, 2);
-    let local = registry_record(
-        group_id,
-        document_id,
-        "datasets/fresh",
-        200,
-        Ulid::from_parts(200, 2),
-    );
-    write_registry_record(&storage, &local).await;
-
-    let mut stale = registry_record(
-        group_id,
-        document_id,
-        "datasets/stale",
-        100,
-        Ulid::from_parts(100, 1),
-    );
-    stale.public = false;
-    stale.holder_node_ids = vec![node(2)];
-    let stale_bytes = postcard::to_allocvec(&stale).expect("stale registry serializes");
-
-    store_registry_upsert(&storage, stale, stale_bytes)
-        .await
-        .expect("stale registry upsert succeeds idempotently");
-
-    let primary = read_registry_record(
-        &storage,
-        METADATA_INDEX_KEYSPACE,
-        metadata_registry_key(group_id, document_id),
-    )
-    .await;
-    let document_index = read_registry_record(
-        &storage,
-        DOCUMENT_INDEX_KEYSPACE,
-        metadata_document_key(document_id),
-    )
-    .await;
-    let holder_value = read_storage_value(
-        &storage,
-        METADATA_HOLDERS_KEYSPACE,
-        metadata_registry_key(group_id, document_id),
-    )
-    .await
-    .expect("holder index exists");
-    let holders: Vec<NodeId> = postcard::from_bytes(&holder_value).expect("holders decode");
-
-    assert_eq!(primary, local);
-    assert_eq!(document_index, local);
-    assert_eq!(holders, local.holder_node_ids);
-}
-
-#[tokio::test]
-async fn registry_replay_repairs() {
-    let (_dir, storage) = test_storage();
-    let realm_id = RealmId::from_bytes([42; 32]);
-    let group_id = Ulid::from_parts(2_110, 1);
-    let actor = test_actor(1, UserId::nil(realm_id), realm_id);
-    let strategy_id = Ulid::from_parts(2_113, 1);
-    let mut config = RealmConfigDocument::new(realm_id, Vec::new(), 3);
-    config.default_strategy_id = Some(strategy_id);
-    config.strategies.push(PlacementStrategy {
-        strategy_id,
-        name: "test".to_string(),
-        replica_count: Some(1),
-        distinct_locations: false,
-        affinity: Vec::new(),
-        shard_count: 64,
-    });
-    config.placement_bindings.push(PlacementBinding {
-        handle: PlacementHandle::new(METADATA_HANDLE).unwrap(),
-        scope: PlacementScope::Realm(realm_id),
-        document_class: DocumentClass::Metadata,
-        strategy_id,
-        allocator_range_id: None,
-        allocated_by: None,
-        allocated_at_ms: None,
-    });
-    let placement = PlacementRef {
-        strategy_id,
-        shard: 4,
-    };
-    let document_id = MetaResourceId::from_parts(
-        2_111,
-        PlacementHandle::new(METADATA_HANDLE).unwrap(),
-        BucketId::new(placement.shard as u16).unwrap(),
-        1,
-    )
-    .unwrap()
-    .as_ulid();
-    let mut record = registry_record(
-        group_id,
-        document_id,
-        "datasets/replay-repair",
-        100,
-        Ulid::from_parts(2_112, 1),
-    );
-    record.placement = placement;
-    batch_write_to(
-        &storage,
-        vec![(
-            DocumentTarget::RealmConfig { realm_id }.storage_keyspace(),
-            DocumentTarget::RealmConfig { realm_id }.storage_key(),
-            config
-                .to_bytes(&actor)
-                .expect("realm config serializes")
-                .into(),
-        )],
-    )
-    .await
-    .expect("realm config writes");
-    let mut entries = registry_write_entries(&record).expect("registry entries build");
-    let primary = entries.remove(0);
-    batch_write_to(&storage, vec![primary])
-        .await
-        .expect("registry primary writes");
-
-    store_registry_upsert(
-        &storage,
-        record.clone(),
-        postcard::to_allocvec(&record).expect("registry serializes"),
-    )
-    .await
-    .expect("equal registry replay repairs sidecars");
-
-    assert_registry_present(&storage, &record).await;
-}
 
 #[tokio::test]
 async fn registry_fence_ulid() {
@@ -180,149 +48,19 @@ async fn registry_fence_ulid() {
         Ulid::from_parts(2_124, 1),
     );
     assert!(
-        !run_plan(&storage, FencePlan(stale))
+        run_plan(&storage, FencePlan(stale))
             .await
-            .expect("stale registry fence checks live primary")
+            .expect("a live row does not lift a final deletion")
     );
-}
-
-#[tokio::test]
-async fn registry_strategy_fenced() {
-    let (_dir, storage) = test_storage();
-    let group_id = Ulid::from_parts(2_100, 1);
-    let document_id = Ulid::from_parts(2_101, 1);
-    let mut record = registry_record(
-        group_id,
-        document_id,
-        "datasets/missing-strategy",
-        100,
-        Ulid::from_parts(2_102, 1),
-    );
-    record.placement = PlacementRef {
-        strategy_id: Ulid::from_parts(2_103, 1),
-        shard: 1,
-    };
-    let mut config = RealmConfigDocument::default_for_realm(record.realm_id, Vec::new());
-    config.seed_default_placement();
-    let config_target = DocumentTarget::RealmConfig {
-        realm_id: record.realm_id,
-    };
-    batch_write_to(
-        &storage,
-        vec![(
-            config_target.storage_keyspace(),
-            config_target.storage_key(),
-            config
-                .to_bytes(&test_actor(
-                    1,
-                    UserId::nil(record.realm_id),
-                    record.realm_id,
-                ))
-                .expect("realm config serializes")
-                .into(),
-        )],
-    )
-    .await
-    .expect("realm config writes");
-
-    store_registry_upsert(
-        &storage,
-        record.clone(),
-        postcard::to_allocvec(&record).expect("registry serializes"),
-    )
-    .await
-    .expect("invalid strategy is rejected without wedging reconciliation");
-
-    assert!(
-        read_storage_value(
-            &storage,
-            METADATA_INDEX_KEYSPACE,
-            metadata_registry_key(group_id, document_id),
-        )
-        .await
-        .is_none()
-    );
-}
-
-#[tokio::test]
-async fn upsert_keeps_config() {
-    // The placement fence reads the realm config inside its transaction and must
-    // not write it back; an identical write conflicts the config's readers.
-    let (_dir, storage) = test_storage();
-    let realm_id = RealmId::from_bytes([42; 32]);
-    let group_id = Ulid::from_parts(2_130, 1);
-    let actor = test_actor(1, UserId::nil(realm_id), realm_id);
-    let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
-    config.seed_default_placement();
-    let placement = PlacementRef {
-        strategy_id: config.default_strategy_id.unwrap(),
-        shard: 4,
-    };
-    let document_id = MetaResourceId::from_parts(
-        2_131,
-        PlacementHandle::new(METADATA_HANDLE).unwrap(),
-        BucketId::new(placement.shard as u16).unwrap(),
-        1,
-    )
-    .unwrap()
-    .as_ulid();
-    let mut record = registry_record(
-        group_id,
-        document_id,
-        "datasets/config-untouched",
-        100,
-        Ulid::from_parts(2_132, 1),
-    );
-    record.placement = placement;
-    let config_target = DocumentTarget::RealmConfig {
-        realm_id: record.realm_id,
-    };
-    batch_write_to(
-        &storage,
-        vec![(
-            config_target.storage_keyspace(),
-            config_target.storage_key(),
-            config
-                .to_bytes(&actor)
-                .expect("realm config serializes")
-                .into(),
-        )],
-    )
-    .await
-    .expect("realm config writes");
-    let before = storage.snapshot_metrics().requests_total;
-
-    store_registry_upsert(
-        &storage,
-        record.clone(),
-        postcard::to_allocvec(&record).expect("registry serializes"),
-    )
-    .await
-    .expect("registry upsert applies");
-
-    assert!(
-        read_storage_value(
-            &storage,
-            METADATA_INDEX_KEYSPACE,
-            metadata_registry_key(group_id, document_id),
-        )
-        .await
-        .is_some(),
-        "the upsert still lands"
-    );
-    assert_eq!(storage.snapshot_metrics().conflicts_total, 0);
-    assert!(storage.snapshot_metrics().requests_total > before);
 }
 
 #[tokio::test]
 async fn capacity_retains_cursors() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([42; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(77).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -363,7 +101,7 @@ async fn capacity_retains_cursors() {
     .expect("realm config writes");
 
     assert!(config.strategy(&strategy_id).is_none());
-    let registry_placement = PlacementRef {
+    let mapping_placement = PlacementRef {
         strategy_id,
         shard: 4,
     };
@@ -371,28 +109,17 @@ async fn capacity_retains_cursors() {
         strategy_id,
         shard: 5,
     };
-    let registry_group_id = Ulid::from_parts(2_122, 1);
-    let registry_document_id = MetaResourceId::from_parts(
+    let mapped_document_id = MetaResourceId::from_parts(
         2_123,
         handle,
-        BucketId::new(registry_placement.shard as u16).unwrap(),
+        BucketId::new(mapping_placement.shard as u16).unwrap(),
         1,
     )
     .unwrap()
     .as_ulid();
-    let registry_event_id = Ulid::from_parts(2_124, 1);
-    let mut registry = registry_record(
-        registry_group_id,
-        registry_document_id,
-        "datasets/capacity-registry",
-        100,
-        registry_event_id,
-    );
-    registry.placement = registry_placement;
-    let registry_target = DocumentTarget::MetadataRegistry {
-        group_id: registry_group_id,
-        document_id: registry_document_id,
-    };
+    let mapping_event_id = Ulid::from_parts(2_124, 1);
+    let mapping = pid_mapping(mapped_document_id, local_node, mapping_event_id);
+    let mapping_target = persistent_id_target(mapped_document_id);
 
     let create_group_id = Ulid::from_parts(2_125, 1);
     let create_document_id = MetaResourceId::from_parts(
@@ -416,10 +143,10 @@ async fn capacity_retains_cursors() {
         document_id: create_document_id,
         event_id: create_event_id,
     };
-    let registry_topic = registry_target.sync_topic_id(realm_id, &registry_placement);
+    let mapping_topic = mapping_target.sync_topic_id(realm_id, &mapping_placement);
     let create_topic = create_target.sync_topic_id(realm_id, &create_placement);
     service
-        .ensure_sync_topics(&[registry_topic, create_topic], Vec::new())
+        .ensure_sync_topics(&[mapping_topic, create_topic], Vec::new())
         .expect("metadata shard topic genesis");
     let change = |event_id, placement| DocumentChange {
         base: None,
@@ -436,10 +163,10 @@ async fn capacity_retains_cursors() {
         .publish_documents(
             vec![
                 DocumentSyncPublish::Upsert {
-                    event_id: registry_event_id,
-                    target: registry_target,
-                    bytes: postcard::to_allocvec(&registry).expect("registry serializes"),
-                    change: change(registry_event_id, registry_placement),
+                    event_id: mapping_event_id,
+                    target: mapping_target,
+                    bytes: mapping.to_bytes().expect("mapping serializes"),
+                    change: persistent_id_change(&mapping, mapping_placement),
                     allow_genesis: true,
                 },
                 DocumentSyncPublish::Upsert {
@@ -457,7 +184,7 @@ async fn capacity_retains_cursors() {
         matches!(published, DocumentNetEvent::DocumentsPublished { .. }),
         "metadata publish failed: {published:?}"
     );
-    for topic_id in [registry_topic, create_topic] {
+    for topic_id in [mapping_topic, create_topic] {
         assert_ne!(
             service
                 .node()
@@ -492,7 +219,7 @@ async fn capacity_retains_cursors() {
         );
     }
     assert_eq!(filler_topics.len(), TOPICS_PER_DEPENDENCY);
-    assert!(!filler_topics.contains(&registry_topic));
+    assert!(!filler_topics.contains(&mapping_topic));
     assert!(!filler_topics.contains(&create_topic));
     let deferred_topics = BTreeMap::from([(dependency, filler_topics)]);
     let mut capacity_probe = deferred_topics.clone();
@@ -505,7 +232,7 @@ async fn capacity_retains_cursors() {
         DeferredRegistrationOutcome::AlreadyRegistered
     );
     assert_eq!(
-        register_deferred_topic(&mut capacity_probe, dependency, registry_topic),
+        register_deferred_topic(&mut capacity_probe, dependency, mapping_topic),
         DeferredRegistrationOutcome::CapacityExceeded
     );
     service
@@ -520,7 +247,7 @@ async fn capacity_retains_cursors() {
         .expect("full deferred topic registry writes");
 
     service
-        .reconcile_document_topics([registry_topic, create_topic])
+        .reconcile_document_topics([mapping_topic, create_topic])
         .await
         .expect("metadata reconciliation remains retryable at capacity");
     let deferred_topics: BTreeMap<DocumentSyncDependency, BTreeSet<::irokle::TopicId>> =
@@ -536,14 +263,14 @@ async fn capacity_retains_cursors() {
     );
     let registered_dependencies = deferred_topics
         .iter()
-        .filter(|(_, topics)| topics.contains(&registry_topic) || topics.contains(&create_topic))
+        .filter(|(_, topics)| topics.contains(&mapping_topic) || topics.contains(&create_topic))
         .map(|(dependency, _)| *dependency)
         .collect::<Vec<_>>();
     assert!(
         registered_dependencies.is_empty(),
         "expected full {dependency:?}; topics registered under {registered_dependencies:?}"
     );
-    for topic_id in [registry_topic, create_topic] {
+    for topic_id in [mapping_topic, create_topic] {
         let cursor = read_test_cursor(&storage, topic_id)
             .await
             .unwrap_or_default();
@@ -569,12 +296,10 @@ async fn capacity_retains_cursors() {
 #[tokio::test]
 async fn metadata_placement_defers() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([42; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(76).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -646,11 +371,9 @@ async fn metadata_placement_defers() {
     );
     record.placement = placement;
     let mut create = metadata_create_event(group_id, document_id, 100, create_event_id, 76);
-    create.record = record.clone();
-    let registry_target = DocumentTarget::MetadataRegistry {
-        group_id,
-        document_id,
-    };
+    create.record = record;
+    let mapping = pid_mapping(document_id, local_node, Ulid::from_parts(2_115, 1));
+    let mapping_target = persistent_id_target(document_id);
     let create_target = DocumentTarget::MetadataCreateEvent {
         document_id,
         event_id: create_event_id,
@@ -668,7 +391,7 @@ async fn metadata_placement_defers() {
         document_id,
         event_id: update_event_id,
     };
-    let metadata_topic = registry_target.sync_topic_id(realm_id, &placement);
+    let metadata_topic = mapping_target.sync_topic_id(realm_id, &placement);
     service
         .ensure_sync_topics(&[metadata_topic], Vec::new())
         .expect("metadata shard topic genesis");
@@ -688,9 +411,9 @@ async fn metadata_placement_defers() {
             vec![
                 DocumentSyncPublish::Upsert {
                     event_id: Ulid::from_parts(2_115, 1),
-                    target: registry_target.clone(),
-                    bytes: postcard::to_allocvec(&record).expect("registry serializes"),
-                    change: change(Ulid::from_parts(2_115, 1)),
+                    target: mapping_target.clone(),
+                    bytes: mapping.to_bytes().expect("mapping serializes"),
+                    change: persistent_id_change(&mapping, placement),
                     allow_genesis: true,
                 },
                 DocumentSyncPublish::Upsert {
@@ -725,20 +448,16 @@ async fn metadata_placement_defers() {
     assert!(
         read_storage_value(
             &storage,
-            METADATA_INDEX_KEYSPACE,
-            metadata_registry_key(group_id, document_id),
+            ID_MAPPING_KEYSPACE,
+            persistent_id_key(document_id).into(),
         )
         .await
         .is_none()
     );
     assert!(
-        read_storage_value(
-            &storage,
-            EVENT_LOG_KEYSPACE,
-            event_log_key(document_id, create_event_id),
-        )
-        .await
-        .is_none()
+        read_storage_value(&storage, EVENT_LOG_KEYSPACE, create_event_key(document_id))
+            .await
+            .is_none()
     );
     let deferred_cursor = read_test_cursor(&storage, metadata_topic)
         .await
@@ -794,35 +513,24 @@ async fn metadata_placement_defers() {
     );
     reset_test_cursor(&service, config_topic).await;
 
+    // The pass takes the waiting topic along.
+    service.assume_holders([metadata_topic]);
     let applied = service
         .reconcile_document_topics([config_topic])
         .await
         .expect("strategy reconciliation retries metadata");
-    assert!(applied.targets.contains(&registry_target));
+    assert!(applied.targets.contains(&mapping_target));
     assert!(applied.targets.contains(&create_target));
     assert_eq!(applied.metadata_create_events, vec![create.clone()]);
-    assert_registry_present(&storage, &record).await;
-    let stored_create = read_storage_value(
-        &storage,
-        EVENT_LOG_KEYSPACE,
-        event_log_key(document_id, create_event_id),
-    )
-    .await
-    .expect("create event exists");
+    let mapped = persistent_id_key(document_id).into();
+    let mapped = read_storage_value(&storage, ID_MAPPING_KEYSPACE, mapped).await;
+    assert_eq!(mapped.as_deref(), mapping.to_bytes().ok().as_deref());
+    let stored_create =
+        read_storage_value(&storage, EVENT_LOG_KEYSPACE, create_event_key(document_id))
+            .await
+            .expect("create event exists");
     assert_eq!(
         postcard::from_bytes::<MetadataEventRecord>(&stored_create).expect("create event decodes"),
-        create
-    );
-    let acceptance = read_storage_value(
-        &storage,
-        CREATE_ACCEPTANCE_KEYSPACE,
-        create_acceptance_key(document_id),
-    )
-    .await
-    .expect("create acceptance exists");
-    assert_eq!(
-        postcard::from_bytes::<MetadataEventRecord>(&acceptance)
-            .expect("create acceptance decodes"),
         create
     );
     let applied_cursor = read_test_cursor(&storage, metadata_topic)
@@ -839,13 +547,10 @@ async fn metadata_placement_defers() {
         .await
         .expect("replayed cursor is stored");
     assert!(applied_cursor.dominates(&metadata_clock));
-    let acceptance = read_storage_value(
-        &storage,
-        CREATE_ACCEPTANCE_KEYSPACE,
-        create_acceptance_key(document_id),
-    )
-    .await
-    .expect("create acceptance remains");
+    let acceptance =
+        read_storage_value(&storage, EVENT_LOG_KEYSPACE, create_event_key(document_id))
+            .await
+            .expect("create acceptance remains");
     assert_eq!(
         postcard::from_bytes::<MetadataEventRecord>(&acceptance).unwrap(),
         create
@@ -877,106 +582,17 @@ async fn metadata_placement_defers() {
         .await
         .expect("divergent create is rejected");
     assert!(rejected.metadata_create_events.is_empty());
-    let acceptance = read_storage_value(
-        &storage,
-        CREATE_ACCEPTANCE_KEYSPACE,
-        create_acceptance_key(document_id),
-    )
-    .await
-    .unwrap();
+    let acceptance =
+        read_storage_value(&storage, EVENT_LOG_KEYSPACE, create_event_key(document_id))
+            .await
+            .unwrap();
     assert_eq!(
         postcard::from_bytes::<MetadataEventRecord>(&acceptance).unwrap(),
         create
     );
-    let cursor = read_test_cursor(&storage, metadata_topic).await.unwrap();
-    assert!(
-        cursor.dominates(
-            &service
-                .node()
-                .storage()
-                .actor_clock(&metadata_topic)
-                .unwrap()
-        )
-    );
+    assert!(cursor_advanced(&service, metadata_topic).await);
 
     service.shutdown().await;
-}
-
-#[tokio::test]
-async fn stale_delete_preserves() {
-    let (_dir, storage) = test_storage();
-    let group_id = Ulid::from_parts(1_560, 1);
-    let document_id = Ulid::from_parts(1_561, 1);
-    let live_event_id = Ulid::from_parts(1_564, 1);
-    let live = registry_record(
-        group_id,
-        document_id,
-        "datasets/live-after-delete",
-        300,
-        live_event_id,
-    );
-    write_registry_record(&storage, &live).await;
-    let stale_delete = metadata_delete_lifecycle(
-        group_id,
-        document_id,
-        200,
-        Ulid::from_parts(1_562, 1),
-        Ulid::from_parts(1_563, 1),
-    );
-    write_document_lifecycle(&storage, &stale_delete).await;
-
-    delete_registry_record(&storage, &stale_delete)
-        .await
-        .expect("stale registry delete is fenced");
-
-    assert_registry_present(&storage, &live).await;
-}
-
-#[tokio::test]
-async fn tombstone_blocks_upsert() {
-    let (_dir, storage) = test_storage();
-    let group_id = Ulid::from_parts(1_570, 1);
-    let document_id = Ulid::from_parts(1_571, 1);
-    let deleted_after_id = Ulid::from_parts(1_572, 1);
-    let newer_event_id = Ulid::from_parts(1_574, 1);
-    let delete_lifecycle = metadata_delete_lifecycle(
-        group_id,
-        document_id,
-        200,
-        Ulid::from_parts(1_573, 1),
-        deleted_after_id,
-    );
-    assert!(
-        store_document_lifecycle(
-            &storage,
-            &delete_lifecycle,
-            metadata_lifecycle_change(&delete_lifecycle, node(8)),
-        )
-        .await
-        .expect("document tombstone applies")
-    );
-    let stale = registry_record(
-        group_id,
-        document_id,
-        "datasets/stale-after-tombstone",
-        100,
-        newer_event_id,
-    );
-
-    let outcome = store_registry_upsert(
-        &storage,
-        stale.clone(),
-        postcard::to_allocvec(&stale).expect("stale registry serializes"),
-    )
-    .await
-    .expect("late registry upsert is fenced by tombstone");
-    assert!(matches!(outcome, PlacementOutcome::Accepted(())));
-
-    assert_registry_deleted(&storage, group_id, document_id).await;
-    assert_eq!(
-        read_document_lifecycle(&storage, document_id).await,
-        delete_lifecycle
-    );
 }
 
 #[tokio::test]
@@ -1069,7 +685,7 @@ async fn live_lifecycle_preserved() {
 }
 
 #[tokio::test]
-async fn newer_registry_preserved() {
+async fn newer_registry_deleted() {
     let (_dir, storage) = test_storage();
     let group_id = Ulid::from_parts(70, 1);
     let document_id = Ulid::from_parts(71, 1);
@@ -1096,20 +712,19 @@ async fn newer_registry_preserved() {
     let graph = event.tombstone;
 
     assert!(
-        !store_graph_lifecycle(
+        store_graph_lifecycle(
             &storage,
             &graph,
             postcard::to_allocvec(&graph).expect("graph lifecycle serializes"),
         )
         .await
-        .expect("stale graph lifecycle delete is fenced")
+        .expect("a final deletion ends a newer document")
     );
 
-    assert_registry_present(&storage, &record).await;
-    assert!(
-        read_graph_lifecycle(&storage, &graph.graph_iri)
-            .await
-            .is_none()
+    assert_registry_deleted(&storage, group_id, document_id).await;
+    assert_eq!(
+        read_graph_lifecycle(&storage, &graph.graph_iri).await,
+        Some(graph)
     );
 }
 
@@ -1157,52 +772,6 @@ async fn matching_tombstone_deletes() {
 }
 
 #[tokio::test]
-async fn older_delete_skips() {
-    let (_dir, storage) = test_storage();
-    let group_id = Ulid::from_parts(30, 1);
-    let document_id = Ulid::from_parts(31, 1);
-    let record = registry_record(
-        group_id,
-        document_id,
-        "datasets/kept",
-        100,
-        Ulid::from_parts(32, 1),
-    );
-    write_registry_record(&storage, &record).await;
-
-    let (event_id, after_id) = (Ulid::from_parts(33, 1), Ulid::from_parts(31, 1));
-    let older = metadata_delete_lifecycle(group_id, document_id, 99, event_id, after_id);
-    delete_registry_record(&storage, &older)
-        .await
-        .expect("a delete older than the entry is skipped");
-
-    let primary = read_registry_record(
-        &storage,
-        METADATA_INDEX_KEYSPACE,
-        metadata_registry_key(group_id, document_id),
-    )
-    .await;
-    let document_index = read_registry_record(
-        &storage,
-        DOCUMENT_INDEX_KEYSPACE,
-        metadata_document_key(document_id),
-    )
-    .await;
-    let holder_value = read_storage_value(
-        &storage,
-        METADATA_HOLDERS_KEYSPACE,
-        metadata_registry_key(group_id, document_id),
-    )
-    .await
-    .expect("holder index exists");
-    let holders: Vec<NodeId> = postcard::from_bytes(&holder_value).expect("holders decode");
-
-    assert_eq!(primary, record);
-    assert_eq!(document_index, record);
-    assert_eq!(holders, record.holder_node_ids);
-}
-
-#[tokio::test]
 async fn lifecycle_upsert_idempotent() {
     let (_dir, storage) = test_storage();
     let group_id = Ulid::from_parts(1, 1);
@@ -1230,31 +799,17 @@ async fn lifecycle_upsert_idempotent() {
             .expect("equal upsert lifecycle is idempotent")
     );
 
-    let stored_event = read_storage_value(
-        &storage,
-        EVENT_LOG_KEYSPACE,
-        event_log_key(document_id, event_id),
-    )
-    .await
-    .expect("event log record exists");
+    let stored_event =
+        read_storage_value(&storage, EVENT_LOG_KEYSPACE, create_event_key(document_id))
+            .await
+            .expect("event log record exists");
     assert_eq!(
         postcard::from_bytes::<MetadataEventRecord>(&stored_event)
             .expect("event log record decodes"),
         event
     );
-    let revision = read_lifecycle_revision(&storage, document_id).await;
-    assert_eq!(revision, change);
-    let acceptance = read_storage_value(
-        &storage,
-        CREATE_ACCEPTANCE_KEYSPACE,
-        create_acceptance_key(document_id),
-    )
-    .await
-    .expect("create acceptance exists");
-    assert_eq!(
-        postcard::from_bytes::<MetadataEventRecord>(&acceptance).unwrap(),
-        event
-    );
+    let revision = read_lifecycle_revision(&storage, document_id, &placement).await;
+    assert_eq!(revision, change.current);
 }
 
 #[tokio::test]
@@ -1293,13 +848,10 @@ async fn lifecycle_acceptance_fence() {
         .await
         .expect("divergent lifecycle create is fenced")
     );
-    let acceptance = read_storage_value(
-        &storage,
-        CREATE_ACCEPTANCE_KEYSPACE,
-        create_acceptance_key(document_id),
-    )
-    .await
-    .expect("create acceptance remains");
+    let acceptance =
+        read_storage_value(&storage, EVENT_LOG_KEYSPACE, create_event_key(document_id))
+            .await
+            .expect("create acceptance remains");
     assert_eq!(
         postcard::from_bytes::<MetadataEventRecord>(&acceptance).unwrap(),
         accepted
@@ -1323,13 +875,9 @@ async fn lifecycle_acceptance_fence() {
         .expect("lifecycle update without acceptance is fenced")
     );
     assert!(
-        read_storage_value(
-            &storage,
-            CREATE_ACCEPTANCE_KEYSPACE,
-            create_acceptance_key(orphan_id),
-        )
-        .await
-        .is_none()
+        read_storage_value(&storage, EVENT_LOG_KEYSPACE, create_event_key(orphan_id))
+            .await
+            .is_none()
     );
 
     let mut mismatched = accepted.clone();
@@ -1401,15 +949,15 @@ async fn older_update_logged() {
             read_storage_value(
                 &storage,
                 EVENT_LOG_KEYSPACE,
-                event_log_key(document_id, event_id)
+                document_event_key(document_id, event_id)
             )
             .await
             .is_some(),
             "concurrent event {event_id} must reach the event log"
         );
     }
-    let revision = read_lifecycle_revision(&storage, document_id).await;
-    assert_eq!(revision.current.event_id, newer);
+    let revision = read_lifecycle_revision(&storage, document_id, &PlacementRef::NIL).await;
+    assert_eq!(revision.event_id, newer);
     let repeat = update(older, 200, 9);
     let change = metadata_lifecycle_change(&repeat, node(8));
     assert!(
@@ -1433,16 +981,12 @@ async fn lifecycle_stores_message() {
             .await
             .expect("lifecycle with message applies")
     );
-    let key = event_log_key(document_id, event_id);
-    assert!(
-        read_storage_value(&storage, EVENT_LOG_KEYSPACE, key.clone())
-            .await
-            .is_some()
-    );
+    let logged = read_storage_value(&storage, EVENT_LOG_KEYSPACE, create_event_key(document_id));
+    assert!(logged.await.is_some());
     let message = read_storage_value(
         &storage,
         aruna_core::keyspaces::COMMIT_MESSAGE_KEYSPACE,
-        key,
+        document_event_key(document_id, event_id),
     )
     .await
     .expect("commit message is stored with the event");
@@ -1490,17 +1034,12 @@ async fn newer_sidecar_blocks() {
         delete_lifecycle
     );
     assert!(
-        read_storage_value(
-            &storage,
-            EVENT_LOG_KEYSPACE,
-            event_log_key(document_id, stale_event_id),
-        )
-        .await
-        .is_none()
+        read_storage_value(&storage, EVENT_LOG_KEYSPACE, create_event_key(document_id))
+            .await
+            .is_none()
     );
-    let revision = read_lifecycle_revision(&storage, document_id).await;
-    assert_eq!(revision.current.event_id, delete_event_id);
-    assert_eq!(revision.kind, DocumentChangeKind::Delete);
+    let revision = read_lifecycle_revision(&storage, document_id, &PlacementRef::NIL).await;
+    assert_eq!(revision.event_id, delete_event_id);
 }
 
 #[tokio::test]
@@ -1539,22 +1078,20 @@ async fn stale_sidecars_block() {
         Ulid::from_parts(24, 1),
         deleted_after_id,
     );
+    let mut stale_change = metadata_lifecycle_change(&stale_delete, node(8));
+    stale_change.placement = local_change.placement;
     assert!(
-        !store_document_lifecycle(
-            &storage,
-            &stale_delete,
-            metadata_lifecycle_change(&stale_delete, node(8)),
-        )
-        .await
-        .expect("stale delete lifecycle is fenced")
+        !store_document_lifecycle(&storage, &stale_delete, stale_change)
+            .await
+            .expect("stale delete lifecycle is fenced")
     );
 
     assert_eq!(
         read_document_lifecycle(&storage, document_id).await,
         local_delete
     );
-    let revision = read_lifecycle_revision(&storage, document_id).await;
-    assert_eq!(revision, local_change);
+    let revision = read_lifecycle_revision(&storage, document_id, &local_change.placement).await;
+    assert_eq!(revision, local_change.current);
 }
 
 #[test]

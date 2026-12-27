@@ -8,6 +8,7 @@ use super::super::{
     InboundSyncBudget, OUTBOUND_PEER_LIMIT, PeerSelection, SYNC_FANOUT_KEYSPACE, SYNC_STREAM_BYTES,
     select_sync_peers,
 };
+use super::publish_runs::{create_shards, runs_on, shard_topic};
 use super::*;
 use crate::document_sync::cursor::advance_cursor;
 use crate::document_sync::cursor::current_cursor;
@@ -17,6 +18,7 @@ use crate::error::NetError;
 use crate::streams::sent_stream;
 use crate::test_support::sync_options;
 use ::irokle::PeerId;
+use commonstorage::{Database, DatabaseKind, Durability, KeyspaceOptions, OpenOptions};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -118,30 +120,31 @@ fn sync_peers_cover() {
 
 #[test]
 fn fanout_cursor_restart() {
+    for database in DatabaseKind::DURABLE {
+        restart_cursor(*database);
+    }
+}
+
+fn restart_cursor(database: DatabaseKind) {
     let root = TempDir::new().expect("fanout cursor tempdir");
     let topic_id = topic(42);
     {
-        let db = fjall::OptimisticTxDatabase::builder(root.path())
-            .manual_journal_persist(true)
-            .open()
+        let db = Database::open(database, root.path(), OpenOptions::new())
             .expect("fanout cursor database");
         let cursors = db
-            .keyspace(SYNC_FANOUT_KEYSPACE, fjall::KeyspaceCreateOptions::default)
+            .keyspace(SYNC_FANOUT_KEYSPACE, KeyspaceOptions::default())
             .expect("fanout cursor keyspace");
         assert_eq!(
             current_cursor(&cursors, topic_id, test_genesis(1)).expect("first cursor"),
             0
         );
         advance_cursor(&cursors, topic_id, test_genesis(1), 0).expect("advance cursor");
-        db.persist(fjall::PersistMode::SyncAll)
-            .expect("persist fanout cursor");
+        db.sync(Durability::SyncAll).expect("persist fanout cursor");
     }
-    let db = fjall::OptimisticTxDatabase::builder(root.path())
-        .manual_journal_persist(true)
-        .open()
+    let db = Database::open(database, root.path(), OpenOptions::new())
         .expect("reopen fanout cursor database");
     let cursors = db
-        .keyspace(SYNC_FANOUT_KEYSPACE, fjall::KeyspaceCreateOptions::default)
+        .keyspace(SYNC_FANOUT_KEYSPACE, KeyspaceOptions::default())
         .expect("reopen fanout cursor keyspace");
     assert_eq!(
         current_cursor(&cursors, topic_id, test_genesis(1)).expect("restarted cursor"),
@@ -162,6 +165,12 @@ fn fanout_cursor_restart() {
 
 #[test]
 fn fanout_cursor_clear() {
+    for database in DatabaseKind::DURABLE {
+        clear_cursor(*database);
+    }
+}
+
+fn clear_cursor(database: DatabaseKind) {
     // A topic reset can remove stale fan-out progress before re-emission.
     let selection = select_sync_peers((1u8..=9).map(peer), peer(0), b"missing-topic", 0);
     assert_eq!(selection.peers.len(), OUTBOUND_PEER_LIMIT);
@@ -169,12 +178,10 @@ fn fanout_cursor_clear() {
     let root = TempDir::new().expect("fanout cursor clear tempdir");
     let topic_id = topic(43);
     {
-        let db = fjall::OptimisticTxDatabase::builder(root.path())
-            .manual_journal_persist(true)
-            .open()
+        let db = Database::open(database, root.path(), OpenOptions::new())
             .expect("fanout cursor clear database");
         let cursors = db
-            .keyspace(SYNC_FANOUT_KEYSPACE, fjall::KeyspaceCreateOptions::default)
+            .keyspace(SYNC_FANOUT_KEYSPACE, KeyspaceOptions::default())
             .expect("fanout cursor clear keyspace");
         advance_cursor(&cursors, topic_id, test_genesis(3), 0).expect("create fanout cursor");
         assert!(
@@ -183,15 +190,13 @@ fn fanout_cursor_clear() {
                 .expect("find fanout cursor")
         );
         remove_cursor(&cursors, topic_id).expect("clear fanout cursor");
-        db.persist(fjall::PersistMode::SyncAll)
+        db.sync(Durability::SyncAll)
             .expect("persist cleared fanout cursor");
     }
-    let db = fjall::OptimisticTxDatabase::builder(root.path())
-        .manual_journal_persist(true)
-        .open()
+    let db = Database::open(database, root.path(), OpenOptions::new())
         .expect("reopen fanout cursor clear database");
     let cursors = db
-        .keyspace(SYNC_FANOUT_KEYSPACE, fjall::KeyspaceCreateOptions::default)
+        .keyspace(SYNC_FANOUT_KEYSPACE, KeyspaceOptions::default())
         .expect("reopen fanout cursor clear keyspace");
     assert!(
         !cursors
@@ -222,17 +227,66 @@ fn sync_peers_rotate() {
     assert!(second.peers.iter().any(|peer| !first.peers.contains(peer)));
 }
 
-// A topic this node misses is asked at every peer in turn, as only one of them may hold it.
+// A round that takes every peer leaves nothing to turn and writes no cursor. Once peers are left
+// out, each round moves on, also a failed one, until all of them had their turn.
 #[tokio::test]
-async fn missing_topic_rotates() {
-    let root = TempDir::new().unwrap();
-    let service = open_restart_service(root.path(), "storage").await;
-    let peers: Vec<_> = (1..=9).map(node).collect();
-    let id = topic(77);
-    let first = service.sync_peer_selection(&peers, &id).unwrap();
-    service.advance_cursor(id, first.round).unwrap();
-    let second = service.sync_peer_selection(&peers, &id).unwrap();
-    assert_eq!(first.peers.union(&second.peers).count(), peers.len());
+async fn whole_rounds_unsaved() {
+    let (_dir, storage) = test_storage();
+    let service = runs_on(storage, FjallPersistPolicy::Buffer).await;
+    create_shards(&service, 1);
+    let topic_id = shard_topic(0);
+    let limit = u8::try_from(OUTBOUND_PEER_LIMIT).expect("a small limit");
+    let genesis = service.topic_genesis(topic_id).expect("genesis reads");
+    let genesis = genesis.expect("the topic stands");
+    let round = || current_cursor(&service.fanout_cursors, topic_id, genesis);
+    for peers in [0, limit] {
+        let nodes = (1..=peers).map(node);
+        service.refresh_peer_candidates(nodes).expect("peers known");
+        for _ in 0..2 {
+            service.deliver_documents(vec![topic_id], Vec::new()).await;
+            service.sync_document_event(topic_id, Vec::new()).await;
+        }
+        let key = topic_cursor_key(topic_id);
+        let written = service.fanout_cursors.contains_key(key);
+        assert!(!written.expect("cursor reads"), "{peers} peers");
+    }
+    let nodes = (1..=limit + 1).map(node);
+    service.refresh_peer_candidates(nodes).expect("peers known");
+    let mut seen = BTreeSet::new();
+    for turn in 0..2 {
+        assert_eq!(round().expect("cursor reads"), turn);
+        let selection = service.sync_peer_selection(&[], &topic_id);
+        seen.extend(selection.expect("peers selected").peers);
+        service.deliver_documents(vec![topic_id], Vec::new()).await;
+    }
+    assert_eq!(seen.len(), usize::from(limit) + 1);
+    service.shutdown().await;
+}
+
+// A topic that this node does not have yet turns its peers too, or each retry would ask the same
+// ones. Its first turn after the genesis came replaces that cursor.
+#[tokio::test]
+async fn missing_topic_turns() {
+    let service = runs_on(test_storage().1, FjallPersistPolicy::Buffer).await;
+    let limit = u8::try_from(OUTBOUND_PEER_LIMIT).expect("a small limit");
+    let nodes = (1..=limit + 1).map(node);
+    service.refresh_peer_candidates(nodes).expect("peers known");
+    let topic_id = shard_topic(0);
+    let select = || service.sync_peer_selection(&[], &topic_id);
+    let first = select().expect("peers selected");
+    let moved = service.advance_cursor(topic_id, first.turn());
+    moved.expect("the cursor moves");
+    let second = select().expect("peers selected");
+    assert_ne!(first.peers, second.peers);
+
+    create_shards(&service, 1);
+    let genesis = service.topic_genesis(topic_id).expect("genesis reads");
+    let genesis = genesis.expect("the topic stands");
+    let moved = service.advance_cursor(topic_id, second.turn());
+    moved.expect("the cursor moves");
+    let round = current_cursor(&service.fanout_cursors, topic_id, genesis);
+    assert_eq!(round.expect("cursor reads"), second.round + 1);
+    service.shutdown().await;
 }
 
 #[test]
@@ -644,7 +698,6 @@ async fn removed_peer_denied() {
     let service = DocumentSyncService::open_with_policy(
         restart_endpoint().await,
         storage_at(&root.path().join("storage")),
-        root.path().join("document-sync"),
         &[startup],
         sync_options(),
         restart_realm(),

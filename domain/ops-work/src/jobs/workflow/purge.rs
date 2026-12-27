@@ -14,7 +14,7 @@ use aruna_core::jobs::{JobEffect, JobEvent, JobReport, JobStops};
 use aruna_core::keyspaces::{
     BLOB_VERSIONS_KEYSPACE, BUCKET_CREATION_KEYSPACE, RENAMED_ROW_KEYSPACE, S3_BUCKET_KEYSPACE,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::{JobError, JobProgress, JobResultPayload};
 use aruna_core::structs::identity::auth::Permission;
@@ -402,6 +402,11 @@ type TurnNext = Result<Next<TurnEnd>, PurgeStop>;
 impl Operation for PurgeTurnOperation {
     type Output = TurnEnd;
     type Error = PurgeStop;
+
+    /// The job's token owns the purge; it drops the index keys of versions it deleted.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

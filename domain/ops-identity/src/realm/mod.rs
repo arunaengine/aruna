@@ -53,11 +53,13 @@ pub(crate) fn document_reads(
     ])
 }
 
-/// Reads the realm authorization of `realm_id` and the reducer state of its admin document.
+/// Reads the realm authorization of `realm_id`, the reducer state of its admin document and the
+/// state of the realm config, for a write stage [`write_stage::WriteStage::with_clocks`].
 pub(crate) fn authorization_reads(
     realm_id: aruna_core::structs::identity::realm::RealmId,
 ) -> IoCall {
     let target = aruna_core::admin_documents::AdminDocumentTarget::Realm { realm_id };
+    let [config, _] = crate::auth::known_clocks::clock_reads(realm_id);
     IoCall::Read(vec![
         (
             aruna_core::keyspaces::AUTH_KEYSPACE,
@@ -67,6 +69,7 @@ pub(crate) fn authorization_reads(
             aruna_core::keyspaces::DOCUMENT_STATE_KEYSPACE,
             aruna_core::storage_entries::reducer_state_key(&target),
         ),
+        config,
     ])
 }
 

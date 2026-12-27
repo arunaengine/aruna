@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, EffectGroup, GroupForm, NetEffect};
 use aruna_core::events::{Event, GroupEvent, GroupResult};
 use aruna_core::id::NodeId;
@@ -20,6 +20,7 @@ use super::super::holder_reads::{
 };
 use super::super::read::METADATA_READ_DEADLINE;
 use crate::device::replica::{ReplicaRecord, read_answer as replica_answer, replica_read};
+use crate::device::replica_store::read_replica;
 use crate::metadata::api::MetadataApiError;
 use crate::metadata::api::export::ExportOperation;
 use crate::metadata::api::export_types::{
@@ -449,12 +450,21 @@ impl ExportWithinOperation {
 
 /// Exports one document from this device's replica. The displayed render is what the device
 /// holds, and the graph views come from the local graph the replica installed. While edits wait
-/// for the realm the graph is read for every view: a stop may have kept the render behind.
+/// for the realm, or a stop kept the render behind, the graph is read for every view.
 #[derive(Debug, PartialEq)]
 pub struct DeviceExportOperation {
     replica: ReplicaRecord,
     request: ExportMetadataRequest,
-    checked: bool,
+    step: DeviceStep,
+}
+
+/// What the pending call of a device export answers.
+#[derive(Debug, PartialEq)]
+enum DeviceStep {
+    Readable,
+    Graph,
+    /// The replica again, for this answer of the graph.
+    Current(Box<MetadataEvent>),
 }
 
 impl Operation for DeviceExportOperation {
@@ -469,35 +479,29 @@ impl Operation for DeviceExportOperation {
     }
 
     fn next(&mut self, result: IoResult) -> ExportTurn {
-        if !self.checked {
-            result.child::<(), MetadataApiError>()??;
-            self.checked = true;
-            return self.graph_view();
-        }
-        let record = self.record()?;
-        match result.event()? {
-            Event::Metadata(MetadataEvent::RoCrateExportResult { jsonld, .. }) => {
-                Ok(Next::Done(match self.request.view {
-                    RoCrateExportView::Full => ExportMetadataResult::Full { jsonld, record },
-                    _ if self.replica.findings > 0 => self.raw(record, Some(jsonld)),
-                    _ => {
-                        let canonical = craqle::canonicalize_jsonld(&jsonld).ok();
-                        self.replica.dataset_digest = canonical.map(|canonical| canonical.digest);
-                        self.replica.displayed_jsonld = jsonld;
-                        self.raw(record, None)
-                    }
-                }))
+        match std::mem::replace(&mut self.step, DeviceStep::Readable) {
+            DeviceStep::Readable => {
+                result.child::<(), MetadataApiError>()??;
+                self.graph_view()
             }
-            Event::Metadata(MetadataEvent::RoCrateSummaryResult { jsonld, .. }) => {
-                Ok(Next::Done(ExportMetadataResult::Summary { jsonld, record }))
+            DeviceStep::Graph => {
+                let Event::Metadata(answer) = result.event()? else {
+                    return Err(MetadataApiError::ServiceUnavailable);
+                };
+                self.step = DeviceStep::Current(Box::new(answer));
+                let current = read_replica(self.replica.document_id);
+                Ok(Next::Call(IoCall::child(current)))
             }
-            Event::Metadata(MetadataEvent::RoCratePageResult { page, .. }) => {
-                Ok(Next::Done(ExportMetadataResult::Page {
-                    page: *page,
-                    record,
-                }))
+            DeviceStep::Current(answer) => {
+                let current = result.child::<Option<ReplicaRecord>, IoError>()??;
+                let current = current.ok_or(MetadataApiError::ServiceUnavailable)?;
+                if current == self.replica {
+                    return self.exported(*answer);
+                }
+                // The graph may already be the one of the newer record, which has its own readers.
+                self.replica = current;
+                self.first()
             }
-            _ => Err(MetadataApiError::ServiceUnavailable),
         }
     }
 }
@@ -507,7 +511,34 @@ impl DeviceExportOperation {
         Self {
             replica,
             request,
-            checked: false,
+            step: DeviceStep::Readable,
+        }
+    }
+
+    fn exported(&mut self, answer: MetadataEvent) -> ExportTurn {
+        let record = self.record()?;
+        match answer {
+            MetadataEvent::RoCrateExportResult { jsonld, .. } => {
+                Ok(Next::Done(match self.request.view {
+                    RoCrateExportView::Full => ExportMetadataResult::Full { jsonld, record },
+                    _ => {
+                        let canonical = craqle::canonicalize_jsonld(&jsonld).ok();
+                        self.replica.dataset_digest = canonical.map(|canonical| canonical.digest);
+                        self.replica.displayed_jsonld = jsonld;
+                        self.raw(record)
+                    }
+                }))
+            }
+            MetadataEvent::RoCrateSummaryResult { jsonld, .. } => {
+                Ok(Next::Done(ExportMetadataResult::Summary { jsonld, record }))
+            }
+            MetadataEvent::RoCratePageResult { page, .. } => {
+                Ok(Next::Done(ExportMetadataResult::Page {
+                    page: *page,
+                    record,
+                }))
+            }
+            _ => Err(MetadataApiError::ServiceUnavailable),
         }
     }
 
@@ -523,16 +554,18 @@ impl DeviceExportOperation {
     fn graph_view(&mut self) -> ExportTurn {
         let record = self.record()?;
         let graph_iri = record.graph_iri.clone();
+        // A copy from before may hold an older text beside its findings, so its graph is read.
+        let current = self.replica.pending_edits == 0
+            && !self.replica.render_behind
+            && self.replica.findings == 0;
         let effect = match self.request.view {
-            RoCrateExportView::Full if self.replica.pending_edits == 0 => {
+            RoCrateExportView::Full if current => {
                 return Ok(Next::Done(ExportMetadataResult::Full {
                     jsonld: self.replica.displayed_jsonld.clone(),
                     record,
                 }));
             }
-            RoCrateExportView::Raw if self.replica.findings + self.replica.pending_edits == 0 => {
-                return Ok(Next::Done(self.raw(record, None)));
-            }
+            RoCrateExportView::Raw if current => return Ok(Next::Done(self.raw(record))),
             RoCrateExportView::Full | RoCrateExportView::Raw => {
                 MetadataEffect::ExportRoCrate { graph_iri }
             }
@@ -544,22 +577,25 @@ impl DeviceExportOperation {
                 after: self.request.after.clone(),
             },
         };
+        self.step = DeviceStep::Graph;
         Ok(Next::Call(metadata_call(effect)))
     }
 
     fn raw(
         &self,
         record: aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord,
-        merged: Option<String>,
     ) -> ExportMetadataResult {
+        // The findings are those of the holder's text, which own changes are not in yet.
+        let checked =
+            self.replica.pending_edits == 0 && self.replica.local_clock == self.replica.realm_clock;
+        let findings = if checked { self.replica.findings } else { 0 };
         ExportMetadataResult::Raw {
             raw: MetadataRawView {
                 revision: device_raw_revision(
                     &self.replica.displayed_jsonld,
                     self.replica.dataset_digest,
-                    self.replica.findings,
+                    findings,
                     record.last_event_id,
-                    merged,
                 ),
                 projection_state: MaterializationState::Materialized,
                 projected_event_id: Some(record.last_event_id),

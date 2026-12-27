@@ -10,7 +10,7 @@ use aruna_core::automation::firing::Firing;
 use aruna_core::automation::record::Automation;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
@@ -55,6 +55,11 @@ pub struct StepFiringsOperation {
 impl Operation for StepFiringsOperation {
     type Output = StepReport;
     type Error = AutomationError;
+
+    /// An active row is written with its firing, and a removed firing never comes back.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<StepReport>, AutomationError> {
         Ok(Next::Call(IoCall::child(GetConfigOperation::new(

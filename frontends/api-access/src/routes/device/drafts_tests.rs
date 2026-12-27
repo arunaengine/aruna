@@ -35,7 +35,7 @@ async fn user_node() -> (tempfile::TempDir, Arc<ServerState>, AuthContext) {
         dir.path().join("metadata"),
         node_id,
         None,
-        None,
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .unwrap();

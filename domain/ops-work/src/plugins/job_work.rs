@@ -11,11 +11,13 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::PLUGIN_WORK_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::plugin_installs::{InstallState, PluginInstall};
+use aruna_core::rows::HeldChange;
 use aruna_core::structs::execution::job::family::{JobFamilyId, JobProjection, LogicalJobState};
 use aruna_core::structs::execution::job::identity::{JobId, RETENTION_MS};
 use aruna_core::structs::execution::job::input::{JobPayload, PluginWorkSpec};
 use aruna_core::structs::execution::job::local::{JobRecord, WorkspaceMode};
-use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
+use aruna_core::types::Key;
 use aruna_core::user::id::UserId;
 use aruna_plugin_contract::calls::{ErrorKind, Field, HostError, JobStatus};
 use base64::Engine;
@@ -28,7 +30,7 @@ use super::grants::short_path;
 use super::held::ReplyShown;
 use super::host::steps::AdmitCall;
 use super::install::{config_answer, config_call};
-use super::rows::{Rows, StoreError, decode, delete_rows, read_call, scan_rows, values};
+use super::rows::{Rows, StoreError, decode, read_call, scan_rows, values};
 use super::submit::{PrepareWork, PreparedWork, WORK_ACTIVE, WorkRequest};
 use super::task::cancel::CancelTask;
 use super::unavailable;
@@ -487,6 +489,8 @@ impl Operation for SettleWork {
 #[derive(Debug, PartialEq)]
 struct RetiredRow {
     key: Vec<u8>,
+    /// The row as it is stored; it goes only while it still is.
+    seen: Vec<u8>,
     install_id: Ulid,
     row: WorkRow,
 }
@@ -494,6 +498,8 @@ struct RetiredRow {
 #[derive(Debug, PartialEq)]
 enum RetirePhase {
     Scan,
+    /// Reads the installs again, since the works name one the list lacks.
+    Listing,
     Reconcile(Box<RetiredRow>),
     Record(Box<RetiredRow>, JobId),
     Cancel(Box<RetiredRow>, JobId),
@@ -505,31 +511,34 @@ enum RetirePhase {
 /// and kept; a row stays as long as its cancel was not accepted. Answers how many rows went.
 #[derive(Debug, PartialEq)]
 pub struct RetireWork {
+    realm_id: RealmId,
     kept: Vec<Ulid>,
     now_ms: u64,
     rows: VecDeque<(Vec<u8>, Vec<u8>)>,
-    dropped: Vec<[Vec<u8>; 4]>,
+    dropped: HeldChange,
     phase: RetirePhase,
 }
 
 impl RetireWork {
     pub fn new(config: &RealmConfigDocument, now_ms: u64) -> Self {
-        let kept = (config.installs.iter())
-            .filter(|install| install.state != InstallState::Removing)
-            .map(|install| install.install_id)
-            .collect();
         Self {
-            kept,
+            realm_id: config.realm_id,
+            kept: kept_installs(config),
             now_ms,
             rows: VecDeque::new(),
-            dropped: Vec::new(),
+            dropped: HeldChange::default(),
             phase: RetirePhase::Scan,
         }
     }
 
     fn drop_row(&mut self, item: RetiredRow) {
+        let (key, seen) = (item.key.clone().into(), item.seen.into());
         let keys = work_keys(item.install_id, item.row.work_id, item.key);
-        self.dropped.push(keys);
+        let rows = keys.map(|key| (PLUGIN_WORK_KEYSPACE, Key::from(key)));
+        self.dropped
+            .held
+            .push((PLUGIN_WORK_KEYSPACE, key, Some(seen)));
+        self.dropped.deletes.extend(rows);
     }
 
     /// Reads the job of a row that still names one; a row without a live job goes.
@@ -559,6 +568,7 @@ impl RetireWork {
             }
             let item = RetiredRow {
                 key,
+                seen: value,
                 install_id,
                 row,
             };
@@ -572,9 +582,8 @@ impl RetireWork {
             }
         }
         let dropped = std::mem::take(&mut self.dropped);
-        self.phase = RetirePhase::Delete(dropped.len());
-        let keys = (dropped.into_iter().flatten()).map(|key| (PLUGIN_WORK_KEYSPACE, key));
-        Ok(Next::Call(IoCall::child(delete_rows(keys.collect()))))
+        self.phase = RetirePhase::Delete(dropped.held.len());
+        Ok(Next::Call(dropped.into_call()))
     }
 }
 
@@ -590,6 +599,18 @@ impl Operation for RetireWork {
         match std::mem::replace(&mut self.phase, RetirePhase::Mark) {
             RetirePhase::Scan => {
                 self.rows = result.child::<Rows, StoreError>()??.into();
+                let mut installs = self.rows.iter().filter_map(|(key, _)| install_at(key));
+                if installs.all(|install| self.kept.contains(&install)) {
+                    return self.advance();
+                }
+                // An install may have come, with its first work, since the list was read.
+                self.phase = RetirePhase::Listing;
+                Ok(Next::Call(config_call(self.realm_id)))
+            }
+            RetirePhase::Listing => {
+                let config = config_answer(result);
+                let config = config.map_err(|error| StoreError::Message(error.to_string()))?;
+                self.kept = kept_installs(&config);
                 self.advance()
             }
             RetirePhase::Reconcile(mut item) => {
@@ -635,12 +656,20 @@ impl Operation for RetireWork {
                 result.child::<Option<WorkRow>, StoreError>()??;
                 self.advance()
             }
+            // After a change by a dispatch the next pass looks at all of them again.
             RetirePhase::Delete(count) => {
-                result.child::<(), StoreError>()??;
-                Ok(Next::Done(count))
+                let dropped = result.child::<bool, IoError>()??;
+                Ok(Next::Done(if dropped { count } else { 0 }))
             }
         }
     }
+}
+
+fn kept_installs(config: &RealmConfigDocument) -> Vec<Ulid> {
+    (config.installs.iter())
+        .filter(|install| install.state != InstallState::Removing)
+        .map(|install| install.install_id)
+        .collect()
 }
 
 fn fill(status: &mut JobStatus, summary: Summary) {

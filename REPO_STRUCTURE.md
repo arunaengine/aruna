@@ -54,7 +54,7 @@ They start an operation in the same way as an HTTP request does.
 | Inputs | `apps/doctor`, `apps/cli`, `apps/registry`, `apps/compute-helper` | operator tool on a stopped node; user client; standalone identifier registry; the helper that stages inputs and fetches outputs inside a job container |
 | Operations | `domain/ops-identity`, `domain/ops-data`, `domain/ops-work` | pure sans-IO use-case state machines in three layer crates (`aruna-ops-identity` -> `aruna-ops-data` -> `aruna-ops-work`, which also holds the trigger tables) |
 | Drivers | `runtime/runner` (`aruna-runner`) | the drive loop, effect routing to the backends and the job runtime |
-| Backends | `runtime/storage`, `runtime/p2p`, `runtime/blob`, `runtime/rdf-graph`, `runtime/scheduler`, `runtime/compute`, `runtime/egress`, `runtime/wasm-host`, `runtime/workflow`, `runtime/vfs`, `runtime/query` | Fjall, Iroh and document sync, blob backends, RDF/RO-Crate graph store, timers, executors, egress HTTP/SMTP, the WASM host, workflow coordinator sessions, local VFS staging/locking/fencing, DataFusion and Iceberg query workers |
+| Backends | `runtime/storage`, `runtime/p2p`, `runtime/blob`, `runtime/rdf-graph`, `runtime/scheduler`, `runtime/compute`, `runtime/egress`, `runtime/wasm-host`, `runtime/workflow`, `runtime/vfs`, `runtime/query` | The database behind `commonstorage` (Fjall or SQLite), Iroh and document sync, blob backends, RDF/RO-Crate graph store, timers, executors, egress HTTP/SMTP, the WASM host, workflow coordinator sessions, local VFS staging/locking/fencing, DataFusion and Iceberg query workers |
 | Foundations | `domain/core`, `domain/kpabe`, `domain/plugin-contract`, `domain/workflow-contract` | domain types, record formats, keyspaces, effects, events, the `Operation` trait, pure helpers, plugin and workflow contracts |
 | Foundations | `domain/kpabe/wasm` | the browser binding of `aruna-kpabe` for the portal's key worker |
 | Foundations | `runtime/clock` | host clocks and the OS random source for the runner, backends and inputs; never core or operations |
@@ -146,9 +146,9 @@ the rule applies to production and build dependencies; tests may still use the
 runner, backends and test harness as dev-dependencies, while higher operations
 crates remain forbidden even as dev-dependencies. The current state:
 
-- `StoragePort` in `domain/core/src/handle.rs` lets `runtime/blob` and `runtime/p2p`
-  use storage without a production dependency on `runtime/storage`; only their tests
-  name it.
+- `StoragePort` in `domain/core/src/handle.rs` lets `runtime/blob`, `runtime/p2p` and
+  `runtime/rdf-graph` use storage without a production dependency on
+  `runtime/storage`; only tests name it.
 - `runtime/config` depends only on `aruna-core`, `aruna-clock` and `aruna-wire`, not
   on storage, p2p or irokle.
 - The `crate_allow` list in `scripts/dev/layers_baseline.json` is empty, so
@@ -281,7 +281,9 @@ crates remain forbidden even as dev-dependencies. The current state:
 - Most operation tests in `domain/ops-*` and route tests in `frontends/api*` run on
   `MemoryStorage::open()` (`runtime/storage/src/storage/memory.rs`), with no disk.
   Tests of durability, reopen, readiness, backup, filesystem and blob fixtures, and
-  manual timing profiles still use `FjallStorage` in temporary folders.
+  manual timing profiles still use `FjallStorage`, the durable storage backend, in temporary
+  folders. The load, storage and restart tests of the node read `ARUNA_DATABASE` to run on
+  another database.
 - Runtime, storage and multi-node behavior of the node lives in one test binary,
   `apps/node/tests/regimes.rs`. It groups the tests into seven modules:
   `identity_regime`, `storage_regime`, `federation_regime`, `metadata_regime`,

@@ -10,7 +10,7 @@ use aruna_core::keyspaces::{
     SCHEDULE_INDEX_KEYSPACE, WORKFLOW_KEYSPACE,
 };
 use aruna_core::structs::execution::job::identity::{
-    DUE_INDEX_PREFIX, JobState, LEASE_INDEX_PREFIX, PRUNE_INDEX_PREFIX,
+    DUE_INDEX_PREFIX, EXTERNAL_DUE_PREFIX, JobState, LEASE_INDEX_PREFIX, PRUNE_INDEX_PREFIX,
 };
 use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::job::local::JobRecord;
@@ -244,7 +244,8 @@ impl Scenario for Change {
             rows.filter(|(space, key)| *space == SCHEDULE_INDEX_KEYSPACE && key.starts_with(prefix))
                 .count()
         };
-        let live = scheduled(DUE_INDEX_PREFIX) + scheduled(LEASE_INDEX_PREFIX);
+        let live = [DUE_INDEX_PREFIX, EXTERNAL_DUE_PREFIX, LEASE_INDEX_PREFIX];
+        let live: usize = live.into_iter().map(scheduled).sum();
         let (ended, active) = (
             scheduled(PRUNE_INDEX_PREFIX),
             count(context, ACTIVE_USER_KEYSPACE),

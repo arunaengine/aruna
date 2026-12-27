@@ -7,8 +7,11 @@ use super::handles_tests::{asked, child, context, denied, granted, head, id, sco
 use super::mutate::{GuardedWriteOperation, MovePlan};
 use super::recovery::*;
 use super::{TOMBSTONE_RETENTION_MS, VfsError, state_key, state_row};
+use aruna_core::calls::{ChildOutcome, IoError};
 use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::keyspaces::NFS_STATE_KEYSPACE;
 use aruna_core::operation::Operation;
+use aruna_core::rows::{SettleRowsOperation, SettledRow};
 use aruna_core::structs::storage::vfs::{
     CookiePosition, DirectoryWitness, EnrolledHostRecord, FileIdentity, HandleIdentity, LiveHandle,
     NfsMountBinding, NfsMountTarget, NfsStageRecord, QuotaRetry, RECEIPT_TAG, ReceiptChange,
@@ -524,14 +527,15 @@ fn sweep_removes_expired() {
         Ok(Next::Call(IoCall::Page { .. }))
     ));
     let turn = operation.next(IoResult::Page { rows, next: None });
-    let Ok(Next::Call(IoCall::Delete(deletes))) = turn else {
-        panic!("expected the expired rows, got {turn:?}");
-    };
-    let deleted: Vec<_> = deletes.iter().map(|(_, key)| key.clone()).collect();
-    assert_eq!(deleted, vec![old, cookie]);
-    // The state pass is done, so the token pass starts in the same run.
+    let gone = vec![
+        (old, row(&tombstone(50)).unwrap()),
+        (cookie, row(&position).unwrap()),
+    ];
+    assert_eq!(turn, Ok(Next::Call(settle_rows(gone))));
+    // One row changed meanwhile and stays. The state pass is done, so the token pass starts in
+    // the same run.
     assert!(matches!(
-        operation.next(IoResult::Done),
+        operation.next(rows_settled(1)),
         Ok(Next::Call(IoCall::Page { .. }))
     ));
     let Ok(Next::Done(outcome)) = operation.next(IoResult::Page {
@@ -540,9 +544,24 @@ fn sweep_removes_expired() {
     }) else {
         panic!("expected the sweep outcome");
     };
-    assert_eq!(outcome.removed, 2);
+    assert_eq!(outcome.removed, 1);
     assert_eq!(outcome.due, vec![(scope(), 4)]);
     assert_eq!(outcome.next, None);
+}
+
+/// The call that deletes expired rows while they are as they were read.
+fn settle_rows(rows: Vec<(Key, Value)>) -> IoCall {
+    let rows = rows.into_iter().map(|(key, seen)| SettledRow {
+        space: NFS_STATE_KEYSPACE,
+        key,
+        seen,
+        write: None,
+    });
+    SettleRowsOperation::new(rows.collect()).counted()
+}
+
+fn rows_settled(count: usize) -> IoResult {
+    IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(count)))
 }
 
 #[test]
@@ -555,8 +574,8 @@ fn sweep_resumes_cursor() {
         rows: Vec::new(),
         next: Some(last.clone()),
     });
-    assert!(matches!(turn, Ok(Next::Call(IoCall::Delete(_)))));
-    let Ok(Next::Done(outcome)) = operation.next(IoResult::Done) else {
+    assert_eq!(turn, Ok(Next::Call(settle_rows(Vec::new()))));
+    let Ok(Next::Done(outcome)) = operation.next(rows_settled(0)) else {
         panic!("expected the outcome");
     };
     let cursor = outcome.next.unwrap();
@@ -599,7 +618,7 @@ fn finished_receipts_settle() {
         version_id: None,
     };
     let turn = operation.next(child(settled));
-    assert!(matches!(turn, Ok(Next::Call(IoCall::Delete(_)))));
+    assert_eq!(turn, Ok(Next::Call(settle_rows(Vec::new()))));
 
     // An active owner keeps its receipt.
     let key = Key::from(VfsKey::Receipt(id(20)).to_bytes().unwrap());
@@ -611,7 +630,7 @@ fn finished_receipts_settle() {
     })
     .unwrap();
     let turn = busy.next(vfs(VfsEvent::Attempts { ids: vec![id(20)] }));
-    assert!(matches!(turn, Ok(Next::Call(IoCall::Delete(_)))));
+    assert_eq!(turn, Ok(Next::Call(settle_rows(Vec::new()))));
 }
 
 /// A retained copy of [`stage`] by its stage id, last changed at `updated_at_ms`.
@@ -655,7 +674,7 @@ fn retained_stage_expires() {
         (old.clone(), row(&tombstone(15)).unwrap()),
         (fresh, row(&tombstone(25)).unwrap()),
         (live, row(&stage(2, Some(due))).unwrap()),
-        (expired.clone(), expired_row),
+        (expired.clone(), expired_row.clone()),
         (recent, recent_row),
     ];
     let mut operation = SweepTombstonesOperation::new(now, None).with_retention(10, 20);
@@ -667,12 +686,9 @@ fn retained_stage_expires() {
     };
     assert_eq!(asked(&turn), remove);
     let turn = operation.next(vfs(VfsEvent::Done));
-    let Ok(Next::Call(IoCall::Delete(deletes))) = turn else {
-        panic!("expected the expired rows, got {turn:?}");
-    };
-    let deleted: Vec<_> = deletes.iter().map(|(_, key)| key.clone()).collect();
-    assert_eq!(deleted, vec![old, expired]);
-    operation.next(IoResult::Done).unwrap();
+    let gone = vec![(old, row(&tombstone(15)).unwrap()), (expired, expired_row)];
+    assert_eq!(turn, Ok(Next::Call(settle_rows(gone))));
+    operation.next(rows_settled(2)).unwrap();
     let Ok(Next::Done(outcome)) = operation.next(IoResult::Page {
         rows: Vec::new(),
         next: None,
@@ -695,7 +711,7 @@ fn failed_removal_keeps() {
     assert!(matches!(asked(&turn), VfsEffect::RemoveCheckpoint { .. }));
     let failed = VfsEvent::Failed(aruna_core::vfs_effects::VfsFailure::Unconfigured);
     let turn = operation.next(vfs(failed));
-    assert_eq!(turn, Ok(Next::Call(IoCall::Delete(Vec::new()))));
+    assert_eq!(turn, Ok(Next::Call(settle_rows(Vec::new()))));
 }
 
 /// Runs a cold start whose one live stage row is `record` up to its head read.
@@ -962,11 +978,11 @@ fn sweep_keeps_pending() {
             next: None,
         })
         .unwrap();
-    // Receipt was preserved (skipped straight to empty Delete, never called VfsReceiptOperation).
-    assert!(matches!(turn, Next::Call(IoCall::Delete(ref d)) if d.is_empty()));
+    // Receipt was preserved (skipped straight to the empty settle, never called VfsReceiptOperation).
+    assert_eq!(turn, Next::Call(settle_rows(Vec::new())));
     // Token pass: watch token held by the pending close is NOT deleted.
     assert!(matches!(
-        op.next(IoResult::Done),
+        op.next(rows_settled(0)),
         Ok(Next::Call(IoCall::Page { .. }))
     ));
     let watch = aruna_core::structs::storage::vfs::VfsWatchKey::new("bucket", "p/pending");

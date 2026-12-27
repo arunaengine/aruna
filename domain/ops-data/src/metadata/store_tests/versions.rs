@@ -135,14 +135,14 @@ async fn policy_mints_nothing() {
     let (_storage_dir, storage) = auth_storage();
     let dir = tempdir().expect("metadata dir");
     let sync_node = irokle::Irokle::builder()
-        .with_fjall_path(dir.path().join("sync"))
+        .with_database_path(Default::default(), dir.path().join("sync"))
         .and_then(|builder| builder.build())
         .expect("sync node builds");
     let graph = aruna_rdf_graph::GraphHandle::open(
         dir.path().join("metadata"),
         node_id_seed(9),
         Some(sync_node),
-        None,
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default()
             .with_search_storage(aruna_rdf_graph::MetadataSearchStorage::Memory),
     )

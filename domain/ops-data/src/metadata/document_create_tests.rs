@@ -12,18 +12,19 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
 use aruna_core::keyspaces::{
     DEDUP_INDEX_KEYSPACE, EVENT_LOG_KEYSPACE, ID_MAPPING_KEYSPACE, JOB_KEYSPACE,
-    PENDING_PROJECTION_KEYSPACE, RAW_BUDGET_KEYSPACE, REALM_CONFIG_KEYSPACE,
-    SCHEDULE_INDEX_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE, REALM_CONFIG_KEYSPACE, SCHEDULE_INDEX_KEYSPACE,
+    VALIDATION_STATUS_KEYSPACE,
 };
-use aruna_core::metadata::RawOriginBudget;
+use aruna_core::metadata::ProfileValidationState;
 use aruna_core::placement::resolve_shard_holders;
-use aruna_core::storage_entries::{event_log_prefix, pending_projection_key};
+use aruna_core::storage_entries::{create_event_key, pending_projection_key};
 use aruna_core::structs::identity::realm::RealmNodeKind;
-use aruna_core::structs::persistent_id::PersistentIdStatus;
+use aruna_core::structs::persistent_id::{PersistentIdStatus, persistent_id_change};
 use aruna_core::structs::placement::record::{
     FIRST_GRANTABLE_HANDLE, HANDLE_RANGE_SIZE, HandleRange, PlacementBinding,
 };
 use aruna_core::structured_id::StructuredId;
+use aruna_core::sync_checks::validate_pid_mapping;
 use aruna_storage::storage::handle::{EffectReceiver, StorageHandle};
 use aruna_storage::storage::memory::MemoryStorage;
 
@@ -141,7 +142,7 @@ fn commit_turn(
     assert_eq!(
         reads.iter().map(|(space, _)| *space).collect::<Vec<_>>(),
         [
-            CREATE_ACCEPTANCE_KEYSPACE,
+            EVENT_LOG_KEYSPACE,
             REALM_CONFIG_KEYSPACE,
             aruna_core::keyspaces::GROUP_DELETE_KEYSPACE,
         ]
@@ -174,26 +175,19 @@ fn row<'a>(rows: &'a Rows, key_space: &str) -> &'a (&'static str, Key, Value) {
         .unwrap_or_else(|| panic!("missing {key_space}"))
 }
 
+fn stored_mapping(rows: &Rows) -> PersistentIdMapping {
+    PersistentIdMapping::from_bytes(&row(rows, ID_MAPPING_KEYSPACE).2).expect("mapping decodes")
+}
+
 /// Checks the rows of an accepted create and returns its event.
 fn assert_create_rows(rows: &Rows, document_id: Ulid, actor: &Actor) -> MetadataEventRecord {
-    for required in [
-        JOB_KEYSPACE,
-        SCHEDULE_INDEX_KEYSPACE,
-        DEDUP_INDEX_KEYSPACE,
-        ID_MAPPING_KEYSPACE,
-    ] {
-        row(rows, required);
-    }
     assert!(
         !rows
             .iter()
             .any(|(space, _, _)| *space == REALM_CONFIG_KEYSPACE)
     );
     let (_, key, value) = row(rows, EVENT_LOG_KEYSPACE);
-    assert!(
-        key.as_ref()
-            .starts_with(event_log_prefix(document_id).as_ref())
-    );
+    assert_eq!(key, &create_event_key(document_id));
     let event: MetadataEventRecord = postcard::from_bytes(value).expect("event decodes");
     assert_eq!(event.record.document_id, document_id);
     assert!(event.record.holder_node_ids.contains(&actor.node_id));
@@ -211,27 +205,17 @@ fn assert_create_rows(rows: &Rows, document_id: Ulid, actor: &Actor) -> Metadata
         MetadataEventPayload::Scaffold { .. }
     ));
 
-    let job = JobRecord::from_bytes(&row(rows, JOB_KEYSPACE).2).expect("PID job decodes");
-    let mapping = PersistentIdMapping::from_bytes(&row(rows, ID_MAPPING_KEYSPACE).2)
-        .expect("PID intent decodes");
-    assert!(matches!(
-        job.payload,
-        JobPayload::MintPersistentId(ref spec) if spec.document_id == document_id
-    ));
-    assert_eq!(
-        rows.iter()
-            .filter(|(space, _, _)| *space == JOB_KEYSPACE)
-            .count(),
-        1,
-        "one create attempt carries one PID job"
-    );
-    assert_eq!(mapping.job_id, Some(job.job_id));
-    assert_eq!(mapping.status, PersistentIdStatus::Requested);
-
-    let (_, acceptance_key, acceptance) = row(rows, CREATE_ACCEPTANCE_KEYSPACE);
-    assert_eq!(acceptance_key, &create_acceptance_key(document_id));
-    let accepted: MetadataEventRecord = postcard::from_bytes(acceptance).unwrap();
-    assert_eq!(accepted, event);
+    // The accepting node is the document's authority, so nothing is left to mint.
+    let mapping = stored_mapping(rows);
+    assert_eq!(mapping.status, PersistentIdStatus::Active);
+    assert_eq!(mapping.job_id, None);
+    assert_eq!(mapping.minted_by, Some(actor.user_id));
+    assert_eq!(mapping.minted_at_ms, Some(event.occurred_at_ms));
+    let change = persistent_id_change(&mapping, event.record.placement);
+    assert_eq!(validate_pid_mapping(document_id, &mapping, &change), Ok(()));
+    for job_space in [JOB_KEYSPACE, SCHEDULE_INDEX_KEYSPACE, DEDUP_INDEX_KEYSPACE] {
+        assert!(!rows.iter().any(|(space, _, _)| *space == job_space));
+    }
 
     let (_, marker_key, marker) = row(rows, PENDING_PROJECTION_KEYSPACE);
     assert_eq!(
@@ -239,14 +223,6 @@ fn assert_create_rows(rows: &Rows, document_id: Ulid, actor: &Actor) -> Metadata
         &pending_projection_key(document_id, event.event_id)
     );
     assert!(marker.as_ref().is_empty());
-
-    let budget: RawOriginBudget =
-        postcard::from_bytes(&row(rows, RAW_BUDGET_KEYSPACE).2).expect("raw origin budget decodes");
-    assert_eq!(budget.document_id, document_id);
-    assert_eq!(budget.node_id, actor.node_id);
-    assert_eq!(budget.events, 1);
-    assert!(budget.event_limit >= budget.events);
-    assert!(budget.byte_limit >= budget.encoded_bytes);
     event
 }
 
@@ -346,10 +322,32 @@ fn commit_writes_create() {
     );
 }
 
+// Only the document's authority decides a mint, so any other node asks for it with a job.
 #[test]
-fn unprofiled_status_stamped() {
+fn replica_requests_mint() {
+    let (actor, realm_config, config) = held_create(14, "datasets/fast-create");
+    let document_id = config.document_id;
+    let (mut commit, rows) = create_rows(config, &actor, &realm_config);
+    let event = assert_create_rows(&rows, document_id, &actor);
+    let mut moved = realm_config;
+    moved
+        .nodes
+        .retain(|node| node.node_id != actor.node_id.to_string());
+    let rows = commit.pid_entries(&moved, &event).unwrap();
+    let job = JobRecord::from_bytes(&row(&rows, JOB_KEYSPACE).2).expect("PID job decodes");
+    assert!(matches!(
+        job.payload,
+        JobPayload::MintPersistentId(ref spec) if spec.document_id == document_id
+    ));
+    let mapping = stored_mapping(&rows);
+    assert_eq!(mapping.job_id, Some(job.job_id));
+    assert_eq!(mapping.status, PersistentIdStatus::Requested);
+}
+
+#[test]
+fn unprofiled_status_derived() {
     // The not-profiled status reads no clock when built, so equal inputs give equal
-    // operations, and the commit stamps it with the runner's time.
+    // operations, and the event of the commit tells it with the runner's time.
     let (actor, realm_config, config) = held_create(13, "datasets/fast-create");
     let built = CreateDocumentOperation::new_generated_id(config.clone());
     assert_eq!(built, CreateDocumentOperation::new_generated_id(config));
@@ -359,9 +357,28 @@ fn unprofiled_status_stamped() {
     else {
         panic!("expected the create writes");
     };
-    let (_, _, value) = row(&rows, aruna_core::keyspaces::VALIDATION_STATUS_KEYSPACE);
-    let status: ProfileValidationStatus = postcard::from_bytes(value).unwrap();
+    let stored = |rows: &Rows| {
+        let mut spaces = rows.iter().map(|(space, _, _)| *space);
+        spaces.any(|space| space == VALIDATION_STATUS_KEYSPACE)
+    };
+    assert!(!stored(&rows));
+    let event: MetadataEventRecord =
+        postcard::from_bytes(&row(&rows, EVENT_LOG_KEYSPACE).2).unwrap();
+    let status = unprofiled_create(&event);
     assert_eq!(status.validated_at_ms, Some(7));
+    assert_eq!(status.dataset_revision, event.event_id);
+
+    // Any other verdict is stored.
+    let (actor, realm_config, config) = held_create(13, "datasets/fast-create");
+    let mut profiled = CreateDocumentOperation::new_generated_id(config).commit_operation();
+    if let Some(status) = &mut profiled.route_profile_status {
+        status.state = ProfileValidationState::Valid;
+    }
+    let Ok(Next::Call(IoCall::Write(rows))) = commit_turn(&mut profiled, &actor, &realm_config)
+    else {
+        panic!("expected the create writes");
+    };
+    assert!(stored(&rows));
 }
 
 #[test]
@@ -371,7 +388,7 @@ fn create_conflict_fence() {
     let (actor, realm_config, config) = held_create(31, "datasets/fast-create");
     let mut winner: MetadataEventRecord = {
         let (_, rows) = create_rows(config.clone(), &actor, &realm_config);
-        postcard::from_bytes(&row(&rows, CREATE_ACCEPTANCE_KEYSPACE).2).unwrap()
+        postcard::from_bytes(&row(&rows, EVENT_LOG_KEYSPACE).2).unwrap()
     };
     winner.event_id = Ulid::from_bytes([33; 16]);
     winner.record.establishing_event_id = winner.event_id;
@@ -675,7 +692,7 @@ fn conflict_test_context(storage: StorageHandle, temp: &std::path::Path) -> Arc<
         temp.join("meta"),
         node_id,
         None,
-        None,
+        metadata_storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .unwrap();
@@ -798,12 +815,10 @@ fn content_read_late() {
 // The clock is paused only while creates wait, as none of them reaches the storage thread then.
 #[tokio::test]
 async fn refused_create_unstored() {
-    const ROWS: [&str; 5] = [
-        CREATE_ACCEPTANCE_KEYSPACE,
+    const ROWS: [&str; 3] = [
         DOCUMENT_INDEX_KEYSPACE,
         EVENT_LOG_KEYSPACE,
         PENDING_PROJECTION_KEYSPACE,
-        RAW_BUDGET_KEYSPACE,
     ];
     let temp = tempfile::tempdir().unwrap();
     let context = conflict_test_context(MemoryStorage::open(), temp.path());

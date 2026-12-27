@@ -9,12 +9,11 @@ use crate::reducer::placement::overlay_placement;
 use crate::structs::identity::auth::Actor;
 use crate::structs::identity::realm::{RealmId, RealmNodeKind};
 use crate::structs::placement::record::{
-    AffinityRule, BindingScope, NodePlacementEntry, StrategyBinding,
+    AffinityRule, BindingScope, DocumentClass, NodePlacementEntry, StrategyBinding,
 };
 use crate::structs::placement::transition::{
     CandidateMapNode, CandidatePlacementMap, PlacementActivation,
 };
-use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
 use ulid::Ulid;
 
 use crate::placement::transition::holders_in_map;
@@ -58,80 +57,6 @@ fn subject(seed: u64) -> [u8; 32] {
 }
 
 #[test]
-fn registry_uses_class() {
-    let (mut config, _) = config_and_placement();
-    let group_id = Ulid::from_bytes([6u8; 16]);
-    let document_id = Ulid::from_bytes([7u8; 16]);
-    let general_strategy_id = config.default_strategy_id.unwrap();
-    let class_strategy = PlacementStrategy {
-        strategy_id: Ulid::from_bytes([8u8; 16]),
-        name: "registry".to_string(),
-        replica_count: None,
-        distinct_locations: false,
-        affinity: Vec::new(),
-        shard_count: 16,
-    };
-    config.strategies.push(class_strategy.clone());
-    config.strategy_bindings = vec![
-        StrategyBinding {
-            scope: BindingScope::Group(group_id),
-            strategy_id: general_strategy_id,
-        },
-        StrategyBinding {
-            scope: BindingScope::Class(DocumentClass::MetadataRegistry),
-            strategy_id: class_strategy.strategy_id,
-        },
-    ];
-    config.placement_overrides = vec![PlacementOverride {
-        subject: document_id.to_bytes().to_vec(),
-        pinned: Vec::new(),
-        excluded: Vec::new(),
-        strategy_id: Some(general_strategy_id),
-    }];
-    let record = MetadataRegistryRecord {
-        realm_id: RealmId::from_bytes([3u8; 32]),
-        group_id,
-        document_id,
-        document_path: "datasets/example".to_string(),
-        graph_iri: MetadataRegistryRecord::graph_iri_for(document_id),
-        public: false,
-        permission_path: String::new(),
-        placement: PlacementRef::NIL,
-        holder_node_ids: Vec::new(),
-        created_at_ms: 0,
-        updated_at_ms: 0,
-        establishing_event_id: Ulid::from_bytes([9u8; 16]),
-        last_event_id: Ulid::from_bytes([9u8; 16]),
-    };
-
-    let placement = registry_placement(&config, &record);
-    assert_eq!(placement.strategy_id, class_strategy.strategy_id);
-    assert_eq!(
-        placement.shard,
-        shard_for_subject(&document_id.to_bytes(), class_strategy.shard_count)
-    );
-
-    config.strategy_bindings[1].strategy_id = Ulid::from_bytes([99u8; 16]);
-    assert_eq!(registry_placement(&config, &record), PlacementRef::NIL);
-
-    config.strategy_bindings.truncate(1);
-    let fallback = registry_placement(&config, &record);
-    assert_eq!(fallback.strategy_id, config.default_strategy_id.unwrap());
-
-    config.default_strategy_id = Some(Ulid::from_bytes([99u8; 16]));
-    assert_eq!(registry_placement(&config, &record), PlacementRef::NIL);
-
-    config.default_strategy_id = None;
-    assert_eq!(
-        registry_placement(&config, &record).strategy_id,
-        config.strategies[0].strategy_id
-    );
-
-    config.strategies.clear();
-    assert_eq!(registry_placement(&config, &record), PlacementRef::NIL);
-}
-
-#[test]
 fn origin_bucket_deterministic() {
     let (config, _) = config_and_placement();
     let strategy = strategy_of(&config);
@@ -157,6 +82,39 @@ fn origin_holds_bucket() {
             .expect("origin holds buckets");
         assert!(held.contains(&placement.shard));
         assert!(resolve_shard_holders(&config, &placement).contains(&node(1)));
+    }
+}
+
+// The choice is the best-ranked bucket among those the origin leads, or else among those it holds.
+#[test]
+fn origin_choice_ranked() {
+    for nodes in [1, 3, 6, 12] {
+        let mut config =
+            RealmConfigDocument::default_for_realm(RealmId::from_bytes([3u8; 32]), Vec::new());
+        config.seed_default_placement();
+        for seed in 1..=nodes {
+            config.ensure_node(node(seed), RealmNodeKind::Server);
+        }
+        let strategy = strategy_of(&config);
+        for origin in 1..=nodes + 1 {
+            let held = held_buckets(&config, strategy, node(origin));
+            let leads = |shard: &u32| {
+                let placement = PlacementRef {
+                    strategy_id: strategy.strategy_id,
+                    shard: *shard,
+                };
+                resolve_shard_holders(&config, &placement).first() == Some(&node(origin))
+            };
+            let led: Vec<u32> = held.iter().copied().filter(leads).collect();
+            let pool = if led.is_empty() { held } else { led };
+            let ids: Vec<_> = pool.iter().map(|shard| (shard.to_be_bytes(), 1)).collect();
+            for seed in 0..32 {
+                let best = rank_weighted(ROLE_SHARD, &subject(seed), &ids);
+                let expected = best.first().map(|best| pool[*best]);
+                let chosen = choose_origin_bucket(&config, strategy, node(origin), &subject(seed));
+                assert_eq!(chosen.map(|placement| placement.shard), expected);
+            }
+        }
     }
 }
 
@@ -796,6 +754,32 @@ fn missing_activation_fails() {
     );
 }
 
+// A new strategy starts while a server is being emptied, since nobody held its shards before.
+#[test]
+fn strategy_starts_draining() {
+    let (mut config, placement) = config_and_placement();
+    config.strategies[0].replica_count = None;
+    for seed in 1..=4u8 {
+        config.placement_map.push(NodePlacementEntry {
+            node_id: node(seed),
+            location: String::new(),
+            weight: crate::structs::placement::record::DEFAULT_NODE_WEIGHT,
+            full: false,
+            draining: seed == 1,
+            labels: std::collections::BTreeMap::new(),
+        });
+    }
+    config.snapshot_candidate_map();
+    let mut before = config.clone();
+    before.placement_activations.clear();
+    assert!(is_draining_holder(&before, &placement, node(1)));
+    assert_eq!(first_draining_change(&before, &config), None);
+
+    // Before the first map every server resolves from the settings, so that one held the shard.
+    before.candidate_maps.clear();
+    assert!(first_draining_change(&before, &config).is_some());
+}
+
 #[test]
 fn empty_shard_newest() {
     // The guard validates the map a future activation would pin, not the
@@ -1117,7 +1101,7 @@ fn holders_limit_order() {
 }
 
 /// The bucket of the default config after a cutover from the `old` nodes to the `new` ones.
-fn cut_over(old: &[u8], new: &[u8]) -> (RealmConfigDocument, PlacementRef) {
+pub(super) fn cut_over(old: &[u8], new: &[u8]) -> (RealmConfigDocument, PlacementRef) {
     use crate::structs::placement::transition::{
         BucketCompletion, BucketPlan, PlacementTransition, TransitionPlan,
     };

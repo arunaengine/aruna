@@ -315,7 +315,8 @@ impl PlannedRefreshOperation {
         let replica = self.replica.clone();
         let install = InstallGraphOperation::new(replica, state, self.now_ms);
         self.step = PlannedStep::Install;
-        Ok(Next::Call(IoCall::child(install)))
+        let seed = self.replica.document_id.to_bytes();
+        Ok(Next::Call(IoCall::retry(install, &seed)))
     }
 
     fn refused(&mut self, refusal: SyncRefusal) -> Refreshing {

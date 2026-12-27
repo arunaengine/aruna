@@ -4,7 +4,7 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::PURGE_FILES_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::types::Key;
 use ulid::Ulid;
 
@@ -45,6 +45,11 @@ impl PausePurgeOperation {
 impl Operation for PausePurgeOperation {
     type Output = ();
     type Error = PauseError;
+
+    /// A pause mark counts only while its one job runs.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, PauseError> {
         let key = pause_key(self.job_id);

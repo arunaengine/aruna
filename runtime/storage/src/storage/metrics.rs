@@ -4,17 +4,18 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use parking_lot::{Mutex, RwLock};
-use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use aruna_core::telemetry::{LatencyAggregator, duration_ms};
+use commonstorage::{Database, Error, ErrorKind};
 use tokio::sync::Notify;
 use tracing::error;
 
-/// A commit may honestly wait while Fjall compacts 30 tables of 64 MiB: 2 GiB read and written
-/// again take over 7 minutes at 10 MB/s. One fsync takes seconds, so no slow disk needs longer.
+/// A commit may honestly wait while the database compacts 30 tables of 64 MiB: 2 GiB read and
+/// written again take over 7 minutes at 10 MB/s. One fsync takes seconds, so no slow disk needs
+/// longer.
 pub(super) const STUCK_AFTER: Duration = Duration::from_secs(10 * 60);
 
 // Unbiased queue-wait vs service histograms for every storage effect, keyed
@@ -55,10 +56,12 @@ pub(super) struct StorageMetrics {
     pub(super) failed_total: AtomicU64,
     pub(super) in_flight: AtomicU64,
     pub(super) channel_closed: Arc<AtomicBool>,
-    /// Latched by the first failed commit or persist: fjall then refuses writes until it reopens.
+    /// Latched once the database refuses writes until it reopens, as after a failed commit.
     pub(super) writes_refused: AtomicBool,
-    /// Whether the disk was full when that commit or persist failed.
+    /// Whether a write found the disk full and none was stored since.
     pub(super) disk_full: AtomicBool,
+    /// Latched once the node found a sync database of an earlier release beside its own.
+    pub(super) old_stores: AtomicBool,
     pub(super) call_clock: CallClock,
     /// The clocks of the read pool threads.
     pub(super) read_clocks: Mutex<Vec<Arc<CallClock>>>,
@@ -80,11 +83,12 @@ pub(super) struct StorageMetrics {
 }
 
 impl StorageMetrics {
-    pub(super) fn refuse_writes(&self, error: &fjall::Error) {
-        if matches!(error, fjall::Error::Io(cause) if cause.kind() == ErrorKind::StorageFull) {
+    /// Latches the refusal once `database` takes no writes after `error`, and notes a full disk.
+    pub(super) fn refuse_writes(&self, database: &Database, error: &Error) {
+        if error.kind() == ErrorKind::OutOfSpace {
             self.disk_full.store(true, Ordering::Relaxed);
         }
-        if !self.writes_refused.swap(true, Ordering::Relaxed) {
+        if database.is_refused() && !self.writes_refused.swap(true, Ordering::Relaxed) {
             error!(
                 event = "storage.writes.refused",
                 error = %error,
@@ -93,13 +97,22 @@ impl StorageMetrics {
         }
     }
 
-    /// Why storage takes no more writes; its reads go on.
+    /// Notes a stored write, which a full disk would have refused. A database that refuses writes
+    /// still ends transactions without any.
+    pub(super) fn note_stored(&self) {
+        if self.disk_full.load(Ordering::Relaxed) && !self.writes_refused.load(Ordering::Relaxed) {
+            self.disk_full.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Why storage takes no writes; its reads go on.
     pub(super) fn refused(&self) -> Option<StorageFault> {
-        let refused = self.writes_refused.load(Ordering::Relaxed);
-        refused.then(|| match self.disk_full.load(Ordering::Relaxed) {
-            true => StorageFault::DiskFull,
-            false => StorageFault::WritesRefused,
-        })
+        let disk_full = self.disk_full.load(Ordering::Relaxed);
+        match self.writes_refused.load(Ordering::Relaxed) {
+            true if disk_full => Some(StorageFault::DiskFull),
+            true => Some(StorageFault::WritesRefused),
+            false => disk_full.then_some(StorageFault::SpaceNeeded),
+        }
     }
 
     /// Reads flags only, so a probe never waits for the storage thread or the disk.
@@ -107,8 +120,15 @@ impl StorageMetrics {
         if self.channel_closed.load(Ordering::Relaxed) {
             return Some(StorageFault::WorkerDead);
         }
-        if let Some(refused) = self.refused() {
+        // A database that goes on once some space is free needs no restart.
+        if let Some(refused) = self
+            .refused()
+            .filter(|fault| *fault != StorageFault::SpaceNeeded)
+        {
             return Some(refused);
+        }
+        if self.old_stores.load(Ordering::Relaxed) {
+            return Some(StorageFault::OldStores);
         }
         let read_clocks = self.read_clocks.lock();
         let reads = read_clocks.iter().filter_map(|clock| clock.running(now));
@@ -128,6 +148,9 @@ pub enum StorageFault {
         "storage refuses writes since the disk is full; free some space, then restart the node"
     )]
     DiskFull,
+    /// The database goes on by itself once a write fits again.
+    #[error("storage takes no writes while the disk is full; free some space, then try again")]
+    SpaceNeeded,
     /// Only the fault of one request; the storage itself may work.
     #[error(
         "storage did not answer in time; a change may have been stored, so look before you repeat it"
@@ -135,6 +158,14 @@ pub enum StorageFault {
     Unanswered,
     #[error("storage worker stuck in one call for {} s; restart the node", .0.as_secs())]
     WorkerStuck(Duration),
+    #[error(
+        "the node does not start: an earlier release kept its document sync state or its metadata \
+         graphs in a database of its own, and this release would lose them. Only data of the \
+         releases 3.0.0-alpha.159, 3.0.0-alpha.231 and 3.0.0-alpha.232 can be brought here, with \
+         `aruna-doctor migrate`. For any other, start the release that wrote the data; the log \
+         names the folders"
+    )]
+    OldStores,
 }
 
 /// When the storage thread began its current call, in milliseconds after `epoch` counted from

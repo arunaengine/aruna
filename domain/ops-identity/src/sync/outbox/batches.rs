@@ -21,8 +21,9 @@ use super::record::OUTBOX_DRAIN_SIZE;
 use super::rotation::OutboxRotation;
 use crate::sync::shard_placement::{DEFER_RETRY_AFTER, sort_node_ids};
 
-/// Records one publish or sync sub-batch holds at most.
-pub const DRAIN_SUBBATCH_RECORDS: usize = 512;
+/// Records one publish or sync sub-batch holds at most. The more there are, the more documents of a
+/// topic share one signed event.
+pub const DRAIN_SUBBATCH_RECORDS: usize = 2_048;
 /// Pages one drain invocation may examine, so a large or blocked queue cannot
 /// monopolise a task invocation.
 pub const OUTBOX_INVOCATION_PAGES: usize = 2;
@@ -59,6 +60,8 @@ impl Default for OutboxLimits {
 pub struct RowStamp {
     pub lineage: Option<[u8; 32]>,
     pub digest: Option<[u8; 32]>,
+    /// Whether the row went with the commit of its event, so only the sync is left.
+    pub settled: bool,
 }
 
 /// Records sent to the same peers together: the documents to publish, empty for records this
@@ -231,6 +234,12 @@ pub fn publish_from_outbox(
             placement,
             allow_genesis,
             origin_signature,
+        },
+        DocumentOutboxEvent::AdminState { state } => DocumentSyncPublish::AdminState {
+            target,
+            state,
+            placement,
+            allow_genesis,
         },
     }
 }
@@ -500,6 +509,7 @@ mod tests {
             origin_node_id: node(9),
             origin_seq: 1,
             observed: AdminDocumentClock::default(),
+            known_clocks: Some(Default::default()),
             actor: Actor {
                 node_id: node(9),
                 user_id,

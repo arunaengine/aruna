@@ -565,6 +565,41 @@ class LayersTest(unittest.TestCase):
             ],
         )
 
+    def test_database_named(self):
+        files = pure_tree(
+            {
+                "domain/ops-work/Cargo.toml": MANIFEST
+                + '\n[target."cfg(unix)".dev-dependencies]\nstore = { package = "rusqlite", version = "1" }\n',
+                "fuzz/Cargo.toml": '[package]\nname = "fuzz"\n\n[dependencies]\nlsm-tree = "3"\n',
+            }
+        )
+        files["Cargo.toml"] += (
+            '\n[workspace.dependencies]\nfjall = "3"\nrusqlite = "1"\ncommonstorage = { version = "0.1", features = ["fjall"] }\n'
+            "\n[profile.dev.package.fjall]\nopt-level = 2\n"
+        )
+        with tempfile.TemporaryDirectory() as root:
+            write_tree(root, files)
+            found = check_layers.database_findings(root)
+        self.assertEqual(
+            found,
+            [
+                "Cargo.toml names fjall; use commonstorage",
+                "domain/ops-work/Cargo.toml names rusqlite; use commonstorage",
+                "fuzz/Cargo.toml names lsm-tree; use commonstorage",
+            ],
+        )
+        errors, output = run_report(files, zero_baseline())
+        self.assertEqual(errors, 3, output)
+
+    def test_doctor_database(self):
+        manifest = '[package]\nname = "aruna-doctor"\n\n[dependencies]\nrusqlite = "1"\nfjall = "3"\n'
+        files = pure_tree({"apps/doctor/Cargo.toml": manifest})
+        files["Cargo.toml"] = '[workspace]\nmembers = ["domain/ops-work", "apps/doctor"]\n'
+        with tempfile.TemporaryDirectory() as root:
+            write_tree(root, files)
+            found = check_layers.database_findings(root)
+        self.assertEqual(found, ["apps/doctor/Cargo.toml names fjall; use commonstorage"])
+
     def test_frontend_reach(self):
         crates = [
             ("frontends/api", "aruna-api", ["aruna", "aruna-storage", "aruna-test-harness"], ()),

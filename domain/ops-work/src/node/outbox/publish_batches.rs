@@ -7,7 +7,9 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
-use aruna_core::document::{DocumentEffect, DocumentNetEvent, HeldDomains};
+use aruna_core::document::{
+    DocumentEffect, DocumentNetEvent, DocumentTarget, HeldDomains, SettledRow,
+};
 use aruna_core::effects::{Effect, EffectGroup, GroupForm, NetEffect};
 use aruna_core::events::{Event, GroupEvent, GroupResult, NetEvent};
 use aruna_core::id::NodeId;
@@ -139,8 +141,8 @@ impl PublishBatchesOperation {
                     None => Ok(Next::Done(std::mem::take(&mut self.out))),
                 };
             };
-            // A batch sharing a topic or admin origin with the one awaiting its sync waits for that
-            // sync, so a failure there holds the later batch before it goes out.
+            // A batch sharing a topic or admin origin with a row left of the one awaiting its sync
+            // waits for that sync, so a failure there holds the later batch before it goes out.
             if let Some(before) = self
                 .awaiting
                 .take_if(|before| shares_domain(before, &batch))
@@ -163,6 +165,7 @@ impl PublishBatchesOperation {
                 documents,
                 peers,
                 expected,
+                rows: settled_rows(&batch),
             };
             let publish = Effect::Net(NetEffect::DocumentSync(publish));
             self.publishing = Some(batch);
@@ -200,9 +203,11 @@ impl PublishBatchesOperation {
                 (*on == topic && stamped != Some(*lineage))
                     || (origin.is_some() && *waiting == origin && *on != topic)
             });
-            let held = outcome.blocked_topics.contains(&topic)
+            let blocked = outcome.blocked_topics.contains(&topic)
                 || origin.is_some_and(|origin| outcome.blocked_origins.contains(&origin))
                 || waited;
+            // No row is left to bring a settled entry back, so it syncs now.
+            let held = blocked && !batch.stamp(index).settled;
             if !held {
                 kept.push(index);
                 continue;
@@ -217,7 +222,7 @@ impl PublishBatchesOperation {
     }
 
     /// The lineage each entry's topic must still have when it appends: that of a wait on the
-    /// topic, so a successor never lands on a replaced history.
+    /// topic, or else the one the page read, so a successor never lands on a replaced history.
     fn expected(&self, batch: &DrainSubBatch) -> Vec<Option<[u8; 32]>> {
         let waits: Vec<&SyncWait> = (self.waits.iter())
             .chain(&self.out.outcome.sync_waits)
@@ -225,7 +230,7 @@ impl PublishBatchesOperation {
         let expected = |index: usize| {
             let topic = batch.topics.get(index)?;
             let wait = waits.iter().find(|(_, on, _)| on == topic);
-            wait.map(|(.., lineage)| *lineage)
+            wait.map_or(batch.stamp(index).lineage, |(.., lineage)| Some(*lineage))
         };
         (0..batch.record_keys.len()).map(expected).collect()
     }
@@ -284,10 +289,11 @@ impl PublishBatchesOperation {
         match event {
             Some(Event::Net(NetEvent::DocumentSync(DocumentNetEvent::DocumentsPublished {
                 lineages,
+                settled,
                 ..
             }))) => {
-                let batch = appended_on(batch, &lineages);
-                self.out.published.extend(evidence(&batch));
+                let batch = appended_on(batch, &lineages, &settled);
+                self.settled(&batch);
                 self.awaiting = Some(batch);
             }
             Some(Event::Net(NetEvent::DocumentSync(
@@ -296,6 +302,7 @@ impl PublishBatchesOperation {
                     retry_indices,
                     error,
                     lineages,
+                    settled,
                 },
             ))) => {
                 warn!(
@@ -305,7 +312,7 @@ impl PublishBatchesOperation {
                     error = %error,
                     "Partially created local document sync batch"
                 );
-                let batch = appended_on(batch, &lineages);
+                let batch = appended_on(batch, &lineages, &settled);
                 match batch.sync_subset(&retry_indices) {
                     Some(retried) => self.block(retried.ordering_domains()),
                     None => self.block(batch.ordering_domains()),
@@ -316,7 +323,7 @@ impl PublishBatchesOperation {
                 };
                 // Every published entry is in the oplog, but only those no retried entry before
                 // them shares a topic or origin with sync now.
-                self.out.published.extend(evidence(&published));
+                self.settled(&published);
                 let (ready, waiting) = ready_entries(&batch, &published_indices, &retry_indices);
                 if let Some(waiting) = batch.sync_subset(&waiting) {
                     self.block(waiting.ordering_domains());
@@ -352,6 +359,16 @@ impl PublishBatchesOperation {
                 self.block(batch.ordering_domains());
             }
         }
+    }
+
+    /// Keeps the evidence of published records whose row stays, and counts the rows that are gone.
+    fn settled(&mut self, published: &DrainSubBatch) {
+        self.out.published.extend(evidence(published));
+        let keys = published.record_keys.iter().enumerate();
+        let gone = keys.filter(|(index, _)| published.stamp(*index).settled);
+        let gone: Vec<_> = gone.map(|(_, key)| key.clone()).collect();
+        self.out.outcome.deleted += gone.len();
+        self.out.deleted.extend(gone);
     }
 
     fn publish_time(&mut self) {
@@ -395,7 +412,7 @@ impl PublishBatchesOperation {
 /// topic had and its row's digest. A record missing either publishes again on a retry.
 fn evidence(batch: &DrainSubBatch) -> Vec<(Vec<u8>, Publication)> {
     let publication = |index: usize| {
-        let stamp = batch.stamp(index);
+        let stamp = Some(batch.stamp(index)).filter(|stamp| !stamp.settled)?;
         let (lineage, digest) = (stamp.lineage?, stamp.digest?);
         Some(Publication { lineage, digest })
     };
@@ -404,24 +421,68 @@ fn evidence(batch: &DrainSubBatch) -> Vec<(Vec<u8>, Publication)> {
         .collect()
 }
 
+/// The outbox row that may go with the commit of each entry's event. The row of any other entry
+/// still orders the later events of its origin or brings its follow-ups back after a crash.
+fn settled_rows(batch: &DrainSubBatch) -> Vec<Option<SettledRow>> {
+    let row = |(index, key): (usize, &Vec<u8>)| {
+        let plain = batch.origins.get(index).is_some_and(Option::is_none);
+        let digest = batch.stamp(index).digest;
+        let target = batch.targets.get(index).filter(|_| plain)?;
+        let (true, Some(digest)) = (leaves_nothing(target), digest) else {
+            return None;
+        };
+        let key = key.clone().into();
+        Some(SettledRow { key, digest })
+    };
+    batch.record_keys.iter().enumerate().map(row).collect()
+}
+
+/// Whether a published event of `target` leaves this node only its sync to do, which the sync
+/// engine repeats by itself: after a failure until the peers have it, and after a restart.
+fn leaves_nothing(target: &DocumentTarget) -> bool {
+    matches!(
+        target,
+        DocumentTarget::MetadataRegistry { .. }
+            | DocumentTarget::MetadataCreateEvent { .. }
+            | DocumentTarget::MetadataDocumentLifecycle { .. }
+            | DocumentTarget::MetadataGraphLifecycle { .. }
+            | DocumentTarget::PersistentIdMapping { .. }
+            | DocumentTarget::GitRecord { .. }
+    )
+}
+
 /// Binds each entry of `batch` to the lineage its publish found or appended it on, which its
-/// evidence and its finish guard then hold; an unreported lineage is unknown.
-fn appended_on(mut batch: DrainSubBatch, lineages: &[Option<[u8; 32]>]) -> DrainSubBatch {
+/// evidence and its finish guard then hold; an unreported lineage is unknown. The rows at `settled`
+/// are gone.
+fn appended_on(
+    mut batch: DrainSubBatch,
+    lineages: &[Option<[u8; 32]>],
+    settled: &[usize],
+) -> DrainSubBatch {
     batch
         .stamps
         .resize(batch.record_keys.len(), RowStamp::default());
     for (index, stamp) in batch.stamps.iter_mut().enumerate() {
         stamp.lineage = lineages.get(index).copied().flatten();
+        stamp.settled = settled.contains(&index);
     }
     batch
 }
 
-/// Whether two sub-batches hold records of one topic or one admin origin, so their order counts.
+/// Whether an entry of `first` whose row is left shares its topic or admin origin with `second`, so
+/// that its sync decides about both. An entry without a row is in the oplog for good: a failed sync
+/// repeats by itself, and a replaced topic journals the event until it is in the outbox again.
 fn shares_domain(first: &DrainSubBatch, second: &DrainSubBatch) -> bool {
-    let (topics, origins) = first.ordering_domains();
     let (later_topics, later_origins) = second.ordering_domains();
-    topics.iter().any(|topic| later_topics.contains(topic))
-        || origins.iter().any(|origin| later_origins.contains(origin))
+    let mut left = (0..first.record_keys.len()).filter(|index| !first.stamp(*index).settled);
+    left.any(|index| {
+        let origin = first.origins.get(index).copied().flatten();
+        first
+            .topics
+            .get(index)
+            .is_some_and(|topic| later_topics.contains(topic))
+            || origin.is_some_and(|origin| later_origins.contains(&origin))
+    })
 }
 
 /// Splits the entries of `batch` at `published` into those that wait behind no entry at `retried`

@@ -31,16 +31,17 @@ use aruna_core::structs::identity::realm::OidcProviderConfig;
 use aruna_core::structs::storage::backends::NodeBackendsConfig;
 use aruna_core::structs::storage::blob::{Backend, BackendConfig, BlobTimeoutConfig};
 use aruna_core::telemetry::duration_ms;
+use commonstorage::DatabaseKind;
 
 use crate::{PortalConfig, RateLimitSettings, SetupError};
 use applets::{applets_env, check_applets};
 use backends::load_backends_config;
 use env::{
-    assistant_proxy_env, desktop_cors_env, disabled_features_env, event_recording_env,
-    hang_limits_env, load_oidc_providers, load_sync_config, mcp_env, number_env,
-    optional_nonempty_env, optional_public_url, parse_list_env, parse_node_labels, parse_number,
-    persist_policy_env, positive_u64_env, query_image_env, rate_limits_env, registry_url_env,
-    required_nonempty_env, required_var, rocrate_limits_env, search_storage_env,
+    assistant_proxy_env, database_env, desktop_cors_env, disabled_features_env,
+    event_recording_env, hang_limits_env, load_oidc_providers, load_sync_config, mcp_env,
+    number_env, optional_nonempty_env, optional_public_url, parse_list_env, parse_node_labels,
+    parse_number, persist_policy_env, positive_u64_env, query_image_env, rate_limits_env,
+    registry_url_env, required_nonempty_env, required_var, rocrate_limits_env, search_storage_env,
     trusted_proxies_env,
 };
 use https::https_env;
@@ -90,12 +91,16 @@ pub struct Settings {
     pub storage_path: String,
     pub metadata_storage_path: String,
     pub metadata_search_storage: MetadataSearchStorage,
+    /// The database of every store of the node, from `ARUNA_DATABASE`.
+    pub database: DatabaseKind,
     pub fjall_persist_policy: FjallPersistPolicy,
     /// Block cache of the node database, from `ARUNA_FJALL_CACHE_MIB`.
     pub fjall_cache_bytes: u64,
     /// When a database call is reported as slow, from `ARUNA_FJALL_SLOW_CALL_MS`.
     pub fjall_slow_call: Duration,
-    pub sync_storage_path: PathBuf,
+    /// Where an earlier release kept its own document sync database, from
+    /// `DOCUMENT_SYNC_STORAGE_PATH`. Nothing is stored there any more.
+    pub old_sync_path: Option<PathBuf>,
     /// Writable disk directory of unnamed temporary spool files.
     pub spool_path: PathBuf,
     pub blob_root: String,
@@ -197,15 +202,15 @@ pub fn read_settings_from(env: &dyn SettingsEnv) -> Result<Settings, SetupError>
     let metadata_storage_path = optional_nonempty_env(env, "CRAQLE_STORAGE_PATH")?
         .unwrap_or_else(|| format!("{storage_path}/craqle"));
     let metadata_search_storage = search_storage_env(env)?;
+    let database = database_env(env)?;
     let fjall_persist_policy = persist_policy_env(env)?;
     let fjall_cache_mib = positive_u64_env(env, "ARUNA_FJALL_CACHE_MIB", CACHE_BYTES >> 20)?;
     let fjall_cache_bytes = fjall_cache_mib.saturating_mul(1 << 20);
     let slow_call_ms = duration_ms(SLOW_CALL);
     let slow_call_ms = positive_u64_env(env, "ARUNA_FJALL_SLOW_CALL_MS", slow_call_ms)?;
     let fjall_slow_call = Duration::from_millis(slow_call_ms);
-    let sync_storage_path = optional_nonempty_env(env, "DOCUMENT_SYNC_STORAGE_PATH")?
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("{storage_path}/document-sync")));
+    let old_sync_path =
+        optional_nonempty_env(env, "DOCUMENT_SYNC_STORAGE_PATH")?.map(PathBuf::from);
     let document_sync_runtime = load_sync_config(env)?;
     let spool_path = optional_nonempty_env(env, "SPOOL_PATH")?
         .map(PathBuf::from)
@@ -346,10 +351,11 @@ pub fn read_settings_from(env: &dyn SettingsEnv) -> Result<Settings, SetupError>
         storage_path,
         metadata_storage_path,
         metadata_search_storage,
+        database,
         fjall_persist_policy,
         fjall_cache_bytes,
         fjall_slow_call,
-        sync_storage_path,
+        old_sync_path,
         spool_path,
         blob_root,
         blob_backends,

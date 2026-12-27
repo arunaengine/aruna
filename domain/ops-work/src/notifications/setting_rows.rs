@@ -12,7 +12,7 @@ use aruna_core::document::{
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::realm_vault::{SEAL_DRAW_LEN, seal_seed, seal_setting};
 use aruna_core::register::{RegisterError, RegisterStamp};
 use aruna_core::storage_entries::sync_revision_entry;
@@ -346,6 +346,11 @@ impl WriteSettingOperation {
 impl Operation for WriteSettingOperation {
     type Output = Vec<u8>;
     type Error = SettingError;
+
+    /// Each write has a row of its own id, and that id decides between two of one counter.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

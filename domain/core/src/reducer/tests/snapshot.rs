@@ -74,6 +74,7 @@ fn published(
         origin_node_id: node(origin_seed),
         origin_seq: 1,
         observed: AdminDocumentClock::default(),
+        known_clocks: None,
         actor: actor(node(origin_seed)),
         op: AdminDocumentOperation::DistributionPublished {
             snapshot: Box::new(signed),
@@ -107,6 +108,33 @@ fn keeps_highest_snapshot() {
     assert_eq!(head_number(&state), Some(3));
     assert!(state.applied_event_ids.is_empty());
     assert_eq!(state.clock, AdminDocumentClock::default());
+}
+
+// The highest revision of all nodes counts, and two of one number still end the set.
+#[test]
+fn joined_views_agree() {
+    let state = |snapshot: &DistributionSnapshot| {
+        let mut state = AdminDocumentState::new(target());
+        state.apply(&published(1, 1, snapshot.clone(), 1)).unwrap();
+        state
+    };
+    let first = created();
+    let second = settings(&first, true);
+    let third = settings(&second, false);
+    let states = [&first, &second, &third].map(state);
+    assert_eq!(super::joined::joined(&states.each_ref()), states[2]);
+    let other = state(&settings(&first, false));
+    let joined = super::joined::joined(&[&states[1], &other, &states[0]]);
+    assert!(joined.distribution_view().unwrap().conflicted());
+
+    // One node noted the contradiction two revisions later, so its own two do not show it.
+    let event = |seed, snapshot: &DistributionSnapshot| published(seed, 1, snapshot.clone(), 1);
+    let (one, two) = (event(2, &second), event(3, &settings(&first, false)));
+    let mut noted = state(&settings(&third, true));
+    noted.keep_equivocation(&one, &two).unwrap();
+    let joined = super::joined::joined(&[&states[0], &noted]);
+    assert_eq!(joined.distribution_view(), noted.distribution_view());
+    assert!(joined.distribution_view().unwrap().conflicted());
 }
 
 #[test]

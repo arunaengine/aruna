@@ -16,7 +16,7 @@ use aruna_runner::driver::drive;
 use ulid::Ulid;
 
 use crate::convergence::wait_for_convergence;
-use crate::topology::{TestNode, install_replica_config, spawn_replicas, stop_node};
+use crate::topology::{TestNode, install_replica_config, limit_dials, spawn_replicas, stop_node};
 
 #[tokio::test]
 async fn creation_replicates_globally() -> Result<(), Box<dyn std::error::Error>> {
@@ -95,6 +95,7 @@ async fn outage_spares_groups() -> Result<(), Box<dyn std::error::Error>> {
     let realm_id = RealmId([35u8; 32]);
     let (mut nodes, _config) = build_realm_nodes(&realm_id, 3).await?;
     let away = nodes.pop().ok_or("three nodes were built")?;
+    limit_dials(nodes.iter().map(|node| &node.net), away.net.node_id()).await;
     stop_node(&away).await;
     let creator = Actor {
         node_id: nodes[0].net.node_id(),

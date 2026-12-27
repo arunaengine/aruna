@@ -200,6 +200,7 @@ fn deleted_document_skipped() {
         auth: None,
         document_id: Ulid::from_bytes([9; 16]),
         postings: Vec::new(),
+        shards: None,
         stage: DescribeStage::Record,
     };
     assert!(matches!(describe.first(), Ok(Next::Call(IoCall::Child(_)))));
@@ -231,6 +232,7 @@ fn describe_readable(document_id: Ulid) -> DescribeOperation {
         auth: None,
         document_id,
         postings: Vec::new(),
+        shards: None,
         stage: DescribeStage::Readable(record),
     }
 }

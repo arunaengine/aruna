@@ -4,8 +4,9 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::handle::StorageHandle;
-use super::tests::{commit_transaction, start_write_transaction, worker};
-use super::worker::FjallStorage;
+use super::preimage::flush_empty;
+use super::tests::{commit_transaction, database, open_kind, start_write_transaction, worker};
+use super::worker::{FjallStorage, Store};
 use aruna_clock::testing::poll_until;
 use aruna_core::effects::{IterStart, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
@@ -16,8 +17,7 @@ use aruna_core::structs::storage::usage::{
 };
 use aruna_core::types::TxnId;
 use byteview::ByteView;
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, PersistMode};
-use std::path::Path;
+use commonstorage::{Database, DatabaseKind, Durability, KeyspaceOptions};
 use std::time::Duration;
 use tempfile::tempdir;
 
@@ -406,81 +406,85 @@ async fn resume_reads_start() {
     assert_eq!(source_page(&handle, view).await, now);
 }
 
-/// Fills the first journal past Fjall's 64 MB rotation with rows below its compression threshold.
-pub(super) fn seal_journal(db: &OptimisticTxDatabase) {
-    let bulk = db.keyspace(SOURCE, KeyspaceCreateOptions::default).unwrap();
+/// Fills the first log file past its 64 MB limit with rows too short for compression, so that
+/// the database goes on in a second file.
+pub(super) fn seal_journal(db: &Database) {
+    let bulk = db.keyspace(SOURCE, KeyspaceOptions::default()).unwrap();
     for index in 0..17_000_u32 {
-        bulk.inner()
-            .insert(index.to_be_bytes(), [0; 4_000])
-            .unwrap();
+        bulk.insert(index.to_be_bytes(), [0_u8; 4_000]).unwrap();
     }
-    db.persist(PersistMode::SyncAll).unwrap();
-    bulk.inner().rotate_memtable_and_wait().unwrap();
+    db.sync(Durability::SyncAll).unwrap();
+    bulk.flush().unwrap();
+    assert!(db.journal_files() > 1, "the first log file is still held");
 }
 
-/// Waits until Fjall deletes the first journal in `dir`.
-pub(super) async fn first_dropped(dir: &Path) {
-    let gone = async || (!dir.join("0.jnl").exists()).then_some(());
+/// Waits until the database deletes all log files but the last.
+pub(super) async fn first_dropped(db: &Database) {
+    let gone = async || (db.journal_files() == 1).then_some(());
     let dropped = poll_until(Duration::from_secs(120), gone).await;
-    assert!(dropped.is_some(), "the first journal is never deleted");
+    assert!(dropped.is_some(), "the first log file is never deleted");
 }
 
-/// Clearing kept values that a sealed journal holds lets Fjall delete that journal.
+/// Clearing kept values that a full log file holds lets the database delete that file.
 #[tokio::test]
 async fn clear_drops_journals() {
     let dir = tempdir().unwrap();
     let (handle, _receivers) = StorageHandle::new();
     let storage = worker(&dir, &handle);
     let kept = storage.store.resolve_keyspace(USAGE_PREIMAGE_KEYSPACE);
-    kept.unwrap().inner().insert("kept", "row").unwrap();
+    kept.unwrap().insert("kept", "row").unwrap();
     seal_journal(&storage.store.db);
     storage.clear_preimages().unwrap();
-    first_dropped(dir.path()).await;
+    first_dropped(&storage.store.db).await;
 }
 
-/// A restart replays a clear of the kept values from a sealed journal; once they flush, Fjall
-/// deletes that journal instead of keeping it and every later one.
+/// Kept values that only the log holds are flushed at open, so they hold no log file.
+#[tokio::test]
+async fn open_flushes_kept() {
+    let dir = tempdir().unwrap();
+    let store = Store::new(database(DatabaseKind::Fjall, dir.path()));
+    let kept = store.resolve_keyspace(USAGE_PREIMAGE_KEYSPACE);
+    kept.unwrap().insert("kept", "row").unwrap();
+    seal_journal(&store.db);
+    flush_empty(&store);
+    first_dropped(&store.db).await;
+}
+
+/// A restart replays a clear of the kept values from a full log file and still lets the database
+/// delete that file.
 #[tokio::test]
 async fn restart_drops_journals() {
     let dir = tempdir().unwrap();
     {
-        let db = OptimisticTxDatabase::builder(dir.path())
-            .manual_journal_persist(true)
-            .open()
-            .unwrap();
-        let open = |name| db.keyspace(name, KeyspaceCreateOptions::default).unwrap();
-        open(USAGE_PREIMAGE_KEYSPACE).inner().clear().unwrap();
-        // An unflushed row keeps the first journal until the restart.
-        open(SPACE).inner().insert("pending", "row").unwrap();
+        let db = database(DatabaseKind::Fjall, dir.path());
+        let open = |name| db.keyspace(name, KeyspaceOptions::default()).unwrap();
+        open(USAGE_PREIMAGE_KEYSPACE).clear().unwrap();
+        // An unflushed row keeps the first log file until the restart.
+        open(SPACE).insert("pending", "row").unwrap();
         seal_journal(&db);
-        assert!(dir.path().join("1.jnl").exists());
     }
-    let handle = FjallStorage::open(dir.path().to_str().unwrap()).unwrap();
-    first_dropped(dir.path()).await;
+    let handle = open_kind(DatabaseKind::Fjall, dir.path());
+    first_dropped(&handle.database().unwrap()).await;
     handle.close().await;
 }
 
-/// A restart replays the rows of a keyspace that compaction left older than a sealed journal,
-/// so Fjall deletes that journal once they flush again.
+/// A restart replays the rows of a keyspace that compaction left older than a full log file, so
+/// the database deletes that file once they flush again.
 #[tokio::test]
 async fn restart_heals_compaction() {
     let dir = tempdir().unwrap();
     {
-        let db = OptimisticTxDatabase::builder(dir.path())
-            .manual_journal_persist(true)
-            .open()
-            .unwrap();
-        let open = |name| db.keyspace(name, KeyspaceCreateOptions::default).unwrap();
+        let db = database(DatabaseKind::Fjall, dir.path());
+        let open = |name| db.keyspace(name, KeyspaceOptions::default()).unwrap();
         let drained = open("drained");
-        drained.inner().insert("older", "row").unwrap();
-        drained.inner().insert("newer", "row").unwrap();
-        drained.inner().remove("newer").unwrap();
-        open(SPACE).inner().insert("pending", "row").unwrap();
+        drained.insert("older", "row").unwrap();
+        drained.insert("newer", "row").unwrap();
+        drained.remove("newer").unwrap();
+        open(SPACE).insert("pending", "row").unwrap();
         seal_journal(&db);
-        drained.inner().rotate_memtable_and_wait().unwrap();
-        drained.inner().major_compact().unwrap();
+        drained.compact().unwrap();
     }
-    let handle = FjallStorage::open(dir.path().to_str().unwrap()).unwrap();
-    first_dropped(dir.path()).await;
+    let handle = open_kind(DatabaseKind::Fjall, dir.path());
+    first_dropped(&handle.database().unwrap()).await;
     handle.close().await;
 }

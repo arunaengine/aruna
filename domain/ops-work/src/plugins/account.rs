@@ -207,17 +207,20 @@ impl EnsureRole {
 
 /// Makes one settled install's account and role match its record again; answers whether it
 /// changed anything. An administrator's deactivation stands: repair restores only what the
-/// install stopped.
+/// install stopped. It makes a missing account only where its history is here.
 #[derive(Debug, PartialEq)]
 pub struct RepairAccount {
     provision: Provision,
+    history: PrerequisitesHeld,
     phase: RepairPhase,
 }
 
 #[derive(Debug, PartialEq)]
 enum RepairPhase {
     Checking,
-    ReadingUser,
+    AwaitingHistory,
+    /// Reading the account, and whether its history was here before.
+    ReadingUser(bool),
     Provisioning,
 }
 
@@ -238,15 +241,23 @@ impl Operation for RepairAccount {
                 if (result.child::<Vec<Prerequisite>, AccountError>()?).is_ok() {
                     return Ok(Next::Done(false));
                 }
-                self.phase = RepairPhase::ReadingUser;
+                self.phase = RepairPhase::AwaitingHistory;
+                let history = PrerequisitesHeld(std::mem::take(&mut self.history.0));
+                Ok(Next::Call(IoCall::child(history)))
+            }
+            RepairPhase::AwaitingHistory => {
+                let held = result.child::<bool, AccountError>()?;
+                let held = held.map_err(StepError::at("account"))?;
+                self.phase = RepairPhase::ReadingUser(held);
                 let account = self.provision.change.identity.account;
                 Ok(Next::Call(read_user_call(account)))
             }
-            RepairPhase::ReadingUser => {
+            RepairPhase::ReadingUser(held) => {
                 let user = read_user_result(result)
                     .map_err(AccountError::from)
                     .map_err(StepError::at("account"))?;
-                if user.as_ref().is_some_and(User::off_by_hand) {
+                // Read after the history, so an account that came with it counts as it is.
+                if user.as_ref().map_or(!held, User::off_by_hand) {
                     return Ok(Next::Done(false));
                 }
                 self.phase = RepairPhase::Provisioning;
@@ -269,6 +280,7 @@ impl RepairAccount {
         let paths = role_paths(&parse_grants(&install.grants));
         Self {
             provision: Provision::new(change, &install.plugin, paths),
+            history: PrerequisitesHeld::new(install),
             phase: RepairPhase::Checking,
         }
     }

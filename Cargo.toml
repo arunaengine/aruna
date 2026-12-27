@@ -167,10 +167,15 @@ chacha20poly1305 = "0.11.0"
 chrono = { version = "0.4.46", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 cmac = "0.8.0"
-# Pinned to craqle 0.3.2 main (search fixes) and Irokle 0.3.2; resolves the irokle below.
-craqle = { git = "https://github.com/arunaengine/craqle", rev = "ad2cb3fee05fcba00508a8dab6c9a0e027d0c7de", features = [
+commonstorage = { git = "https://github.com/arunaengine/commonstorage", rev = "5a6b66406dfa4e3926ef43f42edf46dc8fa3007c", features = [
+    "fjall",
+    "sqlite",
+] }
+# Pinned to an unreleased commit that stores graphs in a shared database; resolves the irokle below.
+craqle = { git = "https://github.com/arunaengine/craqle", rev = "86797447ef80d3ff2dd97576e73cfe931c4a8624", features = [
     "iroh",
     "shacl-core",
+    "sqlite",
 ] }
 crc-fast = "1.10.0"
 croner = { version = "5.0.2", default-features = false, features = ["chrono"] }
@@ -185,7 +190,6 @@ dbus-secret-service-keyring-store = { version = "1.1.0", features = [
 dirs = "7.0.0"
 dotenvy = "0.15.7"
 ed25519-dalek = { version = "3.0.0", features = ["pem"] }
-fjall = "3.1.13"
 flate2 = "1.1.11"
 futures = "0.3.34"
 futures-core = "0.3.34"
@@ -222,9 +226,10 @@ iceberg-datafusion = "0.11.0"
 ipnet = "2.12.3"
 iroh = "1.7.0"
 # Pinned to the exact revision craqle uses so one irokle crate is resolved.
-irokle = { git = "https://github.com/arunaengine/irokle.git", rev = "f40f2467e970a30f341604d4abb8b0bebaf919f5", features = [
+irokle = { git = "https://github.com/arunaengine/irokle.git", rev = "8f3259b05c4f2bd621aa1a815076065e4ab399ba", features = [
     "fjall",
     "iroh",
+    "sqlite",
 ] }
 iroh-io = "0.6.2"
 jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
@@ -428,6 +433,8 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.chacha20poly1305]
 opt-level = 2
+[profile.dev.package.commonstorage]
+opt-level = 2
 [profile.dev.package.curve25519-dalek]
 opt-level = 2
 [profile.dev.package.ed25519-dalek]
@@ -435,6 +442,8 @@ opt-level = 2
 [profile.dev.package.fjall]
 opt-level = 2
 [profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.libsqlite3-sys]
 opt-level = 2
 [profile.dev.package.lsm-tree]
 opt-level = 2

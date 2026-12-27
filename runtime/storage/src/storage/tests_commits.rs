@@ -5,16 +5,19 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use aruna_core::effects::{StorageEffect, StoragePriority};
+use aruna_core::effects::StorageEffect;
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
+use aruna_core::keyspaces::USAGE_STATS_KEYSPACE;
+use aruna_core::structs::storage::usage::{UsageCounters, UsageDelta};
+use byteview::ByteView;
+use commonstorage::{DatabaseKind, Error, ErrorKind, Failure};
 use tempfile::tempdir;
 use ulid::Ulid;
 
 use super::handle::{EffectHandle, StorageHandle, StorageReceivers};
-use super::persistence::{FjallPersistPolicy, probe};
-use super::records::run_read;
-use super::tests::{poll_queued, worker};
+use super::persistence::FjallPersistPolicy;
+use super::tests::{every_kind, poll_queued, worker, worker_on};
 use super::worker::{FjallStorage, SlowQueueAggregator};
 
 const SPACE: &str = "grouped";
@@ -92,9 +95,13 @@ fn committed(event: Event) -> u64 {
 // own answer, and a commit that lost a conflict to an earlier one of the group says so.
 #[tokio::test]
 async fn waiting_commits_group() {
+    every_kind(group_commits).await;
+}
+
+async fn group_commits(kind: DatabaseKind) {
     let dir = tempdir().unwrap();
     let (handle, receivers) = StorageHandle::new();
-    let mut storage = worker(&dir, &handle);
+    let mut storage = worker_on(kind, &dir, &handle);
     storage.persist_policy = FjallPersistPolicy::SyncAll;
     let node = (&handle, &receivers);
     let mut txns = Vec::new();
@@ -110,11 +117,11 @@ async fn waiting_commits_group() {
     let seen = queue(&handle, read("first", None)).await;
     let second = commit(&handle, txns[1]).await;
     let lost = commit(&handle, txns[2]).await;
-    let syncs = probe::CALLS.get();
+    let syncs = storage.store.db.sync_count();
     let rest = storage.commit_waiting(waiting(&receivers), &mut SlowQueueAggregator::default());
-    assert_eq!(probe::CALLS.get() - syncs, 1, "the group shares one sync");
+    let shared = storage.store.db.sync_count() - syncs;
+    assert_eq!(shared, 1, "the group is one commit");
     assert_eq!(rest.len(), 1);
-    assert!(storage.unsynced.is_none());
     assert_eq!(committed(first.await), 1);
     assert_eq!(committed(second.await), 2);
     assert_eq!(
@@ -150,52 +157,16 @@ async fn bulk_commits_group() {
     let seen = queue(&bulk, read("first", None)).await;
     let second = commit(&bulk, txns[1]).await;
     let opener = receivers.bulk.try_recv().expect("the first commit waits");
-    let syncs = probe::CALLS.get();
+    let syncs = storage.store.db.sync_count();
     storage.serve_bulk_commit(&receivers, opener, &mut SlowQueueAggregator::default());
-    assert_eq!(probe::CALLS.get() - syncs, 1, "the group shares one sync");
+    let shared = storage.store.db.sync_count() - syncs;
+    assert_eq!(shared, 1, "the group is one commit");
     assert_eq!(committed(first.await), 1);
     assert_eq!(committed(second.await), 2);
     assert!(matches!(
         seen.await,
         Event::Storage(StorageEvent::ReadResult { value: Some(_), .. })
     ));
-}
-
-// A read that waits in its pool while a group commits sees none of the group, whose disk sync
-// comes last.
-#[tokio::test]
-async fn pooled_read_precedes() {
-    let dir = tempdir().unwrap();
-    let (handle, receivers) = StorageHandle::new();
-    let mut storage = worker(&dir, &handle);
-    storage.persist_policy = FjallPersistPolicy::SyncAll;
-    let (pool, held) = crossfire::mpmc::bounded_blocking(1);
-    storage.read_pool = pool;
-    let node = (&handle, &receivers);
-    let txns = [
-        begin(&mut storage, node).await,
-        begin(&mut storage, node).await,
-    ];
-    run(&mut storage, node, write("first", txns[0])).await;
-    let _seen = queue(&handle, read("first", None)).await;
-    let mut slow_queue = SlowQueueAggregator::default();
-    for item in waiting(&receivers) {
-        storage.forward_read((item, None), StoragePriority::Foreground, &mut slow_queue);
-    }
-    let answers = [
-        commit(&handle, txns[0]).await,
-        commit(&handle, txns[1]).await,
-    ];
-    storage.commit_waiting(waiting(&receivers), &mut slow_queue);
-    let ((effect, ..), txn) = held.recv().unwrap();
-    let row = run_read(&storage.store, txn.as_ref(), effect);
-    assert!(
-        matches!(row, StorageEvent::ReadResult { value: None, .. }),
-        "the read shows a commit from before its sync: {row:?}"
-    );
-    for answer in answers {
-        committed(answer.await);
-    }
 }
 
 // The end of a read transaction joins no group, so it causes no sync and fails with none.
@@ -226,12 +197,16 @@ async fn reads_skip_group() {
     }
 }
 
-// Nobody hears of a commit whose shared sync failed.
+// Every member of a commit with an unknown outcome hears that it is unknown.
 #[tokio::test]
 async fn failed_sync_refuses() {
+    every_kind(fail_sync).await;
+}
+
+async fn fail_sync(kind: DatabaseKind) {
     let dir = tempdir().unwrap();
     let (handle, receivers) = StorageHandle::new();
-    let mut storage = worker(&dir, &handle);
+    let mut storage = worker_on(kind, &dir, &handle);
     storage.persist_policy = FjallPersistPolicy::SyncAll;
     let node = (&handle, &receivers);
     let txns = [
@@ -244,9 +219,10 @@ async fn failed_sync_refuses() {
         commit(&handle, txns[0]).await,
         commit(&handle, txns[1]).await,
     ];
-    probe::REFUSED.set(true);
+    let refused = Error::new(ErrorKind::Io, "refused by the test");
+    storage.store.db.fail_next(Failure::AfterChange, refused);
     let rest = storage.commit_waiting(waiting(&receivers), &mut SlowQueueAggregator::default());
-    assert!(rest.is_empty() && !probe::REFUSED.get());
+    assert!(rest.is_empty());
     for answer in answers {
         let error = StorageError::CommitFailed;
         assert_eq!(answer.await, Event::Storage(StorageEvent::Error { error }));
@@ -256,9 +232,13 @@ async fn failed_sync_refuses() {
 // A commit never overtakes an effect of its own transaction that waits before it.
 #[tokio::test]
 async fn commit_follows_writes() {
+    every_kind(commit_after_write).await;
+}
+
+async fn commit_after_write(kind: DatabaseKind) {
     let dir = tempdir().unwrap();
     let (handle, receivers) = StorageHandle::new();
-    let mut storage = worker(&dir, &handle);
+    let mut storage = worker_on(kind, &dir, &handle);
     storage.persist_policy = FjallPersistPolicy::SyncAll;
     let node = (&handle, &receivers);
     let own = begin(&mut storage, node).await;
@@ -281,12 +261,18 @@ async fn commit_follows_writes() {
     ));
 }
 
-// Buffered commits do not wait for the disk, so nothing is reordered for them.
+// Commits join under every policy, since one commit costs less than many.
 #[tokio::test]
-async fn buffered_keeps_order() {
+async fn every_policy_joins() {
+    every_kind(async |kind| join_commits(kind, FjallPersistPolicy::Buffer).await).await;
+    join_commits(DatabaseKind::Memory, FjallPersistPolicy::SyncAll).await;
+}
+
+async fn join_commits(kind: DatabaseKind, policy: FjallPersistPolicy) {
     let dir = tempdir().unwrap();
     let (handle, receivers) = StorageHandle::new();
-    let mut storage = worker(&dir, &handle);
+    let mut storage = worker_on(kind, &dir, &handle);
+    storage.persist_policy = policy;
     let node = (&handle, &receivers);
     let txns = [
         begin(&mut storage, node).await,
@@ -297,9 +283,76 @@ async fn buffered_keeps_order() {
         commit(&handle, txns[1]).await,
     ];
     let rest = storage.commit_waiting(waiting(&receivers), &mut SlowQueueAggregator::default());
-    assert_eq!(rest.len(), 2);
-    serve(&mut storage, rest);
+    assert!(rest.is_empty());
     for answer in answers {
         committed(answer.await);
     }
+}
+
+// Two uploads that both read a quota counter never both pass, and changes that nobody read add up
+// in their order, each clamped on its own.
+#[tokio::test]
+async fn counters_join_ordered() {
+    every_kind(join_counters).await;
+}
+
+async fn join_counters(kind: DatabaseKind) {
+    let dir = tempdir().unwrap();
+    let (handle, receivers) = StorageHandle::new();
+    let mut storage = worker_on(kind, &dir, &handle);
+    let node = (&handle, &receivers);
+    let key = ByteView::from(&b"group"[..]);
+    let change = |txn_id, bytes| StorageEffect::AddUsage {
+        key_space: USAGE_STATS_KEYSPACE,
+        deltas: vec![(
+            key.clone(),
+            UsageDelta {
+                logical_bytes: bytes,
+                ..UsageDelta::default()
+            },
+        )],
+        buckets: Vec::new(),
+        txn_id,
+    };
+    let counter = |txn_id| StorageEffect::Read {
+        key_space: USAGE_STATS_KEYSPACE,
+        key: key.clone(),
+        txn_id,
+    };
+    let mut txns = Vec::new();
+    for _ in 0..4 {
+        txns.push(begin(&mut storage, node).await);
+    }
+    // The first two read the quota counter as an upload does; the others only change it.
+    run(&mut storage, node, counter(Some(txns[0]))).await;
+    run(&mut storage, node, counter(Some(txns[1]))).await;
+    for (txn_id, bytes) in txns.iter().zip([8, 8, -20, 5]) {
+        run(&mut storage, node, change(*txn_id, bytes)).await;
+    }
+    let mut answers = Vec::new();
+    for txn_id in &txns {
+        answers.push(commit(&handle, *txn_id).await);
+    }
+    let rest = storage.commit_waiting(waiting(&receivers), &mut SlowQueueAggregator::default());
+    assert!(rest.is_empty());
+    let mut outcomes = Vec::new();
+    for answer in answers {
+        outcomes.push(answer.await);
+    }
+    let lost = StorageError::TransactionConflict;
+    assert_eq!(
+        outcomes.remove(1),
+        Event::Storage(StorageEvent::Error { error: lost })
+    );
+    for outcome in outcomes {
+        committed(outcome);
+    }
+    let StorageEvent::ReadResult {
+        value: Some(row), ..
+    } = run(&mut storage, node, counter(None)).await
+    else {
+        panic!("the counter is stored");
+    };
+    // 8, then 20 less stops at zero, then 5 more; one sum would have stopped at zero.
+    assert_eq!(UsageCounters::from_bytes(&row).unwrap().logical_bytes, 5);
 }

@@ -15,7 +15,7 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     BLOB_LOCATIONS_KEYSPACE, NODE_STATE_KEYSPACE, PATHS_INDEX_KEYSPACE, S3_BUCKET_KEYSPACE,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::read_row;
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
@@ -94,6 +94,11 @@ enum RefreshState {
 impl Operation for RefreshHoldersOperation {
     type Output = usize;
     type Error = RefreshHoldersError;
+
+    /// Only the refresh timer writes the cursor, and a lost step repeats a page.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> RefreshTurn {
         let reset = Effect::Task(TaskEffect::ResetTimer {

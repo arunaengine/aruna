@@ -43,14 +43,14 @@ pub struct ResolvedBinding {
     pub bucket: BucketId,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum HandleState {
     Bound(BindingTuple),
     Conflicted(BTreeSet<BindingTuple>),
 }
 
 /// The derived two-way index over the immutable binding set.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct BindingDirectory {
     by_handle: HashMap<PlacementHandle, HandleState>,
     by_tuple: HashMap<BindingTuple, BTreeSet<PlacementHandle>>,

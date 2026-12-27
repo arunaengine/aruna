@@ -9,16 +9,15 @@ use aruna_core::effects::Effect;
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::{
-    EVENT_LOG_KEYSPACE, METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
-};
+use aruna_core::keyspaces::{METADATA_INDEX_KEYSPACE, PENDING_PROJECTION_KEYSPACE};
 use aruna_core::metadata::MetadataEventRecord;
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::reducer::placement::overlay_placement;
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::rows::{PrefixPages, values};
 use aruna_core::storage_entries::{
-    conflict_write_entries, pending_projection_target, reducer_state_entry, stale_conflict_deletes,
+    conflict_write_entries, logged_event_reads, logged_event_value, pending_projection_target,
+    reducer_state_entry, stale_conflict_deletes,
 };
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
@@ -49,6 +48,7 @@ use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
 };
 use crate::sync::shard_placement::schedule_revalidation;
+use aruna_core::placement::fence::write_generation;
 use aruna_core::placement::target_placement_ref;
 use aruna_core::placement::transition::{TransitionRequest, expansion_buckets, plan_transition};
 
@@ -298,10 +298,37 @@ pub enum RealmPlacementMutation {
         transition_id: Ulid,
         bucket: u32,
         reported_by: NodeId,
+        /// The encoded `DrainLimit`; `None` from a node without the topic.
+        limit: Option<Vec<u8>>,
+        /// The write generation of the bucket that the node closed for documents before it read
+        /// `limit`. It stays on the node.
+        generation: Option<u64>,
     },
 }
 
 impl RealmPlacementMutation {
+    /// Whether the bucket of a drain report was activated again since its node closed it. A change
+    /// accepted after that may lie behind the reported limit.
+    fn is_outrun(&self, document: &RealmConfigDocument) -> bool {
+        let Self::ReportDrained {
+            transition_id,
+            bucket,
+            generation,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let transition = document.transition(transition_id);
+        transition.is_some_and(|transition| {
+            let placement = PlacementRef {
+                strategy_id: transition.plan.strategy_id,
+                shard: *bucket,
+            };
+            write_generation(document, &placement) != *generation
+        })
+    }
+
     /// The replicated operation this mutation reduces to. An attribute edit is
     /// resolved against the current entry here, so peers replay the whole entry
     /// rather than a partial change against their own copy.
@@ -424,6 +451,20 @@ impl RealmPlacementMutation {
                 transition_id,
                 bucket,
                 reported_by,
+                limit: Some(limit),
+                ..
+            } => AdminDocumentOperation::TransitionDrainCounted {
+                transition_id: *transition_id,
+                bucket: *bucket,
+                reported_by: *reported_by,
+                limit: limit.clone(),
+            },
+            Self::ReportDrained {
+                transition_id,
+                bucket,
+                reported_by,
+                limit: None,
+                ..
             } => AdminDocumentOperation::TransitionDrainReported {
                 transition_id: *transition_id,
                 bucket: *bucket,
@@ -481,6 +522,7 @@ impl RealmPlacementMutation {
                 transition_id,
                 bucket,
                 reported_by,
+                ..
             } => bucket_plan(document, transition_id, *bucket).is_some_and(|plan| {
                 *reported_by == actor.node_id
                     && plan.old_holders.contains(reported_by)
@@ -805,7 +847,7 @@ struct PlacementWrite {
     stage: Stage,
     check: Option<StrategyRemovalCheck>,
     pages: Option<PrefixPages>,
-    pending: Option<Vec<Key>>,
+    pending: Option<Vec<(Ulid, Ulid)>>,
     document: Option<RealmConfigDocument>,
     deletes: Vec<(KeySpace, Key)>,
     now_ms: u64,
@@ -910,6 +952,12 @@ impl PlacementWrite {
             ));
         }
         let mut document = RealmConfigDocument::from_bytes(&document_value)?;
+        // Checked before the batch applies, since nothing can be written between its steps.
+        if (self.mutations.iter()).any(|mutation| mutation.is_outrun(&document)) {
+            return Err(MutatePlacementError::InvalidInput(
+                "a bucket was activated again since its former holder closed it".to_string(),
+            ));
+        }
 
         let target = self.admin_target();
         let previous_reducer_state = reducer_state_value
@@ -950,7 +998,7 @@ impl PlacementWrite {
             let admin_event = reducer_state.apply_operation(
                 &self.actor,
                 mutation.admin_operation(&document)?,
-                self.ids.mint(self.now_ms),
+                self.ids.mint_event(self.now_ms),
             )?;
             overlay_placement(&mut document, &reducer_state, self.now_ms);
             admin_events.push(admin_event);
@@ -1106,32 +1154,37 @@ impl PlacementWrite {
                 false => Ok(Next::Call(self.pages()?.call())),
             };
         }
-        let keys: Vec<Key> = rows.into_iter().map(|(key, _)| key).collect();
-        let reads = (keys.iter())
-            .map(|key| (EVENT_LOG_KEYSPACE, key.clone()))
+        let mut targets = Vec::with_capacity(rows.len());
+        for (key, _) in rows {
+            let Some(target) = pending_projection_target(&key) else {
+                return Err(self.referenced()?);
+            };
+            targets.push(target);
+        }
+        let reads = (targets.iter())
+            .flat_map(|(document_id, event_id)| logged_event_reads(*document_id, *event_id))
             .collect();
-        self.pending = Some(keys);
+        self.pending = Some(targets);
         self.stage = Stage::PendingEvents;
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
     fn pending_events(&mut self, values: Vec<Option<Value>>) -> PlacementTurn {
         let strategy_id = self.check()?.strategy_id;
-        let keys = self
+        let targets = self
             .pending
             .take()
             .ok_or(MutatePlacementError::NotFinished)?;
-        for (key, value) in keys.into_iter().zip(values) {
-            let Some(value) = value else {
+        let mut values = values.into_iter();
+        for (document_id, event_id) in targets {
+            let Some(value) = logged_event_value(event_id, &mut values) else {
                 return Err(self.referenced()?);
             };
             let Ok(event) = postcard::from_bytes::<MetadataEventRecord>(&value) else {
                 return Err(self.referenced()?);
             };
             let valid_target =
-                pending_projection_target(key.as_ref()).is_some_and(|(document_id, event_id)| {
-                    event.record.document_id == document_id && event.event_id == event_id
-                });
+                event.record.document_id == document_id && event.event_id == event_id;
             if !valid_target || self.reference_matches(&event.record, strategy_id) {
                 return Err(self.referenced()?);
             }

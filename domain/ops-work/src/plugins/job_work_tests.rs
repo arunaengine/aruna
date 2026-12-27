@@ -145,6 +145,7 @@ async fn refused_work_dropped() {
 mod operations {
     use aruna_core::install_work::{index_key, open_key, task_key};
     use aruna_core::structs::execution::job::local::JobRecord;
+    use aruna_ops_identity::document_repository::GetConfigError;
     use serde_json::json;
 
     use super::*;
@@ -274,22 +275,27 @@ mod operations {
         assert!(is_child(&settle.next(scanned(&[row()]))));
         assert_eq!(settle.next(reconciled(None)), Ok(Next::Done(0)));
         // One that no call waits for any more goes, so it does not show as queued for good.
-        let late = row().work_id.timestamp_ms() + RESERVED_LEFT_MS;
+        let old = [row()];
+        let late = old[0].work_id.timestamp_ms() + RESERVED_LEFT_MS;
         let mut settle = SettleWork::new(late);
         settle.first().unwrap();
-        assert!(is_child(&settle.next(scanned(&[row()]))));
+        assert!(is_child(&settle.next(scanned(&old))));
         assert!(is_child(&settle.next(reconciled(None))));
         let dropped = child_result(Ok::<_, StoreError>(true));
         assert_eq!(settle.next(dropped), Ok(Next::Done(0)));
         // A run that is at work may have taken it up again just now.
         let mut settle = SettleWork::new(late).beside([fixtures::install().install_id]);
         settle.first().unwrap();
-        assert!(is_child(&settle.next(scanned(&[row()]))));
+        assert!(is_child(&settle.next(scanned(&old))));
         assert_eq!(settle.next(reconciled(None)), Ok(Next::Done(0)));
     }
 
     fn deleted() -> IoResult {
-        child_result(Ok::<(), StoreError>(()))
+        child_result(Ok::<_, IoError>(true))
+    }
+
+    fn listed(config: RealmConfigDocument) -> IoResult {
+        child_result(Ok::<_, GetConfigError>(config))
     }
 
     fn task_row() -> WorkRow {
@@ -341,6 +347,7 @@ mod operations {
         let mut retire = RetireWork::new(&config, 5);
         retire.first().unwrap();
         assert!(is_child(&retire.next(scanned(&[task]))));
+        assert!(is_child(&retire.next(listed(config))));
         assert_eq!(retire.next(deleted()), Ok(Next::Done(0)));
     }
 
@@ -356,13 +363,23 @@ mod operations {
             key_of(&task),
             task_key(ids.0, ids.1),
         ];
-        let keys = keys.map(|key| (PLUGIN_WORK_KEYSPACE, key));
-        let delete = Next::Call(IoCall::child(delete_rows(keys.into())));
+        let seen = encoded(&task);
+        let delete = HeldChange {
+            held: vec![(
+                PLUGIN_WORK_KEYSPACE,
+                keys[2].clone().into(),
+                Some(seen.into()),
+            )],
+            deletes: keys.map(|key| (PLUGIN_WORK_KEYSPACE, key.into())).into(),
+            writes: Vec::new(),
+        };
+        let delete = Next::Call(delete.into_call());
         let mut config = fixtures::config(&fixtures::install(), json!({}));
         config.installs.clear();
         let mut retire = RetireWork::new(&config, 5);
         retire.first().unwrap();
-        assert_eq!(retire.next(scanned(&[task])), Ok(delete));
+        assert!(is_child(&retire.next(scanned(&[task]))));
+        assert_eq!(retire.next(listed(config)), Ok(delete));
         assert_eq!(retire.next(deleted()), Ok(Next::Done(1)));
     }
 
@@ -382,6 +399,7 @@ mod operations {
         let mut retire = RetireWork::new(&config, 5);
         retire.first().unwrap();
         assert!(is_child(&retire.next(scanned(&[dispatched()]))));
+        assert!(is_child(&retire.next(listed(config))));
         assert!(is_child(&retire.next(no_record())));
         assert_eq!(retire.next(deleted()), Ok(Next::Done(1)));
     }
@@ -394,6 +412,7 @@ mod operations {
         retire.phase = RetirePhase::Cancel(
             Box::new(RetiredRow {
                 key: key_of(&dispatched()),
+                seen: encoded(&dispatched()).to_vec(),
                 install_id: fixtures::install().install_id,
                 row: dispatched(),
             }),

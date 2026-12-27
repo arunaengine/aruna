@@ -56,6 +56,7 @@ use crate::search::{BucketPage, ObjectKeyMatch, SearchNodePage};
 use crate::structs::storage::release::{HolderAnswer, HolderAsk};
 
 use crate::metadata::AuthToken;
+use crate::placement::cover::ShardSet;
 
 pub const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 const AUDIT_FRAME_OVERHEAD: usize = 256;
@@ -208,7 +209,6 @@ pub enum MetadataTransportMessage {
         auth_token: Option<AuthToken>,
         group_id: GroupId,
         document_path: String,
-        config_digest: [u8; 32],
     },
     ForwardedPathLookup {
         result: Result<Vec<MetadataPathCandidate>, MetadataReadError>,
@@ -220,7 +220,6 @@ pub enum MetadataTransportMessage {
         auth_token: Option<AuthToken>,
         group_id: GroupId,
         document_path: String,
-        config_digest: [u8; 32],
     },
     ForwardedPathResolution {
         result: Result<Box<MetadataPathResolution>, MetadataReadError>,
@@ -814,6 +813,67 @@ pub enum MetadataTransportMessage {
         record: Box<JobRecordFrame>,
         attached: Vec<JobRecordFrame>,
     },
+    /// A read of the documents in `shards` only. The node answers for the shards it serves by its
+    /// own config and names the others, so the sender asks another holder for them.
+    ReadShards {
+        shards: ShardSet,
+        /// One encoded read; kept as bytes so that a frame cannot nest reads without end.
+        request: Vec<u8>,
+    },
+    ShardsRead {
+        refused: ShardSet,
+        /// The encoded answer of the read.
+        answer: Vec<u8>,
+    },
+    /// A page of the documents the caller may read, sent inside `ReadShards`.
+    ListDocuments {
+        auth_token: Option<AuthToken>,
+        request: Box<crate::metadata::api::DocumentPageRequest>,
+    },
+    ListedDocuments {
+        result: Result<Box<crate::metadata::api::DocumentNodePage>, MetadataReadError>,
+    },
+    /// The summaries of documents the asked node just listed for the caller.
+    SummarizeDocuments {
+        auth_token: Option<AuthToken>,
+        documents: Vec<Ulid>,
+    },
+    /// One summary per document in order; none for one the caller may not read or that is not
+    /// ready on the node.
+    DocumentSummaries {
+        result: Result<Vec<Option<String>>, MetadataReadError>,
+    },
+    /// A page of the documents anyone may read, sent inside `ReadShards`.
+    ListPublic {
+        request: crate::metadata::api::PublicPageRequest,
+    },
+    ListedPublic {
+        result: Result<Box<crate::metadata::api::PublicNodePage>, MetadataReadError>,
+    },
+    /// The number of live documents, with `group_id` those of one group by purpose. Only realm
+    /// infrastructure nodes ask, since the count ignores the rights of a caller.
+    CountDocuments {
+        group_id: Option<GroupId>,
+    },
+    CountedDocuments {
+        result: Result<crate::metadata::api::DocumentCounts, MetadataReadError>,
+    },
+    /// A page of the documents that name an IRI, sent inside `ReadShards`.
+    ListReferences {
+        auth_token: Option<AuthToken>,
+        request: Box<crate::metadata::api::ReferencePageRequest>,
+    },
+    ListedReferences {
+        result: Result<Box<crate::metadata::api::MetadataReferencesExecution>, MetadataReadError>,
+    },
+    /// The registry record of one document, sent inside `ReadShards`. Only realm infrastructure
+    /// nodes ask, and they check the rights of their caller themselves.
+    ReadRecord {
+        document_id: Ulid,
+    },
+    RecordRead {
+        result: Result<Option<Box<MetadataRegistryRecord>>, MetadataReadError>,
+    },
     /// The faults for which a holder refused the crate of a forwarded create or update.
     ForwardedValidation {
         violations: Vec<super::MetadataValidationViolation>,
@@ -848,11 +908,10 @@ pub struct GraphState {
     pub record: MetadataRegistryRecord,
     /// The graph's live quads with their dots, joined into the device's replica.
     pub snapshot: GraphReplicaSnapshot,
-    /// The last valid render, which is what the device displays and exports.
+    /// The joined text of all changes, which is what the device displays and exports.
     pub displayed_jsonld: String,
     pub dataset_digest: Option<[u8; 32]>,
-    /// Profile findings against the merged state while it is invalid. Zero
-    /// means the displayed render is the merged one.
+    /// Profile findings against the displayed text. Zero means that none is known.
     pub findings: u32,
 }
 
@@ -1028,6 +1087,34 @@ pub fn encode_message(message: &MetadataTransportMessage) -> Result<Vec<u8>, Str
     }
 
     Ok(bytes)
+}
+
+/// `request` as one frame, limited to `shards` when given.
+pub fn shard_frame(
+    request: &MetadataTransportMessage,
+    shards: Option<&ShardSet>,
+) -> Result<Vec<u8>, String> {
+    let request_frame = encode_message(request)?;
+    let Some(shards) = shards else {
+        return Ok(request_frame);
+    };
+    encode_message(&MetadataTransportMessage::ReadShards {
+        shards: shards.clone(),
+        request: request_frame,
+    })
+}
+
+/// The answer in a reply to a [`shard_frame`] and the shards the node did not answer for.
+pub fn shard_answer(
+    reply: MetadataTransportMessage,
+) -> Result<(MetadataTransportMessage, ShardSet), MetadataReadError> {
+    match reply {
+        MetadataTransportMessage::ShardsRead { refused, answer } => {
+            let answer = decode_message(&answer).map_err(|_| MetadataReadError::Unavailable)?;
+            Ok((answer, refused))
+        }
+        answer => Ok((answer, ShardSet::default())),
+    }
 }
 
 /// How long one stream step of a metadata request may take.
@@ -1290,6 +1377,20 @@ pub fn transport_message_kind(message: &MetadataTransportMessage) -> &'static st
         MetadataTransportMessage::ForwardedGroupCreated { .. } => "forwarded_group_created",
         MetadataTransportMessage::GroupDeletion { .. } => "group_deletion",
         MetadataTransportMessage::GroupDeletionResult { .. } => "group_deletion_result",
+        MetadataTransportMessage::ReadShards { .. } => "read_shards",
+        MetadataTransportMessage::ShardsRead { .. } => "shards_read",
+        MetadataTransportMessage::ListDocuments { .. } => "list_documents",
+        MetadataTransportMessage::ListedDocuments { .. } => "listed_documents",
+        MetadataTransportMessage::SummarizeDocuments { .. } => "summarize_documents",
+        MetadataTransportMessage::DocumentSummaries { .. } => "document_summaries",
+        MetadataTransportMessage::ListPublic { .. } => "list_public",
+        MetadataTransportMessage::ListedPublic { .. } => "listed_public",
+        MetadataTransportMessage::ListReferences { .. } => "list_references",
+        MetadataTransportMessage::ListedReferences { .. } => "listed_references",
+        MetadataTransportMessage::ReadRecord { .. } => "read_record",
+        MetadataTransportMessage::RecordRead { .. } => "record_read",
+        MetadataTransportMessage::CountDocuments { .. } => "count_documents",
+        MetadataTransportMessage::CountedDocuments { .. } => "counted_documents",
         MetadataTransportMessage::LookupIdentifier { .. } => "lookup_identifier",
         MetadataTransportMessage::IdentifierMatches { .. } => "identifier_matches",
         MetadataTransportMessage::ForwardedRevisionConflict { .. } => "forwarded_revision_conflict",

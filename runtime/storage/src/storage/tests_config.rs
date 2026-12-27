@@ -111,6 +111,7 @@ fn unknown_commit_counts() {
             kind: CleanupKind::CommitUnknown,
             attempts: 0,
             queued: false,
+            slot: None,
         },
     );
 

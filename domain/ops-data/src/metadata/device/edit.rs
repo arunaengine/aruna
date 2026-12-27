@@ -16,7 +16,7 @@ use aruna_core::keyspaces::METADATA_ACTOR_KEYSPACE;
 use aruna_core::metadata::{
     MetadataActor, MetadataBatch, MetadataBatchSource, MetadataEffect, MetadataError, MetadataEvent,
 };
-use aruna_core::operation::{HoldScope, Operation};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::rows::read_row;
 use aruna_core::storage_entries::{metadata_actor_entry, metadata_actor_key};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -98,8 +98,6 @@ enum EditStep {
     Actor,
     Plan,
     Queue,
-    Merge,
-    Flush,
     Current,
     Render,
     Store,
@@ -111,6 +109,11 @@ type EditTurn = Result<Next<MetadataRegistryRecord>, DeviceEditError>;
 impl Operation for ApplyEditOperation {
     type Output = MetadataRegistryRecord;
     type Error = DeviceEditError;
+
+    /// The replica changes only under the hold of its document, which this edit has.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn hold_scope(&self) -> Option<HoldScope> {
         let record = self.record.as_ref()?;
@@ -143,7 +146,9 @@ impl Operation for ApplyEditOperation {
             EditStep::Queue => match result.child::<PublishEntry, EnqueueDraftError>()? {
                 Ok(_) => {
                     mark_edited(&mut self.replica);
-                    self.merge()
+                    self.step = EditStep::Current;
+                    let current = read_replica(self.record()?.document_id);
+                    Ok(Next::Call(IoCall::child(current)))
                 }
                 Err(EnqueueDraftError::QueueFull { limit }) => {
                     Err(DeviceEditError::QueueFull { limit })
@@ -153,28 +158,14 @@ impl Operation for ApplyEditOperation {
                     Err(DeviceEditError::Unavailable)
                 }
             },
-            EditStep::Merge => match metadata_event(result)? {
-                MetadataEvent::BatchMerged { .. } => {
-                    self.step = EditStep::Flush;
-                    Ok(Next::Call(metadata_call(MetadataEffect::FlushGraph)))
-                }
-                other => {
-                    warn!(event = ?other, "A queued offline edit did not apply");
-                    Err(DeviceEditError::Unavailable)
-                }
-            },
-            // Best effort: a failure leaves exactly the queued work the replay covers.
-            EditStep::Flush => {
-                warn_unflushed(&metadata_event(result)?);
-                self.step = EditStep::Current;
-                let current = read_replica(self.record()?.document_id);
-                Ok(Next::Call(IoCall::child(current)))
-            }
-            // The caller read the replica before this hold; a discard may have changed it since.
+            // The caller read the replica before this hold, and a refresh may have changed its
+            // readers since. Without the row of now the queued edit shows with the next render.
             EditStep::Current => {
-                if let Ok(Some(current)) = result.child::<Option<ReplicaRecord>, IoError>()? {
-                    self.replica = current;
-                }
+                let current = result.child::<Option<ReplicaRecord>, IoError>()?;
+                let Ok(Some(current)) = current else {
+                    return Ok(self.arm());
+                };
+                self.replica = current;
                 self.step = EditStep::Render;
                 let render = render(&self.record()?.graph_iri);
                 Ok(Next::Call(IoCall::child(render)))
@@ -182,14 +173,8 @@ impl Operation for ApplyEditOperation {
             EditStep::Render => self.store(result.child::<String, DeviceEditError>()??),
             EditStep::Store => {
                 result.child::<(), IoError>()?.ok();
-                self.step = EditStep::Arm;
-                let arm = TaskEffect::ScheduleIdleTimer {
-                    key: TaskKey::DrainDeviceIntake,
-                    after: Duration::ZERO,
-                };
-                Ok(Next::Call(IoCall::from(Effect::Task(arm))))
+                Ok(self.arm())
             }
-            // Wakes the publish drain so a reachable realm sees the edit at once.
             EditStep::Arm => {
                 if let Event::Task(TaskEvent::Error { message, .. }) = result.event()? {
                     warn!(%message, "Failed to arm the device publish drain");
@@ -207,6 +192,16 @@ impl ApplyEditOperation {
 
     fn authored(&self) -> Result<&MetadataBatchSource, IoError> {
         self.authored.as_ref().ok_or(IoError::Unfinished)
+    }
+
+    /// Wakes the publish drain so a reachable realm sees the edit at once.
+    fn arm(&mut self) -> Next<MetadataRegistryRecord> {
+        self.step = EditStep::Arm;
+        let arm = TaskEffect::ScheduleIdleTimer {
+            key: TaskKey::DrainDeviceIntake,
+            after: Duration::ZERO,
+        };
+        Next::Call(IoCall::from(Effect::Task(arm)))
     }
 
     /// Picks the next dot of this device's actor and plans the edit without changing the graph.
@@ -233,8 +228,8 @@ impl ApplyEditOperation {
         Ok(Next::Call(metadata_call(plan)))
     }
 
-    /// Queues the planned batch durably; holders never get refused dots, so a new edit must
-    /// not wait for them.
+    /// Queues the planned batch durably and merges it into the graph with the same commit; holders
+    /// never get refused dots, so a new edit must not wait for them.
     fn queue(&mut self, event: MetadataEvent) -> EditTurn {
         let mut batch = match event {
             MetadataEvent::BatchPlanned { batch, .. } => batch,
@@ -263,39 +258,35 @@ impl ApplyEditOperation {
             authored,
             self.now_ms,
         );
+        // Stored only if the row is gone by then, and nobody knows who may read the graph now.
+        let mut absent = self.replica.clone();
+        if let Some(record) = &mut absent.record {
+            record.public = false;
+        }
         let enqueue = EnqueueDraftOperation::new(EnqueueDraftInput { entry })
             .with_actor(actor)
-            .with_replica(self.replica.clone())
+            .with_replica(absent)
+            .with_batch(batch.clone())
             .with_fence(self.issued_at);
         self.batch = Some(batch);
         self.step = EditStep::Queue;
         Ok(Next::Call(IoCall::retry(enqueue, &draft_id.to_bytes())))
     }
 
-    fn merge(&mut self) -> EditTurn {
-        let batch = self.batch.as_ref().ok_or(IoError::Unfinished)?;
-        let merge = MetadataEffect::MergeBatch {
-            graph_iri: batch.graph_iri.clone(),
-            batch: batch.clone(),
-        };
-        self.step = EditStep::Merge;
-        Ok(Next::Call(metadata_call(merge)))
-    }
-
     /// Stores the replica with the merged graph this device displays from now on. The edit was
     /// counted when it was queued.
     fn store(&mut self, jsonld: String) -> EditTurn {
-        let record = self.record()?.clone();
         let batch = self.batch.as_ref().ok_or(IoError::Unfinished)?;
         let mut local_clock = batch.base_clock.clone();
         local_clock.advance(ActorId::from_bytes(batch.actor), batch.counter);
+        // It keeps the readers of its own record, as a refresh may have brought a private text.
         let mut edited = self.replica.clone();
-        edited.record = Some(Box::new(record));
         edited.local_clock = local_clock;
         edited.dataset_digest = craqle::canonicalize_jsonld(&jsonld)
             .ok()
             .map(|canonical| canonical.digest);
         edited.displayed_jsonld = jsonld;
+        edited.render_behind = false;
         self.step = EditStep::Store;
         Ok(Next::Call(IoCall::child(store_replica(&edited))))
     }
@@ -347,6 +338,11 @@ impl Operation for RejectEditOperation {
 
     fn hold_scope(&self) -> Option<HoldScope> {
         Some(HoldScope::DocumentWrite(self.document_id))
+    }
+
+    /// Every change of the actor row runs under the hold.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
     }
 
     fn first(&mut self) -> Result<Next<bool>, IoError> {
@@ -404,8 +400,9 @@ impl Operation for RenderGraphOperation {
     }
 }
 
-/// Re-merges every queued edit into this device's replicas, outputting how many applied. A crash
-/// between the WAL write and persist can leave the graph behind; merging is idempotent by dot.
+/// Re-merges every queued edit into this device's replicas, outputting how many applied. An edit
+/// merges with the commit that queues it, but releases before that could queue it alone, and their
+/// converted or restored data may hold one. Merging is idempotent by dot.
 pub fn replay_queued_edits() -> ReplayEditsOperation {
     ReplayEditsOperation {
         step: ReplayStep::Entries,

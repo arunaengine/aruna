@@ -16,6 +16,8 @@ pub mod effect_adapters;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod explore;
 pub mod jobs;
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod mixed;
 pub mod position;
 pub mod recorder;
 #[cfg(any(test, feature = "test-hooks"))]

@@ -103,6 +103,7 @@ pub(crate) fn event(
         origin_node_id,
         origin_seq,
         observed,
+        known_clocks: None,
         actor: actor(origin_node_id),
         op,
     }
@@ -123,6 +124,7 @@ pub(crate) fn group_event(
         origin_node_id,
         origin_seq,
         observed,
+        known_clocks: None,
         actor: actor(origin_node_id),
         op,
     }
@@ -143,6 +145,7 @@ pub(crate) fn realm_event(
         origin_node_id,
         origin_seq,
         observed,
+        known_clocks: None,
         actor: actor(origin_node_id),
         op,
     }
@@ -163,6 +166,7 @@ pub(crate) fn realm_config_event(
         origin_node_id,
         origin_seq,
         observed,
+        known_clocks: None,
         actor: actor(origin_node_id),
         op,
     }

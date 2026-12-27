@@ -252,10 +252,10 @@ fn sweep_drops_expired() {
     );
     let mut sweep = SweepClosuresOperation::new(now);
     assert!(matches!(sweep.first(), Ok(Next::Call(IoCall::Page { .. }))));
-    let Ok(Next::Call(IoCall::Delete(keys))) = sweep.next(page(vec![old, open], None)) else {
-        panic!("the expired row is deleted");
-    };
-    assert_eq!(keys.len(), 1);
-    assert_eq!(keys[0].1, Key::from(&b"a"[..]));
-    assert_eq!(sweep.next(IoResult::Done), Ok(Next::Done(1)));
+    let swept = sweep.next(page(vec![old.clone(), open], None));
+    // A launch closed again meanwhile under a later deadline keeps its row.
+    let settle = SettleRowsOperation::delete(SUBMISSION_CLOSURE_KEYSPACE, old.0, old.1);
+    assert_eq!(swept, Ok(Next::Call(settle.counted())));
+    let settled = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(1usize)));
+    assert_eq!(sweep.next(settled), Ok(Next::Done(1)));
 }

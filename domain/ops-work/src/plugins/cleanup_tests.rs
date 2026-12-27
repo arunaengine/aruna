@@ -10,7 +10,8 @@ use aruna_runner::driver::drive;
 use super::*;
 use crate::plugins::rows::encode;
 use crate::plugins::rows::tests::page_result;
-use aruna_core::calls::IoCall;
+use aruna_core::calls::{ChildOutcome, IoCall};
+use aruna_runner::testing::{RowChanges, child_changes};
 use aruna_test_harness::plugins::Fixture;
 use aruna_test_harness::plugins::artifacts::installed;
 #[allow(unused_imports)]
@@ -53,6 +54,7 @@ async fn expired_gaps() {
 fn sweep_by_standing() {
     let (removing, kept) = (Ulid::from_parts(1, 1), Ulid::from_parts(1, 2));
     let mut plan = SweepEvents {
+        realm_id: RealmId::from_bytes([1; 32]),
         installs: BTreeMap::from([(removing, Standing::Removing), (kept, Standing::Kept)]),
         now_ms: 9,
         phase: SweepPhase::Scanning(Table::Replays, Table::Replays.scan()),
@@ -86,14 +88,30 @@ fn sweep_by_standing() {
         plan.next(IoResult::Done).unwrap(),
         Next::Call(delete_call(waits))
     );
-    for _ in 0..2 {
-        assert!(matches!(
-            plan.next(IoResult::Done).unwrap(),
-            Next::Call(IoCall::Page { .. })
-        ));
-        let empty = plan.next(page_result(Vec::new(), None)).unwrap();
-        assert_eq!(empty, Next::Call(delete_call(Vec::new())));
-    }
+    assert!(matches!(
+        plan.next(IoResult::Done).unwrap(),
+        Next::Call(IoCall::Page { .. })
+    ));
+    // A gap counted again since the page was read stays.
+    let (kind, reason) = (SourceKind::DataUploaded, GapReason::Full);
+    let gap = |latest_ms| {
+        let mut row = GapRow::new(kind, reason);
+        row.add(latest_ms);
+        encode(&row).unwrap()
+    };
+    let gaps = page_result(vec![(gap_key(removing, kind, reason), gap(1))], None);
+    let Next::Call(gone) = plan.next(gaps).unwrap() else {
+        panic!("expected the gap delete");
+    };
+    let changes = child_changes(gone, |_| Some(gap(2).into()));
+    assert_eq!(changes, RowChanges::default());
+    let settled = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(0usize)));
+    assert!(matches!(
+        plan.next(settled).unwrap(),
+        Next::Call(IoCall::Page { .. })
+    ));
+    let empty = plan.next(page_result(Vec::new(), None)).unwrap();
+    assert_eq!(empty, Next::Call(delete_call(Vec::new())));
     assert_eq!(plan.next(IoResult::Done).unwrap(), Next::Done(2));
     assert!(plan.next(IoResult::Done).is_err());
 }
@@ -103,6 +121,7 @@ fn sweep_deletes_paged() {
     // A table read in pages deletes each page's rows before the next page is read.
     let removing = Ulid::from_parts(1, 1);
     let mut plan = SweepEvents {
+        realm_id: RealmId::from_bytes([1; 32]),
         installs: BTreeMap::from([(removing, Standing::Removing)]),
         now_ms: 9,
         phase: SweepPhase::Scanning(Table::Replays, Table::Replays.scan()),

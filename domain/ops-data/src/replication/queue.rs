@@ -5,20 +5,21 @@
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::REPLICATION_JOB_KEYSPACE;
+use aruna_core::keyspaces::{PLAINTEXT_COPY_KEYSPACE, REPLICATION_JOB_KEYSPACE};
 use aruna_core::live_version::drain_scheduled;
 use aruna_core::operation::Operation;
-use aruna_core::rows::{SettledRow, read_row};
+use aruna_core::row_plan::{PlanOperation, PlanRows, PlanStop, Planned, RowPlan};
+use aruna_core::rows::SettledRow;
 use aruna_core::structs::storage::replication_queue::{
-    BlobJobRecord, ReplicateScopeInput, blob_job_entry, blob_job_key, blob_job_preferred,
-    key_relationship, schedule_blob_drain,
+    BlobJobRecord, ReplicateScopeInput, blob_job_entry, blob_job_preferred, key_relationship,
+    schedule_blob_drain,
 };
-use aruna_core::types::{Key, KeySpace, Value};
+use aruna_core::types::Key;
 use aruna_core::user::id::UserId;
 use thiserror::Error;
 use ulid::Ulid;
 
-use super::plaintext::{consent_delete, consent_row, job_consent};
+use super::plaintext::{consent_row, job_consent};
 use super::version_replication::ReplicateScopeError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,8 +57,6 @@ type QueueTurn = Result<Next<QueueBlobResult>, BlobQueueError>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum QueueBlobState {
-    ClearConsent,
-    ReadExisting,
     WriteJob,
     ScheduleDrain,
 }
@@ -67,7 +66,6 @@ pub struct QueueBlobOperation {
     now_ms: u64,
     job: BlobJobRecord,
     state: QueueBlobState,
-    /// The plaintext request this queueing records: `Some(None)` withdraws an earlier one.
     consent: Option<Option<UserId>>,
 }
 
@@ -76,7 +74,7 @@ impl QueueBlobOperation {
         Self {
             now_ms: 0,
             job: BlobJobRecord::new(input, source_delete_marker, 0, Ulid::nil()),
-            state: QueueBlobState::ReadExisting,
+            state: QueueBlobState::WriteJob,
             consent: None,
         }
     }
@@ -103,7 +101,7 @@ impl QueueBlobOperation {
                 0,
                 Ulid::nil(),
             ),
-            state: QueueBlobState::ReadExisting,
+            state: QueueBlobState::WriteJob,
             consent: None,
         }
     }
@@ -111,49 +109,6 @@ impl QueueBlobOperation {
     fn call(&mut self, state: QueueBlobState, call: IoCall) -> QueueTurn {
         self.state = state;
         Ok(Next::Call(call))
-    }
-
-    fn read_existing(&mut self) -> QueueTurn {
-        let key = blob_job_key(&self.job)?;
-        let read = read_row(REPLICATION_JOB_KEYSPACE, key);
-        self.call(QueueBlobState::ReadExisting, read)
-    }
-
-    fn write_job(&mut self) -> QueueTurn {
-        let entry = blob_job_entry(&self.job)?;
-        let consent = self.consent_entry(&entry.1);
-        let rows = std::iter::once(entry).chain(consent).collect();
-        self.call(QueueBlobState::WriteJob, IoCall::Write(rows))
-    }
-
-    /// The row of a granted plaintext request for the job stored under `key`.
-    fn consent_entry(&self, key: &Key) -> Option<(KeySpace, Key, Value)> {
-        let requester = self.consent.flatten()?;
-        consent_row(job_consent(key), requester).ok()
-    }
-
-    /// Withdraws an earlier plaintext request before the job is written again.
-    fn clear_consent(&mut self) -> QueueTurn {
-        let key = blob_job_key(&self.job)?;
-        let delete = consent_delete(job_consent(&key));
-        self.call(QueueBlobState::ClearConsent, delete)
-    }
-
-    /// A preferred existing job stays, but a granted request is still recorded for it.
-    fn keep_existing(&mut self) -> QueueTurn {
-        let key = blob_job_key(&self.job)?;
-        match self.consent_entry(&key) {
-            Some(row) => self.call(QueueBlobState::WriteJob, IoCall::Write(vec![row])),
-            None => self.schedule_drain(),
-        }
-    }
-
-    fn existing_read(&mut self, value: Option<Value>) -> QueueTurn {
-        let existing = value.and_then(|value| BlobJobRecord::from_bytes(&value).ok());
-        match existing {
-            Some(existing) if blob_job_preferred(&existing, &self.job) => self.keep_existing(),
-            _ => self.write_job(),
-        }
     }
 
     fn schedule_drain(&mut self) -> QueueTurn {
@@ -169,21 +124,19 @@ impl Operation for QueueBlobOperation {
         // The job is due and enqueued when the run starts.
         self.job.due_at_ms = self.now_ms;
         self.job.enqueued_at_ms = self.now_ms;
-        match self.consent {
-            Some(None) => self.clear_consent(),
-            _ => self.read_existing(),
-        }
+        let plan = QueueJobPlan {
+            job: self.job.clone(),
+            consent: self.consent,
+        };
+        let seed = self.job.job_id.to_bytes();
+        let write = move || PlanOperation::new(plan.clone());
+        self.call(QueueBlobState::WriteJob, IoCall::retry_with(write, &seed))
     }
 
     fn next(&mut self, result: IoResult) -> QueueTurn {
         match self.state {
-            QueueBlobState::ClearConsent => {
-                result.done()?;
-                self.read_existing()
-            }
-            QueueBlobState::ReadExisting => self.existing_read(result.value()?),
             QueueBlobState::WriteJob => {
-                result.done()?;
+                result.child::<(), BlobQueueError>()??;
                 self.schedule_drain()
             }
             QueueBlobState::ScheduleDrain => Ok(Next::Done(QueueBlobResult {
@@ -200,6 +153,41 @@ impl Operation for QueueBlobOperation {
     /// Mints the job id from the run, after the stamp.
     fn seed(&mut self, entropy: u128) {
         self.job.job_id = IdMint::new(entropy).mint(self.now_ms);
+    }
+}
+
+/// Writes a job, unless a stored one is preferred, together with its plaintext request.
+#[derive(Clone, Debug, PartialEq)]
+struct QueueJobPlan {
+    job: BlobJobRecord,
+    /// The plaintext request this queueing records: `Some(None)` withdraws an earlier one.
+    consent: Option<Option<UserId>>,
+}
+
+impl RowPlan for QueueJobPlan {
+    type Output = ();
+    type Error = BlobQueueError;
+
+    fn plan(&self, rows: &mut PlanRows) -> Result<Planned<()>, PlanStop<BlobQueueError>> {
+        let entry = blob_job_entry(&self.job);
+        let (space, key, value) = entry.map_err(|error| PlanStop::Failed(error.into()))?;
+        let existing = rows.read(space, key.clone())?;
+        let existing = existing.and_then(|value| BlobJobRecord::from_bytes(&value).ok());
+        let consent = job_consent(&key);
+        let mut change = Planned::output(());
+        match self.consent {
+            Some(None) => (change.deletes).push((PLAINTEXT_COPY_KEYSPACE, consent.into())),
+            Some(Some(requester)) => change.writes.extend(consent_row(consent, requester).ok()),
+            None => {}
+        }
+        if !existing.is_some_and(|existing| blob_job_preferred(&existing, &self.job)) {
+            change.writes.push((space, key, value));
+        }
+        Ok(change)
+    }
+
+    fn conflict_retries() -> u32 {
+        3
     }
 }
 

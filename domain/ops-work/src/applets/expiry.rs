@@ -86,6 +86,11 @@ impl Operation for ExpireGuestsOperation {
     type Output = usize;
     type Error = AppletError;
 
+    /// A receipt goes only after its file, and neither of them ever comes back.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn seed(&mut self, entropy: u128) {
         self.ids = IdMint::new(entropy);
     }

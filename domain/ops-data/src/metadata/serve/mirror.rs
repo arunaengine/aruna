@@ -7,7 +7,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::events::PeerAuthRefusal;
 use aruna_core::id::NodeId;
 use aruna_core::metadata::AuthToken;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{BucketInfo, bucket_permission_path};
@@ -96,6 +96,11 @@ enum MirrorStage {
 impl Operation for MirrorServeOperation {
     type Output = MetadataTransportMessage;
     type Error = IoError;
+
+    /// The peer owns the relationship and sends its mirror again after each change.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> MirrorTurn {
         if self.local.is_none() {

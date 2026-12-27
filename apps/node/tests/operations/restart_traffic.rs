@@ -11,8 +11,12 @@ use aruna_core::events::{Event, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::metadata::api::CreateDocumentPayload;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
+use aruna_core::structs::persistent_id::{
+    PersistentIdMapping, PersistentIdRevision, persistent_id_change, persistent_id_key,
+};
 use aruna_core::structured_id::StructuredId;
 use aruna_core::types::GroupId;
+use aruna_core::user::id::UserId;
 use aruna_ops_data::metadata::get_document::GetDocumentOperation;
 use aruna_ops_identity::realm::announce_presence::{
     AnnouncePresenceConfig, AnnouncePresenceOperation,
@@ -24,6 +28,7 @@ use tempfile::TempDir;
 use ulid::Ulid;
 
 use crate::convergence;
+use crate::metadata_calls::read_mapping;
 use crate::topology::mesh;
 use crate::topology::store_realm_config;
 use crate::topology::{
@@ -52,7 +57,6 @@ struct OutageFixture {
     config: RealmConfigDocument,
     target: aruna_core::document::DocumentTarget,
     placement: aruna_core::structs::placement::record::PlacementRef,
-    group_id: GroupId,
     document_id: Ulid,
     seeded: Vec<Vec<u8>>,
 }
@@ -470,12 +474,8 @@ async fn prepare_outage(realm_id: RealmId, record_count: usize) -> Result<Outage
         target,
         placement,
     } = incident_fixture(realm_id).await?;
-    let (group_id, document_id) = match &target {
-        DocumentTarget::MetadataRegistry {
-            group_id,
-            document_id,
-        } => (*group_id, *document_id),
-        _ => return Err("incident target must be a metadata registry".into()),
+    let DocumentTarget::PersistentIdMapping { document_id } = target else {
+        return Err("incident target must be a persistent id mapping".into());
     };
     let local = nodes[0].net.node_id();
     let holders: Vec<_> = nodes.iter().map(|node| node.net.node_id()).collect();
@@ -507,7 +507,6 @@ async fn prepare_outage(realm_id: RealmId, record_count: usize) -> Result<Outage
         config,
         target,
         placement,
-        group_id,
         document_id,
         seeded,
     })
@@ -585,7 +584,7 @@ async fn finish_outage(
 
     let expected_event = Ulid::from_parts(3, INCIDENT_METADATA_RECORDS as u128);
     wait_outbox(drainer, &nodes).await?;
-    wait_registry(&nodes, outage.group_id, outage.document_id, expected_event).await?;
+    wait_mapping(&nodes, outage.document_id, expected_event).await?;
     wait_recovery(status).await?;
     assert_eq!(status.snapshot().topics_remaining, 0);
     assert_eq!(status.snapshot().state, RecoveryState::Converged);
@@ -722,10 +721,7 @@ fn incident_target(
     )?
     .into();
     Ok((
-        DocumentTarget::MetadataRegistry {
-            group_id: Ulid::from_parts(1, 1),
-            document_id,
-        },
+        DocumentTarget::PersistentIdMapping { document_id },
         placement,
     ))
 }
@@ -820,9 +816,9 @@ async fn seed_outbox(
     let final_index = INCIDENT_METADATA_RECORDS
         .checked_sub(1)
         .ok_or("incident metadata chain must contain one record")?;
-    write_registry(
+    write_mapping(
         node,
-        incident_registry(realm_id, target, placement, holders, final_index)?,
+        incident_mapping(realm_id, target, local, final_index)?,
     )
     .await?;
     outbox_keys(node).await
@@ -836,31 +832,11 @@ fn incident_record(
     holders: &[aruna_core::id::NodeId],
     index: usize,
 ) -> Result<aruna_core::document::DocumentOutboxRecord, BoxError> {
-    use aruna_core::document::{
-        DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentSyncRevision,
-    };
+    use aruna_core::document::DocumentOutboxEvent;
     if index >= INCIDENT_METADATA_RECORDS {
         return incident_delete(local, placement, holders, index);
     }
-    let event_id = Ulid::from_parts(3, (index + 1) as u128);
-    let base = (index > 0).then(|| DocumentSyncRevision {
-        generation: index as u64,
-        event_id: Ulid::from_parts(3, index as u128),
-        actor: local,
-        updated_at_ms: index as u64,
-    });
-    let change = DocumentChange {
-        base,
-        current: DocumentSyncRevision {
-            generation: (index + 1) as u64,
-            event_id,
-            actor: local,
-            updated_at_ms: (index + 1) as u64,
-        },
-        kind: DocumentChangeKind::Upsert,
-        placement,
-    };
-    let registry = incident_registry(realm_id, target, placement, holders, index)?;
+    let mapping = incident_mapping(realm_id, target, local, index)?;
     Ok(
         aruna_ops_identity::sync::outbox::record::new_identified_record(
             Ulid::from_parts(1, index as u128),
@@ -868,8 +844,8 @@ fn incident_record(
             target.clone(),
             holders.to_vec(),
             DocumentOutboxEvent::Upsert {
-                bytes: postcard::to_allocvec(&registry)?,
-                change,
+                bytes: mapping.to_bytes()?,
+                change: persistent_id_change(&mapping, placement),
             },
             aruna_core::structs::placement::record::PlacementRef::NIL,
             false,
@@ -915,66 +891,42 @@ fn incident_delete(
     )
 }
 
-fn incident_registry(
+fn incident_mapping(
     realm_id: RealmId,
     target: &aruna_core::document::DocumentTarget,
-    placement: aruna_core::structs::placement::record::PlacementRef,
-    holders: &[aruna_core::id::NodeId],
+    local: aruna_core::id::NodeId,
     index: usize,
-) -> Result<aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord, BoxError> {
-    use aruna_core::document::DocumentTarget;
-    use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
-
-    let (group_id, document_id) = match target {
-        DocumentTarget::MetadataRegistry {
-            group_id,
-            document_id,
-        } => (*group_id, *document_id),
-        _ => return Err("incident target must be a metadata registry".into()),
+) -> Result<PersistentIdMapping, BoxError> {
+    let aruna_core::document::DocumentTarget::PersistentIdMapping { document_id } = target else {
+        return Err("incident target must be a persistent id mapping".into());
     };
-    let event_id = Ulid::from_parts(3, (index + 1) as u128);
-    Ok(MetadataRegistryRecord {
-        realm_id,
-        group_id,
-        document_id,
-        document_path: "datasets/incident".to_string(),
-        graph_iri: MetadataRegistryRecord::graph_iri_for(document_id),
-        public: true,
-        permission_path: MetadataRegistryRecord::permission_path_for(
-            &realm_id,
-            group_id,
-            "datasets/incident",
-            document_id,
-        ),
-        placement,
-        holder_node_ids: holders.to_vec(),
-        created_at_ms: 1,
-        updated_at_ms: (index + 1) as u64,
-        establishing_event_id: Ulid::from_parts(3, 1),
-        last_event_id: event_id,
-    })
+    let owner = UserId::nil(realm_id);
+    let revision = PersistentIdRevision {
+        event_id: Ulid::from_parts(3, (index + 1) as u128),
+        actor: local,
+        occurred_at_ms: (index + 1) as u64,
+    };
+    let path = "datasets/incident".to_string();
+    let mut mapping =
+        PersistentIdMapping::requested(*document_id, false, owner, None, true, path, revision);
+    mapping.activate(owner, revision);
+    Ok(mapping)
 }
 
-async fn write_registry(
-    node: &TestNode,
-    registry: aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord,
-) -> Result<(), BoxError> {
+async fn write_mapping(node: &TestNode, mapping: PersistentIdMapping) -> Result<(), BoxError> {
     let event = node
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: aruna_core::keyspaces::METADATA_INDEX_KEYSPACE,
-            key: aruna_core::storage_entries::metadata_registry_key(
-                registry.group_id,
-                registry.document_id,
-            ),
-            value: postcard::to_allocvec(&registry)?.into(),
+            key_space: aruna_core::keyspaces::ID_MAPPING_KEYSPACE,
+            key: persistent_id_key(mapping.target).into(),
+            value: mapping.to_bytes()?.into(),
             txn_id: None,
         }))
         .await;
     match event {
         Event::Storage(StorageEvent::WriteResult { .. }) => Ok(()),
-        other => Err(format!("unexpected registry write event: {other:?}").into()),
+        other => Err(format!("unexpected mapping write event: {other:?}").into()),
     }
 }
 
@@ -1132,17 +1084,16 @@ async fn outbox_snapshot(node: &TestNode) -> Result<(Option<Vec<u8>>, Option<Vec
     Ok((first, last))
 }
 
-async fn wait_registry(
+async fn wait_mapping(
     nodes: &[TestNode],
-    group_id: GroupId,
     document_id: Ulid,
     expected_event: Ulid,
 ) -> Result<(), BoxError> {
-    wait_for_convergence("registry did not converge", || async {
+    wait_for_convergence("the mapping did not converge", || async {
         let mut pending = 0;
         for node in nodes {
-            match read_registry(node, group_id, document_id).await? {
-                Some(record) if record.last_event_id == expected_event => {}
+            match read_mapping(&node.context, document_id).await? {
+                Some(mapping) if mapping.revision.event_id == expected_event => {}
                 _ => pending += 1,
             }
         }
@@ -1162,30 +1113,6 @@ async fn wait_recovery(
         ))
     })
     .await
-}
-
-async fn read_registry(
-    node: &TestNode,
-    group_id: Ulid,
-    document_id: Ulid,
-) -> Result<Option<aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord>, BoxError>
-{
-    match node
-        .context
-        .storage_handle
-        .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: aruna_core::keyspaces::METADATA_INDEX_KEYSPACE,
-            key: aruna_core::storage_entries::metadata_registry_key(group_id, document_id),
-            txn_id: None,
-        }))
-        .await
-    {
-        Event::Storage(StorageEvent::ReadResult { value, .. }) => value
-            .map(|bytes| postcard::from_bytes(&bytes))
-            .transpose()
-            .map_err(Into::into),
-        other => Err(format!("unexpected registry read event: {other:?}").into()),
-    }
 }
 
 async fn outbox_keys(node: &TestNode) -> Result<Vec<Vec<u8>>, BoxError> {

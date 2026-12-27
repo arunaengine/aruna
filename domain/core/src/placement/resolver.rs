@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::document::DocumentTarget;
 use crate::id::NodeId;
-use crate::structs::identity::realm::{ClassStrategyError, RealmConfigDocument, RealmId};
+use crate::structs::identity::realm::{RealmConfigDocument, RealmId};
 use crate::structs::placement::record::{
     AffinityEffect, BindingScope, DocumentClass, LabelMatch, PlacementOverride, PlacementStrategy,
 };
@@ -57,6 +57,16 @@ pub fn resolve_holders(
     subject: &[u8],
     override_: Option<&PlacementOverride>,
 ) -> Vec<NodeId> {
+    ranked_holders(&view.nodes, strategy, subject, override_)
+}
+
+/// [`resolve_holders`] over nodes that the caller only lends.
+pub(super) fn ranked_holders(
+    nodes: &[ResolvedNode],
+    strategy: &PlacementStrategy,
+    subject: &[u8],
+    override_: Option<&PlacementOverride>,
+) -> Vec<NodeId> {
     let target = strategy.replica_count.map(|count| count as usize);
     let reached = |holders: &[NodeId]| target.is_some_and(|target| holders.len() >= target);
 
@@ -80,7 +90,7 @@ pub fn resolve_holders(
             if excluded.contains(pin) {
                 continue;
             }
-            let Some(node) = view.nodes.iter().find(|node| node.node_id == *pin) else {
+            let Some(node) = nodes.iter().find(|node| node.node_id == *pin) else {
                 continue;
             };
             if !node.kind.is_sync_eligible() || !is_available(node, strategy) {
@@ -92,7 +102,7 @@ pub fn resolve_holders(
         }
     }
 
-    let ranked = ranked_locations(view, strategy, subject);
+    let ranked = ranked_locations(nodes, strategy, subject);
     'outer: for location in &ranked {
         if reached(&result) {
             break;
@@ -103,8 +113,8 @@ pub fn resolve_holders(
         if strategy.distinct_locations && seen_locations.contains(location.name) {
             continue;
         }
-        for node_index in ranked_nodes(view, &location.members, strategy, subject) {
-            let node = &view.nodes[node_index];
+        for node_index in ranked_nodes(nodes, &location.members, strategy, subject) {
+            let node = &nodes[node_index];
             if used_nodes.contains(&node.node_id) {
                 continue;
             }
@@ -145,19 +155,6 @@ pub fn strategy_for_target<'a>(
         Err(_) => return None,
     };
     Some((strategy, override_))
-}
-
-/// Resolves a class binding without subject, path, or group precedence.
-pub(super) fn strategy_for_class(
-    config: &RealmConfigDocument,
-    class: DocumentClass,
-) -> Option<&PlacementStrategy> {
-    let strategy = match resolve_class_strategy(config, class) {
-        Ok(Some(strategy)) => strategy,
-        Ok(None) => config.strategies.first()?,
-        Err(_) => return None,
-    };
-    Some(strategy)
 }
 
 /// Coarse document class used for class-scoped strategy bindings.
@@ -236,12 +233,12 @@ struct RankedLocation<'a> {
 }
 
 fn ranked_locations<'a>(
-    view: &'a PlacementView,
+    nodes: &'a [ResolvedNode],
     strategy: &PlacementStrategy,
     subject: &[u8],
 ) -> Vec<RankedLocation<'a>> {
     let mut groups: BTreeMap<&'a str, (u64, Vec<usize>)> = BTreeMap::new();
-    for (index, node) in view.nodes.iter().enumerate() {
+    for (index, node) in nodes.iter().enumerate() {
         let slot = groups
             .entry(node.location.as_str())
             .or_insert((0, Vec::new()));
@@ -275,7 +272,7 @@ fn ranked_locations<'a>(
 }
 
 fn ranked_nodes(
-    view: &PlacementView,
+    nodes: &[ResolvedNode],
     members: &[usize],
     strategy: &PlacementStrategy,
     subject: &[u8],
@@ -283,7 +280,7 @@ fn ranked_nodes(
     let candidates: Vec<([u8; 32], u64)> = members
         .iter()
         .map(|&index| {
-            let node = &view.nodes[index];
+            let node = &nodes[index];
             (*node.node_id.as_bytes(), effective_weight(node, strategy))
         })
         .collect();
@@ -390,15 +387,6 @@ fn resolve_strategy<'a>(
         return config.strategy(&id).map(Some).ok_or(());
     }
     Ok(None)
-}
-
-fn resolve_class_strategy(
-    config: &RealmConfigDocument,
-    class: DocumentClass,
-) -> Result<Option<&PlacementStrategy>, ClassStrategyError> {
-    // One implementation, so an adapter deriving a class bucket without this
-    // resolver cannot disagree with it.
-    config.class_strategy(class)
 }
 
 /// Length of the normalized prefix when it equals `normalized_path` or is one of

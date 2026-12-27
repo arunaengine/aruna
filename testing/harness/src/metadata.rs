@@ -23,13 +23,25 @@ use aruna_ops_data::metadata::prune_queue::{
     GraphDrainResult, MetadataGraphError, PruneBatchOperation, TombstoneProcessingResult,
     TombstonesOperation, jobs_queued,
 };
+use aruna_p2p::NetHandle;
 use aruna_rdf_graph::{GraphHandle, GraphOptions};
 use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aruna_runner::testing::{send_metadata_effect, write_entries};
 use aruna_storage::storage::handle::StorageHandle;
+use aruna_storage::storage::memory::MemoryStorage;
+use std::path::Path;
 use tempfile::TempDir;
 
 use crate::projection::project_create_events;
+
+/// Opens the metadata graphs of a node in its database `storage`, with the search files in `folder`.
+pub fn open_graphs(folder: &Path, net: &NetHandle, storage: &StorageHandle) -> GraphHandle {
+    storage.install_metadata_indexes(folder);
+    let (node_id, sync) = (net.node_id(), net.document_sync_node());
+    let options = GraphOptions::default();
+    GraphHandle::open(folder, node_id, Some(sync), storage.clone(), options)
+        .expect("the graph store opens")
+}
 
 /// Runs one pass of the metadata materialization drain, as the drain task does.
 pub async fn process_materialization_batch(
@@ -64,7 +76,9 @@ impl SecondNode {
         let dir = tempfile::tempdir().expect("a graph folder");
         let node_id = iroh::SecretKey::from_bytes(&[77; 32]).public();
         let options = GraphOptions::default().with_validation_disabled(true);
-        let graph = GraphHandle::open(dir.path(), node_id, None, None, options).expect("a graph");
+        let storage = MemoryStorage::open();
+        let graph = GraphHandle::open(dir.path(), node_id, None, storage, options);
+        let graph = graph.expect("a graph");
         let graph_iri = record.graph_iri.clone();
         let read = MetadataEffect::GraphSnapshot {
             graph_iri: graph_iri.clone(),
@@ -131,7 +145,8 @@ impl SecondNode {
     }
 }
 
-/// Hands the changes of another node to this one together, which then builds them in one pass.
+/// Hands the changes of another node to this one together, which then builds them. A pass ends after
+/// a while, so another one goes on with the rest.
 pub async fn deliver_changes(context: &DriverContext, changes: Vec<MetadataEventRecord>) {
     for change in &changes {
         let rows = create_projection_entries(change).expect("the rows of a received change");
@@ -140,9 +155,13 @@ pub async fn deliver_changes(context: &DriverContext, changes: Vec<MetadataEvent
     let count = changes.len();
     let projected = project_create_events(context, changes, None).await;
     projected.expect("the changes are taken");
-    let built = process_materialization_batch(context).await;
-    let built = built.expect("a pass").processed;
-    assert!(built >= count, "{built} of {count} changes are tried");
+    let mut built = 0;
+    while built < count {
+        let pass = process_materialization_batch(context).await;
+        let processed = pass.expect("a pass").processed;
+        assert!(processed > 0, "{built} of {count} changes are tried");
+        built += processed;
+    }
 }
 
 /// Whether a live metadata materialization job is queued; dead ones it meets are deleted.

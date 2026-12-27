@@ -44,7 +44,7 @@ pub async fn setup_state() -> TestState {
         metadata_dir.path(),
         node_id,
         None,
-        None,
+        storage_handle.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .unwrap();
@@ -131,7 +131,7 @@ pub async fn setup_network_state() -> TestState {
         metadata_dir.path(),
         node_id,
         None,
-        None,
+        storage_handle.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .unwrap();

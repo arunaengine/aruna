@@ -21,9 +21,10 @@ use url::Url;
 
 use crate::federation::publish::{Publication, PublishError, PublishOperation, still_due};
 use crate::federation::totals::{DataTotalsError, DataTotalsOperation};
-use aruna_ops_data::metadata::realm_counts::{
-    RealmCountError, RealmDocumentsOperation, RealmGroupsOperation,
-};
+use aruna_core::metadata::api::DocumentCounts;
+use aruna_ops_data::metadata::api::MetadataApiError;
+use aruna_ops_data::metadata::api::shard_count::CountDocumentsOperation;
+use aruna_ops_data::metadata::realm_counts::{RealmCountError, RealmGroupsOperation};
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -73,7 +74,7 @@ impl Operation for PublishRegistrationOperation {
 
     fn first(&mut self) -> SendTurn {
         let decide = PublishOperation::new(self.realm_id, self.node_id);
-        Ok(Next::Call(IoCall::child(decide)))
+        Ok(Next::Call(IoCall::retry(decide, b"federation")))
     }
 
     fn next(&mut self, result: IoResult) -> SendTurn {
@@ -85,12 +86,14 @@ impl Operation for PublishRegistrationOperation {
                     return self.send();
                 }
                 self.step = PublishStep::Documents;
-                let documents = RealmDocumentsOperation::new(self.realm_id);
+                let node = (self.realm_id, Some(self.node_id));
+                let documents = CountDocumentsOperation::new(node, None);
                 Ok(Next::Call(IoCall::child(documents)))
             }
             PublishStep::Documents => {
-                let documents = result.child::<Option<u64>, RealmCountError>()?;
-                self.counts.kpis.live_datasets = known(documents, "datasets").flatten();
+                let counts = result.child::<DocumentCounts, MetadataApiError>()?;
+                let counts = known(counts, "datasets");
+                self.counts.kpis.live_datasets = counts.map(|counts| counts.documents);
                 self.step = PublishStep::Groups;
                 let groups = RealmGroupsOperation::new(self.realm_id);
                 Ok(Next::Call(IoCall::child(groups)))
@@ -730,13 +733,16 @@ mod tests {
     #[test]
     fn registers_with_counts() {
         let mut publish = publisher();
-        let decide = IoCall::child(PublishOperation::new(realm(), node()));
+        let decide = IoCall::retry(PublishOperation::new(realm(), node()), b"federation");
         assert_eq!(publish.first(), Ok(Next::Call(decide)));
-        let documents = IoCall::child(RealmDocumentsOperation::new(realm()));
+        let documents = IoCall::child(CountDocumentsOperation::new((realm(), Some(node())), None));
         let answer = publish.next(child::<_, PublishError>(Ok(register())));
         assert_eq!(answer, Ok(Next::Call(documents)));
         let groups = IoCall::child(RealmGroupsOperation::new(realm()));
-        let answer = publish.next(child::<_, RealmCountError>(Ok(Some(4_u64))));
+        let answer = publish.next(child::<_, MetadataApiError>(Ok(DocumentCounts {
+            documents: 4,
+            ..DocumentCounts::default()
+        })));
         assert_eq!(answer, Ok(Next::Call(groups)));
         let totals = IoCall::child(DataTotalsOperation::new(node(), Some(realm())));
         let answer = publish.next(child::<_, RealmCountError>(Ok(2_u64)));
@@ -761,8 +767,10 @@ mod tests {
     fn failed_count_unknown() {
         // A count that fails is reported as unknown and the totals are left out.
         let mut publish = deciding();
-        let failed = RealmCountError::Io(IoError::Aborted);
-        publish.next(child::<Option<u64>, _>(Err(failed))).unwrap();
+        let failed = MetadataApiError::Internal("aborted".to_string());
+        publish
+            .next(child::<DocumentCounts, _>(Err(failed)))
+            .unwrap();
         let answer = publish.next(child::<_, RealmCountError>(Ok(0_u64)));
         let counts = RegistrationCounts {
             kpis: kpis(None, Some(0)),
@@ -775,8 +783,9 @@ mod tests {
     fn missing_metadata_unknown() {
         // Without a metadata subsystem the dataset count is unknown, never zero.
         let mut publish = deciding();
+        let missing = MetadataApiError::ServiceUnavailable;
         publish
-            .next(child::<Option<u64>, RealmCountError>(Ok(None)))
+            .next(child::<DocumentCounts, _>(Err(missing)))
             .unwrap();
         let failed = RealmCountError::Io(IoError::Aborted);
         let answer = publish.next(child::<u64, _>(Err(failed)));
@@ -787,8 +796,12 @@ mod tests {
     #[test]
     fn failed_totals_send() {
         let mut publish = deciding();
+        let counts = DocumentCounts {
+            documents: 4,
+            ..DocumentCounts::default()
+        };
         publish
-            .next(child::<_, RealmCountError>(Ok(Some(4_u64))))
+            .next(child::<_, MetadataApiError>(Ok(counts)))
             .unwrap();
         publish
             .next(child::<_, RealmCountError>(Ok(2_u64)))

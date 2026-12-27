@@ -50,10 +50,12 @@ use ulid::Ulid;
 
 use crate::tests::reducer::*;
 mod group;
+mod joined;
 mod placement;
 mod realm_config;
 mod revocation;
 mod roles;
+mod settings;
 mod snapshot;
 mod transitions;
 mod user;

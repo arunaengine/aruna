@@ -59,14 +59,22 @@ fn contact() -> CatchUpNext {
 
 fn marker_read() -> CatchUpNext {
     let marker = (COMPUTE_DEPARTURE_KEYSPACE, Key::from(DISCARD_KEY));
-    Ok(Next::Call(IoCall::Read(vec![marker])))
+    let [restored, contact] = behind_rows();
+    Ok(Next::Call(IoCall::Read(vec![marker, restored, contact])))
 }
 
 fn started() -> CatchUpOperation {
+    started_after(None, None)
+}
+
+/// A pass of a node with these times of its restore and its last contact.
+fn started_after(restored: Option<u64>, contact: Option<u64>) -> CatchUpOperation {
+    let time = |ms: Option<u64>| ms.map(|ms| Value::from(ms.to_be_bytes().as_slice()));
     let mut operation = CatchUpOperation::new(node(1), REALM);
     operation.stamp(7_000);
     assert_eq!(operation.first(), marker_read());
-    assert_eq!(operation.next(IoResult::Values(vec![None])), config_read());
+    let rows = IoResult::Values(vec![None, time(restored), time(contact)]);
+    assert_eq!(operation.next(rows), config_read());
     operation
 }
 
@@ -148,6 +156,41 @@ fn alone_refreshes_contact() {
     );
 }
 
+// The servers hold what the only management node changed after its backup. A restored one has no
+// contact before one of them answered; any other pass of it needs none.
+#[test]
+fn restored_manager_asks() {
+    let with_server = || {
+        let mut config = RealmConfigDocument::new(REALM, Vec::new(), 5);
+        config.ensure_node(node(1), RealmNodeKind::Management);
+        config.ensure_node(node(2), RealmNodeKind::Server);
+        IoResult::Child(ChildOutcome::new(Ok::<_, GetConfigError>(config)))
+    };
+    for last in [None, Some(299)] {
+        let mut silent = started_after(Some(300), last);
+        assert_eq!(silent.next(with_server()), round(2));
+        let failed = silent.next(answer(CatchUpEvent::Failed("down".into())));
+        assert_eq!(failed, outcome(false, vec![node(2)]));
+    }
+    let mut answered = started_after(Some(300), None);
+    assert_eq!(answered.next(with_server()), round(2));
+    let counted = answer(CatchUpEvent::Counted { target: target(4) });
+    answered.next(counted).unwrap();
+    let covered = answer(CatchUpEvent::Applied { covered: true });
+    assert_eq!(answered.next(covered), config_read());
+    assert_eq!(answered.next(with_server()), contact());
+
+    let owner = aruna_core::user::id::UserId::local(ulid::Ulid::from_bytes([4; 16]), REALM);
+    for kind in [RealmNodeKind::Management, RealmNodeKind::User { owner }] {
+        let mut alone = started_after(Some(300), None);
+        assert_eq!(alone.next(config(kind, &[])), contact());
+    }
+    for (restored, last) in [(None, None), (None, Some(1)), (Some(300), Some(300))] {
+        let mut current = started_after(restored, last);
+        assert_eq!(current.next(with_server()), contact());
+    }
+}
+
 // A manager the sync revealed is asked too, and a round with a replaced manager does not count.
 #[test]
 fn replaced_manager_ignored() {
@@ -191,7 +234,7 @@ fn discard_marker_waits() {
         let mut operation = CatchUpOperation::new(node(1), REALM);
         operation.stamp(7_000);
         operation.first().unwrap();
-        let marker = IoResult::Values(vec![Some(Value::from(&[][..]))]);
+        let marker = IoResult::Values(vec![Some(Value::from(&[][..])), None, None]);
         let held = IoCall::child(HeldReservations::all());
         assert_eq!(operation.next(marker), Ok(Next::Call(held)));
         operation

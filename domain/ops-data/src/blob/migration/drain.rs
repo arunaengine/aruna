@@ -18,6 +18,7 @@ use aruna_core::keyspaces::{
     MIGRATION_AHEAD_KEYSPACE, MOVE_HANDOVER_KEYSPACE, RENAME_MOVE_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode, boxed_suboperation};
+use aruna_core::row_plan::{PlanOperation, PlanRows, PlanStop, Planned, RowPlan};
 use aruna_core::rows::{PrefixPages, read_row};
 use aruna_core::structs::checksum::HASH_MD5;
 use aruna_core::structs::identity::auth::Permission;
@@ -301,7 +302,7 @@ pub struct SettleMoveOperation {
     routing: NodeRouting,
     version: VersionKey,
     intents: VecDeque<(Vec<u8>, WriteIntent)>,
-    keys: Vec<Vec<u8>>,
+    settled: DropIntents,
     read_path: Option<String>,
     now_ms: u64,
     step: SettleStep,
@@ -387,7 +388,7 @@ impl Operation for SettleMoveOperation {
                 false => Ok(Next::Done(false)),
             },
             SettleStep::Dropped => {
-                result.done()?;
+                result.child::<(), MigrationError>()??;
                 Ok(Next::Done(true))
             }
         }
@@ -403,7 +404,11 @@ impl SettleMoveOperation {
         Self {
             routing,
             version: version.clone(),
-            keys: intents.iter().map(|(key, _)| key.clone()).collect(),
+            settled: DropIntents {
+                intents: (intents.iter())
+                    .map(|(key, intent)| (key.clone(), intent.mover))
+                    .collect(),
+            },
             intents: intents.into(),
             read_path: None,
             now_ms: 0,
@@ -453,10 +458,10 @@ impl SettleMoveOperation {
             let abandon = AbandonOperation::new(key, intent, Ulid::from_bytes(import), path);
             return self.call(SettleStep::Abandon, IoCall::child(abandon));
         }
-        let deletes = (self.keys.iter())
-            .map(|key| (IMPORT_INTENT_KEYSPACE, key.clone().into()))
-            .collect();
-        self.call(SettleStep::Dropped, IoCall::Delete(deletes))
+        let settled = self.settled.clone();
+        let drop = move || PlanOperation::new(settled.clone());
+        let seed = self.version.version_id.to_bytes();
+        self.call(SettleStep::Dropped, IoCall::retry_with(drop, &seed))
     }
 
     fn migrated(&mut self, moved: Result<MigrateOutcome, MigrateVersionError>) -> SettleTurn {
@@ -469,6 +474,34 @@ impl SettleMoveOperation {
                 self.call(SettleStep::Check(error.to_string()), IoCall::child(check))
             }
         }
+    }
+}
+
+/// Deletes settled intents, each with the move that owned it. A newer move may have written its
+/// own intent under the same key, and that one stays.
+#[derive(Clone, Debug, PartialEq)]
+struct DropIntents {
+    intents: Vec<(Vec<u8>, Option<u64>)>,
+}
+
+impl RowPlan for DropIntents {
+    type Output = ();
+    type Error = MigrationError;
+
+    fn plan(&self, rows: &mut PlanRows) -> Result<Planned<()>, PlanStop<MigrationError>> {
+        for (key, _) in &self.intents {
+            rows.want(IMPORT_INTENT_KEYSPACE, key.clone());
+        }
+        let mut deletes = Vec::with_capacity(self.intents.len());
+        for (key, mover) in &self.intents {
+            let stored = rows.read(IMPORT_INTENT_KEYSPACE, key.clone())?;
+            let stored = stored.and_then(|value| WriteIntent::from_bytes(&value).ok());
+            let owner = stored.and_then(|intent| intent.mover);
+            if owner.is_none() || owner == *mover {
+                deletes.push((IMPORT_INTENT_KEYSPACE, key.clone().into()));
+            }
+        }
+        Ok(Planned::changes((), deletes, Vec::new()))
     }
 }
 
@@ -1128,6 +1161,11 @@ impl Operation for HandOverOperation {
     type Output = bool;
     type Error = MigrationError;
 
+    /// Only the migration timer writes the place; the queued work checks version and file again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Turn<bool> {
         Ok(Next::Call(routing_call(self.routing.clone(), &self.bucket)))
     }
@@ -1526,6 +1564,11 @@ impl Operation for AbandonOperation {
     type Output = bool;
     type Error = MigrationError;
 
+    /// The queued release checks the file and its claims again before it deletes anything.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Turn<bool> {
         let stat = Effect::blob(BlobEffect::StatExternal {
             resolved: ResolvedBackend::new(self.intent.backend.clone(), None),
@@ -1699,6 +1742,40 @@ fn bucket_key(bucket: &str) -> Key {
 #[cfg(test)]
 mod step_tests {
     use super::*;
+    use aruna_core::structs::storage::blob::BackendRef;
+
+    // Settling an old move keeps the intent a newer move wrote for the same file.
+    #[test]
+    fn newer_intent_stays() {
+        let intent = |mover| {
+            let intent = WriteIntent {
+                key: "k".to_string(),
+                version_id: Ulid::from_bytes([1; 16]),
+                backend: BackendRef::node_default(),
+                created_by: Default::default(),
+                written: None,
+                mover,
+                condition: Default::default(),
+                refused: false,
+            };
+            Some(Value::from(intent.to_bytes().unwrap()))
+        };
+        let rows = [(b"old", Some(5)), (b"new", Some(9)), (b"own", None)];
+        let known = rows.map(|(key, mover)| {
+            let row = (IMPORT_INTENT_KEYSPACE, Key::from(key.to_vec()));
+            (row, intent(mover))
+        });
+        let plan = DropIntents {
+            intents: rows.map(|(key, _)| (key.to_vec(), Some(5))).to_vec(),
+        };
+        let planned = plan.plan(&mut PlanRows::with_rows(known, 0)).unwrap();
+        let deleted: Vec<_> = planned
+            .deletes
+            .iter()
+            .map(|(_, key)| key.to_vec())
+            .collect();
+        assert_eq!(deleted, [b"old".to_vec(), b"own".to_vec()]);
+    }
 
     fn record() -> CompressionMigration {
         CompressionMigration::new(Compression::Off, 5)

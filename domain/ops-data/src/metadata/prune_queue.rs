@@ -11,8 +11,10 @@ use aruna_core::events::Event;
 use aruna_core::keyspaces::{
     DATA_LINK_KEYSPACE, DOCUMENT_IRI_KEYSPACE, DOCUMENT_LINK_KEYSPACE, IRI_INDEX_KEYSPACE,
 };
-use aruna_core::metadata::{GraphLifecycleRecord, GraphPruneRecord, MetadataEffect, MetadataError};
-use aruna_core::operation::Operation;
+use aruna_core::metadata::{
+    GraphLifecycleRecord, GraphLifecycleStatus, GraphPruneRecord, MetadataEffect, MetadataError,
+};
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::repository::link::{link_change_entry, schedule_drain};
 use aruna_core::repository::remote::NodeScope;
 use aruna_core::rows::{
@@ -27,6 +29,7 @@ use thiserror::Error;
 use tracing::{info, warn};
 use ulid::Ulid;
 
+use super::iri_index::{LIST_PAGE, listed_postings};
 use super::prune_jobs::{DuePrune, DuePruneOperation, settled_prune};
 use crate::metadata::deletion_guard::{PruneGraphOperation, metadata_call};
 use crate::metadata::graph_deleted::{GraphDeletedError, GraphDeletedOperation};
@@ -115,6 +118,11 @@ impl Operation for DeletedIndexOperation {
     type Output = ();
     type Error = MetadataError;
 
+    /// A deleted document never comes back, so nothing writes its rows again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, MetadataError> {
         self.scan()
     }
@@ -143,10 +151,11 @@ impl DeletedIndexOperation {
         }
     }
 
-    fn space(&self) -> &'static str {
+    /// The rows a document's pages read, and how many at once.
+    fn space(&self) -> (&'static str, usize) {
         match self.stage {
-            IndexStage::Iri => DOCUMENT_IRI_KEYSPACE,
-            _ => DOCUMENT_LINK_KEYSPACE,
+            IndexStage::Iri => (DOCUMENT_IRI_KEYSPACE, LIST_PAGE),
+            _ => (DOCUMENT_LINK_KEYSPACE, ROW_PAGE),
         }
     }
 
@@ -163,7 +172,8 @@ impl DeletedIndexOperation {
             }
             if let Some(document_id) = self.documents.get(self.position) {
                 let prefix = Key::from(document_id.to_bytes().to_vec());
-                self.pages = Some(PrefixPages::new(self.space(), prefix, ROW_PAGE));
+                let (space, limit) = self.space();
+                self.pages = Some(PrefixPages::new(space, prefix, limit));
                 continue;
             }
             match self.stage {
@@ -179,21 +189,20 @@ impl DeletedIndexOperation {
     fn page_read(&mut self, result: IoResult) -> Result<Next<()>, MetadataError> {
         let document_id = self.documents[self.position];
         let pages = self.pages.as_mut().ok_or(MetadataError::InvalidEffect)?;
-        for (key, _) in pages.take(result)? {
+        for (key, value) in pages.take(result)? {
+            if self.stage == IndexStage::Iri {
+                // The list goes after its postings, so a stop in between forgets none.
+                let postings = listed_postings(document_id, &value);
+                (self.iri).extend(postings.map(|key| (IRI_INDEX_KEYSPACE, Key::from(key))));
+                self.iri.push((DOCUMENT_IRI_KEYSPACE, key));
+                continue;
+            }
             let Some(posting) = key.get(16..).map(<[u8]>::to_vec) else {
                 continue;
             };
             let row = Key::from(document_key(document_id, &posting));
-            match self.stage {
-                IndexStage::Iri => {
-                    self.iri.push((IRI_INDEX_KEYSPACE, Key::from(posting)));
-                    self.iri.push((DOCUMENT_IRI_KEYSPACE, row));
-                }
-                _ => {
-                    self.links.push((DOCUMENT_LINK_KEYSPACE, row));
-                    self.links.push((DATA_LINK_KEYSPACE, Key::from(posting)));
-                }
-            }
+            self.links.push((DOCUMENT_LINK_KEYSPACE, row));
+            self.links.push((DATA_LINK_KEYSPACE, Key::from(posting)));
         }
         self.scan()
     }
@@ -227,6 +236,11 @@ pub struct EnqueuePruneOperation {
 impl Operation for EnqueuePruneOperation {
     type Output = ();
     type Error = MetadataGraphError;
+
+    /// Every prune job of a graph asks for the same.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         if !self.written {
@@ -289,6 +303,11 @@ impl Operation for TombstonesOperation {
     type Output = TombstoneProcessingResult;
     type Error = MetadataGraphError;
 
+    /// A deleted graph never comes back, so its leftovers go whatever they hold by now.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<TombstoneProcessingResult>, MetadataGraphError> {
         self.next_tombstone()
     }
@@ -302,6 +321,10 @@ impl Operation for TombstonesOperation {
             TombstoneStage::Uncache => {
                 // A node without the cache has nothing to drop.
                 let _ = result.event();
+                // A hidden graph keeps its copy and its postings.
+                if !(self.current.as_ref()).is_some_and(GraphLifecycleRecord::is_final) {
+                    return self.next_tombstone();
+                }
                 self.stage = TombstoneStage::Enqueue;
                 Ok(Next::Call(IoCall::child(EnqueuePruneOperation::new(
                     &graph_iri,
@@ -369,7 +392,9 @@ impl TombstonesOperation {
                 documents,
             ))));
         };
-        self.deleted_documents.insert(tombstone.document_id);
+        if tombstone.is_final() {
+            self.deleted_documents.insert(tombstone.document_id);
+        }
         let uncache = MetadataEffect::UncacheRecord {
             document_id: tombstone.document_id,
         };
@@ -418,6 +443,11 @@ impl Operation for PruneBatchOperation {
     type Output = GraphDrainResult;
     type Error = MetadataGraphError;
 
+    /// Only a new queue entry is written here; the job rows settle as they were read.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         if self.stage == BatchStage::Due {
             self.now_ms = now_ms;
@@ -435,10 +465,10 @@ impl Operation for PruneBatchOperation {
         match self.stage {
             BatchStage::Due => self.due_read(result),
             BatchStage::Lifecycle => {
-                let deleted = result
-                    .child::<bool, GraphDeletedError>()?
+                let status = result
+                    .child::<Option<GraphLifecycleStatus>, GraphDeletedError>()?
                     .map_err(GraphDeletedError::into_error::<MetadataGraphError>)?;
-                if !deleted {
+                if status != Some(GraphLifecycleStatus::Deleted) {
                     return self.complete();
                 }
                 self.processed = self.processed.saturating_add(1);

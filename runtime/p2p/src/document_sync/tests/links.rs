@@ -44,12 +44,10 @@ fn link(document_id: Ulid, owner: NodeId, realm_id: RealmId, generation: u64) ->
 #[tokio::test]
 async fn link_replication_order() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([78; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(78).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,

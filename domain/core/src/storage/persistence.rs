@@ -5,8 +5,9 @@
 
 use std::time::Duration;
 
-/// Block cache of the node database; Fjall's 32 MiB default rereads blocks on large scans.
-pub const CACHE_BYTES: u64 = 256 << 20;
+/// Block cache of the node database with its document sync rows; Fjall's 32 MiB default rereads
+/// blocks on large scans and long topic histories.
+pub const CACHE_BYTES: u64 = 768 << 20;
 /// A database call that takes at least this long is reported as slow by default.
 pub const SLOW_CALL: Duration = Duration::from_millis(50);
 

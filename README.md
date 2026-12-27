@@ -243,7 +243,7 @@ backends, backups, and upgrades.
 
 When something goes wrong, `aruna-doctor sql` answers SQL queries over the database of a stopped node
 or a restored backup, and `aruna-doctor sql-export` writes it to a file for SQLite or PostgreSQL. See
-[Querying the database with SQL](docs/deployment.md#querying-the-database-with-sql).
+[Look into the database of a node](docs/database.md).
 
 #### Run a local test realm
 

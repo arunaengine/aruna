@@ -2,10 +2,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoError, IoResult, Next};
 use aruna_core::keyspaces::MIRROR_REPAIR_KEYSPACE;
 use aruna_core::operation::Operation;
-use aruna_core::rows::PrefixPages;
+use aruna_core::rows::{PrefixPages, SettleRowsOperation, SettledRow};
 use aruna_core::types::{Key, Value};
 use tracing::warn;
 
@@ -53,7 +53,12 @@ impl ScanRepairsOperation {
                 Ok(record) => record,
                 Err(error) => {
                     warn!(%error, "Dropping malformed sync mirror repair record");
-                    malformed.push((MIRROR_REPAIR_KEYSPACE, key));
+                    malformed.push(SettledRow {
+                        space: MIRROR_REPAIR_KEYSPACE,
+                        key,
+                        seen: value,
+                        write: None,
+                    });
                     continue;
                 }
             };
@@ -66,7 +71,7 @@ impl ScanRepairsOperation {
         }
         if !malformed.is_empty() {
             self.dropping = true;
-            return Next::Call(IoCall::Delete(malformed));
+            return Next::Call(SettleRowsOperation::new(malformed).into_call());
         }
         self.advance()
     }
@@ -99,7 +104,7 @@ impl Operation for ScanRepairsOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<RepairScan>, SyncMirrorError> {
         if std::mem::take(&mut self.dropping) {
-            result.done()?;
+            result.child::<(), IoError>()??;
             return Ok(self.advance());
         }
         let rows = self.pages.take(result)?;
@@ -116,6 +121,7 @@ mod tests {
     use super::super::tests::relationship;
     use super::*;
     use aruna_core::calls::IoError;
+    use aruna_core::calls::{ChildOutcome, IoCall};
     use aruna_core::structs::storage::mirror_repair::{SyncMirrorIntent, repair_key};
     use byteview::ByteView;
     use ulid::Ulid;
@@ -186,12 +192,12 @@ mod tests {
         };
         assert_eq!(
             operation.next(page),
-            Ok(Next::Call(IoCall::Delete(vec![(
-                MIRROR_REPAIR_KEYSPACE,
-                bad.0
-            )])))
+            Ok(Next::Call(
+                SettleRowsOperation::delete(MIRROR_REPAIR_KEYSPACE, bad.0, bad.1).into_call()
+            ))
         );
-        assert_eq!(done(operation.next(IoResult::Done)).records.len(), 1);
+        let settled = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())));
+        assert_eq!(done(operation.next(settled)).records.len(), 1);
     }
 
     #[test]

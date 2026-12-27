@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::keyspaces::PLUGIN_ARTIFACT_KEYSPACE;
-use aruna_core::operation::{HoldScope, Operation};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::plugins::{ArtifactBytes, Chunk, MAX_ARTIFACT, MemoryPermit};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_plugin_contract::artifact::{ArtifactDigest, check_artifact};
@@ -55,6 +55,11 @@ enum StorePhase {
 impl Operation for StoreCopy {
     type Output = ();
     type Error = ArtifactError;
+
+    /// Every change of the copy rows runs under the hold.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn hold_scope(&self) -> Option<HoldScope> {
         Some(HoldScope::PluginCopies)
@@ -330,6 +335,11 @@ impl Operation for StoreChunk {
     type Output = ChunkStored;
     type Error = ArtifactError;
 
+    /// Runs only inside [`KeepChunk`], whose held scope owns the copy rows.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<ChunkStored>, ArtifactError> {
         if !chunk_fits(&self.chunk) {
             return Err(ArtifactError::Mismatch);
@@ -489,6 +499,11 @@ enum SweepPhase {
 impl Operation for SweepCopies {
     type Output = usize;
     type Error = ArtifactError;
+
+    /// Every change of the copy rows runs under the hold.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn hold_scope(&self) -> Option<HoldScope> {
         Some(HoldScope::PluginCopies)

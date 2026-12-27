@@ -8,7 +8,7 @@ use super::{
 };
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::identity::auth::{AuthContext, Permission, Role};
-use aruna_ops_data::metadata::stats::GroupPurposeOperation;
+use aruna_ops_data::metadata::api::shard_count::CountDocumentsOperation;
 use aruna_ops_identity::groups::list_groups::MemberGroupsOperation;
 use aruna_ops_identity::realm::read_authorization::ReadAuthorizationOperation;
 use aruna_ops_identity::users::read_document::{ReadUserError, ReadUserOperation};
@@ -171,26 +171,25 @@ impl McpServer {
         };
         let mut groups = Vec::new();
         for group in member_groups(self, &auth).await? {
-            let count = GroupPurposeOperation::new(realm_id, group.group_id);
-            let counts = drive(count, self.state.get_ctx().as_ref())
-                .await
-                .map_err(internal_error)?
-                .ok_or_else(|| {
-                    explained(
-                        crate::error::ServerError::ServiceUnavailable,
-                        "this node has no metadata subsystem, so dataset counts are \
-                             unavailable here; call get_node_info",
-                    )
-                })?;
-            total.dataset_count += counts.dataset_count;
-            total.profile_count += counts.profile_count;
-            total.process_run_count += counts.process_run_count;
+            let ctx = self.state.get_ctx();
+            let node = (realm_id, ctx.node_id());
+            let count = CountDocumentsOperation::new(node, Some(group.group_id));
+            let counts = drive(count, ctx.as_ref()).await.map_err(|_| {
+                explained(
+                    crate::error::ServerError::ServiceUnavailable,
+                    "not every node that holds the group's documents answered, so its dataset \
+                     counts are unavailable; try again",
+                )
+            })?;
+            total.dataset_count += counts.datasets;
+            total.profile_count += counts.profiles;
+            total.process_run_count += counts.process_runs;
             groups.push(GroupPurposeCounts {
                 group_id: group.output.group_id,
                 display_name: group.output.display_name,
-                dataset_count: counts.dataset_count,
-                profile_count: counts.profile_count,
-                process_run_count: counts.process_run_count,
+                dataset_count: counts.datasets,
+                profile_count: counts.profiles,
+                process_run_count: counts.process_runs,
             });
         }
         Ok(Json(DatasetCountsOutput { total, groups }))

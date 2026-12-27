@@ -3,6 +3,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+// The proof that a storage handle may cross threads exceeds the default limit.
+#![recursion_limit = "256"]
+
 pub mod identity;
 pub mod portal;
 pub mod settings;
@@ -40,6 +43,7 @@ use aruna_core::structs::identity::node_state::{
     BootOrigin, PersistedNodeState, PersistedNodeStatus,
 };
 use byteview::ByteView;
+use commonstorage::DatabaseKind;
 use iroh::EndpointAddr;
 use iroh::KeyParsingError;
 use std::collections::BTreeMap;
@@ -53,8 +57,9 @@ pub struct Config {
     pub storage_path: String,
     pub metadata_storage_path: String,
     pub metadata_search_storage: MetadataSearchStorage,
+    /// The database of every store of the node.
+    pub database: DatabaseKind,
     pub fjall_persist_policy: FjallPersistPolicy,
-    pub sync_storage_path: PathBuf,
     pub spool_path: PathBuf,
     pub blob_root: String,
     pub blob_backends: NodeBackendsConfig,
@@ -254,8 +259,9 @@ pub async fn resolve_config<H: Handle>(
         storage_path,
         metadata_storage_path,
         metadata_search_storage,
+        database,
         fjall_persist_policy,
-        sync_storage_path,
+        old_sync_path: _,
         spool_path,
         blob_root,
         blob_backends,
@@ -428,8 +434,8 @@ pub async fn resolve_config<H: Handle>(
         storage_path,
         metadata_storage_path,
         metadata_search_storage,
+        database,
         fjall_persist_policy,
-        sync_storage_path,
         spool_path,
         blob_root,
         blob_backends,

@@ -153,8 +153,8 @@ async fn concurrent_allocation_unique() {
         [FIRST_GRANTABLE_HANDLE + 1, FIRST_GRANTABLE_HANDLE + 2]
     );
 
-    // The same race without the placement hold draws one handle twice, so the draws overlap
-    // and the hold is what keeps them apart.
+    // Without the placement hold the draws overlap: one loses its commit, so they never share a
+    // handle, and the hold is what lets both succeed.
     let granted = range(
         actor.node_id,
         FIRST_GRANTABLE_HANDLE,
@@ -163,7 +163,10 @@ async fn concurrent_allocation_unique() {
     let ranges = vec![granted];
     let unheld = || AllocateHandleOperation::new(realm_id, actor.node_id, ranges.clone(), 0);
     let (left, right) = tokio::join!(drive(unheld(), &context), drive(unheld(), &context));
-    assert_eq!(left.unwrap().handle, right.unwrap().handle);
+    match (left, right) {
+        (Ok(left), Ok(right)) => assert_ne!(left.handle, right.handle),
+        (left, right) => assert_ne!(left.is_ok(), right.is_ok()),
+    }
 }
 
 #[tokio::test]

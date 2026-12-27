@@ -1,11 +1,9 @@
-//! Drives the local search through its registry, reference, scope and graph answers without I/O.
+//! Drives the local search through its record, reference, access and graph answers without I/O.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::sync::Arc;
-
 use super::*;
-use crate::metadata::api::access::tests::realm;
+use crate::metadata::api::access::tests::{access_for, realm};
 use crate::metadata::visible_scope::call_tests::{answer, record};
 use crate::tests::calls::{child, runs_child};
 
@@ -27,33 +25,61 @@ fn hit(record: &MetadataRegistryRecord, score: f32) -> MetadataSearchHit {
     }
 }
 
-// Walks a registry search to its graph call, with `visible` as the caller's read scope.
-fn scoped(operation: &mut LocalSearchOperation, visible: Vec<MetadataRegistryRecord>) -> Turn {
-    assert!(runs_child(operation.first()));
-    let registry = Arc::new(vec![record(1), record(2)]);
-    assert!(runs_child(
-        operation.next(child(Ok::<_, MetadataError>(registry)))
-    ));
-    let scope = VisibleRecords {
-        records: visible,
-        readable_groups: 0,
-    };
-    operation.next(child(Ok::<_, MetadataError>(scope)))
+/// Begins a search with the count of applied writes; answers its first read.
+fn begun(operation: &mut LocalSearchOperation) -> Turn {
+    let stamp = graph_call(MetadataEffect::QueryCacheStamp);
+    assert_eq!(operation.first(), Ok(Next::Call(stamp)));
+    operation.next(answer(MetadataEvent::QueryCacheEntry {
+        stamp: [4, 5],
+        entry: None,
+    }))
 }
 
+/// Answers the hits of a search and that its scope stands.
+fn found(operation: &mut LocalSearchOperation, hits: Vec<MetadataSearchHit>) -> Turn {
+    let checked = operation.next(answer(MetadataEvent::SearchResult { hits }));
+    assert!(runs_child(checked), "the scope is checked");
+    operation.next(child(Ok::<_, MetadataError>(true)))
+}
+
+/// Answers the rights over the documents of the first group.
+fn admitted(operation: &mut LocalSearchOperation) -> Turn {
+    let access = access_for(&[record(1)], None);
+    operation.next(child(Ok::<_, MetadataApiError>(access)))
+}
+
+// Walks a search without a graph filter to its graph call.
+fn scoped(operation: &mut LocalSearchOperation) -> Turn {
+    assert!(runs_child(begun(operation)), "the groups are read");
+    let groups = Ok::<_, IoError>(vec![record(1).group_id]);
+    assert!(runs_child(operation.next(child(groups))));
+    admitted(operation)
+}
+
+fn checked(turn: Turn) -> RecordCheck {
+    let Ok(Next::Call(IoCall::Effect(effect))) = turn else {
+        panic!("expected the search effect, got {turn:?}");
+    };
+    let Effect::Metadata(MetadataEffect::SearchScope { scope, .. }) = *effect else {
+        panic!("expected a scoped search");
+    };
+    match scope {
+        GraphScope::Checked(check) => check,
+        GraphScope::Listed(_) => panic!("expected a checked scope"),
+    }
+}
+
+// A search of the realm names no graph, and its hits come back by score.
 #[test]
 fn realm_search_sorts() {
     let mut realm_wide = search((None, None), "data");
-    let searched = MetadataEffect::SearchScope {
-        records: vec![record(1), record(2)],
-        exact: false,
-        watermark: None,
-        query: "data".to_string(),
-        limit: 5,
+    let check = checked(scoped(&mut realm_wide));
+    assert!(check.passes(&record(1)) && check.passes(&record(2)));
+    let private = MetadataRegistryRecord {
+        public: false,
+        ..record(1)
     };
-    let searched = checked_call(searched, &[record(1), record(2)]);
-    let turn = scoped(&mut realm_wide, vec![record(1), record(2)]);
-    assert_eq!(turn, Ok(Next::Call(searched)));
+    assert!(!check.passes(&private));
     let hits = vec![hit(&record(1), 0.2), hit(&record(2), 0.9)];
     let done = realm_wide.next(answer(MetadataEvent::SearchResult { hits }));
     let ranked = vec![hit(&record(2), 0.9), hit(&record(1), 0.2)];
@@ -61,20 +87,42 @@ fn realm_search_sorts() {
 }
 
 #[test]
-fn group_search_exact() {
+fn group_search_checks() {
     let mut grouped = search((None, Some(record(1).group_id)), "data");
-    let turn = scoped(&mut grouped, vec![record(1)]);
-    let searched = MetadataEffect::SearchScope {
+    assert!(runs_child(begun(&mut grouped)), "only its rights are read");
+    let check = checked(admitted(&mut grouped));
+    let foreign = MetadataRegistryRecord {
+        group_id: Ulid::from_parts(3, 3),
+        ..record(1)
+    };
+    assert!(check.passes(&record(1)) && !check.passes(&foreign));
+}
+
+// A graph filter lists its graphs, and the records it rested on are checked again.
+#[test]
+fn filtered_search_lists() {
+    let mut filtered = search((Some(vec![record(1).graph_iri]), None), "data");
+    let rows = begun(&mut filtered);
+    assert!(matches!(rows, Ok(Next::Call(IoCall::Read(_)))));
+    let row = postcard::to_allocvec(&record(1)).unwrap().into();
+    assert!(runs_child(filtered.next(IoResult::Values(vec![Some(row)]))));
+    let visible = VisibleRecords {
         records: vec![record(1)],
-        exact: true,
+        readable_groups: 0,
+    };
+    let searched = graph_call(MetadataEffect::SearchScope {
+        scope: GraphScope::Listed(vec![record(1)]),
         watermark: None,
         query: "data".to_string(),
         limit: 5,
-    };
-    assert_eq!(turn, Ok(Next::Call(checked_call(searched, &[record(1)]))));
+    });
+    let turn = filtered.next(child(Ok::<_, MetadataError>(visible)));
+    assert_eq!(turn, Ok(Next::Call(searched)));
     let hits = vec![hit(&record(1), 0.2), hit(&record(1), 0.9)];
-    let done = grouped.next(answer(MetadataEvent::SearchResult { hits: hits.clone() }));
-    assert_eq!(done, Ok(Next::Done(hits)));
+    assert_eq!(
+        found(&mut filtered, hits.clone()),
+        Ok(Next::Done(hits.clone()))
+    );
 }
 
 // Lists one document whose two subjects both match the reference, `limit` deep after `mark`.
@@ -83,7 +131,7 @@ fn listed(limit: usize, mark: Option<SearchWatermark>) -> Turn {
     let ask = (String::new(), limit);
     let mut listing =
         LocalSearchOperation::new((realm(), None), (None, None), ask, reference).after(mark);
-    assert!(runs_child(listing.first()));
+    assert!(runs_child(begun(&mut listing)));
     let mut found = ReferenceMatches::default();
     found.0.push(record(1));
     found.1.insert(
@@ -113,8 +161,10 @@ fn listing_keeps_subjects() {
     });
     let page = |targets: &[(MetadataRegistryRecord, String)], skipped| {
         let targets = targets.to_vec();
-        let described = MetadataEffect::DescribeHits { targets, skipped };
-        Ok(Next::Call(checked_call(described, &[record(1)])))
+        Ok(Next::Call(graph_call(MetadataEffect::DescribeHits {
+            targets,
+            skipped,
+        })))
     };
     assert_eq!(listed(5, None), page(&targets, 0));
     assert_eq!(listed(1, None), page(&targets[..1], 0));
@@ -135,7 +185,7 @@ fn reference_listing_describes() {
         (" ".to_string(), 1),
         reference,
     );
-    assert!(runs_child(listing.first()));
+    assert!(runs_child(begun(&mut listing)));
     let (first, second) = (record(1), record(2));
     let matches = Matches::from([
         (first.document_id, vec!["urn:s:b".to_string()]),
@@ -145,9 +195,8 @@ fn reference_listing_describes() {
     assert!(runs_child(
         listing.next(child(Ok::<_, MetadataIriError>(found)))
     ));
-    let both = [first.clone(), second.clone()];
     let visible = child(Ok::<_, MetadataError>(VisibleRecords {
-        records: both.to_vec(),
+        records: vec![first.clone(), second.clone()],
         readable_groups: 0,
     }));
     let mut targets = vec![
@@ -161,11 +210,10 @@ fn reference_listing_describes() {
         )
     });
     targets.truncate(1);
-    let described = MetadataEffect::DescribeHits {
+    let described = graph_call(MetadataEffect::DescribeHits {
         targets,
         skipped: 0,
-    };
-    let described = checked_call(described, &both);
+    });
     assert_eq!(listing.next(visible), Ok(Next::Call(described)));
 }
 
@@ -184,7 +232,7 @@ fn reference_batches_continue() {
         let filter = (None, Some(wanted.group_id));
         let ask = (query.to_string(), 5);
         let mut search = LocalSearchOperation::new((realm(), None), filter, ask, reference);
-        assert!(runs_child(search.first()));
+        assert!(runs_child(begun(&mut search)));
         let first = (
             vec![other.clone()],
             subjects(&other),
@@ -213,47 +261,35 @@ fn reference_batches_continue() {
                 skipped: 0,
             },
             _ => MetadataEffect::SearchScope {
-                records: vec![wanted.clone()],
-                exact: true,
+                scope: GraphScope::Listed(vec![wanted.clone()]),
                 watermark: None,
                 query: query.to_string(),
                 limit: 5,
             },
         };
         let done = search.next(child(Ok::<_, MetadataError>(visible)));
-        let expected = checked_call(expected, std::slice::from_ref(&wanted));
-        assert_eq!(done, Ok(Next::Call(expected)));
+        assert_eq!(done, Ok(Next::Call(graph_call(expected))));
     }
 }
 
+// A search whose documents changed their readers meanwhile answers no hit and starts again.
 #[test]
-fn empty_scope_answers() {
-    let mut nothing = search((None, None), "data");
-    assert_eq!(scoped(&mut nothing, Vec::new()), Ok(Next::Done(Vec::new())));
+fn moved_scope_restarts() {
+    let mut moved = search((None, None), "data");
+    for _ in 0..RECHECK_TRIES {
+        scoped(&mut moved).unwrap();
+        let again = moved.next(answer(MetadataEvent::ScopeMoved));
+        let stamp = graph_call(MetadataEffect::QueryCacheStamp);
+        assert_eq!(again, Ok(Next::Call(stamp)));
+    }
+    scoped(&mut moved).unwrap();
+    let ended = moved.next(answer(MetadataEvent::ScopeMoved));
+    assert_eq!(ended, Err(scope_moved()));
 }
 
 #[test]
 fn oversized_filter_fails() {
-    let graphs = vec![String::new(); REGISTRY_CANDIDATE_LIMIT + 1];
+    let graphs = vec![String::new(); GRAPH_FILTER_LIMIT + 1];
     let mut oversized = search((Some(graphs), None), "data");
     assert!(matches!(oversized.first(), Err(MetadataError::Backend(_))));
-}
-
-// A search starts again after a document it read closed, a few times.
-#[test]
-fn closed_search_repeats() {
-    let mut searched = search((None, None), "data");
-    scoped(&mut searched, vec![record(1)]).unwrap();
-    let closed = || MetadataError::LocalUnavailable("closed".to_string());
-    let refused = || {
-        let (graph_iri, error) = (None, closed());
-        answer(MetadataEvent::Error { graph_iri, error })
-    };
-    for _ in 0..READ_REPEATS {
-        searched.stage = SearchStage::Search;
-        assert!(runs_child(searched.next(refused())));
-        assert_eq!(searched.stage, SearchStage::Registry);
-    }
-    searched.stage = SearchStage::Search;
-    assert_eq!(searched.next(refused()), Err(closed()));
 }

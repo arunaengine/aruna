@@ -68,6 +68,7 @@ use ulid::Ulid;
 use config::{DiscoveryMethod, RelayMethod};
 use connection_pool::{Monitor, PoolCounts};
 use dht::handle::DhtHandle;
+use document_sync::undelivered::DeliveryLag;
 use document_sync::{DocumentSyncService, PendingEviction, ShardGenesisProbe};
 use error::{NetError, Result};
 use heartbeat::HeartbeatSlot;
@@ -105,6 +106,10 @@ pub trait InboundEventHandler: Send + Sync {
     async fn handle_evicted_documents(&self, _documents: Vec<DocumentEvictedDocument>) -> bool {
         false
     }
+
+    /// Applies what syncs of this node fetched into `topics`. Without a handler the events wait
+    /// for the next pass over their topics.
+    async fn handle_fetched_topics(&self, _topics: Vec<::irokle::TopicId>) {}
 }
 
 #[derive(Clone)]
@@ -239,7 +244,7 @@ impl NetHandle {
         local_endpoint_addr(&self.inner.endpoint, &self.inner.relay_method.relay_urls())
     }
 
-    pub fn document_sync_node(&self) -> ::irokle::Irokle<::irokle::FjallStorage> {
+    pub fn document_sync_node(&self) -> ::irokle::Irokle<::irokle::DatabaseStorage> {
         self.inner.document_sync.node()
     }
 
@@ -270,7 +275,7 @@ impl NetHandle {
         self.inner.document_sync.consume_eviction(eviction).await
     }
 
-    pub fn document_sync_database(&self) -> fjall::OptimisticTxDatabase {
+    pub fn document_sync_database(&self) -> commonstorage::Database {
         self.inner.document_sync.database()
     }
 
@@ -278,6 +283,11 @@ impl NetHandle {
     /// them out while the guard lives.
     pub async fn hold_reconcile(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.inner.document_sync.hold_reconcile().await
+    }
+
+    /// Lets the next pass read the topics again in which an event waits.
+    pub fn restart_scans(&self) {
+        self.inner.document_sync.restart_scans();
     }
 
     pub async fn sync_topic_peers(
@@ -330,11 +340,11 @@ impl NetHandle {
         members: Vec<NodeId>,
         publishers: Vec<NodeId>,
         retained: &std::collections::BTreeSet<NodeId>,
-        verified_topics: &std::collections::BTreeSet<::irokle::TopicId>,
+        limits: &aruna_core::effects::ShardLimits,
     ) -> Result<()> {
         self.inner
             .document_sync
-            .reconcile_shard_membership(topics, members, publishers, retained, verified_topics)
+            .reconcile_shard_membership(topics, members, publishers, retained, limits)
             .await
     }
 
@@ -352,6 +362,12 @@ impl NetHandle {
     pub async fn ensure_local_topics(&self, topics: &[::irokle::TopicId]) -> Result<()> {
         let (sync, topics) = (Arc::clone(&self.inner.document_sync), topics.to_vec());
         run_blocking(move || sync.ensure_local_topics(&topics)).await
+    }
+
+    /// What peers have not confirmed yet of the events of this node.
+    pub async fn delivery_lag(&self, now_ms: u64) -> Result<DeliveryLag> {
+        let sync = Arc::clone(&self.inner.document_sync);
+        run_blocking(move || sync.delivery_lag(now_ms)).await
     }
 
     /// Whether a document sync topic's genesis is known locally.
@@ -613,6 +629,16 @@ impl NetHandle {
     #[cfg(feature = "test-hooks")]
     pub fn drop_answer(&self, payload: Vec<u8>) {
         *self.inner.dropped_answer.lock() = Some(payload);
+    }
+
+    /// Test hook: a dial to `peer` gives up after `limit`, for a peer that the test stops. The
+    /// limit of every other dial stays.
+    #[cfg(feature = "test-hooks")]
+    pub async fn limit_dials(&self, peer: NodeId, limit: Duration) {
+        let limited = self.inner.connection_pool.limit_dials(peer, limit).await;
+        if let Err(error) = limited {
+            debug!(%peer, %error, "Connection pool stopped before the dial limit");
+        }
     }
 
     #[cfg(feature = "test-hooks")]

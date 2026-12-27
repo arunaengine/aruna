@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{JobRecords, build_report};
+use crate::tests::fixtures::open_database;
 use aruna_core::id::NodeId;
 use aruna_core::install_work::{
     Binding, Identity, WorkKind, WorkRow, WorkState, index_key, row_key,
@@ -24,7 +25,7 @@ use aruna_core::structs::execution::job::local::{
 use aruna_core::structs::execution::job::record_rows::{OutboxEntry, PendingNeed, PendingRecord};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::user::id::UserId;
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase};
+use commonstorage::KeyspaceOptions;
 use std::collections::BTreeMap;
 use std::path::Path;
 use tempfile::tempdir;
@@ -141,8 +142,8 @@ fn claim() -> JobRecordEnvelope {
 /// held by its unsettled row, a free overdue job, a future prune row, a due row, a family
 /// record, two pending rows and two outbox entries.
 fn seed(path: &Path) {
-    let db = OptimisticTxDatabase::builder(path).open().unwrap();
-    let open = |name| db.keyspace(name, KeyspaceCreateOptions::default).unwrap();
+    let db = open_database(path);
+    let open = |name| db.keyspace(name, KeyspaceOptions::default()).unwrap();
     let (jobs, schedule, work) = (
         open(JOB_KEYSPACE),
         open(SCHEDULE_INDEX_KEYSPACE),
@@ -170,7 +171,7 @@ fn seed(path: &Path) {
         job(job_id(2), work_spec(install_id, work_id), JobState::Failed),
         job(job_id(3), execution(), JobState::Cancelled),
     ];
-    let mut txn = db.write_tx().unwrap();
+    let mut txn = db.transaction().unwrap();
     for record in &rows {
         let key = job_record_key(record.job_id);
         txn.insert(&jobs, key.to_vec(), record.to_bytes().unwrap());
@@ -208,7 +209,7 @@ fn seed(path: &Path) {
         };
         txn.insert(&outbox, [seed], postcard::to_allocvec(&entry).unwrap());
     }
-    txn.commit().unwrap().unwrap();
+    txn.commit().unwrap();
 }
 
 /// Builds the report at `NOW_MS` and reads back its first section, which holds the job records.
@@ -255,21 +256,77 @@ fn reports_known_rows() {
     assert_eq!(report.plugins.not_notified, 1);
 }
 
+// A change that waits for another one is listed with its document, its origin and its age.
+#[test]
+fn reports_waiting_events() {
+    use aruna_core::admin_documents::{
+        AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+        KnownClocks,
+    };
+    use aruna_core::document::{DocumentEvent, DocumentTarget};
+    use aruna_core::document_apply::waiting::{WaitingEvent, waiting_key};
+    use aruna_core::keyspaces::ADMIN_WAITING_KEYSPACE;
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::placement::record::PlacementRef;
+    use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
+
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let event = AdminDocumentEvent {
+        event_id: Ulid::from_parts(1, 1),
+        target: AdminDocumentTarget::User { user_id: user() },
+        origin_node_id: node(),
+        origin_seq: 4,
+        observed: AdminDocumentClock::default().with_observed(node(), 3),
+        known_clocks: Some(KnownClocks::default()),
+        actor: Actor {
+            node_id: node(),
+            user_id: user(),
+            realm_id: realm(),
+        },
+        op: AdminDocumentOperation::UserNameSet {
+            name: "Anna".to_string(),
+        },
+    };
+    let key = waiting_key(&event);
+    let row = WaitingEvent {
+        identity: SyncQuarantineIdentity {
+            topic: irokle::TopicId::from_bytes([1; 32]),
+            actor: irokle::ActorId::from_bytes([2; 32]),
+            actor_seq: 1,
+            position: 0,
+        },
+        event: DocumentEvent::AdminOperation {
+            target: DocumentTarget::User { user_id: user() },
+            event: Box::new(event),
+            placement: PlacementRef::NIL,
+            origin_signature: iroh::Signature::from_bytes(&[0; 64]),
+        },
+        since_ms: NOW_MS - 7_000,
+    };
+    let db = open_database(&path);
+    let rows = db.keyspace(ADMIN_WAITING_KEYSPACE, KeyspaceOptions::default());
+    let mut txn = db.transaction().unwrap();
+    txn.insert(rows.unwrap(), key.to_vec(), row.to_bytes().unwrap());
+    txn.commit().unwrap();
+    drop(db);
+
+    let report = build_report(path.to_str().unwrap(), NOW_MS).unwrap();
+    assert_eq!(report.sections[1].heading, "Waiting admin events");
+    let content = report.sections[1].content.clone();
+    let waiting: Vec<super::WaitingEvent> = serde_json::from_value(content).unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert!(waiting[0].document.contains("User"));
+    assert_eq!(waiting[0].origin_node_id, node().to_string());
+    assert_eq!((waiting[0].number, waiting[0].waiting_ms), (4, 7_000));
+}
+
 #[test]
 fn creates_no_keyspace() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("db");
     seed(&path);
-    let names = || {
-        let db = OptimisticTxDatabase::builder(&path).open().unwrap();
-        let mut names = db
-            .list_keyspace_names()
-            .iter()
-            .map(|name| name.as_ref().to_string())
-            .collect::<Vec<_>>();
-        names.sort();
-        names
-    };
+    let names = || open_database(&path).keyspace_names().unwrap();
     let before = names();
 
     let report = job_records(&path);
@@ -282,7 +339,7 @@ fn creates_no_keyspace() {
 
 #[test]
 fn refuses_missing_database() {
-    // A wrong path is refused before Fjall could create an empty database there, so no report
+    // A wrong path is refused before an empty database could be created there, so no report
     // of zeros is printed and nothing is written.
     let temp = tempdir().unwrap();
     let absent = temp.path().join("absent");
@@ -305,14 +362,14 @@ fn reports_discard_state() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("db");
     {
-        let db = OptimisticTxDatabase::builder(&path).open().unwrap();
-        let open = |name| db.keyspace(name, KeyspaceCreateOptions::default).unwrap();
+        let db = open_database(&path);
+        let open = |name| db.keyspace(name, KeyspaceOptions::default()).unwrap();
         let (jobs, schedule) = (open(JOB_KEYSPACE), open(SCHEDULE_INDEX_KEYSPACE));
         let (local, reservations) = (
             open(COMPUTE_DEPARTURE_KEYSPACE),
             open(JOB_RESERVATION_KEYSPACE),
         );
-        let mut txn = db.write_tx().unwrap();
+        let mut txn = db.transaction().unwrap();
         let held = job(job_id(1), execution(), JobState::Failed);
         let record = held.to_bytes().unwrap();
         txn.insert(&jobs, job_record_key(held.job_id).to_vec(), record);
@@ -342,7 +399,7 @@ fn reports_discard_state() {
         }
         txn.insert(&local, b"discard".to_vec(), []);
         txn.insert(&local, b"last_contact".to_vec(), 1_234u64.to_be_bytes());
-        txn.commit().unwrap().unwrap();
+        txn.commit().unwrap();
     }
 
     let report = job_records(&path);

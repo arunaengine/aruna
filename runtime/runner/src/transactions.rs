@@ -5,6 +5,7 @@
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
+use aruna_core::metadata::{MetadataEffect, MetadataEvent};
 use aruna_core::types::{Effects, TxnId};
 use aruna_storage::storage;
 use std::collections::{BTreeMap, VecDeque};
@@ -36,8 +37,13 @@ pub(super) enum TransactionEffect {
 }
 
 pub(super) fn transaction_effect(effect: &Effect) -> Option<TransactionEffect> {
-    let Effect::Storage(storage_effect) = effect else {
-        return None;
+    let storage_effect = match effect {
+        Effect::Storage(effect) => effect,
+        // Staged graph changes answer the transaction they are in.
+        Effect::Metadata(MetadataEffect::StageGraphs { .. }) => {
+            return Some(TransactionEffect::Start);
+        }
+        _ => return None,
     };
     match storage_effect {
         // A usage rebuild's begin answers the snapshot it opened.
@@ -89,7 +95,8 @@ impl TransactionTracker {
         match (effect, event) {
             (
                 Some(TransactionEffect::Start),
-                Event::Storage(StorageEvent::TransactionStarted { txn_id }),
+                Event::Storage(StorageEvent::TransactionStarted { txn_id })
+                | Event::Metadata(MetadataEvent::GraphsStaged { txn_id, .. }),
             ) => {
                 if self.states.len() < MAX_TRACKED_TRANSACTIONS {
                     self.states.insert(*txn_id, TransactionState::Open);
@@ -108,7 +115,10 @@ impl TransactionTracker {
             (
                 Some(TransactionEffect::Commit(txn_id)),
                 Event::Storage(StorageEvent::Error {
-                    error: StorageError::TransactionConflict | StorageError::TransactionNotFound,
+                    error:
+                        StorageError::TransactionConflict
+                        | StorageError::TransactionNotFound
+                        | StorageError::RolledBack(_),
                 }),
             ) => {
                 self.states.remove(&txn_id);

@@ -15,8 +15,6 @@ use aruna_core::user::id::UserId;
 use thiserror::Error;
 use ulid::Ulid;
 
-use crate::notifications::unexpected;
-
 const MARK_PAGE_SIZE: usize = 512;
 pub const MARK_MAX_IDS: usize = 512;
 
@@ -33,14 +31,13 @@ pub struct MarkReadOutput {
     pub marked: usize,
 }
 
-/// Pages a recipient's inbox and marks the unread records it names by id or up to a time.
-#[derive(Clone, Debug, PartialEq)]
+/// Pages a recipient's inbox and marks the unread records it names by id or up to a time. Each
+/// page is one transaction of its own and counts once it is stored.
+#[derive(Debug, PartialEq)]
 pub struct MarkReadOperation {
     input: MarkReadInput,
     marked: usize,
     ids_remaining: usize,
-    /// The key to page after once the pending write is done; `None` ends the scan.
-    pending_next: Option<Key>,
     too_many_ids: bool,
 }
 
@@ -59,7 +56,6 @@ pub enum MarkReadError {
 impl From<IoError> for MarkReadError {
     fn from(error: IoError) -> Self {
         match error {
-            IoError::Storage(StorageError::TransactionConflict) => Self::Io(IoError::Conflict),
             IoError::Storage(error) => Self::StorageError(error),
             error => Self::Io(error),
         }
@@ -80,18 +76,19 @@ impl MarkReadOperation {
             input,
             marked: 0,
             ids_remaining,
-            pending_next: None,
             too_many_ids,
         }
     }
 
     fn scan(&self, after: Option<Key>) -> Turn {
-        Ok(Next::Call(IoCall::Page {
-            space: NOTIFICATION_INBOX_KEYSPACE,
-            prefix: notification_inbox_prefix(self.input.recipient),
+        let page = MarkPageOperation {
+            input: self.input.clone(),
             after,
-            limit: MARK_PAGE_SIZE,
-        }))
+            page: MarkedPage::default(),
+            writing: false,
+        };
+        let seed = self.input.recipient.to_storage_key();
+        Ok(Next::Call(IoCall::retry(page, &seed)))
     }
 
     fn finish(&self) -> Turn {
@@ -99,64 +96,11 @@ impl MarkReadOperation {
             marked: self.marked,
         }))
     }
-
-    fn mark_page(&mut self, rows: Vec<(Key, Value)>, next: Option<Key>) -> Turn {
-        let mut writes: Vec<(KeySpace, Key, Value)> = Vec::new();
-        for (key, value) in rows {
-            let (recipient, created_at_ms, notification_id) = parse_inbox_key(&key)?;
-            let mut record = NotificationRecord::from_bytes(&value)?;
-            if recipient != self.input.recipient
-                || (recipient, created_at_ms, notification_id)
-                    != (
-                        record.recipient,
-                        record.created_at_ms,
-                        record.notification_id,
-                    )
-            {
-                return Err(ConversionError::FromStrError(
-                    "notification inbox key does not match payload identity".to_string(),
-                )
-                .into());
-            }
-            let by_id = self
-                .input
-                .ids
-                .binary_search(&record.notification_id)
-                .is_ok();
-            if by_id && self.ids_remaining > 0 {
-                self.ids_remaining -= 1;
-            }
-            let by_time = self
-                .input
-                .up_to_ms
-                .is_some_and(|up_to_ms| record.created_at_ms <= up_to_ms);
-            if record.read_at_ms.is_none() && (by_id || by_time) {
-                record.read_at_ms = Some(self.input.now_ms);
-                writes.push(inbox_update_entry(&record)?);
-                self.marked += 1;
-            }
-        }
-
-        let all_ids_found = self.input.up_to_ms.is_none() && self.ids_remaining == 0;
-        let next = next.filter(|_| !all_ids_found);
-        if !writes.is_empty() {
-            self.pending_next = next;
-            return Ok(Next::Call(IoCall::Write(writes)));
-        }
-        match next {
-            Some(next) => self.scan(Some(next)),
-            None => self.finish(),
-        }
-    }
 }
 
 impl Operation for MarkReadOperation {
     type Output = MarkReadOutput;
     type Error = MarkReadError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
 
     fn first(&mut self) -> Turn {
         if self.too_many_ids {
@@ -181,27 +125,128 @@ impl Operation for MarkReadOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Turn {
-        match result {
-            IoResult::Page { rows, next } => self.mark_page(rows, next),
-            IoResult::Done => match self.pending_next.take() {
-                Some(next) => self.scan(Some(next)),
-                None => self.finish(),
-            },
-            other => Err(unexpected("an inbox page or write", &other).into()),
+        let page = result.child::<MarkedPage, MarkReadError>()??;
+        self.marked += page.marked;
+        self.ids_remaining = self.ids_remaining.saturating_sub(page.found);
+        let all_ids_found = self.input.up_to_ms.is_none() && self.ids_remaining == 0;
+        match page.next.filter(|_| !all_ids_found) {
+            Some(next) => self.scan(Some(next)),
+            None => self.finish(),
         }
+    }
+}
+
+/// What one page of the inbox held.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct MarkedPage {
+    marked: usize,
+    /// How many of the named ids it held.
+    found: usize,
+    /// The key the next page starts after.
+    next: Option<Key>,
+}
+
+/// Reads one page and marks its records in one transaction, so a record that is deleted or
+/// changed meanwhile is never written back.
+#[derive(Clone, Debug, PartialEq)]
+struct MarkPageOperation {
+    input: MarkReadInput,
+    after: Option<Key>,
+    page: MarkedPage,
+    writing: bool,
+}
+
+impl Operation for MarkPageOperation {
+    type Output = MarkedPage;
+    type Error = MarkReadError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    /// A busy inbox changes often, so a page tries longer than usual.
+    fn conflict_retries() -> u32 {
+        10
+    }
+
+    fn first(&mut self) -> Result<Next<MarkedPage>, MarkReadError> {
+        Ok(Next::Call(IoCall::Page {
+            space: NOTIFICATION_INBOX_KEYSPACE,
+            prefix: notification_inbox_prefix(self.input.recipient),
+            after: self.after.take(),
+            limit: MARK_PAGE_SIZE,
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<MarkedPage>, MarkReadError> {
+        if self.writing {
+            result.done()?;
+            return Ok(Next::Done(std::mem::take(&mut self.page)));
+        }
+        let (rows, next) = result.page()?;
+        self.page.next = next;
+        self.writing = true;
+        Ok(Next::Call(IoCall::Write(self.mark_rows(rows)?)))
+    }
+}
+
+impl MarkPageOperation {
+    fn mark_rows(
+        &mut self,
+        rows: Vec<(Key, Value)>,
+    ) -> Result<Vec<(KeySpace, Key, Value)>, MarkReadError> {
+        let mut writes = Vec::new();
+        for (key, value) in rows {
+            let (recipient, created_at_ms, notification_id) = parse_inbox_key(&key)?;
+            let mut record = NotificationRecord::from_bytes(&value)?;
+            if recipient != self.input.recipient
+                || (recipient, created_at_ms, notification_id)
+                    != (
+                        record.recipient,
+                        record.created_at_ms,
+                        record.notification_id,
+                    )
+            {
+                return Err(ConversionError::FromStrError(
+                    "notification inbox key does not match payload identity".to_string(),
+                )
+                .into());
+            }
+            let by_id = self
+                .input
+                .ids
+                .binary_search(&record.notification_id)
+                .is_ok();
+            self.page.found += usize::from(by_id);
+            let by_time = self
+                .input
+                .up_to_ms
+                .is_some_and(|up_to_ms| record.created_at_ms <= up_to_ms);
+            if record.read_at_ms.is_none() && (by_id || by_time) {
+                record.read_at_ms = Some(self.input.now_ms);
+                writes.push(inbox_update_entry(&record)?);
+                self.page.marked += 1;
+            }
+        }
+        Ok(writes)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notifications::inbox::UpsertInboxOperation;
+    use crate::notifications::prune::PruneNotificationsOperation;
     use crate::tests::notifications::{context_with_storage, seed, user};
     use aruna_core::effects::StorageEffect;
     use aruna_core::events::{Event, StorageEvent};
     use aruna_core::keyspaces::PRUNE_INDEX_KEYSPACE;
     use aruna_core::structs::execution::notification::{NotificationClass, notification_inbox_key};
     use aruna_runner::driver::{DriverContext, drive};
+    use aruna_runner::mixed::{assert_ordered, caller};
+    use aruna_runner::testing::assert_serial;
     use aruna_storage::storage::handle::StorageHandle;
+    use aruna_storage::storage::memory::MemoryStorage;
 
     fn record(recipient: UserId, created_at_ms: u64) -> NotificationRecord {
         crate::tests::notifications::record(recipient, NotificationClass::Direct, created_at_ms)
@@ -250,27 +295,6 @@ mod tests {
             .await
             .unwrap()
             .marked
-    }
-
-    /// Drives `run` through its storage calls until it sends `CommitTransaction`.
-    async fn until_commit(
-        run: &mut aruna_core::calls::CallRun<MarkReadOperation>,
-        storage: &StorageHandle,
-    ) -> StorageEffect {
-        let mut effects = run.start();
-        loop {
-            assert_eq!(effects.len(), 1);
-            match effects.pop().unwrap() {
-                aruna_core::effects::Effect::Storage(
-                    commit @ StorageEffect::CommitTransaction { .. },
-                ) => return commit,
-                aruna_core::effects::Effect::Storage(effect) => {
-                    let event = storage.send_storage_effect(effect).await;
-                    effects = run.step(event);
-                }
-                other => panic!("unexpected effect: {other:?}"),
-            }
-        }
     }
 
     #[tokio::test]
@@ -435,57 +459,72 @@ mod tests {
         );
     }
 
-    /// A page with marks writes them before it asks for the next page.
+    /// A page counts once it is stored, and the scan goes on after it.
     #[test]
-    fn writes_before_paging() {
+    fn counts_stored_pages() {
         let recipient = user(1, 1);
-        let records = [record(recipient, 20), record(recipient, 10)];
         let mut operation = MarkReadOperation::new(MarkReadInput {
             recipient,
             ids: Vec::new(),
             up_to_ms: Some(20),
             now_ms: 9,
         });
-        let Ok(Next::Call(IoCall::Page {
-            after: Some(seek), ..
-        })) = operation.first()
-        else {
-            panic!("a page after the seek key");
-        };
-        assert_eq!(seek.len(), 71);
-        let rows = records
-            .iter()
-            .map(|record| {
-                let key = notification_inbox_key(
-                    record.recipient,
-                    record.created_at_ms,
-                    record.notification_id,
-                );
-                (key, Value::from(record.to_bytes().unwrap()))
-            })
-            .collect();
-        let last = Key::from(vec![9u8]);
-        let page = IoResult::Page {
-            rows,
-            next: Some(last.clone()),
-        };
-        let Ok(Next::Call(IoCall::Write(writes))) = operation.next(page) else {
-            panic!("a write of the marks");
-        };
-        assert_eq!(writes.len(), 2);
         assert!(matches!(
-            operation.next(IoResult::Done),
-            Ok(Next::Call(IoCall::Page { after: Some(after), .. })) if after == last
+            operation.first(),
+            Ok(Next::Call(IoCall::Child(_)))
         ));
-        let empty = IoResult::Page {
-            rows: Vec::new(),
-            next: None,
+        let answer = |marked, next| {
+            let page = MarkedPage {
+                marked,
+                found: 0,
+                next,
+            };
+            let answer = Ok::<_, MarkReadError>(page);
+            IoResult::Child(aruna_core::calls::ChildOutcome::new(answer))
         };
+        let more = operation.next(answer(2, Some(Key::from(vec![9u8]))));
+        assert!(matches!(more, Ok(Next::Call(IoCall::Child(_)))));
         assert_eq!(
-            operation.next(empty),
-            Ok(Next::Done(MarkReadOutput { marked: 2 }))
+            operation.next(answer(1, None)),
+            Ok(Next::Done(MarkReadOutput { marked: 3 }))
         );
         assert!(operation.next(IoResult::Woke).is_err());
+    }
+
+    // A record deleted while the inbox is marked stays deleted.
+    #[tokio::test]
+    async fn deleted_record_stays() {
+        let recipient = user(1, 1);
+        let records = [record(recipient, 20), record(recipient, 10)];
+        let key = |record: &NotificationRecord| {
+            let id = record.notification_id;
+            notification_inbox_key(record.recipient, record.created_at_ms, id)
+        };
+        let row = |record: &NotificationRecord| {
+            let value = Value::from(record.to_bytes().unwrap());
+            (NOTIFICATION_INBOX_KEYSPACE, key(record), value)
+        };
+        let mark = async |context: DriverContext| {
+            let input = MarkReadInput {
+                recipient,
+                ids: Vec::new(),
+                up_to_ms: Some(20),
+                now_ms: 9,
+            };
+            drive(MarkReadOperation::new(input), &context)
+                .await
+                .unwrap();
+        };
+        let delete = async |context: DriverContext| {
+            let deletes = vec![(NOTIFICATION_INBOX_KEYSPACE, key(&records[0]))];
+            let effect = StorageEffect::BatchDelete {
+                deletes,
+                txn_id: None,
+            };
+            context.storage_handle.send_storage_effect(effect).await;
+        };
+        let rows: Vec<_> = records.iter().map(row).collect();
+        assert_serial(&rows, mark, delete).await;
     }
 
     #[tokio::test]
@@ -587,56 +626,32 @@ mod tests {
         assert_eq!(before, after);
     }
 
-    /// Two overlapping marks race in write transactions: the second conflicts instead of
-    /// marking the same record twice, then marks only what is still unread on retry.
-    #[tokio::test]
-    async fn marks_in_txn() {
-        let (_tempdir, context) = context_with_storage();
-        let storage = &context.storage_handle;
+    // Adding, marking and pruning at once leave the inbox and the answers of one of their orders.
+    #[tokio::test(start_paused = true)]
+    async fn mixed_inbox_ordered() {
         let recipient = user(1, 1);
-        let records = [record(recipient, 10), record(recipient, 20)];
-        seed(storage, &records).await;
-        let (first_id, second_id) = (records[0].notification_id, records[1].notification_id);
-
-        let mut first = aruna_core::calls::CallRun::new(MarkReadOperation::new(MarkReadInput {
-            recipient,
-            ids: vec![first_id],
-            up_to_ms: None,
-            now_ms: 100,
-        }));
-        let second_input = MarkReadInput {
-            recipient,
-            ids: vec![first_id, second_id],
-            up_to_ms: None,
-            now_ms: 200,
+        let records: Vec<_> = (1..=4).map(|ts| record(recipient, ts * 10)).collect();
+        let storage = MemoryStorage::open();
+        seed(&storage, &records[..3]).await;
+        let rows = MemoryStorage::rows(&storage).into_iter();
+        let rows: Vec<_> = rows.map(|((space, key), row)| (space, key, row)).collect();
+        let mark = |ids: &[usize], up_to_ms| {
+            let input = MarkReadInput {
+                recipient,
+                ids: ids.iter().map(|at| records[*at].notification_id).collect(),
+                up_to_ms,
+                now_ms: 50,
+            };
+            caller(move || MarkReadOperation::new(input.clone()))
         };
-        let mut second =
-            aruna_core::calls::CallRun::new(MarkReadOperation::new(second_input.clone()));
-
-        let first_commit = until_commit(&mut first, storage).await;
-        let second_commit = until_commit(&mut second, storage).await;
-
-        let event = storage.send_storage_effect(first_commit).await;
-        assert!(first.step(event).is_empty());
-        assert!(first.is_complete());
-        assert_eq!(first.finalize(), Ok(MarkReadOutput { marked: 1 }));
-
-        let event = storage.send_storage_effect(second_commit).await;
-        assert!(second.step(event).is_empty());
-        assert!(second.is_complete());
-        let error = second.finalize().unwrap_err();
-        assert!(MarkReadOperation::is_conflict(&error));
-
-        assert_eq!(mark(&context, second_input).await, 1);
-        let stored = read_all(storage, recipient).await;
-        let read_of = |id| {
-            stored
-                .iter()
-                .find(|row| row.notification_id == id)
-                .unwrap()
-                .read_at_ms
-        };
-        assert_eq!(read_of(first_id), Some(100));
-        assert_eq!(read_of(second_id), Some(200));
+        let added = records[2..].to_vec();
+        let expired = records[0].expires_at_ms();
+        let callers = [
+            caller(move || UpsertInboxOperation::new(added.clone())),
+            mark(&[0, 3], None),
+            mark(&[], Some(30)),
+            caller(move || PruneNotificationsOperation::new(expired, 512)),
+        ];
+        assert_ordered(&rows, &callers, 0..200).await;
     }
 }

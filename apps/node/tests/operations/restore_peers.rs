@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::topology::open_store;
 use aruna_core::id::NodeId;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::identity::realm::RealmId;
@@ -32,7 +33,6 @@ use aruna_p2p::NetHandle;
 use aruna_p2p::config::NetConfig;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_scheduler::TaskHandle;
-use aruna_storage::storage::worker::FjallStorage;
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 
@@ -51,13 +51,12 @@ struct RecoveryNode {
 
 async fn make_node(realm_id: RealmId, seed: u8) -> RecoveryNode {
     let dir = tempdir().expect("tempdir must open");
-    let storage =
-        FjallStorage::open(dir.path().to_str().expect("temp path")).expect("storage must open");
+    let path = dir.path().to_str().expect("temp path");
+    let storage = open_store(path, Default::default()).expect("storage must open");
     let net = NetHandle::new(
         NetConfig {
             secret_key: Some(iroh::SecretKey::from_bytes(&[seed; 32])),
             realm_id,
-            sync_storage_path: Some(dir.path().join("document-sync")),
             ..aruna_runner::testing::local_net()
         },
         storage.clone(),

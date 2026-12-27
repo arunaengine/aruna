@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::admin_documents::{
-    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget, KnownClocks,
 };
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{
@@ -31,6 +31,7 @@ use std::collections::BTreeSet;
 use thiserror::Error;
 use ulid::Ulid;
 
+use crate::auth::known_clocks::{clock_reads, known_clocks};
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
 };
@@ -113,6 +114,8 @@ enum Stage {
     Subject,
     Existing,
     Scan,
+    /// The rows a new user's events name their clocks from; a known login never reads them.
+    Clocks,
     Write,
     Fence,
 }
@@ -148,6 +151,10 @@ impl Operation for ResolveOidcOperation {
         match self.stage {
             Stage::Subject => self.accept_subject(result),
             Stage::Scan => self.accept_users(result),
+            Stage::Clocks => {
+                let [nodes, rights] = values::<2>(result)?;
+                self.create_user(&known_clocks(nodes, rights)?)
+            }
             Stage::Existing => {
                 let [value] = values::<1>(result)?;
                 let value = value.ok_or_else(|| {
@@ -210,7 +217,7 @@ impl ResolveOidcOperation {
                 self.stage = Stage::Scan;
                 Ok(Next::Call(self.users.call()))
             }
-            None => self.create_user(),
+            None => Ok(self.read_clocks()),
         }
     }
 
@@ -223,12 +230,18 @@ impl ResolveOidcOperation {
             }
         }
         if self.users.done() {
-            return self.create_user();
+            return Ok(self.read_clocks());
         }
         Ok(Next::Call(self.users.call()))
     }
 
-    fn create_user(&mut self) -> ResolveTurn {
+    fn read_clocks(&mut self) -> Next<User> {
+        self.stage = Stage::Clocks;
+        let rows = clock_reads(self.input.actor.realm_id);
+        Next::Call(IoCall::Read(rows.into()))
+    }
+
+    fn create_user(&mut self, known: &KnownClocks) -> ResolveTurn {
         let subject_id = self.subject_key()?;
         let mut attributes: std::collections::HashMap<String, String> = self
             .input
@@ -288,7 +301,7 @@ impl ResolveOidcOperation {
                 self.input.actor.node_id,
                 document_target.clone(),
                 Vec::new(),
-                DocumentOutboxEvent::admin(event.clone()),
+                DocumentOutboxEvent::known_admin(event.clone(), known),
                 placement,
                 true,
             )
@@ -385,7 +398,7 @@ fn seed_admin_events(
     .chain(email_hash)
     .chain(email)
     {
-        let event = state.apply_operation(&input.actor, operation, ids.mint(now_ms))?;
+        let event = state.apply_operation(&input.actor, operation, ids.mint_event(now_ms))?;
         events.push(event);
     }
 

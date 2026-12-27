@@ -4,6 +4,7 @@
 
 use super::*;
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::{RowChanges, child_changes};
 use std::sync::Arc;
 
 async fn note_membership(
@@ -173,12 +174,17 @@ fn ignores_forged_origins() {
     assert!(
         !trim_clock(&inflated, &origins)
             .origins
-            .contains_key(&node(7))
+            .contains_key(&node(7).into())
     );
 
     // A copy is stored under the trimmed clock, so nothing forged is kept.
     let accepted = answer(&[1, 2], &[(1, 4), (7, u64::MAX)]);
     assert_eq!(accepted.clock, clock(&[(1, 4)]));
+
+    // A node restored from a backup counts on in another series, which the marker keeps.
+    let restored = clock(&[(1, 4), (1, (7 << 32) | 2)]);
+    assert_eq!(trim_clock(&restored, &origins), restored);
+    assert!(!covers(&clock(&[(1, 4)]), &restored, &origins));
 }
 
 // A merge between the two reads of a realm node pairs the new owner's configuration with the old
@@ -248,6 +254,15 @@ fn rebases_after_agreement() {
 
 // One lagging node among fresh ones is not the realm disagreeing: the fresh
 // copy is taken and nothing is ever re-based on the lagging one.
+// An install that ended while an attempt asked its peers keeps the marker it stored.
+#[test]
+fn newer_marker_stays() {
+    let seen = Value::from(vec![1]);
+    let mark = marker_write(realm(), Some(seen), &RealmMarker::default()).unwrap();
+    let changes = child_changes(mark, |_| Some(Value::from(vec![2])));
+    assert_eq!(changes, RowChanges::default());
+}
+
 #[test]
 fn prefers_fresh_copy() {
     let installed = clock(&[(1, 5)]);

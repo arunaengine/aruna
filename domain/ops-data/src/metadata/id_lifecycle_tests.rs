@@ -7,6 +7,7 @@ use aruna_core::calls::ChildOutcome;
 use aruna_core::handle::Handle;
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::run_between;
 
 async fn change(
     ctx: &DriverContext,
@@ -57,12 +58,17 @@ async fn read_mapping(
 ) -> Result<Option<PersistentIdMapping>, PersistentIdError> {
     drive(MappingReadOperation::new(document_id), ctx).await
 }
+use super::forward::LocalResolveOperation;
 use crate::metadata::id_mapping::{TransitionEntry, mapping_revision, transition_entries};
 use crate::metadata::repository::metadata_audit_key;
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::METADATA_AUDIT_KEYSPACE;
-use aruna_core::storage_entries::registry_write_entries;
+use aruna_core::metadata::MetadataEventRecord;
+use aruna_core::metadata::protocol::PersistentIdResolution;
+use aruna_core::storage_entries::{
+    create_event_entry, delete_projection_entry, pending_projection_entry, registry_write_entries,
+};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::identity::realm::RealmId;
@@ -142,7 +148,7 @@ async fn seed_intent(ctx: &DriverContext, document_id: Ulid, profile: bool) {
     match ctx
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::BatchWrite {
-            writes: transition_entries(&None, &mapping, Ulid::generate()).unwrap(),
+            writes: transition_entries(&None, &mapping, Some(Ulid::generate())).unwrap(),
             txn_id: None,
         }))
         .await
@@ -187,6 +193,99 @@ async fn absence_stays_processing() {
             .is_some_and(|failure| failure.retryable)
     );
     assert_eq!(read_mapping(&ctx, id).await.unwrap(), Some(mapping));
+}
+
+/// Stores `writes` and deletes `deletes`, each in one commit of its own.
+async fn change_rows(
+    ctx: &DriverContext,
+    writes: Vec<TransitionEntry>,
+    deletes: Vec<(&'static str, byteview::ByteView)>,
+) {
+    let written = StorageEffect::BatchWrite {
+        writes,
+        txn_id: None,
+    };
+    let deleted = StorageEffect::BatchDelete {
+        deletes,
+        txn_id: None,
+    };
+    for effect in [written, deleted] {
+        let event = ctx.storage_handle.send_storage_effect(effect).await;
+        assert!(!matches!(event, Event::Storage(StorageEvent::Error { .. })));
+    }
+}
+
+const DOCUMENT: Ulid = Ulid::from_bytes([13; 16]);
+
+/// The event of [`DOCUMENT`], and its active mapping with the rows that store it.
+fn minted_document() -> (
+    MetadataEventRecord,
+    PersistentIdMapping,
+    Vec<TransitionEntry>,
+) {
+    let mut event = crate::metadata::raw_revision::tests::test_event(Ulid::from_bytes([1; 16]), 1);
+    event.record = record(DOCUMENT);
+    let mut mapping = PersistentIdMapping::requested(
+        DOCUMENT,
+        false,
+        user(),
+        None,
+        true,
+        event.record.permission_path.clone(),
+        mapping_revision(&None, Ulid::from_bytes([4; 16]), 1),
+    );
+    mapping.activate(user(), mapping.revision);
+    let rows = transition_entries(&None, &mapping, Some(Ulid::from_bytes([5; 16]))).unwrap();
+    (event, mapping, rows)
+}
+
+/// Lands on `mapping` over `rows` while all of `change` happens between any two of its reads: the
+/// live document is never answered as gone.
+async fn assert_never_gone(
+    mapping: PersistentIdMapping,
+    rows: Vec<TransitionEntry>,
+    change: (
+        Vec<TransitionEntry>,
+        Vec<(&'static str, byteview::ByteView)>,
+    ),
+) {
+    for at in 0.. {
+        let (ctx, _dir) = context();
+        change_rows(&ctx, rows.clone(), Vec::new()).await;
+        let landing = LocalResolveOperation::new(realm(), DOCUMENT, mapping.pid.clone());
+        let landing = drive(landing, &ctx);
+        let changed = change_rows(&ctx, change.0.clone(), change.1.clone());
+        let Some(answer) = run_between(&ctx.storage_handle, at, landing, changed).await else {
+            assert!(at > 2, "the landing makes too few reads");
+            return;
+        };
+        assert!(
+            !matches!(answer, Ok(PersistentIdResolution::Gone { .. })),
+            "read {at} answered gone"
+        );
+    }
+}
+
+// The projection of a new document lands and drops its marker.
+#[tokio::test]
+async fn projection_races_landing() {
+    let (event, mapping, mut rows) = minted_document();
+    rows.push(create_event_entry(&event).unwrap());
+    rows.push(pending_projection_entry(&event));
+    let registry = registry_write_entries(&event.record).unwrap();
+    let marker = delete_projection_entry(DOCUMENT, event.event_id);
+    assert_never_gone(mapping, rows, (registry, vec![marker])).await;
+}
+
+// The mapping came first, as it may on a replica, and now the create itself arrives.
+#[tokio::test]
+async fn create_races_landing() {
+    let (event, mapping, rows) = minted_document();
+    let arrived = vec![
+        create_event_entry(&event).unwrap(),
+        pending_projection_entry(&event),
+    ];
+    assert_never_gone(mapping, rows, (arrived, Vec::new())).await;
 }
 
 #[tokio::test]
@@ -383,7 +482,7 @@ async fn fence_rejects_mint() {
         mapping_revision(&Some(route.clone()), Ulid::generate(), 1),
     );
     let outbox_id = Ulid::generate();
-    let writes = transition_entries(&Some(route.clone()), &mapping, outbox_id);
+    let writes = transition_entries(&Some(route.clone()), &mapping, Some(outbox_id));
     let writes = writes.expect("entries build");
     assert_eq!(outbox_row(&writes).generation, 1);
 

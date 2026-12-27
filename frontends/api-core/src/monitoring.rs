@@ -52,12 +52,16 @@ const METADATA_MATERIALIZATION_QUEUE: &str = "metadata_materialization";
 const DEAD_LETTER_QUEUE: &str = "metadata_materialization_dead_letters";
 const BLOB_REPLICATION_QUEUE: &str = "blob_replication";
 const METADATA_REFRESH_QUEUE: &str = "reference_metadata_refresh";
-const QUEUE_NAMES: [&str; 5] = [
+const SYNC_DELIVERY_QUEUE: &str = "document_sync_delivery";
+const ADMIN_WAITING_QUEUE: &str = "admin_waiting_events";
+const QUEUE_NAMES: [&str; 7] = [
     SYNC_OUTBOX_QUEUE,
     METADATA_MATERIALIZATION_QUEUE,
     DEAD_LETTER_QUEUE,
     BLOB_REPLICATION_QUEUE,
     METADATA_REFRESH_QUEUE,
+    SYNC_DELIVERY_QUEUE,
+    ADMIN_WAITING_QUEUE,
 ];
 const READINESS_CHECKS: [&str; 3] = ["startup", "storage", "sync"];
 
@@ -361,7 +365,7 @@ async fn check_storage(ctx: &DriverContext) -> CheckOutcome {
     }
 }
 
-/// A poisoned fjall database still serves reads, so readiness also needs writes accepted.
+/// A database that refuses writes still serves reads, so readiness also needs writes accepted.
 /// `None` means the write check timed out.
 fn write_outcome(accepts: Option<bool>) -> CheckOutcome {
     match accepts {
@@ -753,7 +757,8 @@ impl QueueMetrics {
     // Sampled on the foreground lane: queue depth must stay observable exactly
     // when the bulk lane is saturated.
     async fn refresh(&self, ctx: &DriverContext, reporter: &mut QueueLagReporter) {
-        let sample = reporter.sample(&ctx.storage_handle).await;
+        let net = ctx.net_handle.as_ref();
+        let sample = reporter.sample(&ctx.storage_handle, net).await;
         self.apply(SYNC_OUTBOX_QUEUE, sample.document_sync_outbox);
         self.apply(
             METADATA_MATERIALIZATION_QUEUE,
@@ -762,6 +767,8 @@ impl QueueMetrics {
         self.apply(DEAD_LETTER_QUEUE, sample.materialization_dead_letters);
         self.apply(BLOB_REPLICATION_QUEUE, sample.blob_replication);
         self.apply(METADATA_REFRESH_QUEUE, sample.reference_metadata_refresh);
+        self.apply(SYNC_DELIVERY_QUEUE, sample.document_sync_delivery);
+        self.apply(ADMIN_WAITING_QUEUE, sample.admin_waiting_events);
     }
 }
 

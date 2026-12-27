@@ -12,30 +12,34 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    COMMIT_MESSAGE_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_LIFECYCLE_KEYSPACE,
-    EVENT_JOURNAL_KEYSPACE, EVENT_LOG_KEYSPACE, GRAPH_LIFECYCLE_KEYSPACE,
-    MATERIALIZATION_STATUS_KEYSPACE, NODE_STATE_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
+    COMMIT_MESSAGE_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, EVENT_JOURNAL_KEYSPACE, EVENT_LOG_KEYSPACE,
+    GRAPH_LIFECYCLE_KEYSPACE, ID_MAPPING_KEYSPACE, LEFT_RECORD_KEYSPACE,
+    MATERIALIZATION_STATUS_KEYSPACE, METADATA_AUDIT_KEYSPACE, NODE_STATE_KEYSPACE,
+    PENDING_PROJECTION_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use aruna_core::metadata::{
-    GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataEffect,
+    GraphLifecycleRecord, GraphLifecycleStatus, MaterializationStatusRecord, MetadataEffect,
     MetadataError, MetadataEvent, MetadataEventPayload, MetadataEventRecord,
-    MetadataLifecycleRecord, MetadataMaterializationRecord,
+    MetadataMaterializationRecord,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::fence::WriteFence;
 use aruna_core::placement::resolve_shard_holders;
-use aruna_core::plugin_runs::{DEDUP_RETENTION_MS, SourceEvent, journal_entries, source_key};
+use aruna_core::plugin_runs::{
+    DEDUP_RETENTION_MS, SourceEvent, audited_entries, journal_entries, source_key,
+};
 use aruna_core::rows::read_row;
+use aruna_core::shard_records::left_record_key;
 use aruna_core::storage_entries::{
-    delete_projection_entry, document_job_entry, document_lifecycle_entry, document_lifecycle_key,
-    event_log_key, graph_lifecycle_key, materialization_job_entry, materialization_status_key,
-    metadata_document_key, pending_projection_key, pending_projection_target,
-    registry_delete_entries,
+    delete_projection_entry, document_event_key, document_job_entry, graph_lifecycle_key,
+    hidden_record_entry, hidden_record_row, logged_event_reads, logged_event_value,
+    materialization_job_entry, materialization_status_key, metadata_document_key,
+    pending_projection_key, pending_projection_target, registry_delete_entries,
+    registry_write_entries, shard_revision_value, stale_index_deletes,
 };
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
-use aruna_core::structs::storage::metadata_registry::{
-    MetadataAuditRecord, MetadataRegistryRecord,
-};
+use aruna_core::structs::persistent_id::{PersistentIdMapping, persistent_id_key};
+use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::{Key, Value};
 use byteview::ByteView;
 use thiserror::Error;
@@ -43,12 +47,11 @@ use tracing::warn;
 use ulid::Ulid;
 
 use crate::metadata::deletion_guard::metadata_call;
-use crate::metadata::graph_deleted::{GraphDeletedError, GraphDeletedOperation};
 use crate::metadata::owned_events::{Owned, OwnedEventsOperation};
 use crate::metadata::record_reads::DocumentRecordOperation;
 use crate::metadata::repository::{
-    create_materialization_entries, create_outbox_entries, create_outbox_record, event_record,
-    registry_outbox_record, schedule_materialization, schedule_projection,
+    create_materialization_entries, create_outbox_entries, create_outbox_record, event_audit,
+    event_record, metadata_audit_key, schedule_materialization, schedule_projection,
 };
 use aruna_core::errors::StorageReadError;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
@@ -58,6 +61,8 @@ use aruna_ops_identity::sync::shard_placement::sort_node_ids;
 
 const REPLAY_PAGE_SIZE: usize = 1_024;
 const PROJECTION_PAGE_SIZE: usize = 256;
+/// The events whose rows one read brings.
+const PROJECTION_READ_EVENTS: usize = 256;
 pub const PROJECTION_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// Conflict resolution is last-writer-wins on wall-clock time, so an event stamped far ahead
@@ -72,6 +77,8 @@ const CLOCK_SKEW_KEY: &[u8] = b"max_clock_skew";
 const MAX_REPLANS: u32 = 4;
 
 type ProjectTurn = Result<Next<usize>, MetadataProjectionError>;
+
+type Row = (&'static str, Key);
 
 type LoggedTurn = Result<Next<LoggedProjection>, MetadataProjectionError>;
 
@@ -135,6 +142,11 @@ impl Operation for StoreSkewOperation {
     type Output = ();
     type Error = IoError;
 
+    /// The row holds the last skew that was measured.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, IoError> {
         let row = (
             NODE_STATE_KEYSPACE,
@@ -151,8 +163,8 @@ impl Operation for StoreSkewOperation {
 }
 
 /// Projects logged metadata events into the registry: their registry rows, materialization
-/// jobs, outboxes and audit rows, fenced on the graph lifecycle and the bucket fence. When a
-/// registry, status or journal row it planned from changes before the commit, it plans again.
+/// jobs, outboxes and audit rows, fenced on the graph lifecycle and the bucket fence. It plans
+/// again when a row it planned from changed, and splits its events when one of them fails.
 #[derive(Debug, PartialEq)]
 pub struct ProjectEventsOperation {
     events: VecDeque<MetadataEventRecord>,
@@ -163,7 +175,7 @@ pub struct ProjectEventsOperation {
     started: bool,
     cache_generation: Option<u64>,
     realm_configs: BTreeMap<RealmId, Option<RealmConfigDocument>>,
-    lifecycle_cache: BTreeMap<String, bool>,
+    lifecycle_cache: BTreeMap<String, Option<GraphLifecycleStatus>>,
     registry_cache: BTreeMap<Ulid, Option<MetadataRegistryRecord>>,
     status_cache: BTreeMap<Ulid, Option<MaterializationStatusRecord>>,
     /// The registry, status and journal rows the plan rests on, as they were read.
@@ -173,6 +185,8 @@ pub struct ProjectEventsOperation {
     replans: u32,
     writes: Vec<(&'static str, ByteView, ByteView)>,
     repair_deletes: Vec<(&'static str, ByteView)>,
+    /// Index rows of the entries that the planned writes replace.
+    stale_rows: Vec<(&'static str, ByteView)>,
     repaired: Vec<Ulid>,
     has_outboxes: bool,
     pending_deletes: BTreeSet<(Ulid, Ulid)>,
@@ -185,6 +199,17 @@ pub struct ProjectEventsOperation {
     fence: WriteFence,
     journaled: BTreeSet<String>,
     current: Option<Current>,
+    /// The rows of the next `loaded_events` events, read in one call; a step that asks for one of
+    /// them is answered from here.
+    loaded: BTreeMap<Row, Option<Value>>,
+    loaded_events: usize,
+    /// The rows a running read brings.
+    loading: Vec<Row>,
+    /// The parts still to project alone after one document failed them all, and the first
+    /// failure of a part.
+    parts: Option<Vec<Vec<MetadataEventRecord>>>,
+    failed: Option<MetadataProjectionError>,
+    committed: bool,
     tail: VecDeque<Tail>,
     finishing: Option<Answer>,
     generation_read: bool,
@@ -200,6 +225,8 @@ enum Step {
     /// The realm config of an event authored here.
     Config,
     Registry,
+    /// The entry of a document whose shard this node left before.
+    Moved,
     Status,
     /// The realm config that says whether this node journals.
     JournalConfig,
@@ -211,10 +238,10 @@ enum Step {
     Marker,
     /// The author's commit message for the lifecycle outbox.
     OutboxMessage,
+    /// The persistent id a create authored here brings to the other holders.
+    Mapping,
     /// The commit message the audit row carries.
     Message,
-    /// The replicated lifecycle record that may carry the commit message.
-    MessageLifecycle,
 }
 
 /// One event in progress with what its steps learned.
@@ -222,14 +249,18 @@ enum Step {
 struct Current {
     event: MetadataEventRecord,
     step: Step,
+    /// Whether the document is hidden, so that its record is written aside.
+    is_hidden: bool,
     registry: Option<MetadataRegistryRecord>,
     needs_materialization: bool,
     needs_projection: bool,
     mint_pending: bool,
+    /// The event as this node still has to journal it.
     source: Option<SourceEvent>,
+    /// Whether the event's audit row is stored already.
+    audited: bool,
     outbox_message: Option<String>,
-    /// A closing that arrives late, or an opening that failed: the closed entry goes to every node.
-    closes: bool,
+    mapping: Option<PersistentIdMapping>,
 }
 
 /// A drain the projection wakes after its writes.
@@ -291,6 +322,11 @@ impl Operation for ProjectEventsOperation {
     type Output = usize;
     type Error = MetadataProjectionError;
 
+    /// The commit child checks every row the plan rests on; markers belong to their event.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         if !self.started {
             self.now_ms = now_ms;
@@ -309,25 +345,13 @@ impl Operation for ProjectEventsOperation {
     }
 
     fn next(&mut self, result: IoResult) -> ProjectTurn {
-        if self.max_skew_ms.is_none() {
-            // A node that never stored the setting keeps the default.
-            let stored = result
-                .value()?
-                .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_ref()).ok());
-            self.max_skew_ms = Some(stored.map_or(DEFAULT_SKEW_MS, u64::from_be_bytes));
-            return Ok(Next::Call(metadata_call(MetadataEffect::CacheGeneration)));
+        if self.parts.is_some() {
+            return self.part_ended(result);
         }
-        if !self.generation_read {
-            // The answer to the cache generation read; a node without the cache has none.
-            if let Ok(Event::Metadata(MetadataEvent::CacheGeneration { generation })) =
-                result.event()
-            {
-                self.cache_generation = Some(generation);
-            }
-            self.generation_read = true;
-            return self.advance(None);
+        match self.answered(result) {
+            Err(error) if self.splits(&error) => self.split(),
+            turn => turn,
         }
-        self.advance(Some(result))
     }
 }
 
@@ -350,6 +374,7 @@ impl ProjectEventsOperation {
             replans: 0,
             writes: Vec::new(),
             repair_deletes: Vec::new(),
+            stale_rows: Vec::new(),
             repaired: Vec::new(),
             has_outboxes: false,
             pending_deletes: BTreeSet::new(),
@@ -362,10 +387,38 @@ impl ProjectEventsOperation {
             fence: WriteFence::default(),
             journaled: BTreeSet::new(),
             current: None,
+            loaded: BTreeMap::new(),
+            loaded_events: 0,
+            loading: Vec::new(),
+            parts: None,
+            failed: None,
+            committed: false,
             tail: VecDeque::new(),
             finishing: None,
             generation_read: false,
         }
+    }
+
+    fn answered(&mut self, result: IoResult) -> ProjectTurn {
+        if self.max_skew_ms.is_none() {
+            // A node that never stored the setting keeps the default.
+            let stored = result
+                .value()?
+                .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_ref()).ok());
+            self.max_skew_ms = Some(stored.map_or(DEFAULT_SKEW_MS, u64::from_be_bytes));
+            return Ok(Next::Call(metadata_call(MetadataEffect::CacheGeneration)));
+        }
+        if !self.generation_read {
+            // The answer to the cache generation read; a node without the cache has none.
+            if let Ok(Event::Metadata(MetadataEvent::CacheGeneration { generation })) =
+                result.event()
+            {
+                self.cache_generation = Some(generation);
+            }
+            self.generation_read = true;
+            return self.advance(None);
+        }
+        self.advance(Some(result))
     }
 
     fn authored_here(&self, event: &MetadataEventRecord) -> bool {
@@ -378,6 +431,13 @@ impl ProjectEventsOperation {
 
     /// Runs the events' steps until one needs a call, then the tail.
     fn advance(&mut self, mut answer: Option<IoResult>) -> ProjectTurn {
+        if !self.loading.is_empty() {
+            let values = answer.take().ok_or(IoError::Unfinished)?.values()?;
+            self.loaded = std::mem::take(&mut self.loading)
+                .into_iter()
+                .zip(values)
+                .collect();
+        }
         loop {
             if let Some(finishing) = self.finishing.take() {
                 return match self.tail_answered(finishing, answer.take())? {
@@ -386,6 +446,12 @@ impl ProjectEventsOperation {
                 };
             }
             let Some(mut current) = self.current.take() else {
+                if self.loaded_events == 0
+                    && let Some(load) = self.load()
+                {
+                    return Ok(Next::Call(load));
+                }
+                self.loaded_events = self.loaded_events.saturating_sub(1);
                 let Some(event) = self.events.pop_front() else {
                     self.plan_tail();
                     return self.next_tail();
@@ -395,15 +461,115 @@ impl ProjectEventsOperation {
                 }
                 continue;
             };
-            match self.step(&mut current, answer.take())? {
+            let flow = match self.step(&mut current, answer.take()) {
+                Ok(flow) => flow,
+                Err(error) => {
+                    self.current = Some(current);
+                    return Err(error);
+                }
+            };
+            match flow {
                 Flow::Call(call) => {
                     self.current = Some(current);
-                    return Ok(Next::Call(call));
+                    match self.loaded_answer(&call) {
+                        Some(loaded) => answer = Some(loaded),
+                        None => return Ok(Next::Call(call)),
+                    }
                 }
                 Flow::Continue => self.current = Some(current),
-                Flow::EventDone => self.planned.push(current.event),
+                Flow::EventDone => {
+                    if let Some(source) = current.source.take() {
+                        self.writes.extend(journal_entries(&source)?);
+                        // A skipped projection still fences the batch on the document's lifecycle.
+                        let graph_iri = current.event.record.graph_iri.clone();
+                        self.late_graphs.insert(graph_iri);
+                    }
+                    self.planned.push(current.event);
+                }
             }
         }
+    }
+
+    /// Reads the rows that the next events ask for at most, all in one call.
+    fn load(&mut self) -> Option<IoCall> {
+        self.loaded_events = self.events.len().min(PROJECTION_READ_EVENTS);
+        let max_skew_ms = self.max_skew_ms.unwrap_or(DEFAULT_SKEW_MS);
+        let rows: BTreeSet<Row> = (self.events.iter())
+            .take(self.loaded_events)
+            .filter(|event| !exceeds_clock_skew(event, self.now_ms, max_skew_ms))
+            .flat_map(|event| {
+                let brings_mapping = event.is_create() && self.authored_here(event);
+                let mapping = brings_mapping.then(|| mapping_row(event.record.document_id));
+                event_rows(event, self.now_ms).into_iter().chain(mapping)
+            })
+            .collect();
+        self.loading = rows.into_iter().collect();
+        (!self.loading.is_empty()).then(|| IoCall::Read(self.loading.clone()))
+    }
+
+    /// The answer to a read of one row that was loaded.
+    fn loaded_answer(&self, call: &IoCall) -> Option<IoResult> {
+        let IoCall::Read(rows) = call else {
+            return None;
+        };
+        let values = rows.iter().map(|row| self.loaded.get(row).cloned());
+        values.collect::<Option<Vec<_>>>().map(IoResult::Values)
+    }
+
+    /// Whether a failure may come from one document alone, so the others can go without it.
+    fn splits(&self, error: &MetadataProjectionError) -> bool {
+        let own = !matches!(error, MetadataProjectionError::Storage(error)
+            if *error != StorageError::TransactionConflict);
+        own && !self.committed && self.open_documents().len() > 1
+    }
+
+    /// The documents of the events that are not projected yet.
+    fn open_documents(&self) -> BTreeSet<Ulid> {
+        let current = self.current.iter().map(|current| &current.event);
+        (self.planned.iter().chain(current).chain(&self.events))
+            .map(|event| event.record.document_id)
+            .collect()
+    }
+
+    /// Projects each half of the open documents alone; a half that fails splits again. The
+    /// events of one document stay together, so none of them passes one that fails.
+    fn split(&mut self) -> ProjectTurn {
+        let documents = self.open_documents();
+        let half = documents.iter().nth(documents.len() / 2).copied();
+        let mut events = std::mem::take(&mut self.planned);
+        events.extend(self.current.take().map(|current| current.event));
+        events.extend(std::mem::take(&mut self.events));
+        let (first, later) = (events.into_iter())
+            .partition(|event| half.is_none_or(|half| event.record.document_id < half));
+        *self = Self {
+            max_skew_ms: self.max_skew_ms,
+            now_ms: self.now_ms,
+            started: true,
+            pending_retries: std::mem::take(&mut self.pending_retries),
+            parts: Some(vec![later, first]),
+            ..Self::new(Vec::new(), self.local_node)
+        };
+        self.next_part()
+    }
+
+    fn next_part(&mut self) -> ProjectTurn {
+        if let Some(events) = self.parts.as_mut().and_then(Vec::pop) {
+            let part = Self::new(events, self.local_node);
+            return Ok(Next::Call(IoCall::child(part)));
+        }
+        self.parts = None;
+        self.plan_tail();
+        self.next_tail()
+    }
+
+    fn part_ended(&mut self, result: IoResult) -> ProjectTurn {
+        match result.child::<usize, MetadataProjectionError>()? {
+            Ok(projected) => self.projected = self.projected.saturating_add(projected),
+            Err(error) => {
+                self.failed.get_or_insert(error);
+            }
+        }
+        self.next_part()
     }
 
     /// Plans every event again from the rows as they are now.
@@ -456,13 +622,15 @@ impl ProjectEventsOperation {
         Some(Current {
             event,
             step: Step::Lifecycle,
+            is_hidden: false,
             registry: None,
             needs_materialization: false,
             needs_projection: false,
             mint_pending: false,
             source: None,
+            audited: false,
             outbox_message: None,
-            closes: false,
+            mapping: None,
         })
     }
 
@@ -476,14 +644,15 @@ impl ProjectEventsOperation {
             Step::DeletedRegistry => self.deleted_registry_step(current, answer),
             Step::Config => self.config_step(current, answer),
             Step::Registry => self.registry_step(current, answer),
+            Step::Moved => self.moved_step(current, answer),
             Step::Status => self.status_step(current, answer),
             Step::JournalConfig => self.journal_config_step(current, answer),
             Step::Journaled => self.journaled_step(current, answer),
             Step::Dot => self.dot_step(current, answer),
             Step::Marker => self.marker_step(current, answer),
             Step::OutboxMessage => self.outbox_message_step(current, answer),
+            Step::Mapping => self.mapping_step(current, answer),
             Step::Message => self.message_step(current, answer),
-            Step::MessageLifecycle => self.message_lifecycle_step(current, answer),
         }
     }
 
@@ -493,22 +662,23 @@ impl ProjectEventsOperation {
         answer: Option<IoResult>,
     ) -> Result<Flow, MetadataProjectionError> {
         let graph_iri = current.event.record.graph_iri.clone();
-        let deleted = match (self.lifecycle_cache.get(&graph_iri), answer) {
-            (Some(deleted), _) => *deleted,
+        let status = match (self.lifecycle_cache.get(&graph_iri), answer) {
+            (Some(status), _) => *status,
             (None, None) => {
-                return Ok(Flow::Call(IoCall::child(GraphDeletedOperation::new(
-                    &graph_iri,
-                ))));
+                let key = graph_lifecycle_key(&graph_iri);
+                return Ok(Flow::Call(read_row(GRAPH_LIFECYCLE_KEYSPACE, key)));
             }
             (None, Some(result)) => {
-                let deleted = result
-                    .child::<bool, GraphDeletedError>()?
-                    .map_err(GraphDeletedError::into_error::<MetadataProjectionError>)?;
-                self.lifecycle_cache.insert(graph_iri, deleted);
-                deleted
+                let lifecycle = result
+                    .value()?
+                    .map(|bytes| decode::<GraphLifecycleRecord>(&bytes));
+                let status = lifecycle.transpose()?.map(|record| record.status);
+                self.lifecycle_cache.insert(graph_iri, status);
+                status
             }
         };
-        if deleted {
+        current.is_hidden = status == Some(GraphLifecycleStatus::Hidden);
+        if status == Some(GraphLifecycleStatus::Deleted) {
             current.step = Step::DeletedRegistry;
             return Ok(Flow::Continue);
         }
@@ -548,18 +718,14 @@ impl ProjectEventsOperation {
         answer: Option<IoResult>,
     ) -> Result<Flow, MetadataProjectionError> {
         let realm_id = current.event.record.realm_id;
-        let sends = self.authored_here(&current.event) || current.closes;
-        if sends && !self.realm_configs.contains_key(&realm_id) {
+        if self.authored_here(&current.event) && !self.realm_configs.contains_key(&realm_id) {
             let Some(result) = answer else {
                 return Ok(Flow::Call(IoCall::child(GetConfigOperation::new(realm_id))));
             };
             let config = optional_config(result.child::<RealmConfigDocument, GetConfigError>()?)?;
             self.realm_configs.insert(realm_id, config);
         }
-        current.step = match current.closes {
-            true => Step::OutboxMessage,
-            false => Step::Registry,
-        };
+        current.step = Step::Registry;
         Ok(Flow::Continue)
     }
 
@@ -569,7 +735,10 @@ impl ProjectEventsOperation {
         answer: Option<IoResult>,
     ) -> Result<Flow, MetadataProjectionError> {
         let document_id = current.event.record.document_id;
-        let row = (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id));
+        let row = match current.is_hidden {
+            true => hidden_record_row(document_id),
+            false => (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id)),
+        };
         let existing = match (self.registry_cache.get(&document_id), answer) {
             (Some(record), _) => record.clone(),
             (None, None) => return Ok(Flow::Call(IoCall::Read(vec![row]))),
@@ -582,6 +751,28 @@ impl ProjectEventsOperation {
             }
         };
         current.registry = existing;
+        current.step = Step::Moved;
+        Ok(Flow::Continue)
+    }
+
+    /// The entry this node moved aside when it left the shard tells who could read the graph it
+    /// still has, which an update after the return must not show to others.
+    fn moved_step(
+        &mut self,
+        current: &mut Current,
+        answer: Option<IoResult>,
+    ) -> Result<Flow, MetadataProjectionError> {
+        if current.registry.is_none() && !current.is_hidden {
+            let record = &current.event.record;
+            let key = left_record_key(&record.placement, record.document_id);
+            let row = (LEFT_RECORD_KEYSPACE, key);
+            let Some(result) = answer else {
+                return Ok(Flow::Call(IoCall::Read(vec![row])));
+            };
+            let moved = self.held_value(row, result)?;
+            let moved = moved.map(|bytes| decode::<MetadataRegistryRecord>(&bytes));
+            current.registry = moved.transpose()?;
+        }
         current.step = Step::Status;
         Ok(Flow::Continue)
     }
@@ -617,6 +808,7 @@ impl ProjectEventsOperation {
         // Each infrastructure holder journals a create or change once by its source id, also an
         // older merge, while a receiver could still run it; a late one counts a gap.
         current.source = SourceEvent::from_metadata(&current.event, self.now_ms)
+            .filter(|_| !current.is_hidden)
             .filter(|source| self.now_ms <= source.anchor_ms.saturating_add(DEDUP_RETENTION_MS))
             .filter(|source| self.journaled.insert(source.source.clone()));
         current.step = Step::JournalConfig;
@@ -630,10 +822,12 @@ impl ProjectEventsOperation {
         current: &mut Current,
         answer: Option<IoResult>,
     ) -> Result<Flow, MetadataProjectionError> {
-        let (Some(_), Some(local)) = (current.source.as_ref(), self.local_node) else {
+        let (Some(source), Some(local)) = (current.source.as_ref(), self.local_node) else {
+            current.source = None;
             current.step = Step::Dot;
             return Ok(Flow::Continue);
         };
+        let rows = journaled_rows(&current.event, source).to_vec();
         let realm_id = current.event.record.realm_id;
         if let std::collections::btree_map::Entry::Vacant(e) = self.realm_configs.entry(realm_id) {
             let Some(result) = answer else {
@@ -649,40 +843,31 @@ impl ProjectEventsOperation {
             kind,
             Some(RealmNodeKind::Server | RealmNodeKind::Management)
         ) {
+            current.source = None;
             current.step = Step::Dot;
             return Ok(Flow::Continue);
         }
         current.step = Step::Journaled;
-        let key = current
-            .source
-            .as_ref()
-            .map(|source| source_key(&source.source));
-        let key = key.unwrap_or_default();
-        Ok(Flow::Call(read_row(EVENT_JOURNAL_KEYSPACE, key)))
+        Ok(Flow::Call(IoCall::Read(rows)))
     }
 
+    /// An event's audit row is written with its journal rows, so it says that the event is
+    /// journaled, as does the source-id row of one that was journaled without a projection.
     fn journaled_step(
         &mut self,
         current: &mut Current,
         answer: Option<IoResult>,
     ) -> Result<Flow, MetadataProjectionError> {
-        let source = current
-            .source
-            .as_ref()
-            .map(|source| source_key(&source.source));
-        let row = (
-            EVENT_JOURNAL_KEYSPACE,
-            Key::from(source.unwrap_or_default()),
-        );
-        let journaled = match answer {
-            Some(result) => self.held_value(row, result)?.is_some(),
-            None => true,
-        };
-        if !journaled && let Some(source) = current.source.as_ref() {
-            self.writes.extend(journal_entries(source)?);
-            // A skipped projection still fences the batch on the document's lifecycle.
-            self.late_graphs
-                .insert(current.event.record.graph_iri.clone());
+        if let (Some(source), Some(result)) = (current.source.as_ref(), answer) {
+            let rows = journaled_rows(&current.event, source);
+            let values = result.values()?;
+            current.audited = values.first().is_some_and(Option::is_some);
+            if values.iter().any(Option::is_some) {
+                current.source = None;
+            }
+            for (row, value) in rows.into_iter().zip(values) {
+                self.held.entry(row).or_insert(value);
+            }
         }
         current.step = Step::Dot;
         Ok(Flow::Continue)
@@ -699,16 +884,31 @@ impl ProjectEventsOperation {
         let superseded = (self.status_cache.get(&document_id))
             .and_then(Option::as_ref)
             .is_some_and(|status| status.event_id > current.event.event_id);
-        if superseded && let MetadataEventPayload::ApplyBatch { batch, .. } = &current.event.payload
-        {
-            let Some(result) = answer else {
-                return Ok(Flow::Call(metadata_call(MetadataEffect::ContainsDot {
+        let restates = current.event.restates();
+        let asks = match &current.event.payload {
+            MetadataEventPayload::ApplyBatch { batch, .. } if superseded => {
+                Some(metadata_call(MetadataEffect::ContainsDot {
                     graph_iri: current.event.record.graph_iri.clone(),
                     actor: batch.actor,
                     counter: batch.counter,
-                })));
+                }))
+            }
+            // The marker of its arrival goes with the job, so a replay joins its graph no second time.
+            _ if superseded && restates => {
+                let key = pending_projection_key(document_id, current.event.event_id);
+                Some(read_row(PENDING_PROJECTION_KEYSPACE, key))
+            }
+            _ => None,
+        };
+        if let Some(call) = asks {
+            let Some(result) = answer else {
+                return Ok(Flow::Call(call));
             };
-            if !dot_answer(result.event()?)? {
+            let is_missing = match restates {
+                true => result.value()?.is_some(),
+                false => !dot_answer(result.event()?)?,
+            };
+            if is_missing {
                 let job = MetadataMaterializationRecord::new(&current.event, self.now_ms);
                 self.writes.push(materialization_job_entry(&job)?);
                 self.writes.push(document_job_entry(&job)?);
@@ -716,19 +916,20 @@ impl ProjectEventsOperation {
                     .insert(current.event.record.graph_iri.clone());
                 self.needs_materialization_drain = true;
                 // Nobody who knew this closing can be built yet, so it always counts.
-                let open = (current.registry.as_ref()).is_some_and(|record| record.public);
-                if !open || !current.event.closes() {
-                    return Ok(Flow::EventDone);
+                if current.event.closes()
+                    && let Some(open) = current.registry.clone().filter(|record| record.public)
+                {
+                    let closed = MetadataRegistryRecord {
+                        public: false,
+                        ..open
+                    };
+                    self.drop_stale(current, &closed);
+                    let rows = registry_write_entries(&closed)?;
+                    self.plan_rows(current, &closed, rows)?;
+                    self.enter(closed);
                 }
-                current.closes = true;
-                current.step = Step::Config;
-                return Ok(Flow::Continue);
+                return Ok(Flow::EventDone);
             }
-        }
-        if self.opened_nothing(current) {
-            current.closes = true;
-            current.step = Step::Config;
-            return Ok(Flow::Continue);
         }
         let event_is_newer = current.registry.as_ref().is_none_or(|record| {
             (current.event.event_id, current.event.record.updated_at_ms) > record.freshness()
@@ -740,20 +941,6 @@ impl ProjectEventsOperation {
             || current.needs_materialization;
         current.step = Step::Marker;
         Ok(Flow::Continue)
-    }
-
-    /// Whether this public event is built and the document stayed closed, while nodes that only list it
-    /// may have its entry as open. The closed entry that goes out is newer, so this holds only once.
-    fn opened_nothing(&self, current: &Current) -> bool {
-        let record = &current.event.record;
-        let status = self.status_cache.get(&record.document_id);
-        let built = status.and_then(Option::as_ref).is_some_and(|status| {
-            status.event_id == current.event.event_id
-                && status.state == MaterializationState::Materialized
-        });
-        let closed = (current.registry.as_ref())
-            .is_some_and(|row| !row.public && row.freshness() == record.freshness());
-        built && closed && record.public
     }
 
     /// A surviving marker on a locally authored event means its one-shot lifecycle mint was
@@ -809,12 +996,35 @@ impl ProjectEventsOperation {
             };
             current.outbox_message = message_value(result)?;
         }
+        current.step = Step::Mapping;
+        Ok(Flow::Continue)
+    }
+
+    /// Only the active persistent id this node made travels with its create. One that a job
+    /// still has to mint or that another node changed has an event of its own.
+    fn mapping_step(
+        &mut self,
+        current: &mut Current,
+        answer: Option<IoResult>,
+    ) -> Result<Flow, MetadataProjectionError> {
+        if current.event.is_create() && self.authored_change(current) && self.live_holders(current)
+        {
+            let Some(result) = answer else {
+                let (space, key) = mapping_row(current.event.record.document_id);
+                return Ok(Flow::Call(read_row(space, key)));
+            };
+            let mapping = (result.value()?)
+                .map(|bytes| PersistentIdMapping::from_bytes(&bytes))
+                .transpose()?;
+            let author = current.event.node_id;
+            current.mapping =
+                mapping.filter(|mapping| mapping.is_active() && mapping.revision.actor == author);
+        }
         current.step = Step::Message;
         Ok(Flow::Continue)
     }
 
-    /// The commit message of an event: the author's own row, or on another holder the
-    /// replicated lifecycle record when it still carries this event.
+    /// The commit message of an event, which every holder stores with the event.
     fn message_step(
         &mut self,
         current: &mut Current,
@@ -823,30 +1033,7 @@ impl ProjectEventsOperation {
         let Some(result) = answer else {
             return Ok(Flow::Call(author_message_read(&current.event)));
         };
-        match message_value(result)? {
-            Some(message) => self.finish_event(current, Some(message)),
-            None => {
-                current.step = Step::MessageLifecycle;
-                let key = document_lifecycle_key(current.event.record.document_id);
-                Ok(Flow::Call(read_row(DOCUMENT_LIFECYCLE_KEYSPACE, key)))
-            }
-        }
-    }
-
-    fn message_lifecycle_step(
-        &mut self,
-        current: &mut Current,
-        answer: Option<IoResult>,
-    ) -> Result<Flow, MetadataProjectionError> {
-        let lifecycle = match answer {
-            Some(result) => result
-                .value()?
-                .and_then(|bytes| postcard::from_bytes::<MetadataLifecycleRecord>(&bytes).ok()),
-            None => None,
-        };
-        let message = lifecycle
-            .filter(|lifecycle| lifecycle.event_id() == current.event.event_id)
-            .and_then(|lifecycle| lifecycle.message().map(str::to_owned));
+        let message = message_value(result)?;
         self.finish_event(current, message)
     }
 
@@ -861,23 +1048,15 @@ impl ProjectEventsOperation {
         let realm_id = event.record.realm_id;
         let authored_here = self.authored_change(current);
         let has_live_holders = self.live_holders(current);
-        let sends = authored_here || current.closes;
-        if sends && let Some(config) = self.config_for(&realm_id).cloned() {
-            self.fence.add(
-                realm_id,
-                &config,
-                [
-                    event.record.placement,
-                    aruna_core::placement::registry_placement(&config, &event.record),
-                ],
-            );
+        if authored_here && let Some(config) = self.config_for(&realm_id).cloned() {
+            self.fence.add(realm_id, &config, [event.record.placement]);
         }
         let realm_config = self.config_for(&realm_id).cloned();
         let outbox = if authored_here && has_live_holders {
             Some(
                 create_outbox_record(
                     &event,
-                    current.outbox_message.as_deref(),
+                    (current.outbox_message.as_deref(), current.mapping.take()),
                     realm_config.as_ref(),
                     true,
                 )
@@ -892,83 +1071,77 @@ impl ProjectEventsOperation {
             }
             None
         };
-        let audit = audit_record(&event, message.as_deref());
+        if let Some(source) = current.source.take() {
+            self.writes.extend(audited_entries(&source)?);
+        }
+        let audit = (!current.audited).then(|| event_audit(&event, message.as_deref()));
+        // An older event may still owe its outbox row or its job, but the newer entry stays. One that
+        // closes the document lets nobody new in either while its graph is built.
         let record = match &current.registry {
-            // Fresher than the open entry that other nodes have of the newest event.
-            Some(newer) if current.closes => MetadataRegistryRecord {
-                public: false,
-                updated_at_ms: newer.updated_at_ms.saturating_add(1),
-                ..newer.clone()
-            },
-            // A newer entry can arrive before its event, and it stays. An older event that closes
-            // the document lets nobody new in either while its graph is built.
             Some(newer) if newer.freshness() > event.record.freshness() => MetadataRegistryRecord {
                 public: newer.public && !(event.closes() && current.needs_materialization),
                 ..newer.clone()
             },
             stored => event_record(stored.as_ref(), &event),
         };
-        // The registry row rides its own everywhere-bound topic, so it goes out even when the
-        // document's own bucket has no holders to publish to.
-        let mut sent = event.clone();
-        if current.closes {
-            sent.node_id = self.local_node.unwrap_or(event.node_id);
-            sent.record = record.clone();
-        }
-        let registry_outbox = sends
-            .then(|| {
-                registry_outbox_record(&sent, realm_config.as_ref(), true).map(|mut record| {
-                    if current.closes {
-                        // The author sent the open entry under the event's id, which goes out once.
-                        let (time, random) = (sent.record.updated_at_ms, event.event_id.random());
-                        record.outbox_id = Ulid::from_parts(time, random);
-                    }
-                    let generation = self.fence.generation(&realm_id, &record.placement);
-                    record.fenced_at(generation)
-                })
-            })
-            .flatten();
+        self.drop_stale(current, &record);
         if current.needs_materialization {
             let status = MaterializationStatusRecord::pending(&event, self.now_ms);
             let job = MetadataMaterializationRecord::new(&event, self.now_ms);
-            self.writes.extend(create_materialization_entries(
+            let rows = create_materialization_entries(
                 &record,
-                &audit,
+                audit.as_ref(),
                 event.event_id,
                 outbox.as_ref(),
                 &status,
                 &job,
-            )?);
+            )?;
+            self.plan_rows(current, &record, rows)?;
             self.needs_materialization_drain = true;
             self.status_cache.insert(document_id, Some(status));
         } else {
-            self.writes.extend(create_outbox_entries(
-                &record,
-                &audit,
-                event.event_id,
-                outbox.as_ref(),
-            )?);
+            let audit = audit.as_ref();
+            let rows = create_outbox_entries(&record, audit, event.event_id, outbox.as_ref())?;
+            self.plan_rows(current, &record, rows)?;
         }
         self.has_outboxes |= outbox.is_some();
-        if let Some(registry_outbox) = registry_outbox {
-            self.writes.push(
-                aruna_ops_identity::sync::outbox::record::outbox_write_entry(&registry_outbox)
-                    .map_err(ConversionError::from)?,
-            );
-            self.has_outboxes = true;
-        }
-        if self.authored_here(&event) {
-            self.writes.push(document_lifecycle_entry(
-                &MetadataLifecycleRecord::Upsert {
-                    event: Box::new(event.clone()),
-                },
-            )?);
-        }
-        self.registry_cache
-            .insert(document_id, Some(record.clone()));
-        self.projected_records.push(record);
+        self.enter(record);
         self.projected = self.projected.saturating_add(1);
         Ok(Flow::EventDone)
+    }
+
+    /// Plans the rows of a document. While it is hidden its record stays out of all lists.
+    fn plan_rows(
+        &mut self,
+        current: &Current,
+        record: &MetadataRegistryRecord,
+        mut rows: Vec<(&'static str, ByteView, ByteView)>,
+    ) -> Result<(), MetadataProjectionError> {
+        if current.is_hidden {
+            let listed = registry_delete_entries(record);
+            rows.retain(|(space, key, _)| !listed.contains(&(*space, key.clone())));
+            rows.push(hidden_record_entry(record)?);
+        }
+        self.writes.extend(rows);
+        Ok(())
+    }
+
+    /// Deletes the index rows of the stored entry that `record` leaves behind.
+    fn drop_stale(&mut self, current: &Current, record: &MetadataRegistryRecord) {
+        if let Some(stored) = &current.registry {
+            let stale = stale_index_deletes(stored, record);
+            // An earlier event of this batch may have planned such a row, which must not return.
+            self.writes
+                .retain(|(space, key, _)| !stale.iter().any(|row| *row == (*space, key.clone())));
+            self.stale_rows.extend(stale);
+        }
+    }
+
+    /// Notes the entry that the commit stores, for the events after it and the cache.
+    fn enter(&mut self, record: MetadataRegistryRecord) {
+        self.registry_cache
+            .insert(record.document_id, Some(record.clone()));
+        self.projected_records.push(record);
     }
 
     fn plan_tail(&mut self) {
@@ -994,7 +1167,8 @@ impl ProjectEventsOperation {
                     .push_back(Tail::Markers(markers.iter().copied().collect()));
             }
         }
-        if !self.pending_deletes.is_empty() {
+        // A commit takes the markers along, so that no stop leaves one behind a change that is in.
+        if !self.pending_deletes.is_empty() && self.writes.is_empty() {
             self.tail.push_back(Tail::Unmark);
         }
         if !self.mint_retries.is_empty() {
@@ -1004,6 +1178,9 @@ impl ProjectEventsOperation {
 
     fn next_tail(&mut self) -> ProjectTurn {
         let Some(tail) = self.tail.pop_front() else {
+            if let Some(error) = self.failed.take() {
+                return Err(error);
+            }
             if !self.pending_retries.is_empty() {
                 return Err(MetadataProjectionError::ClockSkewDeferred {
                     deferred: self.pending_retries.len(),
@@ -1021,13 +1198,21 @@ impl ProjectEventsOperation {
                 Answer::Ignored,
             ),
             Tail::Commit => {
+                let markers = std::mem::take(&mut self.pending_deletes).into_iter();
+                (self.stale_rows).extend(
+                    markers.map(|(document, event)| delete_projection_entry(document, event)),
+                );
                 let graph_iris = (self.projected_records.iter())
                     .map(|record| record.graph_iri.clone())
-                    .chain(std::mem::take(&mut self.late_graphs))
-                    .collect();
+                    .chain(std::mem::take(&mut self.late_graphs));
+                let states = &self.lifecycle_cache;
+                let planned = |graph_iri: &String| states.get(graph_iri).copied().flatten();
+                let graphs = graph_iris.map(|graph_iri| (graph_iri.clone(), planned(&graph_iri)));
+                let graphs = graphs.collect();
                 let commit = ProjectionCommitOperation {
+                    deletes: std::mem::take(&mut self.stale_rows),
                     writes: std::mem::take(&mut self.writes),
-                    graph_iris,
+                    graphs,
                     held: (std::mem::take(&mut self.held).into_iter())
                         .map(|((space, key), value)| (space, key, value))
                         .collect(),
@@ -1087,7 +1272,10 @@ impl ProjectEventsOperation {
                 {
                     return Ok(false);
                 }
-                committed => committed?,
+                committed => {
+                    committed?;
+                    self.committed = true;
+                }
             },
             Answer::Ignored => {
                 let _ = result.event();
@@ -1105,12 +1293,15 @@ impl ProjectEventsOperation {
 }
 
 /// Writes a projection's rows in one transaction that reads the graph lifecycle of every
-/// projected graph, the rows it was planned from and the bucket fence, so a delete commit, a
+/// projected graph, the rows it was planned from and the bucket fence, so a deletion, a return, a
 /// newer event or a departing holder's close conflicts the write instead of being undone by it.
 #[derive(Debug, PartialEq)]
 pub struct ProjectionCommitOperation {
+    /// Go before the writes, which may bring one of these rows back.
+    deletes: Vec<(&'static str, ByteView)>,
     writes: Vec<(&'static str, ByteView, ByteView)>,
-    graph_iris: BTreeSet<String>,
+    /// The graphs of the documents, with the state that the writes were planned for.
+    graphs: BTreeMap<String, Option<GraphLifecycleStatus>>,
     /// The rows the writes were planned from, as they were read.
     held: Vec<(&'static str, Key, Option<Value>)>,
     fence: WriteFence,
@@ -1125,16 +1316,17 @@ impl Operation for ProjectionCommitOperation {
     }
 
     fn first(&mut self) -> Result<Next<()>, MetadataProjectionError> {
-        if self.graph_iris.is_empty() {
+        if self.graphs.is_empty() {
             return Err(MetadataProjectionError::UnexpectedEvent(
                 "metadata projection write missing lifecycle fence".to_string(),
             ));
         }
-        let mut reads: Vec<(&'static str, Key)> = (self.graph_iris.iter())
+        let mut reads: Vec<(&'static str, Key)> = (self.graphs.keys())
             .map(|graph_iri| (GRAPH_LIFECYCLE_KEYSPACE, graph_lifecycle_key(graph_iri)))
             .collect();
         reads.extend((self.held.iter()).map(|(space, key, _)| (*space, key.clone())));
         reads.extend(self.fence.reads());
+        reads.extend(self.revisions());
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
@@ -1143,23 +1335,28 @@ impl Operation for ProjectionCommitOperation {
             result.done()?;
             return Ok(Next::Done(()));
         }
+        if matches!(result, IoResult::Done) {
+            return Ok(Next::Call(IoCall::Write(std::mem::take(&mut self.writes))));
+        }
         let read: Vec<Option<Value>> = result.values()?;
-        let lifecycle_reads = self.graph_iris.len();
+        let lifecycle_reads = self.graphs.len();
         let held_reads = lifecycle_reads + self.held.len();
-        if read.len() != held_reads + self.fence.reads().len() {
+        let fence_end = held_reads + self.fence.reads().len();
+        if read.len() != fence_end + self.revisions().len() {
             return Err(MetadataProjectionError::UnexpectedEvent(
                 "a short projection fence read".to_string(),
             ));
         }
         let fence_reads: Vec<(Key, Option<Value>)> = (self.fence.reads().into_iter())
             .map(|(_, key)| key)
-            .zip(read[held_reads..].iter().cloned())
+            .zip(read[held_reads..fence_end].iter().cloned())
             .collect();
         if !self.fence.admits(&fence_reads) {
             return Err(MetadataProjectionError::PlacementFenced);
         }
-        for value in read[..lifecycle_reads].iter().flatten() {
-            if decode::<GraphLifecycleRecord>(value)?.is_deleted() {
+        for (value, planned) in read[..lifecycle_reads].iter().zip(self.graphs.values()) {
+            let state = value.as_deref().map(decode::<GraphLifecycleRecord>);
+            if state.transpose()?.map(|record| record.status) != *planned {
                 return Err(StorageError::TransactionConflict.into());
             }
         }
@@ -1167,8 +1364,47 @@ impl Operation for ProjectionCommitOperation {
         if !held.eq(&read[lifecycle_reads..held_reads]) {
             return Err(StorageError::TransactionConflict.into());
         }
+        self.drop_older(&read[fence_end..])?;
+        if !self.deletes.is_empty() {
+            return Ok(Next::Call(IoCall::Delete(std::mem::take(
+                &mut self.deletes,
+            ))));
+        }
         Ok(Next::Call(IoCall::Write(std::mem::take(&mut self.writes))))
     }
+}
+
+impl ProjectionCommitOperation {
+    /// The rows among the writes that name the newest revision of a document.
+    fn revisions(&self) -> Vec<Row> {
+        let rows = self.writes.iter().filter(|(space, ..)| is_revision(space));
+        rows.map(|(space, key, _)| (*space, key.clone())).collect()
+    }
+
+    /// Leaves out each revision older than its `stored` one or than another of the writes. The
+    /// change still goes out, but one planned late, as by the replay at a start, moves nothing back.
+    fn drop_older(&mut self, stored: &[Option<Value>]) -> Result<(), MetadataProjectionError> {
+        let mut stored = stored.iter();
+        let mut newest = BTreeMap::new();
+        for (space, key, value) in std::mem::take(&mut self.writes) {
+            if is_revision(space) {
+                let read = |row: &Value| shard_revision_value(space, row);
+                let row = stored.next().and_then(Option::as_ref).map(read);
+                let newest = newest.entry(key.clone()).or_insert(row.transpose()?);
+                let revision = Some(read(&value)?);
+                if *newest > revision {
+                    continue;
+                }
+                *newest = revision;
+            }
+            self.writes.push((space, key, value));
+        }
+        Ok(())
+    }
+}
+
+fn is_revision(space: &str) -> bool {
+    matches!(space, SYNC_REVISION_KEYSPACE | SHARD_MANIFEST_KEYSPACE)
 }
 
 /// Reads logged events by their targets and projects them. A marker whose event is gone is an
@@ -1202,6 +1438,11 @@ impl Operation for ProjectLoggedOperation {
     type Output = LoggedProjection;
     type Error = MetadataProjectionError;
 
+    /// A marker and its event are stored together, so a missing event never comes back.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> LoggedTurn {
         if self.targets.is_empty() {
             return Ok(Next::Done(LoggedProjection {
@@ -1210,9 +1451,7 @@ impl Operation for ProjectLoggedOperation {
             }));
         }
         let reads = (self.targets.iter())
-            .map(|(document_id, event_id)| {
-                (EVENT_LOG_KEYSPACE, event_log_key(*document_id, *event_id))
-            })
+            .flat_map(|(document_id, event_id)| logged_event_reads(*document_id, *event_id))
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -1261,11 +1500,11 @@ impl ProjectLoggedOperation {
     }
 
     fn events_read(&mut self, result: IoResult) -> LoggedTurn {
-        let read = result.values()?;
+        let mut read = result.values()?.into_iter();
         let mut events = Vec::new();
         let mut orphans = Vec::new();
-        for ((document_id, event_id), value) in self.targets.iter().copied().zip(read) {
-            let Some(value) = value else {
+        for (document_id, event_id) in self.targets.iter().copied() {
+            let Some(value) = logged_event_value(event_id, &mut read) else {
                 if !self.delete_orphans {
                     return Err(MetadataProjectionError::CreateEventMissing {
                         document_id,
@@ -1308,7 +1547,7 @@ pub struct DrainProjectionOperation {
     after: Option<Key>,
     /// Markers left for the applied drain; they count as examined.
     deferred: usize,
-    /// Events that wait since they are stamped too far ahead.
+    /// Events stamped too far ahead, which wait for the next run.
     skewed: usize,
 }
 
@@ -1331,6 +1570,11 @@ pub struct PendingProjectionResult {
 impl Operation for DrainProjectionOperation {
     type Output = PendingProjectionResult;
     type Error = MetadataProjectionError;
+
+    /// Only markers with a malformed key are deleted here, and nobody writes those.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> DrainTurn {
         self.page()
@@ -1375,20 +1619,20 @@ impl Operation for DrainProjectionOperation {
             }
             DrainStage::Project => {
                 let logged = match result.child::<LoggedProjection, MetadataProjectionError>()? {
-                    // These events wait for their time, but not the documents behind them.
-                    Err(MetadataProjectionError::ClockSkewDeferred { deferred })
-                        if self.has_more =>
-                    {
+                    Err(MetadataProjectionError::ClockSkewDeferred { deferred }) => {
                         self.skewed = self.skewed.saturating_add(deferred);
-                        return self.page();
+                        None
                     }
-                    logged => logged?,
+                    logged => Some(logged?),
                 };
-                // The error brings the drain back later for the markers that stay.
-                if self.skewed > 0 && !self.has_more {
+                // The markers behind an event that waits do not wait with it.
+                if self.skewed > 0 && self.has_more {
+                    return self.page();
+                }
+                let Some(logged) = logged.filter(|_| self.skewed == 0) else {
                     let deferred = self.skewed;
                     return Err(MetadataProjectionError::ClockSkewDeferred { deferred });
-                }
+                };
                 Ok(Next::Done(PendingProjectionResult {
                     markers_examined: logged.existing.saturating_add(self.deferred),
                     projected: logged.projected,
@@ -1439,12 +1683,14 @@ impl DrainProjectionOperation {
 
 /// Replays one page of the event log into the projection; answers what it projected and where
 /// the next page starts, so a shell can stop at a page boundary. Events a queued applied batch
-/// owns are left to the applied drain, which projects them in acceptance order.
+/// owns are left to the applied drain. A document whose entry this node moved aside stays out.
 #[derive(Debug, PartialEq)]
 pub struct ReplayPageOperation {
     after: Option<Key>,
     local_node: Option<NodeId>,
     next: Option<Key>,
+    /// The page's events while the entries moved aside are read.
+    page: Option<Vec<MetadataEventRecord>>,
     /// The page's events while the owned ones are looked up.
     events: Option<Vec<MetadataEventRecord>>,
     projecting: bool,
@@ -1485,15 +1731,28 @@ impl Operation for ReplayPageOperation {
             let project = ProjectEventsOperation::new(events, self.local_node);
             return Ok(Next::Call(IoCall::child(project)));
         }
+        if let Some(mut events) = self.page.take() {
+            // Nobody tells this node any more what became of such a document, and its entry returns
+            // with the shard. An event that still waits has a marker for the drain.
+            let mut left = result.values()?.into_iter();
+            events.retain(|_| left.next().is_some_and(|row| row.is_none()));
+            let documents = events.iter().map(|event| event.record.document_id);
+            let owned = OwnedEventsOperation::new(documents);
+            self.events = Some(events);
+            return Ok(Next::Call(IoCall::child(owned)));
+        }
         let (rows, next) = result.page()?;
         self.next = next;
         let events = (rows.iter())
             .map(|(_, value)| decode::<MetadataEventRecord>(value))
             .collect::<Result<Vec<_>, _>>()?;
-        let documents = events.iter().map(|event| event.record.document_id);
-        let owned = OwnedEventsOperation::new(documents);
-        self.events = Some(events);
-        Ok(Next::Call(IoCall::child(owned)))
+        let left = events.iter().map(|event| {
+            let key = left_record_key(&event.record.placement, event.record.document_id);
+            (LEFT_RECORD_KEYSPACE, key)
+        });
+        let reads = left.collect();
+        self.page = Some(events);
+        Ok(Next::Call(IoCall::Read(reads)))
     }
 }
 
@@ -1503,6 +1762,7 @@ impl ReplayPageOperation {
             after,
             local_node,
             next: None,
+            page: None,
             events: None,
             projecting: false,
         }
@@ -1659,6 +1919,46 @@ impl ProjectionRunOperation {
     }
 }
 
+/// The rows the steps of one event may read. A step that needs another one, such as the marker of
+/// an event authored here, still asks for it alone.
+fn event_rows(event: &MetadataEventRecord, now_ms: u64) -> Vec<Row> {
+    let document_id = event.record.document_id;
+    let mut rows = vec![
+        (
+            GRAPH_LIFECYCLE_KEYSPACE,
+            graph_lifecycle_key(&event.record.graph_iri),
+        ),
+        (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id)),
+        (
+            LEFT_RECORD_KEYSPACE,
+            left_record_key(&event.record.placement, document_id),
+        ),
+        (
+            MATERIALIZATION_STATUS_KEYSPACE,
+            materialization_status_key(document_id),
+        ),
+        (
+            COMMIT_MESSAGE_KEYSPACE,
+            document_event_key(document_id, event.event_id),
+        ),
+    ];
+    if let Some(source) = SourceEvent::from_metadata(event, now_ms) {
+        rows.extend(journaled_rows(event, &source));
+    }
+    rows
+}
+
+/// The rows that say an event is journaled: its audit row, or its source-id row.
+fn journaled_rows(event: &MetadataEventRecord, source: &SourceEvent) -> [Row; 2] {
+    let record = &event.record;
+    let audit = metadata_audit_key(record.group_id, record.document_id, event.event_id);
+    let source = Key::from(source_key(&source.source));
+    [
+        (METADATA_AUDIT_KEYSPACE, audit),
+        (EVENT_JOURNAL_KEYSPACE, source),
+    ]
+}
+
 /// Whether the entry lists other holders than its event. The entry of a newer event keeps its own,
 /// so an older one is not planned again each time it arrives.
 fn holders_changed(current: &Current) -> bool {
@@ -1667,6 +1967,11 @@ fn holders_changed(current: &Current) -> bool {
         stored.freshness() <= (event.event_id, event.record.updated_at_ms)
             && stored.holder_node_ids != event.record.holder_node_ids
     })
+}
+
+fn mapping_row(document_id: Ulid) -> Row {
+    let key = Key::from(persistent_id_key(document_id));
+    (ID_MAPPING_KEYSPACE, key)
 }
 
 fn exceeds_clock_skew(event: &MetadataEventRecord, now_ms: u64, max_skew_ms: u64) -> bool {
@@ -1713,7 +2018,7 @@ fn dot_answer(event: Event) -> Result<bool, MetadataProjectionError> {
 }
 
 fn author_message_read(event: &MetadataEventRecord) -> IoCall {
-    let key = event_log_key(event.record.document_id, event.event_id);
+    let key = document_event_key(event.record.document_id, event.event_id);
     read_row(COMMIT_MESSAGE_KEYSPACE, key)
 }
 
@@ -1722,28 +2027,6 @@ fn message_value(result: IoResult) -> Result<Option<String>, MetadataProjectionE
         .value()?
         .map(|bytes| decode::<String>(&bytes))
         .transpose()
-}
-
-fn audit_record(event: &MetadataEventRecord, message: Option<&str>) -> MetadataAuditRecord {
-    let kind = format!(
-        "kind={} holders={}",
-        event.payload.materialization_kind(),
-        event.record.holder_node_ids.len()
-    );
-    MetadataAuditRecord {
-        realm_id: event.record.realm_id,
-        group_id: event.record.group_id,
-        document_id: event.record.document_id,
-        graph_iri: event.record.graph_iri.clone(),
-        user_id: event.user_id,
-        node_id: event.node_id,
-        operation: event.payload.audit_operation(),
-        occurred_at_ms: event.occurred_at_ms,
-        details: Some(match message {
-            Some(message) => format!("{kind}; {message}"),
-            None => kind,
-        }),
-    }
 }
 
 fn effect_call(effect: Effect) -> IoCall {

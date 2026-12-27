@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ulid::Ulid;
 
@@ -12,18 +12,18 @@ use super::create::{CreateBatchOutcome, CreateBatchPlan, CreateEventPlan, Pendin
 use super::distribution::{DistributionPlan, ReplayForkPlan, RetryParkedPlan};
 use super::events::{ApplyEventPlan, ApplyOutcome, PolicyChangePlan, WatchChangePlan};
 use super::fixtures::{
-    actor, batch_event, check_plan, config_target, config_topic, info_target, info_upsert,
-    info_upsert_epoch, node, realm, signature, single_event, snapshot_event,
+    actor, batch_event, check_plan, config_target, config_topic, identity, info_target,
+    info_upsert, info_upsert_epoch, node, realm, signature, single_event, snapshot_event,
 };
 use super::followups::{FollowUpNode, QueuedApply, followup_id, followup_row};
 use super::links::LinkPlan;
 use super::quarantine::{CursorEvidencePlan, SupersededInfoPlan};
 use super::reads::{dependency_available, relay_allowed};
 use super::registry::{
-    DeleteRegistryPlan, DocumentLifecyclePlan, GraphLifecyclePlan, PidMappingPlan,
-    PolicyDocumentPlan, RegistryUpsertPlan, Row, revision_entries,
+    DocumentLifecyclePlan, GraphLifecyclePlan, PidMappingPlan, PolicyDocumentPlan, Row,
 };
 use super::{ApplyError, PlacementOutcome};
+use crate::admin_documents::{AdminDocumentOperation, AdminDocumentTarget, KnownClocks};
 use crate::calls::{IoCall, IoResult, Next};
 use crate::config_authority::AdminEventValidation;
 use crate::deferred_topics::DocumentSyncDependency;
@@ -32,12 +32,13 @@ use crate::document::{
     DocumentReconcileResult, DocumentSyncRevision, DocumentTarget, order_counter_key,
     order_entry_key,
 };
-use crate::effects::{Effect, StorageEffect};
+use crate::effects::{Effect, IterStart, StorageEffect};
 use crate::events::{Event, StorageEvent};
+use crate::id::NodeId;
 use crate::keyspaces::{
     APPLIED_OPS_KEYSPACE, APPLIED_ORDER_KEYSPACE, APPLIED_SYNC_KEYSPACE,
-    DOCUMENT_LIFECYCLE_KEYSPACE, GROUP_DELETE_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
-    METADATA_INDEX_KEYSPACE, SYNC_REVISION_KEYSPACE,
+    DOCUMENT_LIFECYCLE_KEYSPACE, EVENT_LOG_KEYSPACE, GROUP_DELETE_KEYSPACE, ID_MAPPING_KEYSPACE,
+    SHARD_MANIFEST_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
 use crate::metadata::{
     GraphLifecycleRecord, MetadataBatchSource, MetadataDeleteRecord, MetadataEventPayload,
@@ -46,21 +47,28 @@ use crate::metadata::{
 use crate::operation::{Operation, TransactionMode};
 use crate::row_plan::{PlanOperation, PlanRows, RowPlan};
 use crate::storage_entries::{
-    document_lifecycle_key, materialization_status_key, metadata_registry_key,
-    registry_delete_entries, registry_write_entries, sync_revision_key,
+    create_event_entry, document_lifecycle_key, lifecycle_revision_change, shard_revision_entry,
+    sync_revision_key,
 };
 use crate::structs::execution::job::identity::JobId;
+use crate::structs::execution::notification_watch::{
+    WatchEventKind, WatchEventMask, WatchInterestDigest, interest_dirty_key,
+};
 use crate::structs::identity::group_delete::{
     GroupDeletePhase, GroupDeletePlan, GroupDeleteRecord,
 };
-use crate::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
-use crate::structs::persistent_id::{PersistentIdMapping, PersistentIdRevision};
+use crate::structs::identity::realm::{RealmConfigDocument, RealmId};
+use crate::structs::persistent_id::{
+    PersistentIdMapping, PersistentIdRevision, persistent_id_change, persistent_id_key,
+    persistent_id_target,
+};
 use crate::structs::placement::policy::document::{
     PlacementPolicyDocument, PolicyPublicationClaim,
 };
 use crate::structs::placement::policy::{PlacementPolicy, PlacementSelector, VerifiedPolicy};
 use crate::structs::placement::record::{LabelMatch, METADATA_HANDLE, PlacementRef};
 use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
+use crate::structs::storage::usage::{NodeUsageSnapshot, UsageCounters, dirty_group_key};
 use crate::structs::sync_quarantine::{
     QUARANTINE_MAX_RECORDS, SyncQuarantineIdentity, SyncQuarantineRecord, SyncQuarantineUsage,
     SyncRejection, quarantine_row_entry, quarantine_usage_entry,
@@ -70,16 +78,16 @@ use crate::testing::batch_payload;
 use crate::types::{Key, KeySpace, Value};
 use crate::user::id::UserId;
 
-type Stored = BTreeMap<(KeySpace, Key), Value>;
+pub(super) type Stored = BTreeMap<(KeySpace, Key), Value>;
 
 const NOW_MS: u64 = 5_000;
 
 /// What a plan decided over the stored rows.
 #[derive(Debug)]
-struct Ran<T> {
-    output: Result<T, ApplyError>,
-    deletes: Vec<(KeySpace, Key)>,
-    writes: Vec<Row>,
+pub(super) struct Ran<T> {
+    pub(super) output: Result<T, ApplyError>,
+    pub(super) deletes: Vec<(KeySpace, Key)>,
+    pub(super) writes: Vec<Row>,
 }
 
 impl<T> Ran<T> {
@@ -99,16 +107,24 @@ fn scan_answer(effect: Effect, stored: &Stored) -> IoResult {
     let Effect::Storage(StorageEffect::Iter {
         key_space,
         prefix,
+        start,
         limit,
         ..
     }) = effect
     else {
         panic!("a plan asked for other I/O: {effect:?}");
     };
+    let after = |key: &Key| match &start {
+        Some(IterStart::After(start)) => key > start,
+        Some(IterStart::At(start)) => key >= start,
+        None => true,
+        Some(other) => panic!("a plan scans forward, not from {other:?}"),
+    };
     let values = stored
         .iter()
         .filter(|((space, key), _)| {
             *space == key_space
+                && after(key)
                 && prefix
                     .as_ref()
                     .is_none_or(|prefix| key.starts_with(prefix.as_ref()))
@@ -122,7 +138,7 @@ fn scan_answer(effect: Effect, stored: &Stored) -> IoResult {
     })))
 }
 
-fn run<P>(plan: P, stored: &Stored) -> Ran<P::Output>
+pub(super) fn run<P>(plan: P, stored: &Stored) -> Ran<P::Output>
 where
     P: RowPlan<Error = ApplyError>,
     P::Output: PartialEq,
@@ -262,12 +278,6 @@ fn with_row(mut stored: Stored, row: Row) -> Stored {
     stored
 }
 
-fn registry_row() -> Row {
-    registry_write_entries(&registry_record(placed()))
-        .unwrap()
-        .remove(0)
-}
-
 fn change(kind: DocumentChangeKind, placement: PlacementRef) -> DocumentChange {
     DocumentChange {
         base: None,
@@ -336,14 +346,6 @@ fn policy_document() -> PlacementPolicyDocument {
     PlacementPolicyDocument::new(realm(), &policy, publication)
 }
 
-fn identity() -> SyncQuarantineIdentity {
-    SyncQuarantineIdentity {
-        topic: config_topic(),
-        actor: actor(),
-        actor_seq: 1,
-    }
-}
-
 fn rejection() -> SyncRejection {
     let event = DocumentEvent::Delete {
         event_id: Ulid::from_parts(9, 9),
@@ -359,123 +361,6 @@ fn cursor_row() -> Row {
 
 fn invalid<T: std::fmt::Debug>(ran: Ran<T>) -> bool {
     matches!(ran.output, Err(ApplyError::Invalid(_)))
-}
-
-#[test]
-fn upsert_checks_identity() {
-    let mut record = registry_record(placed());
-    record.graph_iri = "other".to_string();
-    let plan = RegistryUpsertPlan {
-        node: None,
-        record,
-        primary_bytes: vec![1],
-    };
-    let ran = run(plan, &nothing());
-    assert!(ran.unchanged());
-    assert_eq!(ran.output(), PlacementOutcome::Rejected);
-}
-
-#[test]
-fn upsert_checks_placement() {
-    let nil = RegistryUpsertPlan {
-        node: None,
-        record: registry_record(PlacementRef::NIL),
-        primary_bytes: vec![1],
-    };
-    assert_eq!(run(nil, &nothing()).output(), PlacementOutcome::Rejected);
-    let waits = RegistryUpsertPlan {
-        node: None,
-        record: registry_record(placed()),
-        primary_bytes: vec![1],
-    };
-    assert_eq!(run(waits, &nothing()).output(), config_missing());
-}
-
-#[test]
-fn upsert_clears_fenced() {
-    let record = registry_record(placed());
-    let plan = RegistryUpsertPlan {
-        node: None,
-        record: record.clone(),
-        primary_bytes: vec![1],
-    };
-    let ran = run(plan, &deleted_document());
-    assert_eq!(ran.deletes, registry_delete_entries(&record));
-    assert!(ran.writes.is_empty());
-    assert_eq!(ran.output(), PlacementOutcome::Accepted(()));
-}
-
-// The row of a change that opens a document may come before the change itself. A node whose graph
-// still shows the content before it keeps the row it has; a node without the graph takes the new one.
-#[test]
-fn opened_row_waits() {
-    let (create, stored) = accepted_create();
-    let mut private = create.record.record.clone();
-    private.public = false;
-    let row = registry_write_entries(&private).unwrap().remove(0);
-    let stored = with_row(stored, row);
-    let mut opened = create.record.record.clone();
-    opened.updated_at_ms += 10;
-    opened.last_event_id = opened.last_event_id.increment().unwrap();
-    let written = |stored: &Stored| {
-        let plan = RegistryUpsertPlan {
-            node: None,
-            record: opened.clone(),
-            primary_bytes: postcard::to_allocvec(&opened).unwrap(),
-        };
-        let ran = run(plan, stored);
-        let (space, key) = (
-            METADATA_INDEX_KEYSPACE,
-            metadata_registry_key(private.group_id, private.document_id),
-        );
-        (ran.writes.iter()).any(|(written, at, _)| (*written, at) == (space, &key))
-    };
-    assert!(written(&stored));
-    let status = materialization_status_key(private.document_id);
-    let status = (
-        MATERIALIZATION_STATUS_KEYSPACE,
-        status,
-        Value::from(vec![1]),
-    );
-    assert!(!written(&with_row(stored, status)));
-}
-
-// A private entry closes the document at once on a node that never gets the change behind it. One
-// that holds the document waits for that change, which tells whether it closed the document.
-#[test]
-fn closed_row_waits() {
-    let (mut create, mut stored) = accepted_create();
-    let config_target = DocumentTarget::RealmConfig { realm_id: realm() };
-    let at = (
-        config_target.storage_keyspace(),
-        config_target.storage_key(),
-    );
-    let mut config: RealmConfigDocument = postcard::from_bytes(&stored[&at]).unwrap();
-    config.ensure_node(node(), RealmNodeKind::Server);
-    stored.insert(at, Value::from(postcard::to_allocvec(&config).unwrap()));
-    let record = &mut create.record.record;
-    for row in registry_write_entries(record).unwrap() {
-        stored = with_row(stored, row);
-    }
-    let status = materialization_status_key(record.document_id);
-    let status = (
-        MATERIALIZATION_STATUS_KEYSPACE,
-        status,
-        Value::from(vec![1]),
-    );
-    stored = with_row(stored, status);
-    record.public = false;
-    record.updated_at_ms += 10;
-    let other = iroh::SecretKey::from_bytes(&[8; 32]).public();
-    for (node, closes) in [(node(), false), (other, true)] {
-        let plan = RegistryUpsertPlan {
-            node: Some(node),
-            record: record.clone(),
-            primary_bytes: postcard::to_allocvec(record).unwrap(),
-        };
-        let written = registry_write_entries(record).unwrap().remove(0);
-        assert_eq!(run(plan, &stored).writes.contains(&written), closes);
-    }
 }
 
 #[test]
@@ -506,13 +391,29 @@ fn lifecycle_stores_delete() {
         change: revision,
     };
     let ran = run(plan.clone(), &nothing());
-    assert!(!ran.writes.is_empty());
-    assert!(ran.output());
 
-    let stale = with_row(nothing(), revision_row(&target, &revision));
-    let ran = run(plan, &stale);
-    assert!(ran.unchanged());
-    assert!(!ran.output());
+    // The shard manifest alone holds the revision; without a shard a sync revision does.
+    let held: Vec<_> = (ran.writes.iter())
+        .filter(|(space, _, _)| [SHARD_MANIFEST_KEYSPACE, SYNC_REVISION_KEYSPACE].contains(space))
+        .cloned()
+        .collect();
+    let entry = shard_revision_entry(&target, &revision).unwrap();
+    assert_eq!(held, std::slice::from_ref(&entry));
+    assert!(ran.output());
+    assert_eq!(entry.0, SHARD_MANIFEST_KEYSPACE);
+    let mut unplaced = plan.clone();
+    unplaced.change.placement = PlacementRef::NIL;
+    let unplaced_row = shard_revision_entry(&target, &unplaced.change).unwrap();
+    assert_eq!(unplaced_row.0, SYNC_REVISION_KEYSPACE);
+    for (plan, row) in [(plan, entry), (unplaced, unplaced_row)] {
+        let first = run(plan.clone(), &nothing());
+        let stored = first.writes.into_iter().fold(nothing(), with_row);
+        let ran = run(plan.clone(), &stored);
+        assert!(ran.unchanged());
+        assert!(!ran.output());
+        // A revision without its deletion does not keep the deletion out.
+        assert!(run(plan, &with_row(nothing(), row)).output());
+    }
 }
 
 // A pulled delete stores its follow-up row in its own transaction, so a replay that finds the
@@ -544,7 +445,6 @@ fn lifecycle_delete() -> ApplyEventPlan {
         topic_id: config_topic(),
         actor_id: actor(),
         realm_id: realm(),
-        node: None,
         identity: identity(),
         event: DocumentEvent::Upsert {
             event_id: Ulid::from_parts(8, 8),
@@ -602,59 +502,6 @@ fn lifecycle_refuses_mismatch() {
         change: change(DocumentChangeKind::Upsert, placed()),
     };
     assert!(invalid(run(plan, &nothing())));
-}
-
-#[test]
-fn removes_deleted_registry() {
-    let plan = DeleteRegistryPlan {
-        realm_id: realm(),
-        group_id: group_id(),
-        document_id: document_id(),
-        change: change(DocumentChangeKind::Delete, placed()),
-    };
-    let stored = with_row(deleted_document(), registry_row());
-    let ran = run(plan, &stored);
-    assert_eq!(
-        ran.deletes,
-        registry_delete_entries(&registry_record(placed()))
-    );
-}
-
-// A node that does not store the document gets only the delete of its registry entry.
-#[test]
-fn delete_marks_graph() {
-    let record = registry_record(placed());
-    let delete = |generation| {
-        let mut change = change(DocumentChangeKind::Delete, placed());
-        change.current.generation = generation;
-        DeleteRegistryPlan {
-            realm_id: realm(),
-            group_id: group_id(),
-            document_id: document_id(),
-            change,
-        }
-    };
-    let stored = with_row(nothing(), registry_row());
-    let older = delete(record.updated_at_ms - 1);
-    assert!(run(older, &stored).unchanged());
-
-    let covering = delete(record.updated_at_ms + 1);
-    let mut ran = run(covering, &stored);
-    assert_eq!(ran.deletes, registry_delete_entries(&record));
-    assert_eq!(ran.writes.len(), 1);
-
-    // No entry comes back, also not after another delete that is older.
-    let deleted = with_row(nothing(), ran.writes.remove(0));
-    let mut again = run(delete(record.updated_at_ms - 1), &deleted);
-    let deleted = with_row(deleted, again.writes.remove(0));
-    let late = RegistryUpsertPlan {
-        node: None,
-        record,
-        primary_bytes: vec![1],
-    };
-    let late = run(late, &deleted);
-    assert!(late.writes.is_empty());
-    assert_eq!(late.output(), PlacementOutcome::Accepted(()));
 }
 
 #[test]
@@ -738,6 +585,117 @@ fn watch_applies_once() {
     assert_eq!(ran.deletes, vec![row]);
 }
 
+// A restored node publishes in a new series, so an event from before its restore may arrive after a
+// newer one. An equal number keeps the order of arrival, and a row without a number takes any event.
+#[test]
+fn delayed_snapshot_skipped() {
+    let (realm_id, node_id) = (realm(), node());
+    let mask = WatchEventMask::from_kinds([WatchEventKind::MetadataCreated]);
+    let digest = |path: &str| {
+        let watches = [(path.to_string(), mask)];
+        let digest = WatchInterestDigest::from_subscriptions(node_id, watches);
+        digest.to_bytes().unwrap()
+    };
+    let usage = |objects| {
+        let snapshot = NodeUsageSnapshot {
+            node_id,
+            counters: UsageCounters {
+                objects,
+                ..UsageCounters::default()
+            },
+            replicas: UsageCounters::default(),
+            revisions: BTreeMap::new(),
+        };
+        snapshot.to_bytes().unwrap()
+    };
+    let usage_target = DocumentTarget::NodeUsage {
+        realm_id,
+        node_id,
+        group_id: Some(group_id()),
+    };
+    let interest = DocumentTarget::WatchInterest { realm_id, node_id };
+    let digests = ["/today/**", "/new/**", "/old/**"].map(digest);
+    let dirty_group = dirty_group_key(group_id());
+    let cases = [
+        (interest, digests, interest_dirty_key(realm_id)),
+        (usage_target, [1, 3, 2].map(usage), dirty_group),
+    ];
+    for (target, [today, new, old], dirty) in cases {
+        let topic_id = target.sync_topic_id(realm_id, &PlacementRef::NIL);
+        let peer = irokle::PeerId::from_bytes(*node_id.as_bytes());
+        let row = (target.storage_keyspace(), target.storage_key());
+        let mut stored = with_row(nothing(), (row.0, row.1.clone(), today.clone().into()));
+        for (series, number, bytes, expected) in [
+            (7, 20, &new, &new),
+            (0, 19, &old, &new),
+            (7, 20, &today, &today),
+        ] {
+            let actor_id = irokle::actor_id_for(topic_id, peer).in_series(series);
+            let mut change = change(DocumentChangeKind::Upsert, PlacementRef::NIL);
+            change.current.generation = number;
+            let plan = ApplyEventPlan {
+                topic_id,
+                actor_id,
+                realm_id,
+                identity: SyncQuarantineIdentity {
+                    topic: topic_id,
+                    actor: actor_id,
+                    ..identity()
+                },
+                event: DocumentEvent::Upsert {
+                    event_id: change.current.event_id,
+                    target: target.clone(),
+                    bytes: bytes.clone(),
+                    change,
+                },
+            };
+            if series == 0 {
+                // The node itself gets it back with a number above its own. It publishes again unless
+                // it holds the same content already, or its own announcement would never settle.
+                change.current.generation = number - 1;
+                let local = with_row(stored.clone(), revision_row(&target, &change));
+                let same = with_row(local.clone(), (row.0, row.1.clone(), old.clone().into()));
+                let replay = QueuedApply {
+                    node: FollowUpNode {
+                        node_id,
+                        realm_id,
+                        from: AppliedStep::Metadata,
+                    },
+                    identity: plan.identity,
+                    plan: plan.clone(),
+                };
+                for (local, publishes) in [(local, true), (same, false)] {
+                    let returned = run(replay.clone(), &local);
+                    let marked = returned.writes.iter().any(|(_, key, _)| **key == *dirty);
+                    assert_eq!(marked, publishes, "{target:?}");
+                    returned.output.unwrap();
+                    if !publishes {
+                        continue;
+                    }
+                    // Built again, but not announced yet: the same event a second time leaves
+                    // another marker, as the first one goes with that announcement.
+                    let mut rebuilt = returned.writes.into_iter().fold(local, with_row);
+                    rebuilt.insert(row.clone(), new.clone().into());
+                    let again = run(replay.clone(), &rebuilt);
+                    again.output.unwrap();
+                    let after = again.writes.into_iter().fold(rebuilt.clone(), with_row);
+                    let marker = (row.0, dirty.clone().into());
+                    assert_eq!(after[&row].as_ref(), old.as_slice(), "{target:?}");
+                    assert_ne!(after[&marker], rebuilt[&marker], "{target:?}");
+                }
+            }
+            let ran = run(plan, &stored);
+            stored = ran.writes.into_iter().fold(stored, with_row);
+            ran.output.unwrap();
+            assert_eq!(
+                stored[&row].as_ref(),
+                expected.as_slice(),
+                "{target:?} {number}"
+            );
+        }
+    }
+}
+
 #[test]
 fn create_respects_fence() {
     let target = DocumentTarget::MetadataCreateEvent {
@@ -749,13 +707,15 @@ fn create_respects_fence() {
         target: target.clone(),
         bytes: vec![1],
     };
-    let row = (
-        target.storage_keyspace(),
-        target.storage_key(),
-        Value::from(vec![1]),
-    );
-    assert_eq!(run(plan.clone(), &nothing()).writes, vec![row]);
-    assert!(run(plan, &deleted_document()).unchanged());
+    let row = create_event_entry(&create_event()).unwrap();
+    let written = (row.0, row.1.clone(), Value::from(vec![1]));
+    assert_eq!(run(plan.clone(), &nothing()).writes, vec![written]);
+    assert!(run(plan.clone(), &deleted_document()).unchanged());
+    // The one row of a document's create never changes to another create.
+    let mut other = create_event();
+    other.event_id = Ulid::from_parts(70, 7);
+    let stored = with_row(nothing(), create_event_entry(&other).unwrap());
+    assert!(run(plan, &stored).unchanged());
 }
 
 #[test]
@@ -772,7 +732,7 @@ fn batch_moves_cursors() {
 
 /// A create whose structured id rides the seeded metadata binding, and the stored realm config
 /// that accepts its placement.
-fn accepted_create() -> (PendingCreateApply, Stored) {
+pub(super) fn accepted_create() -> (PendingCreateApply, Stored) {
     let mut config = RealmConfigDocument::default_for_realm(realm(), Vec::new());
     config.seed_default_placement();
     let strategy_id = config.default_strategy_id.expect("seeded default strategy");
@@ -810,10 +770,11 @@ fn accepted_create() -> (PendingCreateApply, Stored) {
             change: change(DocumentChangeKind::Upsert, placement),
         },
         target,
+        bytes: postcard::to_allocvec(&record).unwrap(),
         record,
-        bytes: vec![1],
         lifecycle_revision: None,
         message: None,
+        mapping: None,
     };
     let config_target = DocumentTarget::RealmConfig { realm_id: realm() };
     let row = (
@@ -824,7 +785,7 @@ fn accepted_create() -> (PendingCreateApply, Stored) {
     (pending, stored)
 }
 
-fn followup_node() -> FollowUpNode {
+pub(super) fn followup_node() -> FollowUpNode {
     FollowUpNode {
         node_id: node(),
         realm_id: realm(),
@@ -891,49 +852,56 @@ fn batch_keeps_order() {
     assert_eq!(queued, vec![&row]);
 }
 
-/// An update of the document `create` makes, sent under the actor's `actor_seq`.
-/// A registry event for the document of `create`, stamped `updated_at_ms`.
-fn registry_event(create: &PendingCreateApply, updated_at_ms: u64) -> ApplyEventPlan {
-    let mut record = create.record.record.clone();
-    record.updated_at_ms = updated_at_ms;
-    let event = DocumentEvent::Upsert {
-        event_id: create.record.event_id,
-        target: DocumentTarget::MetadataRegistry {
-            group_id: record.group_id,
-            document_id: record.document_id,
-        },
-        bytes: postcard::to_allocvec(&record).unwrap(),
-        change: change(DocumentChangeKind::Upsert, record.placement),
+/// The persistent id of `document_id`, minted by this node `at`.
+fn active_mapping(document_id: Ulid, at: u64) -> PersistentIdMapping {
+    let owner = UserId::nil(realm());
+    let path = "/documents/test".to_string();
+    let revision = PersistentIdRevision {
+        event_id: Ulid::from_parts(at, 1),
+        actor: node(),
+        occurred_at_ms: at,
     };
+    let mut mapping =
+        PersistentIdMapping::requested(document_id, false, owner, None, true, path, revision);
+    assert!(mapping.activate(owner, revision));
+    mapping
+}
+
+/// The event of `mapping`, sent by the node that made its revision.
+fn mapping_event(mapping: &PersistentIdMapping, placement: PlacementRef) -> ApplyEventPlan {
+    let publisher = irokle::PeerId::from_bytes(*mapping.revision.actor.as_bytes());
     ApplyEventPlan {
         topic_id: config_topic(),
-        actor_id: identity().actor,
+        actor_id: irokle::actor_id_for(config_topic(), publisher),
         realm_id: realm(),
-        node: None,
         identity: identity(),
-        event,
+        event: DocumentEvent::Upsert {
+            event_id: mapping.revision.event_id,
+            target: persistent_id_target(mapping.target),
+            bytes: mapping.to_bytes().unwrap(),
+            change: persistent_id_change(mapping, placement),
+        },
     }
 }
 
-// Registry events of one document see each other inside the commit, so the newest stays.
+// Mapping events of one document see each other inside the commit, so the newest stays.
 #[test]
-fn registry_events_join() {
+fn mapping_events_join() {
     let (create, stored) = accepted_create();
-    let events = [20, 30, 10].map(|at| registry_event(&create, at));
+    let record = &create.record.record;
+    let events = [20, 30, 10]
+        .map(|at| mapping_event(&active_mapping(record.document_id, at), record.placement));
     let cursor = vec![(config_topic(), cursor_row())];
     let plan = CreateBatchPlan::new(vec![create.clone()], cursor, Vec::new()).unwrap();
     let ran = run(plan.applying(events.to_vec()), &stored);
-    let target = events[0].event.target().clone();
     let rows: Vec<_> = (ran.writes.iter())
-        .filter(|(space, key, _)| {
-            (*space, key.clone()) == (target.storage_keyspace(), target.storage_key())
-        })
+        .filter(|(space, ..)| *space == ID_MAPPING_KEYSPACE)
         .collect();
     let [(_, _, value)] = rows[..] else {
-        panic!("one registry row is written: {rows:?}");
+        panic!("one mapping row is written: {rows:?}");
     };
-    let written: MetadataRegistryRecord = postcard::from_bytes(value).unwrap();
-    assert_eq!(written.updated_at_ms, 30);
+    let written = PersistentIdMapping::from_bytes(value).unwrap();
+    assert_eq!(written.revision.occurred_at_ms, 30);
     assert!(ran.writes.contains(&cursor_row()));
     let outcome = ran.output();
     assert_eq!(outcome.applied.len(), 3);
@@ -941,15 +909,135 @@ fn registry_events_join() {
     assert_eq!(outcome.failed, None);
 }
 
+// A create enters the persistent id it carries, and never over a newer one, whatever comes first.
+#[test]
+fn create_enters_mapping() {
+    let (mut create, stored) = accepted_create();
+    let document_id = create.record.record.document_id;
+    let placement = create.record.record.placement;
+    let active = active_mapping(document_id, 10);
+    let mut withdrawn = active.clone();
+    let revision = active_mapping(document_id, 20).revision;
+    let owner = UserId::nil(realm());
+    assert!(withdrawn.admin_withdraw(owner, "retired".to_string(), revision));
+    create.mapping = Some(active.clone());
+
+    let batch = || CreateBatchPlan::new(vec![create.clone()], Vec::new(), Vec::new()).unwrap();
+    let entered = |ran: Ran<CreateBatchOutcome>| {
+        let written: Vec<_> = (ran.writes.iter())
+            .filter(|(space, key, _)| {
+                *space == ID_MAPPING_KEYSPACE && key.as_ref() == persistent_id_key(document_id)
+            })
+            .map(|(_, _, value)| PersistentIdMapping::from_bytes(value).unwrap())
+            .collect();
+        assert_eq!(ran.output().failed, None);
+        written
+    };
+    assert_eq!(
+        entered(run(batch(), &stored)),
+        std::slice::from_ref(&active)
+    );
+
+    let newer = mapping_event(&withdrawn, placement);
+    assert_eq!(
+        entered(run(batch().applying(vec![newer.clone()]), &stored)),
+        [withdrawn.clone()]
+    );
+    let row = |mapping: &PersistentIdMapping| {
+        let key = Key::from(persistent_id_key(document_id));
+        let value = Value::from(mapping.to_bytes().unwrap());
+        (ID_MAPPING_KEYSPACE, key, value)
+    };
+    let ran = run(batch(), &with_row(stored.clone(), row(&withdrawn)));
+    assert!(entered(ran).is_empty());
+    let alone = CreateBatchPlan::new(Vec::new(), Vec::new(), Vec::new()).unwrap();
+    let ran = run(alone.applying(vec![newer]), &with_row(stored, row(&active)));
+    assert_eq!(entered(ran), [withdrawn]);
+}
+
+// A relay brings a create as its author made it, so the active id in it may be the author's. An id
+// of a third node and a withdrawal in the author's name stay refused.
+#[test]
+fn relayed_create_vouches() {
+    let (pending, stored) = accepted_create();
+    let mut create = pending.record;
+    create.node_id = node();
+    let (document_id, placement) = (create.record.document_id, create.record.placement);
+    let [relay, third] = [8, 9].map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]).public());
+    let brought = |mapping: &PersistentIdMapping, publisher: NodeId| {
+        let lifecycle = MetadataLifecycleRecord::Create {
+            event: Box::new(create.clone()),
+            message: None,
+            mapping: Box::new(mapping.clone()),
+        };
+        let publisher = irokle::PeerId::from_bytes(*publisher.as_bytes());
+        let plan = ApplyEventPlan {
+            topic_id: config_topic(),
+            actor_id: irokle::actor_id_for(config_topic(), publisher),
+            realm_id: realm(),
+            identity: identity(),
+            event: DocumentEvent::Upsert {
+                event_id: create.event_id,
+                target: DocumentTarget::MetadataDocumentLifecycle { document_id },
+                bytes: postcard::to_allocvec(&lifecycle).unwrap(),
+                change: lifecycle_revision_change(&lifecycle, create.node_id, placement),
+            },
+        };
+        match run(plan, &stored).output() {
+            ApplyOutcome::Pending(pending) => pending.mapping,
+            ApplyOutcome::Rejected(_) => None,
+            other => panic!("a create waits for its batch or is refused: {other:?}"),
+        }
+    };
+    let active = active_mapping(document_id, 10);
+    let mut foreign = active.clone();
+    foreign.revision.actor = third;
+    let mut withdrawn = active.clone();
+    let revision = active_mapping(document_id, 20).revision;
+    assert!(withdrawn.admin_withdraw(UserId::nil(realm()), "retired".to_string(), revision));
+
+    assert_eq!(brought(&active, node()), Some(active.clone()));
+    assert_eq!(brought(&active, relay), Some(active));
+    assert_eq!(brought(&foreign, relay), None);
+    assert_eq!(brought(&withdrawn, relay), None);
+}
+
+// All rows that decide on a new document are read at once, so a pass over many documents replays
+// them once and not again for each kind of row.
+#[test]
+fn new_document_reads() {
+    let (mut create, stored) = accepted_create();
+    let placement = create.record.record.placement;
+    create.lifecycle_revision = Some(change(DocumentChangeKind::Upsert, placement));
+    let document_id = create.record.record.document_id;
+    create.mapping = Some(active_mapping(document_id, 20));
+    let cursor = vec![(config_topic(), cursor_row())];
+    let plan = CreateBatchPlan::new(vec![create], cursor, Vec::new()).unwrap();
+    let plan = plan.queuing(Some(followup_node()));
+    let mut operation = PlanOperation::new(plan);
+    let Ok(Next::Call(IoCall::Read(keys))) = operation.first() else {
+        panic!("a plan reads its rows first");
+    };
+    let values = keys.iter().map(|key| stored.get(key).cloned()).collect();
+    let writes = match operation.next(IoResult::Values(values)) {
+        Ok(Next::Call(IoCall::Write(writes))) => writes,
+        other => panic!("the plan asked again: {other:?}"),
+    };
+    let spaces: BTreeSet<_> = writes.iter().map(|(space, ..)| *space).collect();
+    assert!(spaces.contains(ID_MAPPING_KEYSPACE) && spaces.contains(EVENT_LOG_KEYSPACE));
+}
+
 // A failing event keeps only the cursor of its own topic back.
 #[test]
 fn failure_holds_topic() {
     let (create, mut stored) = accepted_create();
-    let fence = (
-        GROUP_DELETE_KEYSPACE,
-        Key::from(group_id().to_bytes().to_vec()),
+    let record = &create.record.record;
+    let mapping = active_mapping(record.document_id, 20);
+    let broken = (
+        ID_MAPPING_KEYSPACE,
+        Key::from(persistent_id_key(record.document_id)),
     );
-    stored.insert(fence, Value::from(vec![0xff; 3]));
+    stored.insert(broken, Value::from(vec![0xff; 3]));
     let other = irokle::TopicId::from_bytes([8; 32]);
     let row = (
         APPLIED_OPS_KEYSPACE,
@@ -958,7 +1046,8 @@ fn failure_holds_topic() {
     );
     let cursors = vec![(config_topic(), cursor_row()), (other, row.clone())];
     let plan = CreateBatchPlan::new(Vec::new(), cursors, Vec::new()).unwrap();
-    let ran = run(plan.applying(vec![registry_event(&create, 20)]), &stored);
+    let events = vec![mapping_event(&mapping, record.placement)];
+    let ran = run(plan.applying(events), &stored);
     assert_eq!(ran.writes, vec![row]);
     assert!(ran.output().failed.is_some());
 }
@@ -990,7 +1079,7 @@ fn deleted_group_passes() {
         let stored = with_row(stored.clone(), (GROUP_DELETE_KEYSPACE, key, value));
         let cursor = vec![(config_topic(), cursor_row())];
         let batch = CreateBatchPlan::new(vec![create.clone()], cursor, Vec::new()).unwrap();
-        run(batch.applying(vec![registry_event(&create, 20)]), &stored).writes
+        run(batch, &stored).writes
     };
     assert_eq!(written(GroupDeletePhase::Deleted), vec![cursor_row()]);
     assert!(written(GroupDeletePhase::Preparing).is_empty());
@@ -1052,11 +1141,10 @@ fn newer_revision_stays() {
         let plan = CreateBatchPlan::new(pending, Vec::new(), Vec::new()).unwrap();
         let ran = run(plan, &stored);
         let revision = newer.lifecycle_revision.unwrap();
-        for entry in revision_entries(&newer.target, &revision).unwrap() {
-            let mut rows = ran.writes.iter();
-            let row = rows.rfind(|(space, key, _)| (*space, key) == (entry.0, &entry.1));
-            assert_eq!(row, Some(&entry));
-        }
+        let entry = shard_revision_entry(&newer.target, &revision).unwrap();
+        let mut rows = ran.writes.iter();
+        let row = rows.rfind(|(space, key, _)| (*space, key) == (entry.0, &entry.1));
+        assert_eq!(row, Some(&entry));
     }
 }
 
@@ -1113,6 +1201,7 @@ fn batch_rejects_invalid() {
         bytes: vec![1],
         lifecycle_revision: None,
         message: None,
+        mapping: None,
     };
     let plan = CreateBatchPlan::new(vec![pending], Vec::new(), Vec::new()).unwrap();
     let ran = run(plan, &nothing());
@@ -1377,7 +1466,7 @@ fn check_refuses_topic() {
     let mut plan = check_plan(single_event(1));
     plan.topic_id = irokle::TopicId::from_bytes([9; 32]);
     let (validation, _) = run(plan, &nothing()).output();
-    assert!(matches!(validation, AdminEventValidation::Rejected(_)));
+    assert!(matches!(validation, AdminEventValidation::Invalid(_)));
 }
 
 #[test]
@@ -1387,7 +1476,41 @@ fn check_refuses_signature() {
     let (validation, _) = run(plan, &nothing()).output();
     assert_eq!(
         validation,
-        AdminEventValidation::Rejected("admin event is not signed by its origin node".to_string())
+        AdminEventValidation::Invalid("admin event is not signed by its origin node".to_string())
+    );
+}
+
+// A change of a group names its realm and what it is judged by, or it counts nowhere.
+#[test]
+fn check_needs_clocks() {
+    let group_id = Ulid::from_parts(5, 5);
+    let target = DocumentTarget::GroupAuthorization { group_id };
+    let verdict = |known_clocks: Option<KnownClocks>, realm_id: RealmId| {
+        let mut event = single_event(1);
+        event.target = AdminDocumentTarget::Group { group_id };
+        event.op = AdminDocumentOperation::DisplayNameSet {
+            display_name: "group".to_string(),
+        };
+        event.known_clocks = known_clocks;
+        (event.actor.realm_id, event.actor.user_id) = (realm_id, UserId::nil(realm_id));
+        let mut plan = check_plan(event);
+        plan.target = target.clone();
+        plan.placement.shard = 1;
+        plan.placement.strategy_id = Ulid::from_parts(4, 4);
+        plan.topic_id = target.sync_topic_id(realm(), &plan.placement);
+        let bytes = plan.event.signing_bytes(&plan.placement).unwrap();
+        plan.signature = iroh::SecretKey::from_bytes(&[2; 32]).sign(&bytes);
+        run(plan, &nothing()).output().0
+    };
+    let named = Some(KnownClocks::default());
+    let unnamed = "admin event does not name what its target is judged by".to_string();
+    let unnamed = AdminEventValidation::Rejected(unnamed);
+    assert_eq!(verdict(None, realm()), unnamed);
+    assert_ne!(verdict(named.clone(), realm()), unnamed);
+    let elsewhere = "admin event belongs to another realm".to_string();
+    assert_eq!(
+        verdict(named, RealmId::from_bytes([9; 32])),
+        AdminEventValidation::Invalid(elsewhere)
     );
 }
 
@@ -1401,7 +1524,6 @@ fn event_rejects_document() {
         topic_id: config_topic(),
         actor_id: actor(),
         realm_id: realm(),
-        node: None,
         identity: identity(),
         event: DocumentEvent::Upsert {
             event_id: Ulid::from_parts(9, 9),
@@ -1410,7 +1532,8 @@ fn event_rejects_document() {
             change: change(DocumentChangeKind::Upsert, PlacementRef::NIL),
         },
     };
-    assert_eq!(plan.transaction(), TransactionMode::None);
+    // This node may store a newer info of its own between the read and the write.
+    assert_eq!(plan.transaction(), TransactionMode::Write);
     let ran = run(plan, &nothing());
     assert!(ran.unchanged());
     assert!(matches!(ran.output(), ApplyOutcome::Rejected(_)));
@@ -1427,4 +1550,87 @@ fn reads_missing_documents() {
         relay_allowed(&mut rows, config_topic(), actor(), realm()),
         Ok(false)
     );
+}
+
+// A restart after a grant and its cursor must still refresh the holder's watch digest.
+#[test]
+fn grant_keeps_refresh() {
+    use crate::admin_documents::{
+        AdminDocumentOperation, AdminDocumentTarget, AdminRoleDefinition,
+    };
+    use crate::keyspaces::WATCH_INTEREST_KEYSPACE;
+    use crate::structs::execution::notification_watch::interest_dirty_key;
+    use crate::structs::identity::auth::Permission;
+    use crate::structs::identity::group::GroupAuthorizationDocument;
+
+    let group_id = group_id();
+    let owner = UserId::local(Ulid::from_parts(6, 1), realm());
+    let user_id = UserId::local(Ulid::from_parts(6, 2), realm());
+    let target = DocumentTarget::GroupAuthorization { group_id };
+    let role_id = Ulid::from_parts(7, 7);
+    let role = AdminRoleDefinition {
+        role_id,
+        name: "reader".to_string(),
+        permissions: BTreeMap::from([(format!("/{}/g/{group_id}/**", realm()), Permission::READ)]),
+    };
+    let changes = [
+        AdminDocumentOperation::GroupCreated {
+            realm_id: realm(),
+            display_name: "group".to_string(),
+            owner,
+        },
+        AdminDocumentOperation::GroupRoleCreated { role },
+        AdminDocumentOperation::GroupAssignmentAdded { role_id, user_id },
+    ];
+    let mut stored = nothing();
+    for (seq, op) in (1..).zip(changes) {
+        let mut event = single_event(seq);
+        event.target = AdminDocumentTarget::Group { group_id };
+        event.actor.user_id = owner;
+        event.observed.advance(event.origin_node_id, seq - 1);
+        event.op = op;
+        let plan = AdminOperationPlan {
+            target: target.clone(),
+            event,
+        };
+        let node = FollowUpNode {
+            from: AppliedStep::Metadata,
+            ..followup_node()
+        };
+        let identity = SyncQuarantineIdentity {
+            actor_seq: seq,
+            ..identity()
+        };
+        let grant = run(
+            QueuedApply {
+                plan,
+                node,
+                identity,
+            },
+            &stored,
+        );
+        grant.output.unwrap();
+        for row in grant.deletes {
+            stored.remove(&row);
+        }
+        for (space, key, value) in grant.writes {
+            stored.insert((space, key), value);
+        }
+        if seq < 3 {
+            stored.retain(|(space, _), _| {
+                ![APPLIED_SYNC_KEYSPACE, WATCH_INTEREST_KEYSPACE].contains(space)
+            });
+        }
+    }
+    let bytes = &stored[&(target.storage_keyspace(), target.storage_key())];
+    let group = GroupAuthorizationDocument::from_bytes(bytes).unwrap();
+    assert!(group.roles[&role_id].assigned_users.contains(&user_id));
+    let marker = (
+        WATCH_INTEREST_KEYSPACE,
+        Key::from(interest_dirty_key(realm())),
+    );
+    let queued = stored
+        .keys()
+        .any(|(space, _)| *space == APPLIED_SYNC_KEYSPACE);
+    assert!(stored.contains_key(&marker) || queued);
 }

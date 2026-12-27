@@ -7,7 +7,8 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::AuthorizationError;
 use aruna_core::keyspaces::{MANAGED_COPY_KEYSPACE, NODE_SUBJECT_KEYSPACE};
 use aruna_core::operation::Operation;
-use aruna_core::rows::{PrefixPages, values};
+use aruna_core::row_plan::{PlanOperation, PlanRows, PlanStop, Planned, RowPlan};
+use aruna_core::rows::values;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::node_subject::{NODE_SUBJECT_KEY, NodeSubjectRecord};
@@ -65,10 +66,8 @@ pub enum QuarantineError {
 enum ResolveState {
     Authorize,
     ReadSubject,
-    /// Pages through the local registrations of the released version.
+    /// Deletes the local registrations of the released version, a page at a time.
     Release,
-    /// Deletes one page of them.
-    Delete,
     Rescan,
 }
 
@@ -79,7 +78,7 @@ pub struct ResolveQuarantineOperation {
     config: ResolveQuarantineConfig,
     state: ResolveState,
     subject: Option<NodeSubjectRecord>,
-    removal: Option<PrefixPages>,
+    removal: Option<ReleaseCopiesPlan>,
     released: bool,
 }
 
@@ -115,22 +114,20 @@ impl ResolveQuarantineOperation {
     /// being inventory this node has to decide about. The bytes stay on the
     /// backend: releasing makes them unserveable, it never deletes them.
     fn release(&mut self, version: &VersionKey) -> ResolveTurn {
-        let pages = PrefixPages::new(
-            MANAGED_COPY_KEYSPACE,
-            version_scope(version)?,
-            COPY_PAGE_LIMIT,
-        );
-        let call = pages.call();
-        self.removal = Some(pages);
+        self.removal = Some(ReleaseCopiesPlan {
+            prefix: version_scope(version)?,
+        });
         self.released = true;
-        self.state = ResolveState::Release;
-        Ok(Next::Call(call))
+        self.release_page()
     }
 
-    fn removal(&mut self) -> Result<&mut PrefixPages, QuarantineError> {
-        self.removal
-            .as_mut()
-            .ok_or(QuarantineError::InvalidEvent("Release"))
+    fn release_page(&mut self) -> ResolveTurn {
+        let plan = self.removal.clone();
+        let plan = plan.ok_or(QuarantineError::InvalidEvent("Release"))?;
+        let seed = plan.prefix.to_vec();
+        self.state = ResolveState::Release;
+        let release = move || PlanOperation::new(plan.clone());
+        Ok(Next::Call(IoCall::retry_with(release, &seed)))
     }
 
     fn rescan(&mut self) -> ResolveTurn {
@@ -185,29 +182,10 @@ impl Operation for ResolveQuarantineOperation {
                     None => self.rescan(),
                 }
             }
-            ResolveState::Release => {
-                let rows = self.removal()?.take(result)?;
-                if rows.is_empty() {
-                    return self.rescan();
-                }
-                self.state = ResolveState::Delete;
-                let deletes = rows
-                    .into_iter()
-                    .map(|(key, _)| (MANAGED_COPY_KEYSPACE, key))
-                    .collect();
-                Ok(Next::Call(IoCall::Delete(deletes)))
-            }
-            ResolveState::Delete => {
-                result.done()?;
-                // A full page resumes strictly after the last deleted key, so removal progresses.
-                let removal = self.removal()?;
-                if removal.done() {
-                    return self.rescan();
-                }
-                let call = removal.call();
-                self.state = ResolveState::Release;
-                Ok(Next::Call(call))
-            }
+            ResolveState::Release => match result.child::<bool, IoError>()?? {
+                true => self.release_page(),
+                false => self.rescan(),
+            },
             ResolveState::Rescan => {
                 let result = result.child::<SubjectScanResult, SubjectScanError>()??;
                 Ok(Self::settle(QuarantineResolution {
@@ -222,6 +200,30 @@ impl Operation for ResolveQuarantineOperation {
     }
 }
 
+/// Deletes a page of the registrations below `prefix`, also one that changes while this runs.
+/// Answers whether more may follow.
+#[derive(Clone, Debug, PartialEq)]
+struct ReleaseCopiesPlan {
+    prefix: Key,
+}
+
+impl RowPlan for ReleaseCopiesPlan {
+    type Output = bool;
+    type Error = IoError;
+
+    fn plan(&self, rows: &mut PlanRows) -> Result<Planned<bool>, PlanStop<IoError>> {
+        let space = MANAGED_COPY_KEYSPACE;
+        let copies = rows.scan_limited(space, Some(self.prefix.clone()), COPY_PAGE_LIMIT)?;
+        let more = copies.len() == COPY_PAGE_LIMIT;
+        let deletes = copies.into_iter().map(|(key, _)| (space, key)).collect();
+        Ok(Planned::changes(more, deletes, Vec::new()))
+    }
+
+    fn conflict_retries() -> u32 {
+        3
+    }
+}
+
 #[cfg(test)]
 mod pure_tests {
     use super::*;
@@ -230,6 +232,8 @@ mod pure_tests {
     use aruna_core::structs::placement::policy::PlacementSubject;
     use aruna_core::structs::storage::blob::VersionKey;
     use aruna_core::user::id::UserId;
+    use aruna_runner::driver::{DriverContext, drive_retry};
+    use aruna_runner::testing::{assert_serial, write_entries};
     use std::collections::BTreeMap;
     use ulid::Ulid;
 
@@ -285,16 +289,6 @@ mod pure_tests {
         )])
     }
 
-    fn page(keys: &[&[u8]]) -> IoResult {
-        IoResult::Page {
-            rows: keys
-                .iter()
-                .map(|key| (Key::from(key.to_vec()), Key::from(Vec::new())))
-                .collect(),
-            next: None,
-        }
-    }
-
     /// The answer of a finished revalidation walk.
     fn scanned(quarantined: usize) -> IoResult {
         let result = SubjectScanResult {
@@ -343,14 +337,13 @@ mod pure_tests {
         operation.first().unwrap();
         operation.next(allowed(true)).unwrap();
         let scan = operation.next(stored(&blocked()));
-        assert!(matches!(
-            scan,
-            Ok(Next::Call(IoCall::Page { space, .. }))
-                if space == aruna_core::keyspaces::MANAGED_COPY_KEYSPACE
-        ));
-        let deletes = operation.next(page(&[b"one", b"two"]));
-        assert!(matches!(deletes, Ok(Next::Call(IoCall::Delete(rows))) if rows.len() == 2));
-        let walk = operation.next(IoResult::Done);
+        let released = |more| IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(more)));
+        assert!(matches!(scan, Ok(Next::Call(IoCall::Child(_)))));
+        let more = operation.next(released(true));
+        assert!(matches!(more, Ok(Next::Call(IoCall::Child(_)))));
+        assert_eq!(operation.state, ResolveState::Release);
+        let walk = operation.next(released(false));
+        assert_eq!(operation.state, ResolveState::Rescan);
         assert!(matches!(walk, Ok(Next::Call(IoCall::Child(_)))));
 
         let Ok(Next::Done(resolution)) = operation.next(scanned(0)) else {
@@ -373,5 +366,31 @@ mod pure_tests {
         };
         assert!(resolution.cleared);
         assert_eq!(resolution.scanned, 0);
+    }
+
+    // Copies that change and arrive while a version is released go or stay together.
+    #[tokio::test]
+    async fn changed_copies_go() {
+        let prefix = version_scope(&version()).unwrap();
+        let copy = |name: u8, value: u8| {
+            let key = [&prefix[..], &[name]].concat();
+            (
+                MANAGED_COPY_KEYSPACE,
+                Key::from(key),
+                Key::from(vec![value]),
+            )
+        };
+        let release = async |context: DriverContext| {
+            let release = || {
+                PlanOperation::new(ReleaseCopiesPlan {
+                    prefix: prefix.clone(),
+                })
+            };
+            drive_retry(release, &context, b"copies").await.unwrap();
+        };
+        let register = async |context: DriverContext| {
+            write_entries(&context.storage_handle, vec![copy(1, 2), copy(2, 2)]).await;
+        };
+        assert_serial(&[copy(1, 1)], release, register).await;
     }
 }

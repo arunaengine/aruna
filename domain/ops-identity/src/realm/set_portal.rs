@@ -9,7 +9,6 @@ use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::id_mint::IdMint;
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::reducer::paths::{CONFIG_FEATURES_PATH, CONFIG_PORTAL_PATH};
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::storage_entries::{
     conflict_write_entries, reducer_state_entry, stale_conflict_deletes,
@@ -271,8 +270,10 @@ impl PortalWrite {
         let mut reducer_state = previous_reducer_state
             .clone()
             .unwrap_or_else(|| AdminDocumentState::new(target));
-        let policy = (self.config.policy.clone())
-            .or_else(|| compute_runs(&document, self.config.features.as_ref()));
+        let policy = match self.config.policy.clone() {
+            Some(policy) => Some(explicit_runs(&document, policy)),
+            None => compute_runs(&document, self.config.features.as_ref()),
+        };
         let mut operations = Vec::new();
         if let Some(features) = &self.config.features {
             let features = features.clone();
@@ -283,8 +284,9 @@ impl PortalWrite {
         }
         let mut admin_events = Vec::new();
         for operation in operations {
-            let id = self.write.ids.mint(self.write.now_ms);
-            admin_events.push(reducer_state.apply_operation(&self.config.actor, operation, id)?);
+            let minted = self.write.ids.mint_event(self.write.now_ms);
+            let event = reducer_state.apply_operation(&self.config.actor, operation, minted)?;
+            admin_events.push(event);
         }
         // Materialized reducer state keeps local and replicated conflict outcomes equal.
         apply_reducer_portal(&mut document, &reducer_state);
@@ -331,16 +333,26 @@ impl PortalWrite {
 /// Overlays the reducer's materialized portal features and feature policy onto the document,
 /// mirroring the replicated materialization in `net::document_sync`.
 fn apply_reducer_portal(document: &mut RealmConfigDocument, reducer_state: &AdminDocumentState) {
-    if !reducer_state.conflicts.contains_key(CONFIG_PORTAL_PATH)
-        && let Some(features) = reducer_state.materialized_realm_portal()
-    {
+    if let Some(features) = reducer_state.materialized_realm_portal() {
         document.portal_features = features;
     }
-    if !reducer_state.conflicts.contains_key(CONFIG_FEATURES_PATH)
-        && let Some(features) = reducer_state.materialized_realm_features()
-    {
+    if let Some(features) = reducer_state.materialized_realm_features() {
         document.features = features;
     }
+}
+
+/// `policy` with a `runs` entry, taken from the older portal key `compute` if it names none. A change
+/// of that key at the same moment would otherwise decide about runs in a policy that it did not see.
+fn explicit_runs(
+    document: &RealmConfigDocument,
+    mut policy: BTreeMap<Feature, FeatureMode>,
+) -> BTreeMap<Feature, FeatureMode> {
+    if let Some(default) = document.portal_features.get("compute").copied() {
+        let groups = BTreeMap::new();
+        let runs = FeatureMode::Scoped { default, groups };
+        policy.entry(Feature::Runs).or_insert(runs);
+    }
+    policy
 }
 
 /// The policy with its `runs` default set from the older portal key `compute`, when the realm
@@ -455,6 +467,17 @@ mod tests {
         )
         .await
         .expect("portal features store");
+        // A policy without `runs` takes over what the older key said.
+        let mut config = portal_config(&actor, BTreeMap::new());
+        (config.features, config.policy) = (None, Some(BTreeMap::new()));
+        let stored = drive(SetPortalOperation::new(config), &ctx)
+            .await
+            .expect("an empty policy stores");
+        let off = FeatureMode::Scoped {
+            default: false,
+            groups: BTreeMap::new(),
+        };
+        assert_eq!(stored.features, BTreeMap::from([(Feature::Runs, off)]));
 
         let runs = FeatureMode::Scoped {
             default: true,

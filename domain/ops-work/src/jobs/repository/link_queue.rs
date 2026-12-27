@@ -8,15 +8,18 @@ use std::time::Duration;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::StorageError;
 use aruna_core::events::Event;
-use aruna_core::keyspaces::{LINK_CHANGE_KEYSPACE, LINK_QUEUE_KEYSPACE};
-use aruna_core::operation::Operation;
+use aruna_core::keyspaces::{
+    DOCUMENT_INDEX_KEYSPACE, LINK_CHANGE_KEYSPACE, LINK_QUEUE_KEYSPACE, REPOSITORY_LINK_KEYSPACE,
+};
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::holds_placement;
 use aruna_core::repository::link::{
     LinkFailure, LinkQueueEntry, LinkReview, LinkStatus, PushOutcome, REVIEW_POLL_MS, RemoteState,
-    RepositoryLink, link_change_document, schedule_drain,
+    RepositoryLink, link_change_document, link_prefix, schedule_drain,
 };
 use aruna_core::repository::remote::NodeScope;
-use aruna_core::rows::PrefixPages;
+use aruna_core::rows::{PrefixPages, SettleRowsOperation};
+use aruna_core::storage_entries::{hidden_record_row, metadata_document_key};
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::input::ExportRoCrateSpec;
 use aruna_core::structs::execution::job::local::JobRecord;
@@ -79,6 +82,11 @@ enum ChangeStep {
 impl Operation for QueueChangesOperation {
     type Output = ();
     type Error = LinkError;
+
+    /// A queued check reads its link again, and a later change of a document has its own mark.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Turn<()> {
         Ok(Next::Call(self.pages.call()))
@@ -194,7 +202,7 @@ impl Operation for DrainLinksOperation {
                 self.advance()
             }
             DrainStep::Removed => {
-                result.done()?;
+                result.child::<(), IoError>()??;
                 self.advance()
             }
             DrainStep::Check(link_id, queued) => {
@@ -252,8 +260,8 @@ impl DrainLinksOperation {
             let Some((link_id, entry)) = parsed else {
                 warn!(key = ?key.to_vec(), "Deleting malformed link queue entry");
                 self.step = DrainStep::Removed;
-                let row = (LINK_QUEUE_KEYSPACE, key);
-                return Ok(Next::Call(IoCall::Delete(vec![row])));
+                let remove = SettleRowsOperation::delete(LINK_QUEUE_KEYSPACE, key, value);
+                return Ok(Next::Call(remove.into_call()));
             };
             if entry.due_at_ms > now {
                 self.next_due = min_due_at(self.next_due, entry.due_at_ms);
@@ -689,6 +697,8 @@ pub(crate) struct QueueRowsOperation {
 
 #[derive(Debug, PartialEq)]
 enum QueueStep {
+    /// Whether each document has a link at all.
+    Linked,
     Links,
     Registry(Ulid, Vec<RepositoryLink>),
     Queued,
@@ -703,11 +713,28 @@ impl Operation for QueueRowsOperation {
     }
 
     fn first(&mut self) -> Turn<Self::Output> {
-        self.next_document()
+        if self.documents.is_empty() {
+            return self.next_document();
+        }
+        let first = |document_id: &Ulid| {
+            let prefix = ByteView::from(link_prefix(*document_id));
+            (REPOSITORY_LINK_KEYSPACE, prefix, None, 1)
+        };
+        let linked = IoCall::pages(self.documents.iter().map(first));
+        self.step = QueueStep::Linked;
+        Ok(Next::Call(linked))
     }
 
     fn next(&mut self, result: IoResult) -> Turn<Self::Output> {
         match std::mem::replace(&mut self.step, QueueStep::Links) {
+            QueueStep::Linked => {
+                let documents = std::mem::take(&mut self.documents).into_iter();
+                self.documents = (documents.zip(result.pages()?))
+                    .filter(|(_, (rows, _))| !rows.is_empty())
+                    .map(|(document_id, _)| document_id)
+                    .collect();
+                self.next_document()
+            }
             QueueStep::Links => {
                 let links = result.child::<Vec<RepositoryLink>, LinkError>()??;
                 let document_id = self
@@ -826,16 +853,23 @@ impl Operation for CheckLinkOperation {
                     Some(link) if local.is_none_or(|node| node == link.owner_node) => {
                         self.link = Some(link);
                         self.step = CheckStep::Registry;
-                        Ok(Next::Call(registry_read(self.entry.document_id)))
+                        let document_id = self.entry.document_id;
+                        let entry = (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id));
+                        let rows = vec![entry, hidden_record_row(document_id)];
+                        Ok(Next::Call(IoCall::Read(rows)))
                     }
                     _ => self.drop_entry(),
                 }
             }
-            // A deleted dataset takes its links and their sealed tokens along; remote records
-            // stay.
+            // A dataset that is gone takes its links and their sealed tokens along; remote records
+            // stay. Those of a hidden one wait, since it may return and no token is made again.
             CheckStep::Registry => {
                 let link = self.link()?.clone();
-                if registry_row(result)?.is_none() {
+                let [entry, hidden] = aruna_core::rows::values::<2>(result)?;
+                if entry.is_none() && hidden.is_some() {
+                    return self.retry_after(REVIEW_POLL_MS);
+                }
+                if entry.is_none() {
                     self.step = CheckStep::Delete;
                     let delete =
                         ApplyChangeOperation::new(self.scope.clone(), link, LinkChange::Delete);

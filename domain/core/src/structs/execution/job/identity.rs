@@ -15,6 +15,9 @@ use ulid::Ulid;
 pub const RECORD_KEY_PREFIX: &[u8] = b"jobs-v1/";
 
 pub const DUE_INDEX_PREFIX: &[u8] = b"due/";
+/// Due external attempts, apart from the other jobs, so a drain without a free slot for one
+/// class never steps over its waiting rows to find those of the other.
+pub const EXTERNAL_DUE_PREFIX: &[u8] = b"due-external/";
 pub const LEASE_INDEX_PREFIX: &[u8] = b"lease/";
 pub const PRUNE_INDEX_PREFIX: &[u8] = b"prune/";
 /// Invalid UTF-8 byte separating generated report rows from user paths.

@@ -45,6 +45,7 @@ pub struct WorkflowRunRecord {
     /// The files the run delivered to its output.
     pub outputs: Vec<RunFile>,
     pub provenance_crate: bool,
+    /// The document of the run's crate, claimed before it is created; see [`Self::crate_document`].
     pub provenance_document_id: Option<Ulid>,
     pub provenance_status: Option<String>,
     /// The sequence of the newest event row; event sequences start at 1.
@@ -123,6 +124,11 @@ impl WorkflowRunRecord {
             )),
             Err(err) => Err(ConversionError::from(err)),
         }
+    }
+
+    /// The document of the run's crate once its publication ended, never one only claimed.
+    pub fn crate_document(&self) -> Option<Ulid> {
+        (self.provenance_document_id).filter(|_| self.provenance_status.is_some())
     }
 
     /// Applet visitor-run index key for this run when an applet visitor triggered it.
@@ -612,16 +618,19 @@ pub fn decode_page(bytes: &[u8]) -> Result<RunLogPage, ConversionError> {
     Ok(serde_json::from_slice(bytes)?)
 }
 
-/// The value of a run's delivery row: the holders that lack its final copy, 32 bytes each, in
-/// ascending order.
-pub fn encode_owed(peers: &BTreeSet<NodeId>) -> Vec<u8> {
-    peers.iter().flat_map(|peer| *peer.as_bytes()).collect()
+/// The value of a run's delivery row: how often a finish of the run missed holders, big-endian,
+/// then the holders that lack its final copy, 32 bytes each, in ascending order. The count tells a
+/// resend that a later finish missed the same holders again.
+pub fn encode_owed(misses: u64, peers: &BTreeSet<NodeId>) -> Vec<u8> {
+    let peers = peers.iter().flat_map(|peer| *peer.as_bytes());
+    misses.to_be_bytes().into_iter().chain(peers).collect()
 }
 
-/// The holders a delivery row names. Only what [`encode_owed`] writes reads: at least one id, in
-/// strictly ascending order.
-pub fn decode_owed(bytes: &[u8]) -> Result<BTreeSet<NodeId>, ConversionError> {
+/// The count and the holders of a delivery row. Only what [`encode_owed`] writes reads: at least
+/// one id, in strictly ascending order.
+pub fn decode_owed(bytes: &[u8]) -> Result<(u64, BTreeSet<NodeId>), ConversionError> {
     let invalid = || ConversionError::InvalidLength("a delivery row".to_string());
+    let (misses, bytes) = bytes.split_first_chunk::<8>().ok_or_else(invalid)?;
     let (chunks, rest) = bytes.as_chunks::<32>();
     if !rest.is_empty() {
         return Err(invalid());
@@ -632,7 +641,7 @@ pub fn decode_owed(bytes: &[u8]) -> Result<BTreeSet<NodeId>, ConversionError> {
     if peers.is_empty() || peers.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(invalid());
     }
-    Ok(peers.into_iter().collect())
+    Ok((u64::from_be_bytes(*misses), peers.into_iter().collect()))
 }
 
 /// The row of a run: its id.
@@ -801,15 +810,15 @@ mod tests {
     fn reads_strict_rows() {
         let peer = |seed: u8| iroh::SecretKey::from_bytes(&[seed; 32]).public();
         let peers = BTreeSet::from([peer(1), peer(2)]);
-        let bytes = encode_owed(&peers);
-        assert_eq!(decode_owed(&bytes).unwrap(), peers);
-        let (low, high) = bytes.split_at(32);
+        let bytes = encode_owed(3, &peers);
+        assert_eq!(decode_owed(&bytes).unwrap(), (3, peers));
+        let (count, ids) = bytes.split_at(8);
+        let (low, high) = ids.split_at(32);
+        let row = |ids: &[&[u8]]| decode_owed(&[count, &ids.concat()].concat());
         assert!(decode_owed(&[]).is_err(), "an empty row");
-        assert!(
-            decode_owed(&[high, low].concat()).is_err(),
-            "a descending row"
-        );
-        assert!(decode_owed(&[low, low].concat()).is_err(), "a repeated id");
+        assert!(row(&[]).is_err(), "no holder");
+        assert!(row(&[high, low]).is_err(), "a descending row");
+        assert!(row(&[low, low]).is_err(), "a repeated id");
     }
 
     #[test]

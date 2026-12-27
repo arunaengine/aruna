@@ -7,7 +7,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, SubOperationEvent};
 use aruna_core::keyspaces::SHARE_LINK_KEYSPACE;
-use aruna_core::operation::{Operation, boxed_retry, boxed_suboperation};
+use aruna_core::operation::{Operation, TransactionMode, boxed_retry, boxed_suboperation};
 use aruna_core::rows;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::share::{ShareAction, ShareEvent, ShareLink, ShareToken};
@@ -124,6 +124,11 @@ impl CreateShareOperation {
 impl Operation for CreateShareOperation {
     type Output = ShareLink;
     type Error = ShareError;
+
+    /// The link is new, and each use of it checks the rights of its creator again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<ShareLink>, ShareError> {
         let config = &self.config;
@@ -360,6 +365,11 @@ impl RevokeShareOperation {
 impl Operation for RevokeShareOperation {
     type Output = ();
     type Error = ShareError;
+
+    /// Only a revoke changes a stored link, and a second one leaves it revoked.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, ShareError> {
         Ok(Next::Call(read_link(self.id)))

@@ -11,7 +11,7 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::Event;
 use aruna_core::keyspaces::{BLOB_VERSIONS_KEYSPACE, REFRESH_DUE_KEYSPACE, REFRESH_JOB_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::read_row;
+use aruna_core::rows::{HeldChange, read_row};
 use aruna_core::structs::execution::source_access::{ObservationMatch, SourceMetadata};
 use aruna_core::structs::storage::blob::{BlobVersion, BlobVersionState, VersionKey};
 use aruna_core::task::{TaskEffect, TaskEvent, TaskKey};
@@ -98,9 +98,12 @@ pub struct DrainRefreshOperation {
 enum DrainState {
     ReadDue,
     ReadJob(Key),
-    DeleteStale,
+    /// Drops the due row, with its job when that is broken.
+    DeleteStale(Key),
     RunJob,
-    Settle { failed: bool },
+    Settle {
+        failed: bool,
+    },
 }
 
 impl Operation for DrainRefreshOperation {
@@ -114,7 +117,7 @@ impl Operation for DrainRefreshOperation {
     }
 
     fn next(&mut self, result: IoResult) -> DrainTurn {
-        match std::mem::replace(&mut self.state, DrainState::DeleteStale) {
+        match std::mem::replace(&mut self.state, DrainState::ReadDue) {
             DrainState::ReadDue => {
                 let (rows, next) = result.page()?;
                 self.rows = rows.into_iter().map(|(row, _)| row).collect();
@@ -122,8 +125,10 @@ impl Operation for DrainRefreshOperation {
                 self.walk_rows()
             }
             DrainState::ReadJob(row) => self.job_read(row, result.value()?),
-            DrainState::DeleteStale => {
-                result.done()?;
+            DrainState::DeleteStale(row) => {
+                if !result.child::<bool, IoError>()?? {
+                    self.rows.push_front(row);
+                }
                 self.walk_rows()
             }
             DrainState::RunJob => self.job_ran(result.child::<(), RefreshRunError>()?),
@@ -176,8 +181,11 @@ impl DrainRefreshOperation {
             return self.start_jobs();
         };
         let Some((due_at_ms, key)) = split_due(&row) else {
-            let delete = vec![(REFRESH_DUE_KEYSPACE, row)];
-            return self.call(DrainState::DeleteStale, IoCall::Delete(delete));
+            let change = HeldChange {
+                deletes: vec![(REFRESH_DUE_KEYSPACE, row.clone())],
+                ..HeldChange::default()
+            };
+            return self.call(DrainState::DeleteStale(row), change.into_call());
         };
         if due_at_ms > self.now_ms {
             self.next_due_ms = Some(due_at_ms);
@@ -197,6 +205,8 @@ impl DrainRefreshOperation {
         };
         let key = key.to_vec();
         let mut stale = vec![(REFRESH_DUE_KEYSPACE, row.clone())];
+        // The rows go only while the job is the one read; one queued meanwhile is looked at again.
+        let held = vec![(REFRESH_JOB_KEYSPACE, Key::from(key.clone()), value.clone())];
         match value.map(|value| postcard::from_bytes::<ReferenceRefreshRecord>(&value)) {
             Some(Ok(job)) if job.due_at_ms == due_at_ms => {
                 self.jobs.push_back((key, job));
@@ -208,7 +218,12 @@ impl DrainRefreshOperation {
                 stale.push((REFRESH_JOB_KEYSPACE, ByteView::from(key)));
             }
         }
-        self.call(DrainState::DeleteStale, IoCall::Delete(stale))
+        let change = HeldChange {
+            held,
+            deletes: stale,
+            ..HeldChange::default()
+        };
+        self.call(DrainState::DeleteStale(row), change.into_call())
     }
 
     fn start_jobs(&mut self) -> DrainTurn {
@@ -710,6 +725,8 @@ mod tests {
     };
     use aruna_core::structs::identity::auth::AuthContext;
     use aruna_core::structs::identity::realm::RealmId;
+    use aruna_runner::driver::{DriverContext, drive};
+    use aruna_runner::testing::{assert_serial, write_entries};
     use std::collections::HashMap;
     use ulid::Ulid;
 
@@ -894,12 +911,31 @@ mod tests {
         let mut drain = DrainRefreshOperation::new();
         drain.first().unwrap();
         let turn = drain.next(page(vec![Key::from(vec![1])], None));
-        assert!(matches!(turn, Ok(Next::Call(IoCall::Delete(_)))));
-        let Ok(Next::Done(result)) = drain.next(IoResult::Done) else {
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        let dropped = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(true)));
+        let Ok(Next::Done(result)) = drain.next(dropped) else {
             panic!("an empty batch ends the drain");
         };
         assert_eq!(result.processed, 0);
         assert!(!result.has_more_due);
+    }
+
+    // A refresh queued under the key of a broken job while the drain drops it stays.
+    #[tokio::test]
+    async fn requeued_refresh_stays() {
+        let later = job(u64::MAX);
+        let key = ByteView::from(b"key".to_vec());
+        let broken = (REFRESH_JOB_KEYSPACE, key.clone(), vec![0xff].into());
+        let due = |at| (REFRESH_DUE_KEYSPACE, due_key(at, b"key"), Vec::new().into());
+        let run = async |context: DriverContext| {
+            drive(DrainRefreshOperation::new(), &context).await.unwrap();
+        };
+        let queue = async |context: DriverContext| {
+            let stored = postcard::to_allocvec(&later).unwrap().into();
+            let rows = vec![(REFRESH_JOB_KEYSPACE, key.clone(), stored), due(u64::MAX)];
+            write_entries(&context.storage_handle, rows).await;
+        };
+        assert_serial(&[broken, due(0)], run, queue).await;
     }
 
     #[test]

@@ -118,7 +118,7 @@ fn remote_success_calls() {
     assert_eq!(operation.next(ack), delete_call(key));
     assert_eq!(operation.next(delete_result()), Ok(Next::Call(head_call())));
     assert_eq!(operation.next(head(Vec::new())), Ok(Next::Done(None)));
-    assert_eq!(operation.transaction(), TransactionMode::None);
+    assert_eq!(operation.transaction(), TransactionMode::Separate);
 }
 
 /// A failed delete keeps the rows, goes on with the run and asks for a retry.

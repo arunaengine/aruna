@@ -561,6 +561,11 @@ impl Operation for ReadbackOperation {
     type Output = SecretEntry;
     type Error = OwnerSecretError;
 
+    /// The audit row has an id of its own and is stored before the caller sees the entry.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn seed(&mut self, entropy: u128) {
         self.ids = IdMint::new(entropy);
     }

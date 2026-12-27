@@ -7,7 +7,7 @@ use aruna_core::effects::Effect;
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, SubOperationEvent};
 use aruna_core::id_mint::IdMint;
-use aruna_core::operation::{Operation, boxed_suboperation};
+use aruna_core::operation::{Operation, TransactionMode, boxed_suboperation};
 use aruna_core::storage_entries::outbox_write_entry;
 use aruna_core::structs::execution::notification::{
     NotificationOutboxRecord, NotificationRecord, schedule_drain_effect,
@@ -76,6 +76,11 @@ impl EmitNotificationsOperation {
 impl Operation for EmitNotificationsOperation {
     type Output = ();
     type Error = EmitNotificationsError;
+
+    /// Only new outbox rows are written here.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

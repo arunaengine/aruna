@@ -13,17 +13,19 @@ use std::time::{Duration, Instant};
 use aruna_core::effects::{IterEnd, IterStart, StorageEffect, StoragePriority};
 use aruna_core::errors::StorageError;
 use aruna_core::events::StorageEvent;
+use aruna_core::handle::CommitPart;
 use aruna_core::keyspaces::{NODE_VAULT_KEYSPACE, REALM_CONFIG_KEYSPACE, prefix_upper_bound};
 use aruna_core::persistence::SLOW_CALL;
 use aruna_core::telemetry::duration_ms;
 use byteview::ByteView;
+use commonstorage::{
+    Database, Keyspace, KeyspaceOptions, Readable, Row, Snapshot, WriteTransaction,
+};
 use crossfire::select::Select;
 use crossfire::{RecvError, TryRecvError, TrySendError, mpmc};
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
 use tracing::warn;
 use ulid::Ulid;
 
-use super::commit_group::Unsynced;
 use super::handle::{
     CleanupEntry, CleanupKind, EffectHandle, MAX_CLEANUP_ATTEMPTS, ResponseSender,
     StorageReceivers, cleanup_effect, effect_txn_id, finish_cleanup, observe_cleanup,
@@ -40,8 +42,8 @@ use crate::compaction::{Compactor, CompactorHandle};
 /// An open transaction; a read pool thread holds a clone while it reads in it.
 #[derive(Clone)]
 pub(super) enum Txn {
-    Read(fjall::Snapshot),
-    Write(Arc<fjall::OptimisticWriteTx>),
+    Read(Snapshot),
+    Write(Arc<WriteTransaction>),
 }
 type PageResult = (Vec<(ByteView, ByteView)>, Option<ByteView>);
 /// The lower and upper key bound of a scan.
@@ -120,27 +122,24 @@ pub(super) fn read_pool_threads() -> usize {
 
 #[derive(Clone)]
 pub(super) struct Store {
-    pub(super) db: OptimisticTxDatabase,
-    pub(super) keyspaces: Arc<RwLock<HashMap<String, OptimisticTxKeyspace>>>,
+    pub(super) db: Database,
+    pub(super) keyspaces: Arc<RwLock<HashMap<String, Keyspace>>>,
 }
 
 impl Store {
-    pub(super) fn new(db: OptimisticTxDatabase) -> Self {
+    pub(super) fn new(db: Database) -> Self {
         Self {
             db,
             keyspaces: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
-    pub(super) fn resolve_keyspace(
-        &self,
-        name: &str,
-    ) -> Result<OptimisticTxKeyspace, StorageError> {
+    pub(super) fn resolve_keyspace(&self, name: &str) -> Result<Keyspace, StorageError> {
         if let Some(ks) = self.keyspaces.read().get(name) {
             return Ok(ks.clone());
         }
 
-        match self.db.keyspace(name, KeyspaceCreateOptions::default) {
+        match self.db.keyspace(name, KeyspaceOptions::default()) {
             Ok(ks) => {
                 let mut keyspaces = self.keyspaces.write();
                 Ok(keyspaces
@@ -153,16 +152,14 @@ impl Store {
     }
 
     /// Finds a keyspace without creating it; a read outside a write transaction sees none as empty.
-    pub(super) fn existing_keyspace(
-        &self,
-        name: &str,
-    ) -> Result<Option<OptimisticTxKeyspace>, StorageError> {
+    pub(super) fn existing_keyspace(&self, name: &str) -> Result<Option<Keyspace>, StorageError> {
         if let Some(ks) = self.keyspaces.read().get(name) {
             return Ok(Some(ks.clone()));
         }
         match self.db.keyspace_exists(name) {
-            true => self.resolve_keyspace(name).map(Some),
-            false => Ok(None),
+            Ok(true) => self.resolve_keyspace(name).map(Some),
+            Ok(false) => Ok(None),
+            Err(error) => Err(StorageError::KeyspaceError(error.to_string())),
         }
     }
 }
@@ -187,6 +184,10 @@ pub struct FjallStorage {
     pub(super) commits: u64,
     pub(super) txn_deletes: HashMap<Ulid, HashMap<&'static str, u64>>,
     pub(super) txn_usage: HashMap<Ulid, PendingChanges>,
+    /// What the commit of each attached transaction publishes.
+    pub(super) txn_parts: HashMap<Ulid, Box<dyn CommitPart>>,
+    /// Open transactions with a call that failed after it was answered; they never commit.
+    pub(super) failed_txns: HashMap<Ulid, StorageError>,
     /// Open write transactions that wrote or deleted realm config rows.
     pub(super) config_txns: HashSet<Ulid>,
     /// Keyspaces whose committed usage deltas also go to their rebuild rows.
@@ -197,8 +198,6 @@ pub struct FjallStorage {
     pub(super) txn_rows: HashMap<Ulid, Vec<(&'static str, ByteView)>>,
     /// The handle's hot cache, whose changed rows are dropped before a write replies.
     pub(super) cache: CacheWriter,
-    /// Set while a group of commits runs that shares one disk sync.
-    pub(super) unsynced: Option<Unsynced>,
 }
 
 impl FjallStorage {
@@ -228,13 +227,8 @@ impl FjallStorage {
     /// Rolls a fenced transaction back and retires its cleanup entry through the
     /// terminal `Aborted` state, whether it was open or had a commit queued.
     pub(super) fn retire_fenced_txn(&mut self, txn_id: Ulid) {
-        self.take_txn_deletes(txn_id, false);
-        self.txn_usage.remove(&txn_id);
-        self.txn_rows.remove(&txn_id);
-        self.config_txns.remove(&txn_id);
-        self.cache.take(txn_id);
         // Dropping the last handle rolls the transaction back.
-        self.txns.remove(&txn_id);
+        self.forget_txn(txn_id);
         if let Some(entry) = self.transaction_cleanup.lock().get_mut(&txn_id) {
             entry.kind = CleanupKind::Aborted;
             entry.attempts = 0;
@@ -243,8 +237,62 @@ impl FjallStorage {
         finish_cleanup(&self.transaction_cleanup, txn_id);
     }
 
+    /// Runs the calls of a transaction that wait ahead of the call that carries them. Their
+    /// callers were answered, so a failure answers the later calls of the transaction instead.
+    pub(super) fn admit(&mut self, (effect, response_tx, ..): &mut EffectHandle) {
+        let Some(calls) = response_tx.staged.take() else {
+            return;
+        };
+        let Some(txn_id) = effect_txn_id(effect) else {
+            return;
+        };
+        // An abort overtakes the bulk lane, and nobody would end what opens after it.
+        if !self.is_live(txn_id) {
+            return;
+        }
+        let mut outcome = match (calls.attached, calls.start) {
+            (Some(attached), _) => {
+                self.adopt_transaction(txn_id, attached);
+                Ok(())
+            }
+            (None, true) => self.open_transaction(txn_id, false),
+            (None, false) => Ok(()),
+        };
+        for call in calls.effects {
+            if outcome.is_err() {
+                break;
+            }
+            if let StorageEvent::Error { error } = self.process_effect(call) {
+                outcome = Err(error);
+            }
+        }
+        if let Err(error) = outcome {
+            self.failed_txns.entry(txn_id).or_insert(error);
+        }
+    }
+
+    /// Whether the transaction has not ended yet for its caller.
+    fn is_live(&self, txn_id: Ulid) -> bool {
+        let pending = self.transaction_cleanup.lock();
+        let ended = |kind| matches!(kind, CleanupKind::Aborted | CleanupKind::Committed(_));
+        (pending.get(&txn_id)).is_some_and(|entry| !ended(entry.kind))
+    }
+
+    /// The failure that answers `effect` in place of its own result.
+    fn failed_call(&self, effect: &StorageEffect) -> Option<StorageError> {
+        let ends = matches!(
+            effect,
+            StorageEffect::CommitTransaction { .. } | StorageEffect::AbortTransaction { .. }
+        );
+        let txn_id = effect_txn_id(effect).filter(|_| !ends)?;
+        self.failed_txns.get(&txn_id).cloned()
+    }
+
     pub(super) fn process_effect(&mut self, effect: StorageEffect) -> StorageEvent {
         self.metrics.call_clock.begin(Instant::now());
+        if let Some(error) = self.failed_call(&effect) {
+            return StorageEvent::Error { error };
+        }
         let config_txn = touches_config(&effect).then(|| effect_txn_id(&effect));
         let rows = self.cache.rows(&effect);
         let rows_txn = effect_txn_id(&effect);
@@ -370,8 +418,8 @@ impl FjallStorage {
                 self.retire_fenced_txn(txn_id);
                 continue;
             }
-            // A commit with an unknown outcome is re-issued, never aborted: the
-            // original commit may still sit in the queue behind this retry.
+            // A commit with an unknown outcome is re-issued, never aborted: it may
+            // have been applied. One that still waits in the queue is left alone.
             let event = match kind {
                 CleanupKind::CommitUnknown => self.commit_transaction(txn_id),
                 _ => self.abort_transaction(txn_id),
@@ -388,7 +436,7 @@ impl FjallStorage {
         let mut lanes = LaneScheduler::default();
         loop {
             self.metrics.call_clock.idle();
-            let (first, priority) = match lanes.next(&receivers) {
+            let (mut first, priority) = match lanes.next(&receivers) {
                 Ok(pair) => pair,
                 Err(_) => {
                     tracing::warn!(
@@ -397,6 +445,7 @@ impl FjallStorage {
                     break;
                 }
             };
+            self.admit(&mut first);
             match priority {
                 StoragePriority::Foreground => {
                     let served = self.serve_foreground_batch(&receivers, first, &mut slow_queue);
@@ -428,7 +477,10 @@ impl FjallStorage {
         pending.push(first);
         while pending.len() < MAX_GROUP_COMMIT {
             match receivers.foreground.try_recv() {
-                Ok(item) => pending.push(item),
+                Ok(mut item) => {
+                    self.admit(&mut item);
+                    pending.push(item);
+                }
                 Err(_) => break,
             }
         }
@@ -485,21 +537,17 @@ impl FjallStorage {
         match txn_id {
             None => Some(None),
             Some(txn_id) if self.usage_views.contains(&txn_id) => None,
+            Some(txn_id) if self.failed_txns.contains_key(&txn_id) => None,
             Some(txn_id) => self.txns.get(&txn_id).cloned().map(Some),
         }
     }
 
     pub(super) fn forward_read(
         &mut self,
-        mut item: PoolItem,
+        item: PoolItem,
         priority: StoragePriority,
         slow_queue: &mut SlowQueueAggregator,
     ) {
-        if self.syncs_commits() {
-            // Taken between commit groups, so the read sees no commit that waits for its disk sync.
-            item.1
-                .get_or_insert_with(|| Txn::Read(self.store.db.read_tx()));
-        }
         // A large batch reads on the bulk pool, so small foreground reads never wait behind it.
         let priority = match &item.0.0 {
             StorageEffect::BatchRead { reads, .. } if reads.len() > READ_CHUNK => {
@@ -738,7 +786,7 @@ impl FjallStorage {
     /// Stages one member in the group's `tx`.
     fn apply_group_member(
         &self,
-        tx: &mut fjall::OptimisticWriteTx,
+        tx: &mut WriteTransaction,
         effect: &StorageEffect,
     ) -> Result<StorageEvent, StorageError> {
         match effect {
@@ -803,17 +851,9 @@ impl FjallStorage {
         }
     }
 }
-pub(super) fn store_read(
-    store: &Store,
-    keyspace: OptimisticTxKeyspace,
-    key: ByteView,
-) -> StorageEvent {
-    let snapshot = store.db.read_tx();
-    match snapshot.get(&keyspace, &key) {
-        Ok(value_opt) => StorageEvent::ReadResult {
-            key,
-            value: value_opt.map(|v| v.into()),
-        },
+pub(super) fn store_read(keyspace: Keyspace, key: ByteView) -> StorageEvent {
+    match keyspace.get(&key) {
+        Ok(value) => StorageEvent::ReadResult { key, value },
         Err(error) => StorageEvent::Error {
             error: StorageError::ReadError(error.to_string()),
         },
@@ -838,36 +878,25 @@ fn read_keys<R: Readable>(
     reads: &[(&'static str, ByteView)],
     create: bool,
 ) -> Result<Vec<(ByteView, Option<ByteView>)>, StorageError> {
-    let mut resolved: HashMap<&str, Option<OptimisticTxKeyspace>> = HashMap::new();
-    for (key_space, _) in reads {
-        if let std::collections::hash_map::Entry::Vacant(slot) = resolved.entry(*key_space) {
-            let keyspace = match create {
-                true => store.resolve_keyspace(key_space).map(Some),
-                false => store.existing_keyspace(key_space),
-            }?;
-            slot.insert(keyspace);
-        }
+    let mut places: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (place, (key_space, _)) in reads.iter().enumerate() {
+        places.entry(*key_space).or_default().push(place);
     }
-    let mut values = Vec::with_capacity(reads.len());
-    if resolved.len() == 1 {
-        let keyspace = resolved.values().next().and_then(Option::as_ref);
-        for (_, key) in reads {
-            let value = match keyspace {
-                Some(keyspace) => reader.get(keyspace, key),
-                None => Ok(None),
-            }
-            .map_err(|error| StorageError::ReadError(error.to_string()))?;
-            values.push((key.clone(), value.map(Into::into)));
+    let mut values: Vec<_> = reads.iter().map(|(_, key)| (key.clone(), None)).collect();
+    for (key_space, places) in places {
+        let keyspace = match create {
+            true => store.resolve_keyspace(key_space).map(Some),
+            false => store.existing_keyspace(key_space),
+        }?;
+        let Some(keyspace) = keyspace else {
+            continue;
+        };
+        let keys: Vec<&ByteView> = places.iter().map(|place| &reads[*place].1).collect();
+        let found = reader.get_many(&keyspace, &keys);
+        let found = found.map_err(|error| StorageError::ReadError(error.to_string()))?;
+        for (place, value) in places.into_iter().zip(found) {
+            values[place].1 = value;
         }
-        return Ok(values);
-    }
-    for (key_space, key) in reads {
-        let value = match resolved.get(key_space).and_then(Option::as_ref) {
-            Some(keyspace) => reader.get(keyspace, key),
-            None => Ok(None),
-        }
-        .map_err(|error| StorageError::ReadError(error.to_string()))?;
-        values.push((key.clone(), value.map(Into::into)));
     }
     Ok(values)
 }
@@ -876,13 +905,13 @@ pub(super) fn store_batch_read(
     store: &Store,
     reads: Vec<(&'static str, ByteView)>,
 ) -> StorageEvent {
-    let snapshot = store.db.read_tx();
+    let snapshot = store.db.snapshot();
     batch_read_with(store, &snapshot, reads, false)
 }
 
 pub(super) fn read_last_with<R: Readable>(
     reader: &R,
-    keyspace: &OptimisticTxKeyspace,
+    keyspace: &Keyspace,
     prefix: Option<&ByteView>,
 ) -> StorageEvent {
     let guard = match prefix {
@@ -903,8 +932,8 @@ pub(super) fn read_last_with<R: Readable>(
         };
     };
     match guard.into_inner() {
-        Ok((key, value)) => StorageEvent::IterResult {
-            values: vec![(ByteView::from(key.as_ref()), ByteView::from(value.as_ref()))],
+        Ok(row) => StorageEvent::IterResult {
+            values: vec![row],
             next_start_after: None,
         },
         Err(error) => StorageEvent::Error {
@@ -915,20 +944,20 @@ pub(super) fn read_last_with<R: Readable>(
 
 pub(super) fn store_last(
     store: &Store,
-    keyspace: OptimisticTxKeyspace,
+    keyspace: Keyspace,
     prefix: Option<ByteView>,
 ) -> StorageEvent {
-    read_last_with(&store.db.read_tx(), &keyspace, prefix.as_ref())
+    read_last_with(&store.db.snapshot(), &keyspace, prefix.as_ref())
 }
 
 pub(super) fn store_iterate(
     store: &Store,
-    keyspace: OptimisticTxKeyspace,
+    keyspace: Keyspace,
     prefix: Option<ByteView>,
     start: Option<IterStart>,
     limit: usize,
 ) -> StorageEvent {
-    let snapshot = store.db.read_tx();
+    let snapshot = store.db.snapshot();
     match iterate_page(&snapshot, &keyspace, prefix.as_ref(), start.as_ref(), limit) {
         Ok((values, next_start_after)) => StorageEvent::IterResult {
             values,
@@ -1128,6 +1157,7 @@ fn iter_matches_key(prefix: Option<&ByteView>, start: Option<&IterStart>, key: &
     match start {
         Some(IterStart::After(start)) if key <= start.as_ref() => false,
         Some(IterStart::At(start)) if key < start.as_ref() => false,
+        Some(IterStart::Before(start)) if key >= start.as_ref() => false,
         _ => true,
     }
 }
@@ -1253,11 +1283,10 @@ pub(super) fn compact_slow_scan(
     if !compactor.has_deletes(name) {
         return;
     }
-    if let Ok(Some(keyspace)) = store.existing_keyspace(name) {
-        let inner = keyspace.inner();
-        if crate::compaction::scan_compactable(inner.disk_space(), inner.table_count()) {
-            compactor.submit_scan(name, store.db.clone(), keyspace);
-        }
+    if let Ok(Some(keyspace)) = store.existing_keyspace(name)
+        && crate::compaction::scan_compactable(keyspace.disk_bytes())
+    {
+        compactor.submit_scan(name, keyspace);
     }
 }
 
@@ -1477,31 +1506,44 @@ impl SlowQueueAggregator {
 }
 pub(super) fn iterate_page<R: Readable>(
     reader: &R,
-    keyspace: &OptimisticTxKeyspace,
+    keyspace: &Keyspace,
     prefix: Option<&ByteView>,
     start: Option<&IterStart>,
     limit: usize,
 ) -> Result<PageResult, StorageError> {
-    match page_bounds(prefix, start) {
-        Some(bounds) => collect_page(reader.range(keyspace, bounds), limit, guard_row),
-        None => Ok((Vec::new(), None)),
+    let Some(bounds) = page_bounds(prefix, start) else {
+        return Ok((Vec::new(), None));
+    };
+    let rows = reader.range(keyspace, bounds);
+    match start {
+        Some(IterStart::Before(_)) => collect_page(rows.rev(), limit, guard_row),
+        _ => collect_page(rows, limit, guard_row),
     }
 }
 
 /// The key bounds of a page under `prefix` from `start`, or `None` when they hold no key; a start
-/// below the prefix begins at it.
+/// outside the prefix begins at its edge. A backward page ends where a forward one begins.
 pub(super) fn page_bounds(
     prefix: Option<&ByteView>,
     start: Option<&IterStart>,
 ) -> Option<KeyBounds> {
-    let start = start.map(|start| match start {
-        IterStart::After(key) => Excluded(key.as_ref().to_vec()),
-        IterStart::At(key) => Included(key.as_ref().to_vec()),
+    let mut before = None;
+    let start = start.and_then(|start| match start {
+        IterStart::After(key) => Some(Excluded(key.as_ref().to_vec())),
+        IterStart::At(key) => Some(Included(key.as_ref().to_vec())),
+        IterStart::Before(key) => {
+            before = Some(key.as_ref().to_vec());
+            None
+        }
     });
     let Some(prefix) = prefix.map(|prefix| prefix.as_ref().to_vec()) else {
-        return Some((start.unwrap_or(Unbounded), Unbounded));
+        return Some((
+            start.unwrap_or(Unbounded),
+            before.map_or(Unbounded, Excluded),
+        ));
     };
-    let end = prefix_upper_bound(&prefix).map_or(Unbounded, Excluded);
+    let ends = prefix_upper_bound(&prefix).into_iter().chain(before);
+    let end = ends.min().map_or(Unbounded, Excluded);
     let start = match start {
         Some(Excluded(key) | Included(key)) if key < prefix => Included(prefix),
         Some(bound) => bound,
@@ -1516,6 +1558,7 @@ pub(super) fn page_bounds(
 pub(super) fn range_bounds(start: &IterStart, end: &IterEnd) -> Option<KeyBounds> {
     let (from, to) = (start.key().as_ref(), end.key().as_ref());
     let empty = match (start, end) {
+        (IterStart::Before(_), _) => true,
         (IterStart::At(_), IterEnd::Through(_)) => from > to,
         _ => from >= to,
     };
@@ -1523,7 +1566,7 @@ pub(super) fn range_bounds(start: &IterStart, end: &IterEnd) -> Option<KeyBounds
         return None;
     }
     let lower = match start {
-        IterStart::After(key) => Excluded(key.as_ref().to_vec()),
+        IterStart::After(key) | IterStart::Before(key) => Excluded(key.as_ref().to_vec()),
         IterStart::At(key) => Included(key.as_ref().to_vec()),
     };
     let upper = match end {
@@ -1536,7 +1579,7 @@ pub(super) fn range_bounds(start: &IterStart, end: &IterEnd) -> Option<KeyBounds
 /// Reads one bounded page of `[start, end]`; only this interval joins a transaction's read set.
 pub(super) fn range_page<R: Readable>(
     reader: &R,
-    keyspace: &OptimisticTxKeyspace,
+    keyspace: &Keyspace,
     start: &IterStart,
     end: &IterEnd,
     budget: (usize, usize),
@@ -1599,9 +1642,7 @@ pub(super) fn collect_page<T>(
     Ok((values, None))
 }
 
-fn guard_row(guard: fjall::Guard) -> Result<(ByteView, ByteView), StorageError> {
-    let (key, value) = guard
-        .into_inner()
-        .map_err(|error| StorageError::ReadError(error.to_string()))?;
-    Ok((key.into(), value.into()))
+fn guard_row(row: Row) -> Result<(ByteView, ByteView), StorageError> {
+    row.into_inner()
+        .map_err(|error| StorageError::ReadError(error.to_string()))
 }

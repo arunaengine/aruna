@@ -3,19 +3,24 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use ::irokle::{PeerId, TopicEviction};
+use ::irokle::storage::StoragePressure;
+use ::irokle::{DatabaseStorage, PeerId, TopicEviction};
 use aruna_core::document::{DocumentEvent, DocumentEvictedDocument};
 use aruna_core::handle::StoragePort;
 use aruna_core::id::{DhtKeyId, NodeId};
+use aruna_core::keyspaces::SYNC_SPACE_PREFIX;
+use aruna_core::node::state::{author_series_row, decode_series};
 use aruna_core::persistence::FjallPersistPolicy;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
-use aruna_core::structs::sync_quarantine::SyncRejection;
+use aruna_core::structs::placement::transition::DrainLimit;
+use aruna_core::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
+use aruna_core::types::Value;
+use commonstorage::{Database, Durability, Keyspace, KeyspaceOptions};
 use parking_lot::{Mutex, RwLock};
 use tracing::warn;
 
@@ -23,6 +28,7 @@ use crate::error::{NetError, Result};
 use crate::streams::PeerKinds;
 
 mod away;
+mod commit;
 pub(crate) mod cursor;
 mod eviction;
 mod inbound;
@@ -33,6 +39,7 @@ pub(crate) mod reconcile;
 pub(crate) mod storage;
 mod sync;
 mod topics;
+pub mod undelivered;
 
 use self::away::AwayPeers;
 use self::published::*;
@@ -41,8 +48,8 @@ const PEER_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 const OUTBOUND_PEER_LIMIT: usize = 8;
 const SYNC_FANOUT_DOMAIN: &[u8] = b"aruna-document-sync-fanout-v1";
 const SYNC_FANOUT_KEYSPACE: &str = "document-sync-fanout";
-/// Block cache of the sync store; Fjall's 32 MiB default rereads blocks of long topic histories.
-const SYNC_CACHE_BYTES: u64 = 512 << 20;
+/// The most a database writes again at once: one compaction merges about 30 tables of 64 MiB.
+const UPKEEP_BYTES: u64 = 2 << 30;
 const SYNC_MESSAGE_LIMIT: usize = 4_096;
 const SYNC_STREAM_BYTES: usize = 256 * 1024 * 1024;
 // A frame is meaningful progress; a byte trickle cannot retain a permit forever.
@@ -62,24 +69,33 @@ const REPLAY_BATCH_LIMIT: usize = 1_024;
 /// an unbounded number of simultaneous sync streams.
 const SHARD_PROBE_CONCURRENCY: usize = 8;
 
+/// Sets of topics that got events from a peer this node asked.
+pub(crate) type FetchedTopics = tokio::sync::mpsc::UnboundedReceiver<BTreeSet<::irokle::TopicId>>;
+
 #[derive(Clone)]
 pub struct DocumentSyncService {
-    node: ::irokle::Irokle<::irokle::FjallStorage>,
-    net: Arc<::irokle::net::IrohNet<::irokle::FjallStorage>>,
-    db: fjall::OptimisticTxDatabase,
-    fanout_cursors: fjall::OptimisticTxKeyspace,
+    node: ::irokle::Irokle<::irokle::DatabaseStorage>,
+    net: Arc<::irokle::net::IrohNet<::irokle::DatabaseStorage>>,
+    db: Database,
+    fanout_cursors: Keyspace,
     /// The oplog op each local publish became, so a repeated publish appends nothing.
-    published: fjall::OptimisticTxKeyspace,
+    published: Keyspace,
     publish_locks: Arc<Vec<Mutex<()>>>,
+    /// The topics with more than one page left. A cursor stays while an event of its page waits.
+    read_ahead: Arc<Mutex<BTreeMap<::irokle::TopicId, ReadAhead>>>,
+    delivery: Arc<undelivered::DeliveryWatch>,
+    /// When a node restored from a backup was opened. The backup may lack own events from before.
+    restored_ms: Option<u64>,
     persist_policy: FjallPersistPolicy,
     pub(crate) storage: Arc<dyn StoragePort>,
     default_peers: Arc<RwLock<BTreeSet<PeerId>>>,
     shard_publishers: Arc<RwLock<BTreeMap<::irokle::TopicId, ShardPublisherPolicy>>>,
-    storage_path: PathBuf,
     reconcile_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Published ops whose cursors wait for the reconcile lock; its next holder advances them.
-    waiting_ops: Arc<Mutex<BTreeMap<::irokle::TopicId, PublishedOps>>>,
+    /// Runs what follows a commit off the storage thread.
+    runtime: tokio::runtime::Handle,
     eviction_rx: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<TopicEviction>>>>,
+    /// The topics whose events a sync of this node fetched, also one that runs in the background.
+    fetched_rx: Arc<Mutex<Option<FetchedTopics>>>,
     // Buckets each unreleased journal entry may re-emit onto, so a bucket's
     // drain need not rescan the journal; `None` marks an undecoded recovery.
     eviction_buckets: Arc<RwLock<BTreeMap<::irokle::EvictionKey, Option<Vec<PlacementRef>>>>>,
@@ -97,16 +113,12 @@ pub struct DocumentSyncService {
     // Realm-config kind table shared with the accept loop, so the dial side
     // applies the same node-kind boundary. Empty until the embedder attaches it.
     peer_kinds: PeerKinds,
-    // The temporary folder of a database opened without a configured path. Declared last and shared
-    // by clones, so the last clone removes it after its database handles above are closed.
-    fallback_dir: Option<Arc<tempfile::TempDir>>,
 }
 
 impl DocumentSyncService {
     pub fn open(
         endpoint: iroh::Endpoint,
         storage: impl Into<Arc<dyn StoragePort>>,
-        storage_path: impl AsRef<Path>,
         peer_nodes: &[NodeId],
         alpns: Vec<Vec<u8>>,
         runtime: ::irokle::net::IrohRuntimeConfig,
@@ -117,20 +129,13 @@ impl DocumentSyncService {
             runtime,
             persist_policy: FjallPersistPolicy::default(),
         };
-        Self::open_with_policy(
-            endpoint,
-            storage,
-            storage_path,
-            peer_nodes,
-            options,
-            realm_id,
-        )
+        Self::open_with_policy(endpoint, storage, peer_nodes, options, realm_id)
     }
 
+    /// Opens the service on the node database behind `storage`, beside the rows of the node.
     pub fn open_with_policy(
         endpoint: iroh::Endpoint,
         storage: impl Into<Arc<dyn StoragePort>>,
-        storage_path: impl AsRef<Path>,
         peer_nodes: &[NodeId],
         options: SyncOptions,
         realm_id: RealmId,
@@ -141,27 +146,38 @@ impl DocumentSyncService {
             persist_policy,
         } = options;
         let storage: Arc<dyn StoragePort> = storage.into();
-        let storage_path = storage_path.as_ref().to_path_buf();
         let default_peers: BTreeSet<PeerId> = peer_nodes.iter().map(node_to_peer).collect();
-        let db = fjall::OptimisticTxDatabase::builder(&storage_path)
-            .manual_journal_persist(true)
-            .cache_size(SYNC_CACHE_BYTES)
-            .open()
+        let handle = tokio::runtime::Handle::try_current()
             .map_err(|error| NetError::Bootstrap(error.to_string()))?;
-        let fanout_cursors = db
-            .keyspace(SYNC_FANOUT_KEYSPACE, fjall::KeyspaceCreateOptions::default)
-            .map_err(|error| NetError::Bootstrap(error.to_string()))?;
-        let published = db
-            .keyspace(PUBLISHED_KEYSPACE, fjall::KeyspaceCreateOptions::default)
-            .map_err(|error| NetError::Bootstrap(error.to_string()))?;
+        let db = storage.database().ok_or_else(|| {
+            NetError::Bootstrap("document sync needs the database of the node".to_string())
+        })?;
+        let open = |name: &str| {
+            db.keyspace(
+                &format!("{SYNC_SPACE_PREFIX}{name}"),
+                KeyspaceOptions::default(),
+            )
+            .map_err(|error| NetError::Bootstrap(error.to_string()))
+        };
+        let fanout_cursors = open(SYNC_FANOUT_KEYSPACE)?;
+        let published = open(PUBLISHED_KEYSPACE)?;
+        let durability = persist_mode(persist_policy);
+        let events = DatabaseStorage::open_shared(
+            db.clone(),
+            SYNC_SPACE_PREFIX,
+            durability,
+            disk_pressure(&db),
+        )
+        .map_err(|error| NetError::Bootstrap(error.to_string()))?;
         let node = ::irokle::Irokle::builder()
             .with_iroh_secret_key(endpoint.secret_key())
+            .with_author_series(author_series(&db)?)
             .with_peer_whitelist(default_peers.clone())
-            .with_fjall_database_and_persist_mode(db.clone(), persist_mode(persist_policy))
-            .map_err(|error| NetError::Bootstrap(error.to_string()))?
+            .with_storage(events)
             .build()
             .map_err(|error| NetError::Bootstrap(error.to_string()))?;
         let (eviction_tx, eviction_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (fetched_tx, fetched_rx) = tokio::sync::mpsc::unbounded_channel();
         let net = Arc::new(
             ::irokle::net::IrohNet::new_with_alpns_config_and_sink(
                 endpoint,
@@ -170,6 +186,7 @@ impl DocumentSyncService {
                 runtime,
                 Some(eviction_tx),
             )
+            .and_then(|net| net.with_received_sink(fetched_tx))
             .map_err(|error| NetError::Bootstrap(error.to_string()))?,
         );
         net.start_configured_resync_loop()
@@ -183,6 +200,7 @@ impl DocumentSyncService {
             .map(|eviction| (eviction.key(), None))
             .collect();
 
+        let restored = node.author_series() > 0;
         Ok(Self {
             node,
             net,
@@ -190,14 +208,17 @@ impl DocumentSyncService {
             fanout_cursors,
             published,
             publish_locks: Arc::new((0..PUBLISH_LOCKS).map(|_| Mutex::new(())).collect()),
+            read_ahead: Arc::default(),
+            delivery: Arc::default(),
+            restored_ms: restored.then(aruna_clock::unix_timestamp_millis),
             persist_policy,
             storage,
             default_peers: Arc::new(RwLock::new(default_peers.clone())),
             shard_publishers: Arc::new(RwLock::new(BTreeMap::new())),
-            storage_path,
             reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
-            waiting_ops: Arc::default(),
+            runtime: handle,
             eviction_rx: Arc::new(Mutex::new(Some(eviction_rx))),
+            fetched_rx: Arc::new(Mutex::new(Some(fetched_rx))),
             eviction_buckets: Arc::new(RwLock::new(eviction_buckets)),
             realm_id,
             inbound_budget: Arc::new(InboundSyncBudget::default()),
@@ -205,40 +226,27 @@ impl DocumentSyncService {
             configured_peers: default_peers,
             realm_config_materialized: Arc::new(AtomicBool::new(false)),
             peer_kinds: PeerKinds::default(),
-            fallback_dir: None,
         })
     }
 
-    pub fn node(&self) -> ::irokle::Irokle<::irokle::FjallStorage> {
+    pub fn node(&self) -> ::irokle::Irokle<::irokle::DatabaseStorage> {
         self.node.clone()
     }
 
-    pub fn database(&self) -> fjall::OptimisticTxDatabase {
+    pub fn database(&self) -> Database {
         self.db.clone()
     }
 
-    /// Waits for the reconcile lock and keeps it while the guard lives. The holder reads cursors
-    /// that cover every op published before.
+    /// Waits for the reconcile lock and keeps it while the guard lives.
     pub(crate) async fn hold_reconcile(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        let guard = Arc::clone(&self.reconcile_lock).lock_owned().await;
-        if let Err(error) = self.advance_waiting().await {
-            warn!(%error, "Published ops may be applied again");
-        }
-        guard
+        Arc::clone(&self.reconcile_lock).lock_owned().await
     }
 
     pub async fn shutdown(&self) {
         self.net.shutdown().await;
-        if let Err(error) = self.db.persist(fjall::PersistMode::SyncAll) {
+        if let Err(error) = self.db.sync(Durability::SyncAll) {
             warn!(error = %error, "Failed to persist document sync database on shutdown");
         }
-    }
-}
-
-impl DocumentSyncService {
-    /// Keeps the temporary folder the database was opened in until the service is dropped.
-    pub(crate) fn keep_fallback(&mut self, dir: Option<tempfile::TempDir>) {
-        self.fallback_dir = dir.map(Arc::new);
     }
 }
 
@@ -246,13 +254,14 @@ impl std::fmt::Debug for DocumentSyncService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DocumentSyncService")
             .field("peer_id", &self.node.peer_id())
-            .field("storage_path", &self.storage_path)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
-/// The protocols a document sync service accepts, its network runtime and how it persists its
-/// journal.
+/// The cursor the last page of a topic began at, how far it was read since and whether to its end.
+type ReadAhead = (Value, ::irokle::ActorClock, bool);
+
+/// The protocols a document sync service accepts, its network runtime and how it persists writes.
 #[derive(Debug)]
 pub struct SyncOptions {
     pub alpns: Vec<Vec<u8>>,
@@ -283,24 +292,39 @@ pub struct ShardGenesisProbe {
     pub unreachable: Vec<NodeId>,
 }
 
+/// The series in which this node numbers its events, which a restore from a backup changes.
+fn author_series(db: &Database) -> Result<u32> {
+    let failed = |error: String| NetError::Bootstrap(error);
+    let (space, key) = author_series_row();
+    let rows = db.existing_keyspace(space);
+    let rows = rows.map_err(|error| failed(error.to_string()))?;
+    let row = rows.map(|rows| rows.get(&key)).transpose();
+    let row = row.map_err(|error| failed(error.to_string()))?.flatten();
+    decode_series(row.as_deref()).map_err(|error| failed(error.to_string()))
+}
+
 pub(crate) fn node_to_peer(node_id: &NodeId) -> PeerId {
     PeerId::from_bytes(*node_id.as_bytes())
 }
 
 struct DocumentEventBatch {
     cursor: ::irokle::ActorClock,
-    events: Vec<(DocumentEvent, ::irokle::ActorId, u64)>,
-    /// Ops whose transport payload never decoded into an event. They are
+    events: Vec<(DocumentEvent, SyncQuarantineIdentity)>,
+    /// Payloads that never decoded into an event. They are
     /// permanent by construction: no redelivery can make the bytes valid.
     rejections: Vec<SyncRejection>,
+    /// Whether the topic holds more events behind the batch.
+    more: bool,
 }
 
 #[derive(Default)]
 struct PublishEventsOutcome {
-    published: BTreeMap<::irokle::TopicId, PublishedOps>,
     published_indices: Vec<usize>,
+    /// Positions whose outbox row went with the commit of the event.
+    settled: Vec<usize>,
     retry_indices: Vec<usize>,
-    retry_error: Option<String>,
+    /// The first error with the position of its document.
+    retry_error: Option<(usize, String)>,
     /// The lineage root each published event was found or appended on, by document position.
     lineages: BTreeMap<usize, [u8; 32]>,
 }
@@ -314,49 +338,6 @@ impl PublishEventsOutcome {
     }
 }
 
-/// The applied ops one publish batch left on a topic: the lineage they were confirmed on, the last
-/// op of each actor, which the cursor advance checks still stand before it covers them, and the
-/// position of each op. A relayed event is not among them, since only a pass applies it here.
-#[derive(Debug, Default)]
-struct PublishedOps {
-    lineage: [u8; 32],
-    tips: BTreeMap<::irokle::ActorId, (u64, ::irokle::OpId)>,
-    applied: BTreeSet<(::irokle::ActorId, u64)>,
-}
-
-impl PublishedOps {
-    /// Takes in `op`, confirmed on `lineage`; the ops of an earlier lineage no longer stand.
-    fn observe(&mut self, op: &::irokle::Op, lineage: [u8; 32]) {
-        if self.lineage != lineage {
-            self.lineage = lineage;
-            self.tips.clear();
-            self.applied.clear();
-        }
-        let body = &op.signed.body;
-        self.applied.insert((body.actor_id, body.actor_seq));
-        let tip = self
-            .tips
-            .entry(body.actor_id)
-            .or_insert((body.actor_seq, op.id));
-        if body.actor_seq > tip.0 {
-            *tip = (body.actor_seq, op.id);
-        }
-    }
-
-    /// Takes in what a later batch left on the same topic.
-    fn join(&mut self, later: Self) {
-        if self.lineage != later.lineage {
-            *self = later;
-            return;
-        }
-        self.applied.extend(later.applied);
-        for (actor_id, op) in later.tips {
-            let tip = self.tips.entry(actor_id).or_insert(op);
-            *tip = op.max(*tip);
-        }
-    }
-}
-
 #[derive(Debug)]
 struct PeerSelection {
     peers: BTreeSet<PeerId>,
@@ -364,21 +345,32 @@ struct PeerSelection {
     round: u64,
 }
 
+impl PeerSelection {
+    /// The round to move on from, `None` where every peer was taken and none waits for its turn.
+    fn turn(&self) -> Option<u64> {
+        self.truncated.then_some(self.round)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ShardPublisherPolicy {
-    current: BTreeSet<::irokle::ActorId>,
-    // Existing history remains applicable across holder replacement. Once a
-    // topic is local, only former-holder ops above this cutover clock are stale.
-    history_cutoff: Option<::irokle::ActorClock>,
+    current: BTreeSet<PeerId>,
+    /// Where the history of each former holder ends, as it reported it itself.
+    limits: BTreeMap<PeerId, DrainLimit>,
 }
 
 impl ShardPublisherPolicy {
-    fn allows(&self, actor_id: &::irokle::ActorId, actor_seq: u64) -> bool {
-        self.current.contains(actor_id)
-            || self
-                .history_cutoff
-                .as_ref()
-                .is_none_or(|cutoff| actor_seq <= cutoff.get(actor_id))
+    /// Whether an event of the lineage from `genesis` counts, or `None` if its author neither holds
+    /// the shard nor reported a number. Such an author may be about to become a holder.
+    fn allows(&self, event: &SyncQuarantineIdentity, genesis: ::irokle::OpId) -> Option<bool> {
+        let wrote = |peer: &PeerId| event.actor.belongs_to(event.topic, *peer);
+        // Who holds the shard again has no limit, so this one is final also while its author stays in
+        // the set for a while.
+        if let Some((_, limit)) = self.limits.iter().find(|(peer, _)| wrote(peer)) {
+            let counts = event.actor_seq <= limit.last.get(&event.actor);
+            return Some(limit.genesis == genesis && counts);
+        }
+        self.current.iter().any(wrote).then_some(true)
     }
 }
 
@@ -500,11 +492,23 @@ impl Drop for InboundByteReservation {
     }
 }
 
-/// Maps the persist policy to the fjall persist mode of the sync store.
-fn persist_mode(policy: FjallPersistPolicy) -> fjall::PersistMode {
+/// The room on disk that admissions leave free for the upkeep of the whole node database, so its
+/// other rows neither count twice nor stop the sync of a large node.
+fn disk_pressure(db: &Database) -> StoragePressure {
+    let db = db.clone();
+    StoragePressure::default().with_upkeep(move || {
+        Ok(match db.strengths().deletes_in_place {
+            true => db.journal_bytes()?,
+            false => db.disk_bytes()?.min(UPKEEP_BYTES),
+        })
+    })
+}
+
+/// Maps the persist policy to the durability of the sync rows.
+fn persist_mode(policy: FjallPersistPolicy) -> Durability {
     match policy {
-        FjallPersistPolicy::Buffer => fjall::PersistMode::Buffer,
-        FjallPersistPolicy::SyncAll => fjall::PersistMode::SyncAll,
+        FjallPersistPolicy::Buffer => Durability::Buffer,
+        FjallPersistPolicy::SyncAll => Durability::SyncAll,
     }
 }
 

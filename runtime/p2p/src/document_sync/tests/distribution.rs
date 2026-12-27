@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::{DocumentSyncService, node_to_peer};
+use super::super::DocumentSyncService;
 use super::*;
 use crate::test_support::sync_options;
 use aruna_core::document::{DocumentNetEvent, DocumentSyncPublish};
@@ -107,7 +107,6 @@ async fn receive(storage: &StorageHandle, event: AdminDocumentEvent) -> AdminEve
     let outcome = validate_admin_event(
         storage,
         topic_id,
-        ::irokle::actor_id_for(topic_id, node_to_peer(&event.origin_node_id)),
         &target,
         &event,
         realm(),
@@ -163,7 +162,10 @@ async fn parked(storage: &StorageHandle) -> Option<u64> {
 }
 
 fn rejected(outcome: AdminEventValidation) -> bool {
-    matches!(outcome, AdminEventValidation::Rejected(_))
+    matches!(
+        outcome,
+        AdminEventValidation::Rejected(_) | AdminEventValidation::Invalid(_)
+    )
 }
 
 #[tokio::test]
@@ -374,12 +376,10 @@ async fn parked_cursor_recovers() {
     // Through the real batch and cursor: the cursor passes a snapshot whose publisher is not
     // known yet, and the later membership update installs it.
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     const LOCAL: u8 = 44;
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(LOCAL).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm(),
@@ -551,12 +551,10 @@ async fn local_membership_retries() {
     // A local membership change is no replicated apply, yet the next pass installs the
     // parked snapshot even without new events.
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     const LOCAL: u8 = 45;
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(LOCAL).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm(),
@@ -613,12 +611,10 @@ async fn overflow_replays_snapshot() {
     // skipped snapshot once room frees, so it is never lost.
     use aruna_core::structs::storage::distribution::parking::MAX_PARKED;
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     const LOCAL: u8 = 46;
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(LOCAL).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm(),
@@ -684,12 +680,10 @@ async fn overflow_replays_snapshot() {
 async fn overflow_keeps_forks() {
     // Two replayed snapshots of one number behind a newer head still prove equivocation.
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     const LOCAL: u8 = 47;
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(LOCAL).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm(),

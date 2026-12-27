@@ -3,12 +3,14 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
 use aruna_core::effects::{Effect, EffectGroup, GroupForm};
 use aruna_core::events::{Event, GroupEvent, GroupResult};
 use aruna_core::keyspaces::SECONDARY_ID_KEYSPACE;
 use aruna_core::operation::{Operation, boxed_suboperation};
+use aruna_core::placement::cover::ShardSet;
 use aruna_core::rows::PrefixPages;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
@@ -71,6 +73,7 @@ pub struct DocumentMatchOperation {
     auth: Option<AuthContext>,
     query: IdentifierQuery,
     document_id: Ulid,
+    shards: Option<Arc<ShardSet>>,
     stage: MatchStage,
 }
 
@@ -91,7 +94,12 @@ impl Operation for DocumentMatchOperation {
         match self.stage {
             MatchStage::Record => {
                 let record = result.child::<Option<MetadataRegistryRecord>, StorageReadError>()?;
-                let Some(record) = record.map_err(|_| MetadataApiError::ServiceUnavailable)? else {
+                let record = record.map_err(|_| MetadataApiError::ServiceUnavailable)?;
+                let shards = self.shards.as_ref();
+                let asked = |record: &MetadataRegistryRecord| {
+                    shards.is_none_or(|shards| shards.contains(&record.placement))
+                };
+                let Some(record) = record.filter(asked) else {
                     return Ok(Next::Done(None));
                 };
                 self.stage = MatchStage::Readable;
@@ -138,6 +146,7 @@ pub struct IdentifierLookupOperation {
     query: IdentifierQuery,
     pages: PrefixPages,
     documents: BTreeSet<Ulid>,
+    shards: Option<Arc<ShardSet>>,
     matching: bool,
 }
 
@@ -150,8 +159,15 @@ impl IdentifierLookupOperation {
             pages: PrefixPages::new(SECONDARY_ID_KEYSPACE, prefix, INDEX_PAGE),
             query,
             documents: BTreeSet::new(),
+            shards: None,
             matching: false,
         }
+    }
+
+    /// Reads only the documents of `shards`.
+    pub fn within(mut self, shards: Option<ShardSet>) -> Self {
+        self.shards = shards.map(Arc::new);
+        self
     }
 
     fn matches(&mut self) -> Next<Vec<IdentifierMatch>> {
@@ -165,6 +181,7 @@ impl IdentifierLookupOperation {
                     auth: self.auth.clone(),
                     query: self.query.clone(),
                     document_id: *document_id,
+                    shards: self.shards.clone(),
                     stage: MatchStage::Record,
                 };
                 Effect::SubOperation(boxed_suboperation(check, |result| {

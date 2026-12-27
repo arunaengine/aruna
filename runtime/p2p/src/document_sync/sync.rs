@@ -2,32 +2,41 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::commit::recheck_topics;
 use super::cursor::{
-    PeerTopicProbe, advance_cursor, applied_cursor_clock, classify_probe_responses, current_cursor,
-    finish_batch_sync, peer_endpoint_addr, remove_cursor, summary_is_empty,
+    PeerTopicProbe, advance_cursor, classify_probe_responses, current_cursor, finish_batch_sync,
+    peer_endpoint_addr, remove_cursor, summary_is_empty,
 };
 use super::{
-    DocumentSyncService, PEER_SYNC_TIMEOUT, PeerSelection, SHARD_PROBE_CONCURRENCY,
+    DocumentSyncService, FetchedTopics, PEER_SYNC_TIMEOUT, PeerSelection, SHARD_PROBE_CONCURRENCY,
     ShardGenesisProbe, node_to_peer, select_sync_peers,
 };
 use crate::error::{NetError, Result};
 use ::irokle::sync::SyncMessage;
 use ::irokle::{Event as _, PeerId, Storage as _, TopicControl};
-use aruna_core::document::{BATCH_TOPIC_LIMIT, DocumentEvent};
+use aruna_core::document::{BATCH_TOPIC_LIMIT, DocumentBatch};
 use aruna_core::document_apply::topic_cursor_key;
 use aruna_core::id::{NodeId, short_display_id};
 use aruna_core::keyspaces::APPLIED_OPS_KEYSPACE;
 use aruna_core::telemetry::duration_ms;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
-/// Counts the rounds of a topic that this node still misses, until its genesis arrives.
-const NO_GENESIS: ::irokle::OpId = ::irokle::OpId::from_bytes([0; 32]);
+/// Stands for the genesis of a topic that this node does not have yet, so its retries turn the peers
+/// as well. A turn with the genesis replaces the round kept under it.
+const UNKNOWN_LINEAGE: ::irokle::OpId = ::irokle::OpId::from_bytes([0; 32]);
 
 impl DocumentSyncService {
+    /// Takes the receiver of the topics that syncs of this node fetched events for. Later calls
+    /// return `None`.
+    pub(crate) fn take_fetched_topics(&self) -> Option<FetchedTopics> {
+        self.fetched_rx.lock().take()
+    }
+
     pub async fn sync_with_peers(
         &self,
         topic_id: ::irokle::TopicId,
@@ -36,9 +45,9 @@ impl DocumentSyncService {
         let selection = self.sync_peer_selection(&peers, &topic_id)?;
         self.log_peer_selection(topic_id, &selection);
         self.allow_sync_peers(&selection.peers)?;
-        let round = selection.round;
+        let turn = selection.turn();
         let result = self.sync_topic(topic_id, selection).await;
-        self.advance_cursor(topic_id, round)?;
+        self.advance_cursor(topic_id, turn)?;
         self.flush_database()?;
         result
     }
@@ -73,11 +82,11 @@ impl DocumentSyncService {
                     NetError::Bootstrap(format!("document sync topic {topic_id} is missing"))
                 })?;
 
-            if state.event_type_id != DocumentEvent::TYPE_ID {
+            if state.event_type_id != DocumentBatch::TYPE_ID {
                 return Err(NetError::Bootstrap(format!(
                     "Document sync topic {topic_id} has event type {}, expected {}",
                     state.event_type_id,
-                    DocumentEvent::TYPE_ID
+                    DocumentBatch::TYPE_ID
                 )));
             }
 
@@ -90,7 +99,7 @@ impl DocumentSyncService {
                 continue;
             }
 
-            let actor_id = ::irokle::actor_id_for(topic_id, self.node.peer_id());
+            let actor_id = self.node.own_actor(topic_id);
             let oplog = self.node.oplog();
             for peer in missing_peers {
                 oplog
@@ -154,7 +163,7 @@ impl DocumentSyncService {
         };
         let key = topic_cursor_key(topic_id);
         let stored = (self.storage_read(APPLIED_OPS_KEYSPACE, key)).await?;
-        let cursor = applied_cursor_clock(self.node.storage(), topic_id, genesis, stored)?;
+        let cursor = self.applied_clock((topic_id, genesis), stored)?;
         Ok(targets.iter().all(|target| cursor.dominates(target)))
     }
 
@@ -171,16 +180,21 @@ impl DocumentSyncService {
     }
 
     fn next_sync_round(&self, topic_id: ::irokle::TopicId) -> Result<u64> {
-        let genesis = self.topic_genesis(topic_id)?.unwrap_or(NO_GENESIS);
+        let genesis = self.topic_genesis(topic_id)?.unwrap_or(UNKNOWN_LINEAGE);
         current_cursor(&self.fanout_cursors, topic_id, genesis)
     }
 
+    /// Moves on from the `turn` of a selection. One that took every peer has none, so its topic
+    /// needs no commit here.
     pub(in crate::document_sync) fn advance_cursor(
         &self,
         topic_id: ::irokle::TopicId,
-        round: u64,
+        turn: Option<u64>,
     ) -> Result<()> {
-        let genesis = self.topic_genesis(topic_id)?.unwrap_or(NO_GENESIS);
+        let Some(round) = turn else {
+            return Ok(());
+        };
+        let genesis = self.topic_genesis(topic_id)?.unwrap_or(UNKNOWN_LINEAGE);
         advance_cursor(&self.fanout_cursors, topic_id, genesis, round)
     }
 
@@ -350,29 +364,46 @@ impl DocumentSyncService {
         .await
     }
 
+    /// Syncs the topics with their peers. A `push` only brings the peers what this node wrote. No
+    /// outbox row may be left for it, so what did not reach a peer is noted for the resync.
     pub(in crate::document_sync) async fn sync_topics(
         &self,
         topic_ids: Vec<::irokle::TopicId>,
         peers: &[NodeId],
+        push: bool,
     ) -> Result<()> {
-        if topic_ids.is_empty() {
-            return Ok(());
+        let synced = self.sync_groups(&topic_ids, peers, push).await;
+        if !matches!(synced, Ok(true)) {
+            let net = Arc::clone(&self.net);
+            let recheck = move || recheck_topics(&net, topic_ids.into_iter().collect());
+            tokio::task::spawn_blocking(recheck).await.ok();
         }
+        synced.map(drop)
+    }
+
+    /// Whether the topics synced with every peer and not only with as many as one round takes.
+    async fn sync_groups(
+        &self,
+        topic_ids: &[::irokle::TopicId],
+        peers: &[NodeId],
+        push: bool,
+    ) -> Result<bool> {
+        let mut whole = true;
         type SyncGroups =
-            BTreeMap<BTreeSet<PeerId>, (PeerSelection, Vec<(::irokle::TopicId, u64)>)>;
+            BTreeMap<BTreeSet<PeerId>, (PeerSelection, Vec<(::irokle::TopicId, Option<u64>)>)>;
         // A group of nodes that fails must not keep the groups after it from their turn.
         let mut failed = Ok(());
         for chunk in topic_ids.chunks(BATCH_TOPIC_LIMIT) {
             let mut groups: SyncGroups = BTreeMap::new();
             for topic_id in chunk.iter().copied() {
                 let selection = self.sync_peer_selection(peers, &topic_id)?;
-                let round = selection.round;
+                let turn = selection.turn();
                 let selected = selection.peers.clone();
                 if let Some((group, topics)) = groups.get_mut(&selected) {
                     group.truncated |= selection.truncated;
-                    topics.push((topic_id, round));
+                    topics.push((topic_id, turn));
                 } else {
-                    groups.insert(selected, (selection, vec![(topic_id, round)]));
+                    groups.insert(selected, (selection, vec![(topic_id, turn)]));
                 }
             }
             for (_, (selection, topics)) in groups {
@@ -381,25 +412,53 @@ impl DocumentSyncService {
                 };
                 self.log_peer_selection(*topic_id, &selection);
                 self.allow_sync_peers(&selection.peers)?;
+                whole &= !selection.truncated;
                 let topic_ids = topics
                     .iter()
                     .map(|(topic_id, _)| *topic_id)
                     .collect::<Vec<_>>();
-                let result = self.sync_topic_batch(&topic_ids, selection).await;
-                for (topic_id, round) in topics {
-                    self.advance_cursor(topic_id, round)?;
+                let result = self.sync_topic_batch(&topic_ids, selection, push).await;
+                for (topic_id, turn) in topics {
+                    self.advance_cursor(topic_id, turn)?;
                 }
-                self.flush_database()?;
                 failed = failed.and(result);
             }
         }
-        failed
+        failed.map(|()| whole)
+    }
+
+    /// The topics of `topic_ids` in which this node has an own event that it has not applied. A
+    /// publish applies its events at once, unless one below them still waits.
+    pub(in crate::document_sync) async fn unapplied_topics(
+        &self,
+        topic_ids: Vec<::irokle::TopicId>,
+    ) -> Result<Vec<::irokle::TopicId>> {
+        let mut unapplied = Vec::new();
+        for topic_id in topic_ids {
+            let own = self.node.own_actor(topic_id);
+            let tip = (self.node.storage().actor_tip(&topic_id, &own))
+                .map_err(|error| NetError::Bootstrap(error.to_string()))?;
+            let applied = self.own_mark(topic_id)?.map_or(0, |mark| mark.applied);
+            let (Some((seq, _)), Some(genesis)) = (
+                tip.filter(|(seq, _)| *seq > applied),
+                self.topic_genesis(topic_id)?,
+            ) else {
+                continue;
+            };
+            let stored = self.storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id));
+            let clock = self.applied_clock((topic_id, genesis), stored.await?)?;
+            if seq > clock.get(&own) {
+                unapplied.push(topic_id);
+            }
+        }
+        Ok(unapplied)
     }
 
     async fn sync_topic_batch(
         &self,
         topic_ids: &[::irokle::TopicId],
         selection: PeerSelection,
+        push: bool,
     ) -> Result<()> {
         if topic_ids.is_empty() {
             return Ok(());
@@ -412,17 +471,25 @@ impl DocumentSyncService {
             move |peer| {
                 let service = service.clone();
                 let topic_ids = topic_ids.clone();
-                async move { service.sync_batch_with(peer, topic_ids).await }
+                async move { service.sync_batch_with(peer, topic_ids, push).await }
             },
         )
         .await
     }
 
-    async fn sync_batch_with(&self, peer: PeerId, topic_ids: Vec<::irokle::TopicId>) -> Result<()> {
+    async fn sync_batch_with(
+        &self,
+        peer: PeerId,
+        topic_ids: Vec<::irokle::TopicId>,
+        push: bool,
+    ) -> Result<()> {
         let peer_addr = peer_endpoint_addr(peer)?;
         // Irokle bounds each exchange, but not the wait for an outbound slot.
         let sync = async {
-            let results = self.net.sync_topics_now(peer_addr, &topic_ids).await;
+            let results = match push {
+                true => self.net.push_topics_now(peer_addr, &topic_ids).await,
+                false => self.net.sync_topics_now(peer_addr, &topic_ids).await,
+            };
             finish_batch_sync(peer, &results)
         };
         let synced = self.away.exchange(peer, sync).await;
@@ -443,12 +510,13 @@ impl DocumentSyncService {
         let selection = self.sync_peer_selection(peers, &topic_id)?;
         self.log_peer_selection(topic_id, &selection);
         self.allow_sync_peers(&selection.peers)?;
+        let turn = selection.turn();
         let mut first_error = None;
         for peer in selection.peers {
             match self.bootstrap_from_peer(topic_id, peer).await {
                 Ok(()) => match self.has_topic(topic_id) {
                     Ok(true) => {
-                        self.advance_cursor(topic_id, selection.round)?;
+                        self.advance_cursor(topic_id, turn)?;
                         return Ok(());
                     }
                     Ok(false) => {
@@ -474,7 +542,7 @@ impl DocumentSyncService {
             }
         }
         // Advance after attempted peers so omitted candidates rotate into the next retry.
-        self.advance_cursor(topic_id, selection.round)?;
+        self.advance_cursor(topic_id, turn)?;
         Err(first_error.unwrap_or_else(|| {
             NetError::Bootstrap(format!(
                 "no peers available to bootstrap document sync topic {topic_id}"
@@ -586,7 +654,7 @@ impl DocumentSyncService {
         if summary_is_empty(summary) {
             return Ok(());
         }
-        if summary.event_type_id.as_deref() != Some(DocumentEvent::TYPE_ID) {
+        if summary.event_type_id.as_deref() != Some(DocumentBatch::TYPE_ID) {
             return Err(NetError::Bootstrap(format!(
                 "peer {peer} advertised document sync topic {topic_id} with unexpected event type {:?}",
                 summary.event_type_id

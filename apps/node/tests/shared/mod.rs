@@ -6,6 +6,7 @@
 
 pub(crate) mod oidc;
 
+use crate::topology::{load_database, open_store};
 use aruna::bootstrap::{
     fetch_core_documents, prepare_core_documents, publish_core_documents, realm_bootstrap_exists,
     wait_for_placement,
@@ -67,7 +68,6 @@ use aruna_runner::driver::node_facts;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_scheduler::TaskHandle;
 use aruna_storage::storage::handle::StorageHandle;
-use aruna_storage::storage::worker::FjallStorage;
 use aruna_vfs::{VfsConfig, VfsHandle};
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
@@ -1004,7 +1004,7 @@ async fn store_pending_joiner(dir: &TempDir, seed: &SeedNode, net_key: [u8; 32])
         .path()
         .to_str()
         .ok_or_else(|| std::io::Error::other("invalid temp path"))?;
-    let storage = FjallStorage::open(path)?;
+    let storage = open_store(path, Default::default())?;
     IdentityStore::from_storage(storage.clone())
         .persist(&state)
         .await?;
@@ -1037,7 +1037,7 @@ async fn spawn_seed_at(
     let storage_path = root
         .to_str()
         .ok_or_else(|| std::io::Error::other("invalid temp path"))?;
-    let storage = FjallStorage::open(storage_path)?;
+    let storage = open_store(storage_path, Default::default())?;
     // A fixed seed keeps its realm, user, node and vault keys across processes.
     let realm_signing_key = match fixed {
         Some(_) => ed25519_dalek::SigningKey::from_bytes(&[11; 32]),
@@ -1055,7 +1055,6 @@ async fn spawn_seed_at(
             realm_id,
             discovery_method: DiscoveryMethod::None,
             relay_method: RelayMethod::None,
-            sync_storage_path: fixed.map(|(root, _)| root.join("document-sync")),
             ..NetConfig::default()
         },
         storage.clone(),
@@ -1240,7 +1239,6 @@ async fn spawn_joiner_mode(
             relay_method: RelayMethod::None,
             max_uni_streams: config.max_uni_streams,
             max_bidi_streams: config.max_bidi_streams,
-            sync_storage_path: Some(config.sync_storage_path.clone()),
             document_sync_runtime: Some(sync_runtime(config.document_sync_runtime)),
             fjall_persist_policy: config.fjall_persist_policy,
             extra_roots: config.extra_roots.clone(),
@@ -1400,8 +1398,8 @@ async fn initialize_context(
             &config.metadata_storage_path,
             net.node_id(),
             Some(net.document_sync_node()),
-            Some(net.document_sync_database()),
-            Default::default(),
+            storage_handle.clone(),
+            aruna_rdf_graph::GraphOptions::default(),
         )?;
         storage_handle.install_metadata_indexes(&config.metadata_storage_path);
         Some(graph)
@@ -1681,6 +1679,7 @@ async fn load_env_config(
             "DATABASE_DIR".to_string(),
             joiner_dir.path().to_str().unwrap().to_string(),
         ),
+        ("ARUNA_DATABASE".to_string(), load_database().to_string()),
         ("SOCKET_ADDRESS".to_string(), "127.0.0.1:0".to_string()),
         ("P2P_SOCKET_ADDRESS".to_string(), "127.0.0.1:0".to_string()),
         ("S3_HOST".to_string(), "127.0.0.1:0".to_string()),

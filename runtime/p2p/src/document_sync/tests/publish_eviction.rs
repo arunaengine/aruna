@@ -3,9 +3,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::{DocumentSyncService, PublishedOps, node_to_peer};
+use super::super::{DocumentSyncService, node_to_peer};
 use super::*;
-use crate::document_sync::cursor::applied_cursor_clock;
+use crate::document_sync::cursor::applied_cursor_value;
 use crate::error::NetError;
 use crate::test_support::sync_options;
 use aruna_core::document_apply::cursor::AppliedCursor;
@@ -13,12 +13,10 @@ use aruna_core::document_apply::cursor::AppliedCursor;
 #[tokio::test]
 async fn missing_requires_genesis() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([61u8; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(61).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -89,13 +87,11 @@ async fn missing_requires_genesis() {
 #[tokio::test]
 async fn blocked_allows_ready() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([62; 32]);
     let placement = aruna_core::structs::placement::record::PlacementRef::NIL;
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(62).await,
         storage,
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -221,12 +217,10 @@ fn moved_append_retries() {
 #[tokio::test]
 async fn moved_lineage_held() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([82; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(82).await,
         storage,
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -269,12 +263,15 @@ async fn moved_lineage_held() {
     assert_eq!(current, Some(crate::shard_manifest::lineage_root(&genesis)));
 
     let moved = vec![Some([0; 32]), None];
-    let held = (service.publish_expecting(vec![upsert(2), upsert(3)], Vec::new(), moved)).await;
+    let held =
+        (service.publish_expecting(vec![upsert(2), upsert(3)], Vec::new(), moved, Vec::new()))
+            .await;
     assert!(
         matches!(held, DocumentNetEvent::Error { .. }),
         "an event on a moved lineage and the later one must retry: {held:?}"
     );
-    let kept = (service.publish_expecting(vec![upsert(2)], Vec::new(), vec![current])).await;
+    let kept =
+        (service.publish_expecting(vec![upsert(2)], Vec::new(), vec![current], Vec::new())).await;
     assert!(matches!(kept, DocumentNetEvent::DocumentsPublished { .. }));
 }
 
@@ -283,13 +280,11 @@ async fn moved_lineage_held() {
 #[tokio::test]
 async fn later_event_held() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([63; 32]);
     let placement = PlacementRef::NIL;
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(63).await,
         storage,
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -356,12 +351,10 @@ async fn later_event_held() {
 #[tokio::test]
 async fn held_topic_origin() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([81; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(81).await,
         storage,
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -428,13 +421,10 @@ async fn held_topic_origin() {
 async fn lost_eviction_replays() {
     let (_dir_a, storage_a) = test_storage();
     let (_dir_b, storage_b) = test_storage();
-    let doc_a = tempfile::tempdir().expect("doc a");
-    let doc_b = tempfile::tempdir().expect("doc b");
     let realm_id = RealmId::from_bytes([79; 32]);
     let service_a = DocumentSyncService::open_with_policy(
         test_endpoint(79).await,
         storage_a,
-        doc_a.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -443,7 +433,6 @@ async fn lost_eviction_replays() {
     let service_b = DocumentSyncService::open_with_policy(
         test_endpoint(80).await,
         storage_b.clone(),
-        doc_b.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -499,7 +488,7 @@ async fn lost_eviction_replays() {
 
     let node_a_handle = service_a.node();
     let node_b_handle = service_b.node();
-    let genesis = |handle: &::irokle::Irokle<::irokle::FjallStorage>| {
+    let genesis = |handle: &::irokle::Irokle<::irokle::DatabaseStorage>| {
         handle
             .storage()
             .topic_state(&topic_id)
@@ -527,23 +516,24 @@ async fn lost_eviction_replays() {
             )
         };
     let loser_actor = ::irokle::actor_id_for(topic_id, loser_peer);
-    // The event is relayed, so only a pass moves the cursor over it.
+    // The event is relayed, so only a pass applies it.
     let pass = loser.reconcile_document_topics([topic_id]).await;
     pass.expect("the losing chain reconciles");
-    let stale = applied_cursor_clock(
-        loser_node.storage(),
-        topic_id,
-        genesis(loser_node),
-        loser
-            .storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id))
-            .await
-            .expect("cursor read"),
-    )
-    .expect("cursor decodes");
+    let stale = loser.applied_test_clock(topic_id).await;
     assert!(
         stale.get(&loser_actor) > 0,
-        "the loser's pass must leave a cursor covering its own chain"
+        "the loser's pass must count the event as applied"
     );
+    // A pass may have stored what the publish applied in its cursor as well.
+    let stale = applied_cursor_value(loser_node.storage(), topic_id, genesis(loser_node), &stale);
+    let row = (
+        APPLIED_OPS_KEYSPACE,
+        topic_cursor_key(topic_id),
+        stale.expect("the cursor encodes"),
+    );
+    batch_write_to(&loser.storage, vec![row])
+        .await
+        .expect("the cursor is stored");
 
     // The loser's own event reports the lineage it was appended on only while that chain stands.
     let (_, own_id) = (loser_node.storage().actor_tip(&topic_id, &loser_actor))
@@ -615,56 +605,24 @@ async fn lost_eviction_replays() {
             .is_empty(),
         "an unchanged genesis must keep its cursor instead of reapplying"
     );
-
-    // The loser's own advance runs only now, after the reset and the winner's progress: first
-    // with its old position empty on the winner, then with other ops of the loser in it.
-    let read_cursor = || loser.storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id));
-    let winning = read_cursor().await.expect("cursor read");
-    let own_seq = own.signed.body.actor_seq;
-    for fill in [false, true] {
-        while fill
-            && loser_node
-                .storage()
-                .actor_clock(&topic_id)
-                .unwrap()
-                .get(&loser_actor)
-                < own_seq
-        {
-            loser
-                .publish_raw_event(topic_id, b"not an event".to_vec())
-                .expect("a later op of the loser appends");
-        }
-        let mut delayed = PublishedOps::default();
-        delayed.observe(&own, losing_root);
-        loser
-            .advance_topic_cursors(BTreeMap::from([(topic_id, delayed)]))
-            .await
-            .expect("the delayed advance ends");
-        assert_eq!(
-            read_cursor().await.expect("cursor read"),
-            winning,
-            "a delayed advance of the lost chain must leave the winning cursor alone"
-        );
-    }
 }
 
 /// Opens a document sync service of node `seed` on `doc_dir` with fresh node storage.
 async fn open_at(
     seed: u8,
-    doc_dir: &std::path::Path,
+    dir: &std::path::Path,
     realm_id: RealmId,
-) -> (tempfile::TempDir, DocumentSyncService) {
-    let (dir, storage) = test_storage();
+) -> (StorageHandle, DocumentSyncService) {
+    let storage = storage_at(dir);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(seed).await,
-        storage,
-        doc_dir.join("document-sync"),
+        storage.clone(),
         &[],
         sync_options(),
         realm_id,
     )
     .expect("service opens");
-    (dir, service)
+    (storage, service)
 }
 
 #[tokio::test]
@@ -673,8 +631,8 @@ async fn eviction_survives_restart() {
     // same documents and event ids; once released, a later restart replays nothing.
     let realm_id = RealmId::from_bytes([81; 32]);
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let (_storage_a, service_a) = open_at(81, dirs[0].path(), realm_id).await;
-    let (_storage_b, service_b) = open_at(82, dirs[1].path(), realm_id).await;
+    let (storage_a, service_a) = open_at(81, dirs[0].path(), realm_id).await;
+    let (storage_b, service_b) = open_at(82, dirs[1].path(), realm_id).await;
     let services = [service_a, service_b];
     let nodes = services
         .each_ref()
@@ -742,12 +700,11 @@ async fn eviction_survives_restart() {
         .await
         .expect("the eviction is journalled");
     let [first, second] = services;
-    for service in [first, second] {
-        service.shutdown().await;
-    }
+    stop_node(first, storage_a).await;
+    stop_node(second, storage_b).await;
 
     let seed = 81 + loser as u8;
-    let (_storage, restarted) = open_at(seed, dirs[loser].path(), realm_id).await;
+    let (storage, restarted) = open_at(seed, dirs[loser].path(), realm_id).await;
     let pending = restarted.pending_evictions().await.expect("journal reads");
     assert_eq!(pending, vec![entry.clone()]);
     assert!(restarted.eviction_pending(&placement));
@@ -755,8 +712,7 @@ async fn eviction_survives_restart() {
         .clear_eviction(entry.key)
         .await
         .expect("entry releases");
-    restarted.shutdown().await;
-    drop(restarted);
+    stop_node(restarted, storage).await;
 
     let (_storage, released) = open_at(seed, dirs[loser].path(), realm_id).await;
     let pending = released.pending_evictions().await.expect("journal reads");

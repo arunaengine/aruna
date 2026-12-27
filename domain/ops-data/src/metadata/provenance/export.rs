@@ -307,6 +307,11 @@ impl Operation for ForgetSpoolOperation {
     type Output = ();
     type Error = IoError;
 
+    /// The rows belong to one export, which has ended, or to none when the node starts.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, IoError> {
         self.page()
     }

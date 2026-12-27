@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{ResolveOidcInput, ResolveOidcOperation};
+use super::{ResolveOidcInput, ResolveOidcOperation, Stage};
 use aruna_core::admin_documents::{AdminDocumentOperation, AdminDocumentTarget};
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::document::{
@@ -30,9 +30,14 @@ fn write_call(turn: Next<User>) -> Vec<(KeySpace, Key, Value)> {
 fn answer_subject(operation: &mut ResolveOidcOperation, subject: Option<UserId>) -> Next<User> {
     assert!(matches!(operation.first(), Ok(Next::Call(IoCall::Read(_)))));
     let subject = subject.map(|user_id| user_id.to_storage_key().into());
-    operation
-        .next(IoResult::Values(vec![subject, None]))
-        .unwrap()
+    let turn = operation.next(IoResult::Values(vec![subject, None]));
+    match (operation.stage == Stage::Clocks, turn) {
+        // A new user names what is known of the realm; here that is nothing.
+        (true, Ok(Next::Call(IoCall::Read(rows)))) => operation
+            .next(IoResult::Values(vec![None; rows.len()]))
+            .unwrap(),
+        (_, turn) => turn.unwrap(),
+    }
 }
 
 #[test]
@@ -121,7 +126,7 @@ async fn creates_user_index() {
             .contains(&subject_id)
     );
     assert_eq!(reducer_state.applied_event_ids.len(), 2);
-    assert_eq!(reducer_state.clock.sequence_for(&actor.node_id), 2);
+    assert_eq!(reducer_state.clock.sequence_for(actor.node_id), 2);
 
     let outbox_records: Vec<DocumentOutboxRecord> = writes
         .iter()

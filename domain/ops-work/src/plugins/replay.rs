@@ -33,7 +33,7 @@ use super::rows::{
 use aruna_ops_identity::realm::mutate_placement::node_kind;
 
 pub(crate) const COVERAGE_ROW: u8 = b'c';
-const REPLAY_ROW: u8 = b'r';
+pub const REPLAY_ROW: u8 = b'r';
 
 type Coverage = BTreeMap<TriggerKind, BTreeSet<String>>;
 
@@ -190,6 +190,11 @@ impl StartReplay {
 impl Operation for StartReplay {
     type Output = ();
     type Error = StoreError;
+
+    /// Gaps counted and events journaled meanwhile must not be missed.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 
     fn first(&mut self) -> Result<Next<()>, StoreError> {
         match &self.phase {
@@ -465,6 +470,11 @@ impl Operation for PlanReplay {
     type Output = ReplayPlan;
     type Error = StoreError;
 
+    /// Only the one plugin worker of this node writes the row.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<ReplayPlan>, StoreError> {
         Ok(Next::Call(IoCall::child(replay_rows(
             self.install.install_id,
@@ -666,7 +676,7 @@ impl Operation for RunReplays {
 }
 
 /// A replay about to start, waiting for the time it starts from.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct PlannedReplay {
     target: Box<Target>,
     next: Box<CoverageRow>,
@@ -726,10 +736,14 @@ impl PlanReplays {
         start: Option<u64>,
         by: Option<NodeId>,
     ) -> Next<usize> {
-        let PlannedReplay { target, next, old } = plan;
-        let replay = StartReplay::new(*target, (*next, old), (start, by), self.now_ms);
+        let now_ms = self.now_ms;
+        let seed = plan.target.install_id.to_bytes();
+        let build = move || {
+            let PlannedReplay { target, next, old } = plan.clone();
+            StartReplay::new(*target, (*next, old), (start, by), now_ms)
+        };
         self.phase = PlanPhase::Start;
-        Next::Call(IoCall::child(replay))
+        Next::Call(IoCall::retry_with(build, &seed))
     }
 
     fn planned(&mut self, plan: ReplayPlan) -> Next<usize> {

@@ -2,13 +2,15 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::calls::{IoResult, Next};
+use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::errors::ConversionError;
 use aruna_core::keyspaces::{DOCUMENT_INDEX_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE};
 use aruna_core::metadata::{MaterializationState, MaterializationStatusRecord};
 use aruna_core::operation::Operation;
 use aruna_core::rows::read_row;
-use aruna_core::storage_entries::{materialization_status_key, metadata_document_key};
+use aruna_core::storage_entries::{
+    hidden_record_row, materialization_status_key, metadata_document_key,
+};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use serde::de::DeserializeOwned;
 use ulid::Ulid;
@@ -16,8 +18,7 @@ use ulid::Ulid;
 use aruna_core::errors::StorageReadError;
 
 fn decoded<T: DeserializeOwned>(result: IoResult) -> Result<Option<T>, StorageReadError> {
-    result
-        .value()?
+    (result.values()?.into_iter().flatten().next())
         .map(|bytes| postcard::from_bytes(&bytes).map_err(ConversionError::from))
         .transpose()
         .map_err(StorageReadError::Conversion)
@@ -27,11 +28,23 @@ fn decoded<T: DeserializeOwned>(result: IoResult) -> Result<Option<T>, StorageRe
 #[derive(Debug, PartialEq)]
 pub struct DocumentRecordOperation {
     document_id: Ulid,
+    /// Whether the record of a hidden document counts too, for work that no reader sees.
+    with_hidden: bool,
 }
 
 impl DocumentRecordOperation {
     pub fn new(document_id: Ulid) -> Self {
-        Self { document_id }
+        Self {
+            document_id,
+            with_hidden: false,
+        }
+    }
+
+    pub fn or_hidden(self) -> Self {
+        Self {
+            with_hidden: true,
+            ..self
+        }
     }
 }
 
@@ -41,7 +54,11 @@ impl Operation for DocumentRecordOperation {
 
     fn first(&mut self) -> Result<Next<Self::Output>, StorageReadError> {
         let key = metadata_document_key(self.document_id);
-        Ok(Next::Call(read_row(DOCUMENT_INDEX_KEYSPACE, key)))
+        let hidden = self
+            .with_hidden
+            .then(|| hidden_record_row(self.document_id));
+        let rows = [(DOCUMENT_INDEX_KEYSPACE, key)].into_iter().chain(hidden);
+        Ok(Next::Call(IoCall::Read(rows.collect())))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, StorageReadError> {

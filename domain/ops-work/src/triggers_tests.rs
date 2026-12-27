@@ -393,7 +393,7 @@ fn timer_delegates_calls() {
     );
     assert_eq!(
         operation.transaction(),
-        aruna_core::operation::TransactionMode::None
+        aruna_core::operation::TransactionMode::Separate
     );
     let drain = timer_operation(&TaskKey::DrainNotificationOutbox, &input());
     assert_eq!(

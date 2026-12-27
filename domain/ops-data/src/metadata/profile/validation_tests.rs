@@ -3,9 +3,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use crate::metadata::profile::rules::crate_is_profile;
 use aruna_core::effects::Effect;
-use aruna_core::metadata::CRATE_PROFILE_IRI;
+use aruna_core::metadata::{CRATE_PROFILE_IRI, MetadataMergedRevision};
 use aruna_core::structured_id::{BucketId, MetaResourceId, PlacementHandle, StructuredId};
 use craqle::{EncodedTerm, ShaclMessage};
 
@@ -120,7 +119,7 @@ fn root_from_descriptor() {
     }
     let context = "https://w3id.org/ro/crate/1.2/context";
     let jsonld = serde_json::json!({"@context": context, "@graph": graph}).to_string();
-    assert!(crate_is_profile(&jsonld));
+    assert!(CrateRoot::read(&jsonld).unwrap().is_profile);
     // A subject whose name only ends like the descriptor's names no root either.
     let mut graph =
         vec![serde_json::json!({"@id": "https://example.test/profile", "@type": DX_PROFILE})];
@@ -138,7 +137,7 @@ fn root_from_descriptor() {
         "about": {"@id": "https://example.test/profile"}
     }));
     let jsonld = serde_json::json!({"@context": context, "@graph": graph}).to_string();
-    assert!(crate_is_profile(&jsonld));
+    assert!(CrateRoot::read(&jsonld).unwrap().is_profile);
 }
 
 #[test]
@@ -171,23 +170,6 @@ fn keeps_untagged_writable() {
         &MetadataError::InvalidInput("broken".to_string()),
         &untagged
     ));
-}
-
-#[test]
-fn selects_merged_candidate() {
-    let mut raw = MetadataRawRevision {
-        jsonld: "displayed".to_string(),
-        winning_event_id: Ulid::nil(),
-        context_digest: [0u8; 32],
-        dataset_digest: Some([1u8; 32]),
-        merged: None,
-    };
-    assert!(merged_jsonld(&raw).is_none());
-    raw.merged = Some(aruna_core::metadata::MetadataMergedRevision {
-        jsonld: "candidate".to_string(),
-        findings: 1,
-    });
-    assert_eq!(merged_jsonld(&raw), Some("candidate"));
 }
 
 #[test]
@@ -343,7 +325,7 @@ fn newer_status_hidden() {
     let mut stored = not_profiled_status(record.document_id);
     stored.dataset_revision = record.last_event_id.increment().unwrap();
     stored.profile_iri = Some("https://example.test/private".to_string());
-    let mut operation = ValidationStatusOperation::new(record.clone());
+    let mut operation = ValidationStatusOperation::new(None, record.clone());
     operation.first().unwrap();
     let answered = operation.next(child(Ok::<_, MetadataError>(Some(stored))));
     let stale = stale_status(record.document_id, "dataset_revision_changed");
@@ -352,7 +334,7 @@ fn newer_status_hidden() {
 
 #[test]
 fn keys_status_digest() {
-    // A merge can leave the displayed revision behind the newest event, so freshness
+    // A late change replaces the text under the same newest event, so freshness
     // follows the render's digest, not the event id.
     let record = digest_record();
     let status_of = |digest: Option<[u8; 32]>, revision: Ulid| {
@@ -362,7 +344,7 @@ fn keys_status_digest() {
         status
     };
     let run = |stored: ProfileValidationStatus, state: Option<RawRevisionState>| {
-        let mut operation = ValidationStatusOperation::new(record.clone());
+        let mut operation = ValidationStatusOperation::new(None, record.clone());
         assert!(matches!(
             operation.first(),
             Ok(Next::Call(IoCall::Child(_)))
@@ -385,18 +367,24 @@ fn keys_status_digest() {
         stale.stale_reason.as_deref(),
         Some("dataset_revision_changed")
     );
-    let Ok(Next::Done(merged)) = run(
-        status_of(Some([9; 32]), Ulid::from_parts(1, 3)),
-        Some(raw_state([9; 32])),
-    ) else {
-        panic!("expected the status");
-    };
-    assert_eq!(merged.state, ProfileValidationState::NotProfiled);
+    // The status of a row from before names the digest of the older text that the row held.
+    let mut older = raw_state([8; 32]);
+    older.revision.as_mut().unwrap().merged = Some(MetadataMergedRevision {
+        jsonld: "{}".to_string(),
+        findings: 1,
+    });
+    for state in [raw_state([9; 32]), older] {
+        let judged = status_of(Some([9; 32]), Ulid::from_parts(1, 3));
+        let Ok(Next::Done(merged)) = run(judged, Some(state)) else {
+            panic!("expected the status");
+        };
+        assert_eq!(merged.state, ProfileValidationState::NotProfiled);
+    }
 }
 
 #[test]
 fn missing_status_stale() {
-    let mut operation = ValidationStatusOperation::new(digest_record());
+    let mut operation = ValidationStatusOperation::new(None, digest_record());
     operation.first().unwrap();
     let Ok(Next::Done(status)) = operation
         .next(child(Ok::<Option<ProfileValidationStatus>, MetadataError>(
@@ -411,6 +399,37 @@ fn missing_status_stale() {
     );
 }
 
+// A create without a Profile stores no status: the node that accepted it reads it from the
+// event, and any other node still has none.
+#[test]
+fn create_tells_status() {
+    let event = crate::testing::metadata_event(Ulid::from_parts(1, 1), 5);
+    let document_id = event.record.document_id;
+    let read = |local_node: Option<NodeId>| {
+        let mut stored = StoredStatusOperation::new(document_id, local_node);
+        let status = read_row(
+            VALIDATION_STATUS_KEYSPACE,
+            profile_validation_key(document_id),
+        );
+        assert_eq!(stored.first(), Ok(Next::Call(status)));
+        match stored.next(IoResult::Values(vec![None])) {
+            Ok(Next::Call(call)) => {
+                let create = read_row(EVENT_LOG_KEYSPACE, create_event_key(document_id));
+                assert_eq!(call, create);
+                let row = postcard::to_allocvec(&event).unwrap();
+                stored.next(IoResult::Values(vec![Some(row.into())]))
+            }
+            turn => turn,
+        }
+    };
+    let accepted = unprofiled_create(&event);
+    assert_eq!(accepted.validated_at_ms, Some(event.occurred_at_ms));
+    assert_eq!(read(Some(event.node_id)), Ok(Next::Done(Some(accepted))));
+    let other = iroh::SecretKey::from_bytes(&[42; 32]).public();
+    assert_eq!(read(Some(other)), Ok(Next::Done(None)));
+    assert_eq!(read(None), Ok(Next::Done(None)));
+}
+
 #[test]
 fn profile_ages_status() {
     let record = digest_record();
@@ -420,7 +439,7 @@ fn profile_ages_status() {
     stored.profile_id = Some(profile_id);
     stored.profile_revision = Some(Ulid::from_parts(9, 9).to_string());
     let run = |profile: Result<Option<MetadataRegistryRecord>, StorageReadError>| {
-        let mut operation = ValidationStatusOperation::new(record.clone());
+        let mut operation = ValidationStatusOperation::new(None, record.clone());
         operation.first().unwrap();
         operation
             .next(child(Ok::<_, MetadataError>(Some(stored.clone()))))
@@ -471,6 +490,43 @@ fn untagged_checks_structure() {
     // A render skips the structural pass of an untagged crate.
     let mut render = ProfileAssessOperation::render(None, Ulid::nil(), Ulid::nil(), jsonld);
     assert!(matches!(render.first(), Ok(Next::Done(_))));
+}
+
+// A root the create read before leads to the same check or refusal as a fresh parse.
+#[test]
+fn known_root_agrees() {
+    let mut two_tags: serde_json::Value =
+        serde_json::from_str(&crate_with_tag(Some(CRATE_PROFILE_IRI))).unwrap();
+    two_tags["@graph"][1]["conformsTo"] = serde_json::json!([
+        {"@id": CRATE_PROFILE_IRI},
+        {"@id": "https://example.test/other-profile"}
+    ]);
+    let crates = [
+        crate_with_tag(None),
+        crate_with_tag(Some(CRATE_PROFILE_IRI)),
+        crate_with_tag(Some("https://example.test/unknown-profile")),
+        two_tags.to_string(),
+        r#"{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": []}"#.to_string(),
+        "{".to_string(),
+    ];
+    let mut answers = Vec::new();
+    for jsonld in crates {
+        let root = CrateRoot::read(&jsonld).ok();
+        let write = ProfileAssessOperation::write(None, Ulid::nil(), Ulid::nil(), jsonld);
+        let known = ProfileAssessOperation {
+            root,
+            jsonld: write.jsonld.clone(),
+            ..ProfileAssessOperation::write(None, Ulid::nil(), Ulid::nil(), String::new())
+        };
+        let [fresh, known] = [write, known].map(|mut write| format!("{:?}", write.first()));
+        assert_eq!(fresh, known);
+        answers.push(fresh);
+    }
+    let refused = answers.iter().map(|answer| answer.starts_with("Err"));
+    assert_eq!(
+        Vec::from_iter(refused),
+        [false, false, true, true, true, true]
+    );
 }
 
 #[test]
@@ -608,7 +664,6 @@ fn revalidate_fences_revision() {
     status.dataset_digest = Some([9; 32]);
     let commit = || RevalidateCommitOperation {
         document_id: record.document_id,
-        merged: None,
         digest: Some([9; 32]),
         status: status.clone(),
         stage: CommitStage::Fence,
@@ -663,8 +718,7 @@ fn spec_tags_ignored() {
             ]
         })
         .to_string();
-        let (data, root) = data_graph(&document).unwrap();
-        assert!(profile_tags(&data, &root).is_empty());
+        assert!(CrateRoot::read(&document).unwrap().tags.is_empty());
     }
 }
 
@@ -672,9 +726,9 @@ fn spec_tags_ignored() {
 fn builtin_tag_resolves() {
     // The built-in Profile must survive the specification-marker filter.
     let document = crate_with_tag(Some(CRATE_PROFILE_IRI));
-    let (data, root) = data_graph(&document).unwrap();
+    let root = CrateRoot::read(&document).unwrap();
     assert_eq!(
-        single_profile_tag(&data, &root).unwrap().as_deref(),
+        single_profile_tag(root.tags).unwrap().as_deref(),
         Some(CRATE_PROFILE_IRI)
     );
     assert!(builtin_shapes(CRATE_PROFILE_IRI).is_some());

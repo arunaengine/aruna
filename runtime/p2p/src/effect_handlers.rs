@@ -234,9 +234,10 @@ pub async fn handle_net_effect(ctx: &NetEffectContext, effect: NetEffect) -> Net
                 documents,
                 peers,
                 expected,
+                rows,
             } => NetEvent::DocumentSync(
                 document_sync
-                    .publish_expecting(documents, peers, expected)
+                    .publish_expecting(documents, peers, expected, rows)
                     .await,
             ),
             aruna_core::document::DocumentEffect::SyncDocument { topic, peers } => {
@@ -245,10 +246,17 @@ pub async fn handle_net_effect(ctx: &NetEffectContext, effect: NetEffect) -> Net
             aruna_core::document::DocumentEffect::SyncDocuments { topics, peers } => {
                 NetEvent::DocumentSync(document_sync.sync_documents_event(topics, peers).await)
             }
+            aruna_core::document::DocumentEffect::DeliverDocuments { topics, peers } => {
+                NetEvent::DocumentSync(document_sync.deliver_documents(topics, peers).await)
+            }
             aruna_core::document::DocumentEffect::ReconcileBatch {
                 topic,
                 stored_cursor,
-            } => NetEvent::DocumentSync(document_sync.reconcile_batch_event(topic, stored_cursor)),
+            } => NetEvent::DocumentSync(
+                document_sync
+                    .reconcile_batch_event(topic, stored_cursor)
+                    .await,
+            ),
             aruna_core::document::DocumentEffect::OverflowPage {
                 topic,
                 start,

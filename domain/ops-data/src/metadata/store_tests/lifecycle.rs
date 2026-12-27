@@ -27,7 +27,7 @@ async fn tombstone_blocks_apply() {
         metadata_dir.path(),
         node_id_seed(3),
         None,
-        None,
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default()
             .with_search_storage(aruna_rdf_graph::MetadataSearchStorage::Memory),
     )

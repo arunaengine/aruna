@@ -18,7 +18,7 @@ use aruna_core::metadata::protocol::{
     METADATA_IO_TIMEOUT, MetadataReadError, MetadataTransportMessage, encode_message, peer_call,
     peer_reply,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::plan_target_placement;
 use aruna_core::placement::resolver::PlacementResolutionContext;
 use aruna_core::realm_vault::{RealmSealed, RealmSecretRef, RealmVaultError, RealmVaultRecord};
@@ -65,6 +65,11 @@ type SecretNext = Result<Next<BTreeMap<String, Secret>>, JobError>;
 impl Operation for ReleaseVaultSecrets {
     type Output = BTreeMap<String, Secret>;
     type Error = JobError;
+
+    /// The audit row must be stored before the value is opened.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn seed(&mut self, entropy: u128) {
         self.ids = IdMint::new(entropy);

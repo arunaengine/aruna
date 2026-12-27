@@ -16,7 +16,7 @@ use crate::device::replica::{
     TrackCreatedOperation,
 };
 use crate::device::replica_store::{
-    cache_budget, cache_usage, delete_replica, read_replica, store_replica,
+    cache_budget, cache_usage, read_replica, release_replica, reserve_replica,
 };
 use aruna_core::structs::identity::realm::NodeRealm;
 
@@ -28,17 +28,24 @@ fn replica_of(result: IoResult) -> Result<Option<ReplicaRecord>, IoError> {
     result.child::<Option<ReplicaRecord>, IoError>()?
 }
 
-fn written(result: IoResult) -> Result<bool, IoError> {
-    Ok(result.child::<(), IoError>()?.is_ok())
+/// Whether the reservation went in; a failed one counts as kept by someone else.
+fn reserved(result: IoResult) -> Result<bool, IoError> {
+    Ok(result.child::<bool, IoError>()?.unwrap_or_default())
+}
+
+/// Whether the realm never filled the row, after a stop for example.
+fn is_unfilled(replica: &ReplicaRecord) -> bool {
+    replica.origin == ReplicaOrigin::Realm && replica.record.is_none()
 }
 
 /// What the pending call of a selection answers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SelectStep {
     Read,
-    Mark,
     Refreshed,
     Reserve,
+    /// The row that was there already, now selected.
+    Kept,
     Filled,
     Final,
     Undo,
@@ -51,15 +58,19 @@ pub struct SelectDocumentOperation {
     ids: NodeRealm,
     document_id: Ulid,
     step: SelectStep,
+    /// The empty row that the realm fills, or that goes again.
+    reserved: ReplicaRecord,
     failure: Option<SelectionError>,
 }
 
 /// The selection of one document; see [`SelectDocumentOperation`].
 pub fn select_document(ids: NodeRealm, document_id: Ulid) -> SelectDocumentOperation {
+    let (group_id, path) = (GroupId::nil(), String::new());
     SelectDocumentOperation {
         ids,
         document_id,
         step: SelectStep::Read,
+        reserved: ReplicaRecord::new(document_id, group_id, path, ReplicaOrigin::Realm),
         failure: None,
     }
 }
@@ -72,34 +83,30 @@ impl SelectDocumentOperation {
         Ok(Next::Call(refresh_call(self.ids, self.document_id)))
     }
 
-    fn read_final(&mut self) -> Selecting {
-        self.step = SelectStep::Final;
+    fn read(&mut self, then: SelectStep) -> Selecting {
+        self.step = then;
         Ok(Next::Call(IoCall::child(read_replica(self.document_id))))
     }
 
     /// The row goes in first because the refresh fills it from the holder's answer; a refresh
     /// that brings nothing leaves no half-selected document.
     fn reserve(&mut self) -> Selecting {
-        let provisional = ReplicaRecord::new(
-            self.document_id,
-            GroupId::nil(),
-            String::new(),
-            ReplicaOrigin::Realm,
-        );
         self.step = SelectStep::Reserve;
-        Ok(Next::Call(IoCall::child(store_replica(&provisional))))
+        let reserve = reserve_replica(&self.reserved);
+        Ok(Next::Call(IoCall::child(reserve)))
     }
 
     fn filled(&mut self, outcome: RefreshOutcome) -> Selecting {
         let failure = match outcome {
-            RefreshOutcome::Installed => return self.read_final(),
+            RefreshOutcome::Installed => return self.read(SelectStep::Final),
             RefreshOutcome::Refused(SyncRefusal::NotFound) => SelectionError::NotFound,
             RefreshOutcome::Refused(refusal) => SelectionError::Refused(refusal_reason(&refusal)),
             RefreshOutcome::Unreachable => SelectionError::Unavailable,
         };
         self.failure = Some(failure);
         self.step = SelectStep::Undo;
-        Ok(Next::Call(IoCall::child(delete_replica(self.document_id))))
+        let release = release_replica(&self.reserved);
+        Ok(Next::Call(IoCall::child(release)))
     }
 }
 
@@ -113,34 +120,33 @@ impl Operation for SelectDocumentOperation {
 
     fn next(&mut self, result: IoResult) -> Selecting {
         match self.step {
-            SelectStep::Read => match replica_of(result)? {
-                Some(mut replica) if !replica.selected => {
-                    replica.selected = true;
-                    self.step = SelectStep::Mark;
-                    Ok(Next::Call(IoCall::child(store_replica(&replica))))
+            SelectStep::Read | SelectStep::Kept => match replica_of(result)? {
+                Some(replica) if replica.selected && is_unfilled(&replica) => {
+                    self.reserved = replica;
+                    self.refresh(SelectStep::Filled)
                 }
-                Some(_) => self.refresh(SelectStep::Refreshed),
-                None => self.reserve(),
+                Some(replica) if replica.selected => self.refresh(SelectStep::Refreshed),
+                // The owner took the selection back meanwhile.
+                _ if self.step == SelectStep::Kept => Err(SelectionError::Unavailable),
+                _ => self.reserve(),
             },
-            SelectStep::Mark => {
-                written(result)?;
-                self.refresh(SelectStep::Refreshed)
-            }
             SelectStep::Refreshed => {
                 result.child::<RefreshOutcome, IoError>()??;
-                self.read_final()
+                self.read(SelectStep::Final)
             }
-            SelectStep::Reserve => match written(result)? {
-                true => self.refresh(SelectStep::Filled),
-                false => Err(SelectionError::Unavailable),
+            SelectStep::Reserve => match result.child::<bool, IoError>()? {
+                Ok(true) => self.refresh(SelectStep::Filled),
+                Ok(false) => self.read(SelectStep::Kept),
+                Err(_) => Err(SelectionError::Unavailable),
             },
             SelectStep::Filled => self.filled(result.child::<RefreshOutcome, IoError>()??),
             SelectStep::Final => {
-                let replica = replica_of(result)?.ok_or(SelectionError::Unavailable)?;
-                Ok(Next::Done(replica))
+                let kept = |replica: &ReplicaRecord| replica.selected && !is_unfilled(replica);
+                let replica = replica_of(result)?.filter(kept);
+                Ok(Next::Done(replica.ok_or(SelectionError::Unavailable)?))
             }
             SelectStep::Undo => {
-                written(result)?;
+                reserved(result)?;
                 Err(self.failure.take().ok_or(IoError::Unfinished)?)
             }
         }
@@ -207,7 +213,7 @@ impl KeepReadOperation {
         self.refresh(KeepStep::Stale)
     }
 
-    fn reserve(&mut self) -> Result<Next<()>, IoError> {
+    fn provisional(&self) -> ReplicaRecord {
         let mut provisional = ReplicaRecord::new(
             self.record.document_id,
             self.record.group_id,
@@ -215,8 +221,13 @@ impl KeepReadOperation {
             ReplicaOrigin::Realm,
         );
         provisional.selected = false;
+        provisional
+    }
+
+    fn reserve(&mut self) -> Result<Next<()>, IoError> {
         self.step = KeepStep::Reserve;
-        Ok(Next::Call(IoCall::child(store_replica(&provisional))))
+        let reserve = reserve_replica(&self.provisional());
+        Ok(Next::Call(IoCall::child(reserve)))
     }
 }
 
@@ -245,7 +256,7 @@ impl Operation for KeepReadOperation {
                 Ok(used) if used < self.budget => self.reserve(),
                 _ => Ok(Next::Done(())),
             },
-            KeepStep::Reserve => match written(result)? {
+            KeepStep::Reserve => match reserved(result)? {
                 true => self.refresh(KeepStep::Fill),
                 false => Ok(Next::Done(())),
             },
@@ -254,11 +265,11 @@ impl Operation for KeepReadOperation {
                     return Ok(Next::Done(()));
                 }
                 self.step = KeepStep::Undo;
-                let delete = delete_replica(self.record.document_id);
-                Ok(Next::Call(IoCall::child(delete)))
+                let release = release_replica(&self.provisional());
+                Ok(Next::Call(IoCall::child(release)))
             }
             KeepStep::Undo => {
-                written(result)?;
+                reserved(result)?;
                 Ok(Next::Done(()))
             }
         }

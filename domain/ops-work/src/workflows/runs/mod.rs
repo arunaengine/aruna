@@ -160,6 +160,8 @@ pub enum RunChange {
         file: RunFile,
         origin: Option<RunOrigin>,
     },
+    /// The id the run's crate is published under; the first one stays.
+    CrateId(Ulid),
     /// How the publication of the run's crate ended, and its document once published.
     Provenance {
         status: String,
@@ -379,12 +381,22 @@ fn change_run(
             record.parent_job_id = Some(job_id);
             Ok(())
         }
+        RunChange::CrateId(document_id) => {
+            // A publication that ended meanwhile, as a failed one, makes no document any more.
+            if record.provenance_status.is_none() {
+                record.provenance_document_id.get_or_insert(document_id);
+            }
+            Ok(())
+        }
         RunChange::Provenance {
             status,
             document_id,
         } => {
-            record.provenance_status = Some(status);
-            record.provenance_document_id = document_id.or(record.provenance_document_id);
+            // The end of a run and its cancel may both publish; a written crate stays written.
+            if record.provenance_status.as_deref() != Some(provenance::status::WRITTEN) {
+                record.provenance_status = Some(status);
+                record.provenance_document_id = document_id;
+            }
             Ok(())
         }
         RunChange::Tools(tools) => {

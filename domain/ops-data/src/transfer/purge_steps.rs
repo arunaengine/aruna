@@ -18,8 +18,8 @@ use aruna_core::keyspaces::{
     RANGE_ACCOUNT_KEYSPACE, RANGE_COUNTER_KEYSPACE, RANGE_INDEX_KEYSPACE, SEARCH_FEED_KEYSPACE,
     SEARCH_INDEX_KEYSPACE, SOURCE_ROOT_KEYSPACE, UPLOAD_INVENTORY_KEYSPACE, VERSION_INDEX_KEYSPACE,
 };
-use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::rows::{read_row, values};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
+use aruna_core::rows::{HeldChange, read_row, values};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{BackendLocation, BucketInfo, HiddenBlobKey};
 use aruna_core::structs::storage::distribution::DistributionBinding;
@@ -135,6 +135,11 @@ impl Operation for DeleteRowsOperation {
     type Output = ();
     type Error = PurgeError;
 
+    /// Only a marker under a malformed key goes here.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, PurgeError> {
         Ok(Next::Call(delete_call(std::mem::take(&mut self.deletes))))
     }
@@ -156,6 +161,11 @@ pub(super) struct ClearPrefixOperation {
 impl Operation for ClearPrefixOperation {
     type Output = ();
     type Error = PurgeError;
+
+    /// A page is read again until none is left, so rows written meanwhile go too.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, PurgeError> {
         Ok(self.page())
@@ -491,6 +501,11 @@ impl Operation for PurgeRangeOperation {
     type Output = (Purged, usize);
     type Error = PurgeError;
 
+    /// The cursor row belongs to the purge alone, and each step rechecks what it deletes.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }
@@ -788,6 +803,11 @@ impl Operation for DropResumeOperation {
     type Output = ();
     type Error = PurgeError;
 
+    /// The transfer ended, so nothing keeps rows to resume it any more.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Result<Next<()>, PurgeError> {
         let key = jobs_key(self.transfer_id);
         Ok(Next::Call(read_row(NODE_STATE_KEYSPACE, key)))
@@ -874,6 +894,16 @@ enum ClearState {
 impl Operation for ClearSetOperation {
     type Output = (Purged, usize);
     type Error = PurgeError;
+
+    /// No admission binds the bucket to the set again while its rows go.
+    fn hold_scope(&self) -> Option<HoldScope> {
+        Some(HoldScope::DistributionSet(self.set_id))
+    }
+
+    /// The hold keeps the checked binding until the page is deleted.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> ClearNext {
         Ok(Next::Call(read_row(
@@ -1092,7 +1122,9 @@ impl Operation for DropAttachmentOperation {
             return Ok(Next::Done(()));
         }
         if let Some(location) = self.location.take() {
-            result.done()?;
+            if !result.child::<bool, IoError>()?.map_err(fault)? {
+                return self.first();
+            }
             self.deleted = true;
             return Ok(Next::Call(IoCall::child(DropCopyOperation::new(location))));
         }
@@ -1101,8 +1133,13 @@ impl Operation for DropAttachmentOperation {
         };
         let attachment = Attachment::from_bytes(&stored).map_err(fault)?;
         self.location = Some(attachment.location);
-        let row = (ATTACHMENT_KEYSPACE, self.key.clone().into());
-        Ok(Next::Call(delete_call(vec![row])))
+        let key: Key = self.key.clone().into();
+        let change = HeldChange {
+            held: vec![(ATTACHMENT_KEYSPACE, key.clone(), Some(stored))],
+            deletes: vec![(ATTACHMENT_KEYSPACE, key)],
+            ..HeldChange::default()
+        };
+        Ok(Next::Call(change.into_call()))
     }
 }
 

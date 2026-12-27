@@ -21,8 +21,8 @@ use super::fanout_types::{
     MetadataFanoutOperation, MetadataFanoutScope, MetadataFanoutStats, fanout_bearer,
 };
 use super::node_fanout::{
-    FanoutParts, NodeCalls, NodeFanoutOperation, child_part, discovery_answer, discovery_call,
-    member_child, peer_answer, peer_request,
+    FanoutParts, NodeAsk, NodeCalls, NodeFanoutOperation, NodePart, child_part, discovery_answer,
+    discovery_call, member_child, peer_answer, peer_request,
 };
 use super::path_types::deduplicate_fanout_nodes;
 use super::search::{
@@ -432,10 +432,10 @@ impl ObjectCalls {
 impl NodeCalls for ObjectCalls {
     type Part = SearchNodePage;
 
-    fn local(&self, node: NodeId) -> Effect {
+    fn local(&self, ask: &NodeAsk) -> Effect {
         let input = SearchObjectsInput {
-            node_id: node,
-            start_after: self.start(node),
+            node_id: ask.node,
+            start_after: self.start(ask.node),
             ..self.input.clone()
         };
         let search = SearchObjectsOperation::new(input, self.ranged);
@@ -444,17 +444,17 @@ impl NodeCalls for ObjectCalls {
         }))
     }
 
-    fn remote(&self, node: NodeId, timeout: Duration) -> Effect {
+    fn remote(&self, ask: &NodeAsk, timeout: Duration) -> Effect {
         let message = MetadataTransportMessage::SearchObjects {
             auth_token: self.auth_token.clone(),
             query: self.input.query.clone(),
             key_match: self.input.key_match,
             bucket: self.input.bucket.clone(),
             limit: self.input.limit,
-            start_after: self.start(node),
+            start_after: self.start(ask.node),
             as_of: self.input.as_of,
         };
-        peer_request(node, &message, timeout)
+        peer_request(ask, &message, timeout)
     }
 
     fn read(
@@ -462,12 +462,14 @@ impl NodeCalls for ObjectCalls {
         node: NodeId,
         local: bool,
         event: Event,
-    ) -> Result<SearchNodePage, MetadataReadError> {
+    ) -> Result<NodePart<SearchNodePage>, MetadataReadError> {
         if local {
             return child_part::<SearchNodePage, SearchObjectsError>(event);
         }
         match peer_answer(node, event)? {
-            MetadataTransportMessage::ObjectSearchResults { result } => result,
+            (MetadataTransportMessage::ObjectSearchResults { result }, refused) => {
+                Ok((result?, refused))
+            }
             _ => Err(MetadataReadError::Unavailable),
         }
     }

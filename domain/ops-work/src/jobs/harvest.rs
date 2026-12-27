@@ -2,6 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::rows::HeldChange;
+use aruna_core::types::Value;
 use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
 
@@ -9,9 +11,9 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::PENDING_PROJECTION_KEYSPACE;
+use aruna_core::keyspaces::{HARVEST_PROVENANCE_KEYSPACE, PENDING_PROJECTION_KEYSPACE};
 use aruna_core::metadata::AuthToken;
-use aruna_core::operation::{HoldScope, Operation};
+use aruna_core::operation::{HoldScope, Operation, TransactionMode};
 use aruna_core::repository::remote::{
     NodeScope, RemoteAnswer, RemoteCall, RemoteFailure, StopReason,
 };
@@ -39,7 +41,7 @@ use crate::harvest::oai_pmh::parse::{
 use crate::harvest::oai_pmh::request::{format_window, identify_url, list_records_url};
 use crate::harvest::repository::{
     parse_provenance_read, parse_source_read, provenance_key, read_provenance_effect,
-    read_source_effect, write_provenance_effect, write_source_effect,
+    read_source_effect, write_source_effect,
 };
 use crate::harvest::target_path::{HARVEST_PATH_BYTES, normalize_target_prefix};
 use crate::jobs::metadata_class::{MetadataFailure, classify_metadata};
@@ -175,6 +177,11 @@ type Turn<T> = Result<Next<T>, HarvestFailure>;
 impl Operation for HarvestJobOperation {
     type Output = HarvestCounts;
     type Error = HarvestFailure;
+
+    /// Only harvests change the source row, and an earlier cursor just lists records again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
@@ -512,7 +519,7 @@ pub(crate) enum RecordApplied {
 }
 
 /// Applies one source record: its provenance decides, the metadata seam writes, and the
-/// provenance row records the outcome.
+/// provenance row records the outcome. A row that another harvest changed meanwhile fails it.
 #[derive(Debug, PartialEq)]
 pub(crate) struct ApplyRecordOperation {
     source: HarvestSource,
@@ -521,6 +528,8 @@ pub(crate) struct ApplyRecordOperation {
     record: OaiRecord,
     datestamp_ms: u64,
     row: Option<HarvestProvenance>,
+    /// The provenance row as it was read or last written.
+    seen: Option<Value>,
     now_ms: u64,
     access_started_ms: u64,
     step: ApplyStep,
@@ -553,10 +562,10 @@ impl Operation for ApplyRecordOperation {
     type Output = RecordApplied;
     type Error = HarvestFailure;
 
-    /// Two connectors with one namespace may bring the same record at once.
+    /// From the read of the provenance to its last write, also around the write of the document.
     fn hold_scope(&self) -> Option<HoldScope> {
-        let (source, identifier) = (&self.source, &self.record.header.identifier);
-        let key = provenance_key(source.group_id, &source.namespace, identifier);
+        let (group_id, namespace) = (self.source.group_id, &self.source.namespace);
+        let key = provenance_key(group_id, namespace, &self.record.header.identifier);
         let shard = blake3::hash(&key).as_bytes()[0] % 64;
         Some(HoldScope::HarvestRecord(shard))
     }
@@ -588,7 +597,11 @@ impl Operation for ApplyRecordOperation {
     fn next(&mut self, result: IoResult) -> ApplyTurn {
         match std::mem::replace(&mut self.step, ApplyStep::Provenance) {
             ApplyStep::Provenance => {
-                let existing = parse_provenance_read(result.event()?).map_err(read_failure)?;
+                let event = result.event()?;
+                if let Event::Storage(StorageEvent::ReadResult { value, .. }) = &event {
+                    self.seen = value.clone();
+                }
+                let existing = parse_provenance_read(event).map_err(read_failure)?;
                 self.decide(existing)
             }
             // A pending row before the create leaves a retry the same id, so a replay converges
@@ -610,7 +623,7 @@ impl Operation for ApplyRecordOperation {
                 self.write_row(ApplyStep::MintPending(document_id))
             }
             ApplyStep::MintPending(document_id) => {
-                expect_write(result.event()?)?;
+                row_stored(result)?;
                 self.create_access(document_id)
             }
             ApplyStep::CreateAccess(document_id) => {
@@ -715,7 +728,7 @@ impl Operation for ApplyRecordOperation {
                 self.write_row(ApplyStep::Final(RecordApplied::Tombstoned))
             }
             ApplyStep::Final(applied) => {
-                expect_write(result.event()?)?;
+                row_stored(result)?;
                 Ok(Next::Done(applied))
             }
         }
@@ -737,6 +750,7 @@ impl ApplyRecordOperation {
             record,
             datestamp_ms,
             row: None,
+            seen: None,
             now_ms: 0,
             access_started_ms: 0,
             step: ApplyStep::Provenance,
@@ -765,10 +779,18 @@ impl ApplyRecordOperation {
 
     fn write_row(&mut self, then: ApplyStep) -> ApplyTurn {
         let row = self.row()?.clone();
-        let effect = write_provenance_effect(&row, None)
-            .map_err(|error| permanent(format!("provenance encode: {error}")))?;
+        let value = row.to_bytes();
+        let value = value.map_err(|error| permanent(format!("provenance encode: {error}")))?;
+        let value = Value::from(value);
+        let key = provenance_key(row.group_id, &row.namespace, &row.source_record_id);
+        let space = HARVEST_PROVENANCE_KEYSPACE;
+        let change = HeldChange {
+            held: vec![(space, key.clone(), self.seen.replace(value.clone()))],
+            writes: vec![(space, key, value)],
+            ..HeldChange::default()
+        };
         self.step = then;
-        Ok(Next::Call(effect.into()))
+        Ok(Next::Call(change.into_call()))
     }
 
     fn finish_live(&mut self, document_id: Ulid, applied: RecordApplied) -> ApplyTurn {
@@ -1084,6 +1106,17 @@ fn class_failure(failure: MetadataFailure) -> HarvestFailure {
         MetadataFailure::Validation(violations) => permanent(format!(
             "harvest record rejected by validation: {violations:?}"
         )),
+    }
+}
+
+/// The provenance row went in only while it still held what this harvest had read.
+fn row_stored(result: IoResult) -> Result<(), HarvestFailure> {
+    match result
+        .child::<bool, IoError>()?
+        .map_err(HarvestFailure::from)?
+    {
+        true => Ok(()),
+        false => Err(retryable("another harvest changed the record")),
     }
 }
 

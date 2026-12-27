@@ -92,6 +92,7 @@ const QUEUES: &[&str] = &[
     "document_sync_outbox",
     "document_applied_sync",
     "sync_quarantine",
+    "admin_waiting_events",
     "notification_outbox",
     "notification_watch_outbox",
     "metadata_materialization_jobs",

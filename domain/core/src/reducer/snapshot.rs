@@ -4,15 +4,18 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{AdminApplyStatus, AdminAttributeVersion, AdminDocumentError, AdminDocumentState};
-use crate::admin_documents::{AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget};
+use crate::admin_documents::{
+    AdminDocumentDot, AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+};
 use crate::structs::identity::realm::RealmId;
 use crate::structs::storage::distribution::snapshot::{
     DistributionView, Installed, SignedSnapshot, forked, install,
 };
 use crate::structs::storage::distribution::validate::DistributionError;
+use std::collections::BTreeMap;
 use ulid::Ulid;
 
-const VIEW_PATH: &str = "distribution.view";
+pub(super) const VIEW_PATH: &str = "distribution.view";
 
 impl AdminDocumentState {
     /// Applies a distribution event without touching the clock or the applied event ids.
@@ -98,6 +101,39 @@ impl AdminDocumentState {
         };
         self.user_subject_ids.insert(VIEW_PATH.to_string(), version);
         Ok(AdminApplyStatus::Applied)
+    }
+
+    /// Keeps the highest snapshot of `states`, or two that contradict each other. They come in the
+    /// order of their numbers, so the order of the states does not matter.
+    pub(super) fn join_views(&mut self, states: &[Self]) {
+        let mut found = BTreeMap::new();
+        let views = states.iter().filter_map(|state| {
+            let version = state.user_subject_ids.get(VIEW_PATH)?;
+            Some((state.distribution_view()?, version.dot))
+        });
+        // A contradiction that one node recorded stays, whatever number the others have reached.
+        let kept = views.clone().filter(|(view, _)| view.conflicted());
+        let mut joined: Option<(DistributionView, AdminDocumentDot)> =
+            kept.min_by_key(|(_, dot)| *dot);
+        for (view, dot) in views {
+            for signed in std::iter::once(view.head).chain(view.conflict) {
+                let key = (signed.snapshot.number, signed.snapshot.digest());
+                found.entry(key).or_insert((signed, dot));
+            }
+        }
+        for (signed, dot) in found.into_values() {
+            let view = joined.as_ref().map(|(view, _)| view);
+            if let Ok(Installed::Changed(view)) = install(view, signed) {
+                joined = Some((*view, dot));
+            }
+        }
+        if let Some((view, dot)) = joined
+            && let Ok(bytes) = view.to_bytes()
+        {
+            let value = Some(hex::encode(bytes));
+            let version = AdminAttributeVersion { value, dot };
+            self.user_subject_ids.insert(VIEW_PATH.to_string(), version);
+        }
     }
 
     /// The highest valid snapshot of a distribution target and any equivocation evidence.

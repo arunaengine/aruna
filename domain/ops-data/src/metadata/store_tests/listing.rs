@@ -6,10 +6,11 @@ use super::auth::auth_storage;
 use super::effect::memory_handle;
 use super::lifecycle::registry_record;
 use super::*;
-use crate::metadata::api::list::GroupRecordsOperation;
+use crate::metadata::listing_page::{RecordPageOperation, RecordWalk};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
 use aruna_core::metadata::GraphLifecycleRecord;
+use aruna_core::metadata::api::MetadataListOrder;
 use aruna_runner::driver::drive;
 use byteview::ByteView;
 
@@ -63,12 +64,18 @@ async fn group_records_live() {
     store_entries(&storage, writes).await;
     let (_metadata_dir, handle) = memory_handle(storage);
 
-    let records = drive(GroupRecordsOperation::new(group_id), &handle)
+    let walk = RecordWalk {
+        group_id: Some(group_id),
+        order: MetadataListOrder::Created,
+        after: None,
+        pending: false,
+    };
+    let page = drive(RecordPageOperation::new(walk, 16), &handle)
         .await
         .expect("group listing succeeds");
 
     assert_eq!(
-        records
+        page.records
             .iter()
             .map(|record| record.document_id)
             .collect::<Vec<_>>(),

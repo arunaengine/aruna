@@ -16,7 +16,7 @@ use aruna_core::calls::IoCall;
 use aruna_ops_data::s3::object::head::{HeadObjectInput, HeadObjectOperation};
 use aruna_runner::driver::DriverContext;
 use aruna_test_harness::plugins::Fixture;
-use aruna_test_harness::plugins::ready_copy;
+use aruna_test_harness::plugins::{edit_config, ready_copy};
 
 /// The current version of the copy's source object `in/a.txt`.
 async fn source_version(ctx: &DriverContext) -> Ulid {
@@ -83,8 +83,8 @@ async fn sweep_awaits_work() {
 
     // Removing the install deletes its work rows, never its marks; a written version keeps its
     // mark for any later install.
-    let mut config = read_config(&blob, fixture.actor.realm_id).await.unwrap();
-    config.installs.clear();
+    edit_config(&fixture, |config| config.installs.clear()).await;
+    let config = read_config(&blob, fixture.actor.realm_id).await.unwrap();
     assert_eq!(retire_work(&blob, &config, 9).await.unwrap(), 1);
     assert_eq!(sweep_marks(&blob).await.unwrap(), 0);
     assert!(

@@ -251,20 +251,28 @@ pub fn map_location_error(error: GitError) -> ServerError {
 identity may read, an anonymous caller only public documents.
 
 **Behavior**
-- Answered from this node's eventually consistent registry view, so a just-accepted create can be
-  missing for a moment, and a document whose graph is not materialized yet is listed without its
-  RO-Crate summary.
-- Pagination is offset-based over the filtered, visibility-checked sequence, so a page is stable
-  only as far as concurrent metadata churn allows.
+- Merged from the nodes that hold the documents. Their registries are eventually consistent, so a
+  just-accepted create can be missing for a moment, and a document whose graph is not materialized
+  yet is listed without its RO-Crate summary.
+- `complete` is false when no holder of some documents answered, so documents may be missing.
+- `next_cursor` names where the next page starts. Pass it as `cursor` with the same filter and
+  order. Its time does not depend on how many documents come before. Without it the page was the
+  last one. A page can hold fewer documents than asked for, or none, and still name a next one,
+  because the server looks at a bounded number of documents per request.
+- `offset` skips visible documents and gets slower the larger it is.
 - `limit` and `offset` echo the values actually applied after clamping.
-- `total_estimate` is only present for browse-sized pages (an effective limit of 24 or more),
-  where it counts the documents visible to the caller across all pages of the same filter."#,
+- `total_estimate` is only present on a first page of 24 documents or more. It counts the
+  documents visible to the caller across all pages of the same filter, and is up to a few seconds
+  old when there are many. It is absent when the caller may read only a part of the private
+  documents of a group, when a path prefix matches many documents, or when the documents of a
+  node belong to more than 1,024 groups."#,
     params(
         ("group_id" = Option<String>, Query, description = "Optional group ULID filter. Restricts the listing to that group; omitted lists every group visible to the caller"),
         ("path_prefix" = Option<String>, Query, description = "Normalized metadata path prefix, for example profiles/. Matches the prefix itself and any path directly below it, never a partial path segment"),
         ("include" = Option<String>, Query, description = "Comma-separated includes. Currently supports summary, which adds a compact RO-Crate summary per document. Any other value is rejected with 400"),
         ("limit" = Option<usize>, Query, description = "Maximum documents to return. Default 50, clamped to 1..1000 for an authenticated caller and to 1..100 for an anonymous one"),
         ("offset" = Option<usize>, Query, description = "Number of filtered, visible documents to skip. Default 0"),
+        ("cursor" = Option<String>, Query, description = "The next_cursor of the page before, with the same filter and order. One of another order is rejected with 400"),
         ("order" = Option<String>, Query, description = "Page order: created (default, ascending document id) or recent (descending updated_at, tie-broken by descending document id). Any other value is rejected with 400")
     ),
     responses(
@@ -303,25 +311,27 @@ identity may read, an anonymous caller only public documents.
                             "limit": 50,
                             "offset": 0,
                             "total_returned": 1,
-                            "total_estimate": 1
+                            "total_estimate": 1,
+                            "complete": true
                         })
                     )
                 )
             )
         ),
-        (status = 400, description = "Group id that is not a ULID, unknown include value, or unknown order value", body = ErrorResponse)
+        (status = 400, description = "Group id that is not a ULID, unknown include value, unknown order value, or a cursor of another order", body = ErrorResponse)
     ),
     security((), ("bearer_auth" = []))
 )]
 pub async fn list_all_documents(
     State(state): State<Arc<ServerState>>,
     Extension(auth): Extension<Option<AuthContext>>,
+    Extension(bearer_token): Extension<Option<ValidatedBearer>>,
     Query(query): Query<ListMetadataQuery>,
 ) -> ServerResult<(StatusCode, Json<ListMetadataResponse>)> {
     let group_id = query.group_id.as_deref().map(parse_group_id).transpose()?;
     Ok((
         StatusCode::OK,
-        Json(run_document_list(&state, auth, query, group_id).await?),
+        Json(run_document_list(&state, (auth, bearer_token), query, group_id).await?),
     ))
 }
 
@@ -336,18 +346,22 @@ pub async fn list_all_documents(
 group their identity may read, an anonymous caller only public documents.
 
 **Behavior**
-- Answered from this node's eventually consistent registry view, so a just-accepted create can be
-  missing for a moment, and a document whose graph is not materialized yet is listed without its
-  RO-Crate summary.
-- Pagination is offset-based over the filtered, visibility-checked sequence, and `limit` and
-  `offset` echo the values actually applied after clamping.
-- `total_estimate` is only present for browse-sized pages (an effective limit of 24 or more)."#,
+- Merged from the nodes that hold the documents. Their registries are eventually consistent, so a
+  just-accepted create can be missing for a moment, and a document whose graph is not materialized
+  yet is listed without its RO-Crate summary.
+- `complete` is false when no holder of some documents answered, so documents may be missing.
+- `next_cursor` names where the next page starts. Pass it as `cursor` with the same filter and
+  order. A page can hold fewer documents than asked for, or none, and still name a next one.
+- `limit` and `offset` echo the values actually applied after clamping.
+- `total_estimate` is only present on a first page of 24 documents or more, and is absent when the
+  caller may read only a part of the private documents of the group."#,
     params(
         ("group_id" = String, Path, description = "Group ULID whose metadata documents are listed"),
         ("path_prefix" = Option<String>, Query, description = "Normalized metadata path prefix, for example profiles/. Matches the prefix itself and any path directly below it, never a partial path segment"),
         ("include" = Option<String>, Query, description = "Comma-separated includes. Currently supports summary, which adds a compact RO-Crate summary per document. Any other value is rejected with 400"),
         ("limit" = Option<usize>, Query, description = "Maximum documents to return. Default 50, clamped to 1..1000 for an authenticated caller and to 1..100 for an anonymous one"),
         ("offset" = Option<usize>, Query, description = "Number of filtered, visible documents to skip. Default 0"),
+        ("cursor" = Option<String>, Query, description = "The next_cursor of the page before, with the same filter and order. One of another order is rejected with 400"),
         ("order" = Option<String>, Query, description = "Page order: created (default, ascending document id) or recent (descending updated_at, tie-broken by descending document id). Any other value is rejected with 400")
     ),
     responses(
@@ -375,26 +389,28 @@ group their identity may read, an anonymous caller only public documents.
                             "limit": 50,
                             "offset": 0,
                             "total_returned": 1,
-                            "total_estimate": 1
+                            "total_estimate": 1,
+                            "complete": true
                         })
                     )
                 )
             )
         ),
-        (status = 400, description = "Group id that is not a ULID, unknown include value, or unknown order value", body = ErrorResponse)
+        (status = 400, description = "Group id that is not a ULID, unknown include value, unknown order value, or a cursor of another order", body = ErrorResponse)
     ),
     security((), ("bearer_auth" = []))
 )]
 pub async fn list_metadata_documents(
     State(state): State<Arc<ServerState>>,
     Extension(auth): Extension<Option<AuthContext>>,
+    Extension(bearer_token): Extension<Option<ValidatedBearer>>,
     Path(group_id): Path<String>,
     Query(query): Query<ListMetadataQuery>,
 ) -> ServerResult<(StatusCode, Json<ListMetadataResponse>)> {
     let group_id = parse_group_id(&group_id)?;
     Ok((
         StatusCode::OK,
-        Json(run_document_list(&state, auth, query, Some(group_id)).await?),
+        Json(run_document_list(&state, (auth, bearer_token), query, Some(group_id)).await?),
     ))
 }
 
@@ -409,8 +425,8 @@ pub async fn list_metadata_documents(
 anonymous caller resolves the winner among public documents only.
 
 **Behavior**
-- The winner and its conflicts are the ones reported consistently by every current replica of the
-  path's registry shards, under a bounded fan-out and a deadline of a few seconds.
+- The claims come from nodes that together hold every document of the group, under a deadline of
+  a few seconds, and every node picks the same winner among them.
 - A path whose only claims are invisible answers 404 rather than disclosing that it is taken."#,
     params(
         ("group_id" = String, Path, description = "Group ULID that owns the path"),
@@ -446,7 +462,7 @@ anonymous caller resolves the winner among public documents only.
         (status = 401, description = "A replica rejected the forwarded credential as unauthenticated", body = ErrorResponse),
         (status = 403, description = "A replica denied READ for this caller on the path's documents", body = ErrorResponse),
         (status = 404, description = "No claim for the path is visible to the caller, which is also the answer when the path is taken by claims the caller may not read", body = ErrorResponse),
-        (status = 503, description = "The current-replica path view is unavailable, divergent, or past the lookup deadline, so the lookup fails closed instead of answering from a partial view; retryable", body = ErrorResponse)
+        (status = 503, description = "No holder of some documents answered before the lookup deadline, so the lookup fails instead of answering from a partial view; retryable", body = ErrorResponse)
     ),
     security((), ("bearer_auth" = []))
 )]
@@ -547,20 +563,36 @@ pub async fn get_metadata_document(
     path = "/metadata/{document_id}",
     tag = "metadata/documents",
     summary = "Delete a metadata document",
-    description = r#"Deletes a metadata document and tombstones its RO-Crate graph.
+    description = r#"Deletes a metadata document as far as the answering holder knows its changes.
 
 **Authentication**: realm bearer token with WRITE on the document's permission path. A node that
 does not hold the document forwards the delete to a holder that re-runs that check under the
 caller's own token.
 
 **Behavior**
-- The delete itself is applied by the document's persistent-id authority.
-- Acceptance is durable but asynchronous: the graph tombstone, the removal from listings, search
-  and query results, and the pruning of remote replicas follow, so the document can still answer
-  reads for a short window."#,
+- Any holder of the document applies the delete. It covers every change that this holder had
+  accepted.
+- If another holder had accepted a create or edit that no delete covers, at most 7 days before or
+  after the delete, the document comes back with all its changes on every holder. The user who
+  deleted it gets a `dataset.kept` notification. After several deletes, each needs such a change.
+- Otherwise a change that no delete covers goes with the document, and its author gets a
+  `change.dropped` notification.
+- Until it comes back the document answers like a deleted one in reads, listings, search and queries, and
+  its persistent identifier answers 404.
+- Acceptance is durable but asynchronous: the other holders follow, so the document can still
+  answer reads for a short window.
+
+**Limits**
+- A draft that no server has accepted is no change and does not keep a document.
+- Only the server that accepted a save is certain to know it right after. A delete that another
+  server answers may not cover that save, and the document then comes back.
+- The 7 days are counted by the clocks of the servers that accepted the save and the delete. If one
+  of them is off by more than that, the document stays deleted and the author of the save is told.
+- Whoever operates a server of the realm can state a false time for its saves and deletes, and so
+  bring a document back or keep a delete from being overruled."#,
     params(("document_id" = String, Path, description = "Metadata document id, a structured document ULID as returned by create or list")),
     responses(
-        (status = 204, description = "Delete durably accepted; tombstoning, listing and query visibility, and replica pruning may still be catching up"),
+        (status = 204, description = "Delete durably accepted; other holders, listings and query visibility may still be catching up"),
         (status = 400, description = "Document id that is not a structured metadata id, or an unusable bearer forwarding carrier", body = ErrorResponse),
         (status = 401, description = "Missing or invalid bearer token, or a holder rejected the forwarded credential", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm, or WRITE is denied on the document", body = ErrorResponse),

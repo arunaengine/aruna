@@ -4,8 +4,8 @@
 
 use super::family::{JobFamilyId, JobRecordError, JobRecordKind};
 use super::identity::{
-    DUE_INDEX_PREFIX, JobExecutionClass, JobId, JobState, LEASE_INDEX_PREFIX, PRUNE_INDEX_PREFIX,
-    RECORD_KEY_PREFIX, RETENTION_MS,
+    DUE_INDEX_PREFIX, EXTERNAL_DUE_PREFIX, JobExecutionClass, JobId, JobState, LEASE_INDEX_PREFIX,
+    PRUNE_INDEX_PREFIX, RECORD_KEY_PREFIX, RETENTION_MS,
 };
 use super::input::{CapturedInput, ExportRoCrateResult, ImportRoCrateResult, JobPayload};
 use crate::errors::ConversionError;
@@ -666,6 +666,7 @@ pub struct JobRecord {
     pub payload: JobPayload,
     pub state: JobState,
     pub created_by: UserId,
+    #[serde(deserialize_with = "crate::id::stored_node")]
     pub owner_node_id: NodeId,
     pub created_at_ms: u64,
     pub started_at_ms: Option<u64>,
@@ -1001,6 +1002,11 @@ pub fn due_index_key(due_at_ms: u64, job_id: JobId) -> Key {
     schedule_index_key(DUE_INDEX_PREFIX, due_at_ms, job_id)
 }
 
+/// The due key of an external attempt.
+pub fn external_due_key(due_at_ms: u64, job_id: JobId) -> Key {
+    schedule_index_key(EXTERNAL_DUE_PREFIX, due_at_ms, job_id)
+}
+
 pub fn lease_index_key(lease_expires_ms: u64, job_id: JobId) -> Key {
     schedule_index_key(LEASE_INDEX_PREFIX, lease_expires_ms, job_id)
 }
@@ -1009,10 +1015,15 @@ pub fn job_prune_key(retention_expiry_ms: u64, job_id: JobId) -> Key {
     schedule_index_key(PRUNE_INDEX_PREFIX, retention_expiry_ms, job_id)
 }
 
-/// Extract `(timestamp_ms, job_id)` from a `due/`, `lease/`, or `prune/` schedule
-/// index key.
+/// Extract `(timestamp_ms, job_id)` from a `due/`, `due-external/`, `lease/`, or `prune/`
+/// schedule index key.
 pub fn parse_schedule_key(key: &[u8]) -> Result<(u64, JobId), ConversionError> {
-    for prefix in [DUE_INDEX_PREFIX, LEASE_INDEX_PREFIX, PRUNE_INDEX_PREFIX] {
+    for prefix in [
+        DUE_INDEX_PREFIX,
+        EXTERNAL_DUE_PREFIX,
+        LEASE_INDEX_PREFIX,
+        PRUNE_INDEX_PREFIX,
+    ] {
         if let Some(rest) = key.strip_prefix(prefix) {
             if rest.len() != 24 {
                 return Err(ConversionError::InvalidLength(format!(

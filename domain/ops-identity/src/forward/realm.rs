@@ -19,7 +19,7 @@ use aruna_core::id_mint::IdMint;
 use aruna_core::metadata::protocol::{
     MetadataTransportMessage, WriteAuthError, peer_call, peer_reply,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::holds_placement;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::PlacementRef;
@@ -259,6 +259,11 @@ impl Operation for ApplyRelayOperation {
     type Output = MetadataTransportMessage;
     type Error = IoError;
 
+    /// Only a new outbox entry is written here; its holders check the rights again.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn seed(&mut self, entropy: u128) {
         self.ids = IdMint::new(entropy);
     }
@@ -345,6 +350,7 @@ mod tests {
             origin_node_id: secret.public(),
             origin_seq: 1,
             observed: Default::default(),
+            known_clocks: Some(Default::default()),
             actor: Actor {
                 node_id: secret.public(),
                 user_id,

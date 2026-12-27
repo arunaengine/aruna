@@ -8,18 +8,23 @@ use super::driven::seal_link_token;
 use super::remote::{RemoteServer, remote};
 use super::*;
 use crate::job_calls::{complete_job, fail_job};
+use aruna_core::document_apply::registry::DocumentLifecyclePlan;
 use aruna_core::job_request::SubmitJobError;
 use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
 use aruna_core::keyspaces::{LINK_QUEUE_KEYSPACE, LINK_SECRET_KEYSPACE, REPOSITORY_LINK_KEYSPACE};
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
+use aruna_core::metadata::{GraphLifecycleRecord, MetadataDeleteRecord, MetadataLifecycleRecord};
 use aruna_core::repository::link::{
     LinkFailure, LinkPatch, LinkQueueEntry, LinkRemote, LinkStatus, RepositoryLink, link_key,
 };
+use aruna_core::row_plan::PlanOperation;
+use aruna_core::storage_entries::lifecycle_revision_change;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
 use aruna_core::structs::secondary_id::{IdentifierOrigin, SecondaryIdKind};
 use aruna_core::time::unix_timestamp_millis;
 use aruna_ops_data::metadata::create_document::{CreateDocumentConfig, CreateDocumentOperation};
 use aruna_ops_data::metadata::delete_document::DeleteDocumentOperation;
+use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
 use aruna_ops_data::metadata::revision_read::RawViewOperation;
 use aruna_ops_data::metadata::update_document::{UpdateDocumentConfig, UpdateDocumentOperation};
 use aruna_ops_work::jobs::repository::links::{ChangeLinkOperation, LinkChange};
@@ -1028,6 +1033,58 @@ async fn cancelled_queue_settles() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Ends the dataset with a deletion of the old form, which nothing brings back.
+async fn delete_finally(fixture: &Fixture) -> Result<(), Box<dyn std::error::Error>> {
+    let read = DocumentRecordOperation::new(doc_id(1));
+    let record = drive(read, &fixture.context)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    let record = record.ok_or("no registry record")?;
+    let deleted_ms = record.updated_at_ms + 1;
+    let event = MetadataDeleteRecord {
+        event_id: ulid::Ulid::from_parts(deleted_ms, 1),
+        tombstone: GraphLifecycleRecord::deleted(
+            record.graph_iri.clone(),
+            record.realm_id,
+            record.group_id,
+            record.document_id,
+            deleted_ms,
+        ),
+        deleted_after_id: record.last_event_id,
+    };
+    let lifecycle = MetadataLifecycleRecord::Delete { event };
+    let change = lifecycle_revision_change(&lifecycle, fixture.actor.node_id, record.placement);
+    let plan = DocumentLifecyclePlan {
+        record: lifecycle,
+        change,
+    };
+    assert!(drive(PlanOperation::new(plan), &fixture.context).await?);
+    Ok(())
+}
+
+// A deleted dataset may return, so its link and the token stay, and nothing goes to the repository
+// while it is hidden.
+#[tokio::test]
+async fn hidden_keeps_link() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = build_fixture(false).await?;
+    let server = remote(LINK_TOKEN).await;
+    let link = Box::pin(linked(&fixture, &server.endpoint, LINK_TOKEN, false, None)).await?;
+    drive(
+        DeleteDocumentOperation::new(fixture.actor.clone(), fixture.group_id, doc_id(1)),
+        &fixture.context,
+    )
+    .await?;
+    process_prune_batch(fixture.context.as_ref()).await?;
+    due_now(&fixture, &link).await?;
+    drain(&fixture).await?;
+    assert_eq!(list_links(&fixture.context, doc_id(1)).await?.len(), 1);
+    assert!(has_row(&fixture, LINK_SECRET_KEYSPACE, &link).await);
+    assert!(has_row(&fixture, LINK_QUEUE_KEYSPACE, &link).await);
+    assert!(server.state.lock().unwrap().records.is_empty());
+    fixture.stop().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn deleted_dataset_unlinks() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = build_fixture(false).await?;
@@ -1043,11 +1100,7 @@ async fn deleted_dataset_unlinks() -> Result<(), Box<dyn std::error::Error>> {
             txn_id: None,
         })
         .await;
-    drive(
-        DeleteDocumentOperation::new(fixture.actor.clone(), fixture.group_id, doc_id(1)),
-        &fixture.context,
-    )
-    .await?;
+    delete_finally(&fixture).await?;
     replay_event_log(fixture.context.as_ref()).await?;
     process_prune_batch(fixture.context.as_ref()).await?;
     super::driven::queue_changes(&fixture.context).await?;
@@ -1101,11 +1154,7 @@ async fn paged_links_unlinked() -> Result<(), Box<dyn std::error::Error>> {
             txn_id: None,
         })
         .await;
-    drive(
-        DeleteDocumentOperation::new(fixture.actor.clone(), fixture.group_id, doc_id(1)),
-        &fixture.context,
-    )
-    .await?;
+    delete_finally(&fixture).await?;
     replay_event_log(fixture.context.as_ref()).await?;
     process_prune_batch(fixture.context.as_ref()).await?;
     super::driven::queue_changes(&fixture.context).await?;

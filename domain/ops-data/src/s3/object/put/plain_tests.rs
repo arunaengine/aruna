@@ -7,7 +7,7 @@ use super::*;
 
 use crate::s3::object::delete::DeleteIfMatch;
 use crate::s3::object::put::test::{asked, event, read_spaces, values, written};
-use aruna_core::calls::ChildOutcome;
+use aruna_core::calls::{ChildOutcome, IoError};
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, DELETE_TRAIL_KEYSPACE,
@@ -26,6 +26,7 @@ use aruna_core::structs::storage::routing::{
 };
 use aruna_core::structs::storage::usage::BucketDelta;
 use aruna_core::user::id::UserId;
+use aruna_runner::testing::child_changes;
 use std::collections::{BTreeSet, HashMap};
 use std::time::SystemTime;
 
@@ -945,18 +946,19 @@ fn taken_path_fails() {
     // Another upload took the free path first; nothing at the path is deleted.
     let taken = Event::blob(BlobEvent::Error(BlobError::PathTaken));
     let turn = operation.next(event(taken));
-    // The refused write moved no byte, so its intent goes first.
+    // The refused write moved no byte, so its intent goes first, in a transaction of its own.
     let id = operation.version_id.unwrap();
-    let Ok(Next::Call(IoCall::Delete(deletes))) = turn else {
+    let Ok(Next::Call(call)) = turn else {
         panic!("expected the intent delete, got {turn:?}")
     };
+    let deletes = child_changes(call, |_| None).deletes;
     // A free path may go to its tagged path on a backend without conditional writes.
     let keys = intent_keys(Ulid::from_bytes([4u8; 16]), "raw/x/one.csv", id, true);
     assert_eq!(keys.len(), 2);
     let found: Vec<_> = deletes.iter().map(|(_, key)| key.clone()).collect();
     assert_eq!(found, keys);
     // The write fails as taken only once the delete is on disk.
-    let turn = operation.next(IoResult::Done);
+    let turn = operation.next(IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(true))));
     assert!(matches!(turn, Ok(Next::Call(IoCall::Sync))));
     let turn = operation.next(IoResult::Done);
     assert_eq!(

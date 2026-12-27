@@ -196,6 +196,11 @@ impl Operation for ExpireResultsOperation {
     type Output = ExpiryOutcome;
     type Error = ResultExpiryError;
 
+    /// A child closes the intent first, and nothing changes a closed one.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Turn {
         Ok(Next::Call(IoCall::Page {
             space: RESULT_EXPIRY_KEYSPACE,

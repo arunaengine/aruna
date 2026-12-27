@@ -11,20 +11,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use aruna_core::telemetry::duration_ms;
-use fjall::{
-    AbstractTree, KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable,
-};
+use commonstorage::{Database, Keyspace};
 use tracing::{debug, warn};
 
 pub(crate) const DELETE_THRESHOLD: u64 = 5_000;
 pub(crate) const MIN_SCAN_BYTES: u64 = 1024 * 1024;
 pub(crate) const MAX_KEYSPACE_BYTES: u64 = 256 * 1024 * 1024;
-/// Least time between two compactions of one keyspace. Each flushes its memtable while every
+/// Least time between two compactions of one keyspace. Each writes out new rows while every
 /// commit waits, so a queue that deletes thousands of rows a second must not compact each time.
 pub(crate) const COMPACT_INTERVAL: Duration = Duration::from_secs(60);
-/// Key a checkpoint writes back unchanged, or removes while it is absent.
-const CHECKPOINT: &[u8] = b"\xffcheckpoint";
-/// Journal count that calls for a sweep, about twice Fjall's own 512 MiB journal limit.
+/// Count of write log files that calls for a sweep, about 1 GiB in files of 64 MiB.
 pub(crate) const JOURNAL_LIMIT: usize = 16;
 /// Job name of a sweep, which no keyspace name matches.
 const SWEEP: &str = "journal sweep";
@@ -35,7 +31,7 @@ pub(crate) struct CompactionJob {
     /// When true (slow-scan trigger), skip running if no committed deletes remain tracked for
     /// the keyspace when the job starts.
     pub(crate) require_deletes: bool,
-    pub(crate) run: Box<dyn FnOnce() -> fjall::Result<()> + Send>,
+    pub(crate) run: Box<dyn FnOnce() -> commonstorage::Result<()> + Send>,
 }
 
 pub(crate) struct Compactor {
@@ -61,33 +57,15 @@ impl CompactorHandle {
         self.deleted.read().contains(key_space)
     }
 
-    pub(crate) fn submit_scan(
-        &self,
-        key_space: &str,
-        db: OptimisticTxDatabase,
-        keyspace: OptimisticTxKeyspace,
-    ) {
-        self.submit_job(key_space, 1, true, db, keyspace);
+    pub(crate) fn submit_scan(&self, key_space: &str, keyspace: Keyspace) {
+        self.submit_job(key_space, 1, true, keyspace);
     }
 
-    pub(crate) fn submit(
-        &self,
-        key_space: &str,
-        deletes: u64,
-        db: OptimisticTxDatabase,
-        keyspace: OptimisticTxKeyspace,
-    ) {
-        self.submit_job(key_space, deletes, false, db, keyspace);
+    pub(crate) fn submit(&self, key_space: &str, deletes: u64, keyspace: Keyspace) {
+        self.submit_job(key_space, deletes, false, keyspace);
     }
 
-    fn submit_job(
-        &self,
-        key_space: &str,
-        deletes: u64,
-        require_deletes: bool,
-        db: OptimisticTxDatabase,
-        keyspace: OptimisticTxKeyspace,
-    ) {
+    fn submit_job(&self, key_space: &str, deletes: u64, require_deletes: bool, keyspace: Keyspace) {
         let sender = self.sender.lock().clone();
         let Some(sender) = sender else {
             return;
@@ -106,10 +84,8 @@ impl CompactorHandle {
             deletes,
             require_deletes,
             run: Box::new(move || {
-                let inner: &fjall::Keyspace = keyspace.as_ref();
-                inner.rotate_memtable_and_wait()?;
-                inner.major_compact()?;
-                checkpoint(&db, &keyspace)
+                keyspace.compact()?;
+                keyspace.release_journal()
             }),
         };
         if sender.send(job).is_err() {
@@ -236,7 +212,7 @@ impl Compactor {
         }
     }
 
-    #[cfg(test)]
+    /// A compactor without a thread that drops all work, for a database that deletes in place.
     pub(crate) fn idle() -> Self {
         Self {
             sender: None,
@@ -278,18 +254,12 @@ impl Compactor {
 
     /// Hands a keyspace's compaction to the thread, which runs it once its interval allows; a
     /// compaction of the keyspace that has not started yet covers these deletes as well.
-    pub(crate) fn submit(
-        &mut self,
-        key_space: &str,
-        deletes: u64,
-        db: OptimisticTxDatabase,
-        keyspace: OptimisticTxKeyspace,
-    ) {
-        self.handle().submit(key_space, deletes, db, keyspace);
+    pub(crate) fn submit(&mut self, key_space: &str, deletes: u64, keyspace: Keyspace) {
+        self.handle().submit(key_space, deletes, keyspace);
     }
 
-    /// Checkpoints every keyspace without unflushed rows, since any of them may hold old journals.
-    pub(crate) fn sweep(&self, db: OptimisticTxDatabase) {
+    /// Lets the database drop write log files it no longer needs.
+    pub(crate) fn sweep(&self, db: Database) {
         let Some(sender) = self.sender.as_ref() else {
             return;
         };
@@ -300,18 +270,7 @@ impl Compactor {
             key_space: SWEEP.to_string(),
             deletes: 0,
             require_deletes: false,
-            run: Box::new(move || {
-                for name in db.list_keyspace_names() {
-                    let keyspace = db.keyspace(&name, KeyspaceCreateOptions::default)?;
-                    let inner = keyspace.inner();
-                    // Fjall flushes keyspaces with unflushed rows itself once journals grow.
-                    if inner.tree.active_memtable().is_empty() && inner.sealed_memtable_count() == 0
-                    {
-                        checkpoint(&db, &keyspace)?;
-                    }
-                }
-                Ok(())
-            }),
+            run: Box::new(move || db.trim_journal()),
         };
         if sender.send(job).is_err() {
             self.release(SWEEP);
@@ -338,20 +297,6 @@ impl Drop for Compactor {
     }
 }
 
-/// Flushes a write newer than every journal holding `keyspace`. Compaction can drop its newest
-/// rows, and Fjall keeps those journals until the keyspace has a table that new again.
-fn checkpoint(db: &OptimisticTxDatabase, keyspace: &OptimisticTxKeyspace) -> fjall::Result<()> {
-    let mut tx = db.write_tx()?;
-    // The read turns a concurrent write of the key into a conflict, so no row ever changes.
-    match tx.get(keyspace, CHECKPOINT)? {
-        Some(value) => tx.insert(keyspace, CHECKPOINT, value),
-        None => tx.remove(keyspace, CHECKPOINT),
-    }
-    // After a conflict the other write is newer still, so the flush covers it as well.
-    tx.commit()?.ok();
-    keyspace.inner().rotate_memtable().map(drop)
-}
-
 /// Whether `count` journals call for a sweep, and the count to remember. A further sweep waits
 /// for another limit of journals, so a pin no sweep clears is retried rarely.
 pub(crate) fn sweep_due(count: usize, swept: usize) -> (bool, usize) {
@@ -368,10 +313,10 @@ pub(crate) fn compactable(disk_space: u64) -> bool {
     disk_space <= MAX_KEYSPACE_BYTES
 }
 
-/// Whether a slow tombstone scan on a keyspace warrants major compaction: at least one flushed
-/// table and `MIN_SCAN_BYTES` on disk, bounded by `MAX_KEYSPACE_BYTES`.
-pub(crate) fn scan_compactable(disk_space: u64, tables: usize) -> bool {
-    tables > 0 && disk_space >= MIN_SCAN_BYTES && compactable(disk_space)
+/// Whether a slow scan over deleted rows of a keyspace warrants its compaction: at least
+/// `MIN_SCAN_BYTES` on disk, bounded by `MAX_KEYSPACE_BYTES`.
+pub(crate) fn scan_compactable(disk_space: u64) -> bool {
+    disk_space >= MIN_SCAN_BYTES && compactable(disk_space)
 }
 
 pub(crate) fn run_job(
@@ -427,6 +372,7 @@ mod tests {
         CompactionJob, Compactor, DELETE_THRESHOLD, JOURNAL_LIMIT, MAX_KEYSPACE_BYTES, SWEEP,
         Spacing, compactable, sweep_due,
     };
+    use commonstorage::{Error, ErrorKind};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -524,11 +470,10 @@ mod tests {
         assert!(compactable(0));
         assert!(compactable(MAX_KEYSPACE_BYTES));
         assert!(!compactable(MAX_KEYSPACE_BYTES + 1));
-        assert!(!super::scan_compactable(0, 0));
-        assert!(!super::scan_compactable(super::MIN_SCAN_BYTES, 0));
-        assert!(!super::scan_compactable(super::MIN_SCAN_BYTES - 1, 2));
-        assert!(super::scan_compactable(super::MIN_SCAN_BYTES, 1));
-        assert!(!super::scan_compactable(MAX_KEYSPACE_BYTES + 1, 2));
+        assert!(!super::scan_compactable(0));
+        assert!(!super::scan_compactable(super::MIN_SCAN_BYTES - 1));
+        assert!(super::scan_compactable(super::MIN_SCAN_BYTES));
+        assert!(!super::scan_compactable(MAX_KEYSPACE_BYTES + 1));
     }
 
     #[test]
@@ -561,7 +506,7 @@ mod tests {
                 key_space: "failing".to_string(),
                 deletes: DELETE_THRESHOLD,
                 require_deletes: false,
-                run: Box::new(|| Err(fjall::Error::Poisoned)),
+                run: Box::new(|| Err(Error::new(ErrorKind::Io, "no disk"))),
             })
             .expect("failing job is queued");
         sender

@@ -12,8 +12,9 @@ use aruna_core::effects::{CatchUpEffect, Effect, NetEffect};
 use aruna_core::events::{CatchUpEvent, Event, NetEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::COMPUTE_DEPARTURE_KEYSPACE;
-use aruna_core::node::state::{DISCARD_KEY, LAST_CONTACT_KEY};
+use aruna_core::node::state::{DISCARD_KEY, LAST_CONTACT_KEY, behind_rows, is_behind};
 use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::rows::values;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::task::{TaskEffect, TaskKey};
@@ -46,13 +47,16 @@ pub struct CatchUpOperation {
     local: NodeId,
     realm_id: RealmId,
     now_ms: u64,
-    /// The management nodes of the applied realm config, without this node.
+    /// The management nodes of the applied realm config, without this node. If a restored node
+    /// finds none, the other nodes that sync the config.
     management: Vec<NodeId>,
     /// Each counted round's target with the management node that answered it.
     targets: Vec<(NodeId, irokle::ActorClock)>,
     unanswered: Vec<NodeId>,
     /// An unfinished discard: the contact is refreshed only with the marker's deletion.
     marker: bool,
+    /// This node was restored and had no contact since.
+    behind: bool,
     step: CatchUpStep,
 }
 
@@ -85,13 +89,16 @@ impl Operation for CatchUpOperation {
 
     fn first(&mut self) -> CatchUpNext {
         let marker = (COMPUTE_DEPARTURE_KEYSPACE, Key::from(DISCARD_KEY));
-        Ok(Next::Call(IoCall::Read(vec![marker])))
+        let [restored, contact] = behind_rows();
+        Ok(Next::Call(IoCall::Read(vec![marker, restored, contact])))
     }
 
     fn next(&mut self, result: IoResult) -> CatchUpNext {
         match std::mem::replace(&mut self.step, CatchUpStep::Contact) {
             CatchUpStep::Marker => {
-                self.marker = result.value()?.is_some();
+                let [marker, restored, contact] = values::<3>(result)?;
+                self.marker = marker.is_some();
+                self.behind = is_behind(restored, contact);
                 match self.marker {
                     true => {
                         self.step = CatchUpStep::Held;
@@ -174,6 +181,7 @@ impl CatchUpOperation {
             targets: Vec::new(),
             unanswered: Vec::new(),
             marker: false,
+            behind: false,
             step: CatchUpStep::Marker,
         }
     }
@@ -197,9 +205,17 @@ impl CatchUpOperation {
         Ok(Next::Call(IoCall::child(read)))
     }
 
-    /// A management node without other management nodes counts through its own config.
+    /// A management node without other management nodes counts through its own config. A restored
+    /// one asks the other nodes first, since they hold what it changed after its backup.
     fn configured(&mut self, config: &RealmConfigDocument) -> CatchUpNext {
         self.management = catch_up_peers(config, self.local);
+        if self.behind && self.management.is_empty() {
+            let mut nodes = config.sync_eligible_nodes().unwrap_or_default();
+            if nodes.contains(&self.local) {
+                nodes.retain(|node_id| *node_id != self.local);
+                self.management = nodes;
+            }
+        }
         match self.management.is_empty() {
             true => self.contact(),
             false => self.round(0),

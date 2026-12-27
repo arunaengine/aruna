@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
 use aruna_core::effects::{Effect, EffectGroup, GroupForm, IterStart, StorageEffect};
@@ -11,6 +12,7 @@ use aruna_core::keyspaces::{
     DATA_LINK_KEYSPACE, DEAD_LETTER_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE,
 };
 use aruna_core::operation::{Operation, boxed_suboperation};
+use aruna_core::placement::cover::ShardSet;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::data::link::{
@@ -57,6 +59,7 @@ pub struct LinksLocalOperation {
     links: VecDeque<DataLink>,
     asked: Option<DataLink>,
     matches: BTreeMap<Ulid, Postings>,
+    shards: Option<Arc<ShardSet>>,
     cursors: BTreeMap<DataLink, Ulid>,
     cursor: Option<Ulid>,
     stage: LinkStage,
@@ -128,10 +131,17 @@ impl LinksLocalOperation {
             links,
             asked: None,
             matches: BTreeMap::new(),
+            shards: None,
             cursors: BTreeMap::new(),
             cursor,
             stage: LinkStage::Prefixes,
         }
+    }
+
+    /// Reads only the documents of `shards`.
+    pub fn within(mut self, shards: Option<ShardSet>) -> Self {
+        self.shards = shards.map(Arc::new);
+        self
     }
 
     fn seek_length(&mut self) -> Result<Next<LinkNodePage>, MetadataApiError> {
@@ -253,7 +263,7 @@ impl LinksLocalOperation {
         if ready.is_empty() {
             return self.after_describe(end);
         }
-        let (documents, call) = describe_all((self.realm_id, &self.auth), &mut ready);
+        let (documents, call) = describe_all((self.realm_id, &self.auth), &mut ready, &self.shards);
         self.stage = LinkStage::Describe(documents, end);
         Ok(Next::Call(call))
     }
@@ -305,6 +315,7 @@ pub struct SetPreviewOperation {
     rows: usize,
     last: Option<Vec<u8>>,
     matches: BTreeMap<Ulid, Postings>,
+    shards: Option<Arc<ShardSet>>,
     preview: SetPreviewPage,
     stage: PreviewStage,
 }
@@ -362,9 +373,16 @@ impl SetPreviewOperation {
             rows: 0,
             last: None,
             matches: BTreeMap::new(),
+            shards: None,
             preview: SetPreviewPage::default(),
             stage: PreviewStage::Ranges,
         }
+    }
+
+    /// Reads only the documents of `shards`.
+    pub fn within(mut self, shards: Option<ShardSet>) -> Self {
+        self.shards = shards.map(Arc::new);
+        self
     }
 
     fn next_range(&mut self) -> Result<Next<SetPreviewPage>, MetadataApiError> {
@@ -439,7 +457,8 @@ impl SetPreviewOperation {
             self.stage = PreviewStage::Status;
             return Ok(Next::Call(status_call(true)));
         }
-        let (documents, call) = describe_all((self.realm_id, &self.auth), &mut self.matches);
+        let (documents, call) =
+            describe_all((self.realm_id, &self.auth), &mut self.matches, &self.shards);
         self.stage = PreviewStage::Describe(documents);
         Ok(Next::Call(call))
     }
@@ -448,7 +467,7 @@ impl SetPreviewOperation {
 /// What one matched document adds to a page.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Described {
-    /// Deleted, or only older postings of the document matched.
+    /// Deleted, in another shard than those asked for, or only older postings of it matched.
     Skipped,
     /// The caller may not read it.
     Hidden,
@@ -463,6 +482,7 @@ pub(crate) struct DescribeOperation {
     auth: Option<AuthContext>,
     document_id: Ulid,
     postings: Postings,
+    shards: Option<Arc<ShardSet>>,
     stage: DescribeStage,
 }
 
@@ -493,7 +513,9 @@ impl Operation for DescribeOperation {
                 };
                 self.postings
                     .retain(|(_, posting)| posting.cursor == record.last_event_id);
-                if self.postings.is_empty() {
+                let shards = self.shards.as_ref();
+                let asked = shards.is_none_or(|shards| shards.contains(&record.placement));
+                if self.postings.is_empty() || !asked {
                     return Ok(Next::Done(Described::Skipped));
                 }
                 let readable =
@@ -568,6 +590,7 @@ impl PrefixWalk {
 fn describe_all(
     (realm_id, auth): (RealmId, &Option<AuthContext>),
     matches: &mut BTreeMap<Ulid, Postings>,
+    shards: &Option<Arc<ShardSet>>,
 ) -> (Vec<Ulid>, IoCall) {
     let documents = matches.keys().copied().collect();
     let members = std::mem::take(matches)
@@ -578,6 +601,7 @@ fn describe_all(
                 auth: auth.clone(),
                 document_id,
                 postings,
+                shards: shards.clone(),
                 stage: DescribeStage::Record,
             })
         })

@@ -67,6 +67,11 @@ impl Operation for ProcessHiddenOperation {
     type Output = HiddenSweepOutcome;
     type Error = MigrationError;
 
+    /// Only the sweep timer writes the cursor, and a lost step repeats a page.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> Turn<HiddenSweepOutcome> {
         self.started_ms = self.clock_ms;
         let read = read_row(NODE_STATE_KEYSPACE, HIDDEN_CURSOR_KEY.to_vec());
@@ -307,6 +312,11 @@ struct DeleteRowOperation {
 impl Operation for DeleteRowOperation {
     type Output = ();
     type Error = MigrationError;
+
+    /// An upload id is never used again, so its row goes whatever it holds.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Turn<()> {
         let key = self.key.take().ok_or_else(|| failed("no cleanup row"))?;

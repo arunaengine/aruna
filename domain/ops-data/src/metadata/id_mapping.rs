@@ -10,21 +10,21 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::ID_MAPPING_KEYSPACE;
 use aruna_core::rows::read_row;
-use aruna_core::storage_entries::{shard_manifest_entry, sync_revision_entry};
+use aruna_core::storage_entries::shard_revision_entry;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::persistent_id::{
     PersistentIdMapping, PersistentIdRevision, persistent_id_change, persistent_id_key,
     persistent_id_target, secondary_index_entries,
 };
 use aruna_core::structs::placement::record::PlacementRef;
-use aruna_core::types::TxnId;
+use aruna_core::types::{Key, TxnId, Value};
 use byteview::ByteView;
 use thiserror::Error;
 use ulid::Ulid;
 
 use crate::metadata::create_document::resolve_metadata_id;
-use aruna_core::placement::fence::{admits, fence_read};
-use aruna_core::placement::resolve_shard_holders;
+use aruna_core::placement::fence::{admits, document_fence_read, fence_read};
+use aruna_core::placement::{resolve_shard_holders, retained_departing_holder};
 use aruna_ops_identity::sync::outbox::record::{new_identified_record, outbox_write_entry};
 
 #[derive(Debug, Error, PartialEq)]
@@ -97,10 +97,7 @@ pub fn mapping_answer(result: IoResult) -> Result<Option<PersistentIdMapping>, P
 /// The read of the mapping bucket's write fence, when the route resolved at a fenced generation.
 pub fn fence_call(route: &Option<MappingRoute>) -> Option<IoCall> {
     let route = route.as_ref().filter(|route| route.generation > 0)?;
-    Some(IoCall::Read(vec![fence_read(
-        &route.realm_id,
-        &route.placement,
-    )]))
+    Some(IoCall::Read(route.fences()))
 }
 
 /// Checks a [`fence_call`] answer: a bucket closed past the route's generation refuses writes.
@@ -108,8 +105,8 @@ pub fn fence_answer(
     route: &Option<MappingRoute>,
     result: IoResult,
 ) -> Result<(), PersistentIdError> {
-    let generation = route.as_ref().map_or(0, |route| route.generation);
-    match admits(result.value()?.as_ref(), generation) {
+    let closed = result.values()?;
+    match route.as_ref().is_none_or(|route| route.admits(&closed)) {
         true => Ok(()),
         false => Err(PersistentIdError::PlacementFenced),
     }
@@ -127,6 +124,24 @@ pub struct MappingRoute {
     /// Activation generation the mapping's bucket resolved at. `0` means the
     /// realm has no activation yet, so no transition can be in flight.
     pub generation: u64,
+    /// Whether `actor` left the bucket and has not reported its last change yet.
+    pub leaving: bool,
+}
+
+impl MappingRoute {
+    /// The fences a write reads. A node that leaves also reads the one it closes before its report,
+    /// since what it publishes behind the report counts nowhere.
+    pub fn fences(&self) -> Vec<(&'static str, Key)> {
+        let mut rows = vec![fence_read(&self.realm_id, &self.placement)];
+        rows.extend((self.leaving).then(|| document_fence_read(&self.realm_id, &self.placement)));
+        rows
+    }
+
+    /// Whether the read `fences` admit the write.
+    pub fn admits(&self, fences: &[Option<Value>]) -> bool {
+        fences.len() == 1 + usize::from(self.leaving)
+            && (fences.iter()).all(|value| admits(value.as_ref(), self.generation))
+    }
 }
 
 /// The route for a caller that already holds the realm config, such as the delete
@@ -144,6 +159,7 @@ pub fn mapping_route_for(
         peers: resolve_shard_holders(config, &placement),
         actor,
         generation: aruna_core::placement::fence::write_generation(config, &placement).unwrap_or(0),
+        leaving: retained_departing_holder(config, &placement, actor),
     })
 }
 
@@ -178,35 +194,15 @@ pub fn mapping_revision(
     }
 }
 
-/// Deletion transition shared with the document delete. It is composed into the
-/// transaction that removes the registry row; an absent mapping stays absent.
-pub fn tombstone_transition(
-    existing: Option<&PersistentIdMapping>,
-    route: &Option<MappingRoute>,
-    document_id: Ulid,
-    deleted_at_ms: u64,
-    (event_id, outbox_id): (Ulid, Ulid),
-) -> Result<Option<(PersistentIdMapping, Vec<TransitionEntry>)>, PersistentIdError> {
-    let Some(mapping) = existing else {
-        return Ok(None);
-    };
-    debug_assert_eq!(mapping.target, document_id);
-    let mut mapping = mapping.clone();
-    if !mapping.mark_tombstoned(mapping_revision(route, event_id, deleted_at_ms)) {
-        return Ok(None);
-    }
-    let writes = transition_entries(route, &mapping, outbox_id)?;
-    Ok(Some((mapping, writes)))
-}
-
 pub type TransitionEntry = (&'static str, ByteView, ByteView);
 
-/// Row, identifier index, sync sidecar, shard-manifest entry and outbox publish under
+/// Row, identifier index, revision in the shard manifest and outbox publish under
 /// `outbox_id`, so an accepted transition is either fully durable and replicated or not taken.
+/// Without an id nothing is published, since the event of the document's create brings it.
 pub fn transition_entries(
     route: &Option<MappingRoute>,
     mapping: &PersistentIdMapping,
-    outbox_id: Ulid,
+    outbox_id: Option<Ulid>,
 ) -> Result<Vec<TransitionEntry>, PersistentIdError> {
     let target = persistent_id_target(mapping.target);
     let mut writes = vec![(
@@ -217,13 +213,8 @@ pub fn transition_entries(
     writes.extend(secondary_index_entries(mapping));
     if let Some(route) = route {
         let change = persistent_id_change(mapping, route.placement);
-        writes.push(sync_revision_entry(&target, &change).map_err(PersistentIdError::Conversion)?);
-        if let Some(entry) =
-            shard_manifest_entry(&target, &change).map_err(PersistentIdError::Conversion)?
-        {
-            writes.push(entry);
-        }
-        if !route.peers.is_empty() {
+        writes.push(shard_revision_entry(&target, &change).map_err(PersistentIdError::Conversion)?);
+        if let Some(outbox_id) = outbox_id.filter(|_| !route.peers.is_empty()) {
             let record = new_identified_record(
                 outbox_id,
                 route.actor,

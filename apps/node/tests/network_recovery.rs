@@ -60,6 +60,21 @@ async fn metadata_query(base_url: &str, token: &str) -> TestResult<Value> {
     Ok(response.json().await?)
 }
 
+/// A search that asks every node of the realm, as each one knows only its own buckets.
+async fn bucket_query(base_url: &str, token: &str) -> TestResult<Value> {
+    let response = reqwest::Client::new()
+        .get(format!("{base_url}/api/v1/search/buckets"))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    if response.status() != StatusCode::OK {
+        return Err(
+            std::io::Error::other(format!("bucket search returned {}", response.status())).into(),
+        );
+    }
+    Ok(response.json().await?)
+}
+
 fn metadata_counts(
     seed: &shared::SeedNode,
     peer: iroh::PublicKey,
@@ -105,7 +120,7 @@ async fn outage_query(
     before: &aruna_p2p::connection_pool::PoolCounts,
 ) -> TestResult<(Value, aruna_p2p::connection_pool::PoolCounts)> {
     for _ in 0..6 {
-        let query = metadata_query(&seed.base_url, token).await?;
+        let query = bucket_query(&seed.base_url, token).await?;
         if let Some(counts) = handled(seed, peer, before, Duration::from_secs(10)).await? {
             return Ok((query, counts));
         }
@@ -130,7 +145,6 @@ async fn rejoin_peer(
         relay_method: RelayMethod::None,
         max_uni_streams: joiner.config.max_uni_streams,
         max_bidi_streams: joiner.config.max_bidi_streams,
-        sync_storage_path: Some(directory.path().join("document-sync")),
         document_sync_runtime: Some(aruna::startup::resources::sync_runtime(
             joiner.config.document_sync_runtime,
         )),
@@ -138,11 +152,15 @@ async fn rejoin_peer(
         extra_roots: joiner.config.extra_roots.clone(),
     };
     let peer = NetHandle::new(config, context_storage.clone()).await?;
+    // The stopped peer still holds its graphs, which one store at a time serves.
+    if let Some(stopped) = &joiner.context.graph_handle {
+        stopped.close().await?;
+    }
     let graph = match aruna_rdf_graph::GraphHandle::open(
         directory.path().join("metadata"),
         peer.node_id(),
         Some(peer.document_sync_node()),
-        Some(peer.document_sync_database()),
+        context_storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     ) {
         Ok(metadata) => metadata,
@@ -214,6 +232,9 @@ async fn check_healthy(seed: &shared::SeedNode, token: &str) -> TestResult<()> {
     let query = metadata_query(&seed.base_url, token).await?;
     assert_eq!(query["complete"], true);
     assert_eq!(query["nodes_failed"], 0);
+    let buckets = bucket_query(&seed.base_url, token).await?;
+    assert_eq!(buckets["nodes_queried"], 2);
+    assert_eq!(buckets["nodes_failed"], 0);
     Ok(())
 }
 
@@ -225,20 +246,16 @@ async fn check_outage(
     let before = metadata_counts(seed, joiner.config.node_id);
     joiner.net.shutdown().await;
     let (partial, after) = outage_query(seed, joiner.config.node_id, token, &before).await?;
-    assert_eq!(partial["complete"], false);
     assert_eq!(partial["nodes_queried"], 2);
     assert_eq!(partial["nodes_failed"], 1);
-    assert!(
-        partial["failed_partitions"]
-            .as_array()
-            .is_some_and(|nodes| nodes
-                .iter()
-                .any(|node| node == &json!(joiner.config.node_id.to_string())))
-    );
+    assert!(partial["failed_nodes"].as_array().is_some_and(|nodes| {
+        nodes
+            .iter()
+            .any(|node| node == &json!(joiner.config.node_id.to_string()))
+    }));
     assert_eq!(after.dials - before.dials, 1);
 
     let (retry, retried) = outage_query(seed, joiner.config.node_id, token, &after).await?;
-    assert_eq!(retry["complete"], false);
     assert_eq!(retry["nodes_queried"], 2);
     assert_eq!(retry["nodes_failed"], 1);
     // A request may cross the five-second cooldown; then one re-probe is valid.
@@ -247,6 +264,10 @@ async fn check_outage(
     if retry_dials == 0 {
         assert!(retried.cooldown_hits > after.cooldown_hits);
     }
+    // The living node holds every document, so a query over them needs no other.
+    let whole = metadata_query(&seed.base_url, token).await?;
+    assert_eq!(whole["complete"], true);
+    assert_eq!(whole["nodes_failed"], 0);
     Ok(())
 }
 
@@ -263,9 +284,9 @@ async fn check_recovery(
             let seed_url = seed.base_url.clone();
             let token = token.to_string();
             async move {
-                metadata_query(&seed_url, &token)
+                bucket_query(&seed_url, &token)
                     .await
-                    .is_ok_and(|result| result["complete"] == true && result["nodes_failed"] == 0)
+                    .is_ok_and(|result| result["nodes_queried"] == 2 && result["nodes_failed"] == 0)
             }
         })
         .await?;

@@ -9,8 +9,8 @@ use aruna_core::metadata::MetadataError;
 use aruna_core::metadata::MetadataQuadOp;
 use aruna_core::metadata::ProfileValidationCompleteness;
 use aruna_core::metadata::ProfileValidationState;
-use aruna_core::metadata::ProfileValidationStatus;
 use aruna_core::metadata::is_rocrate_specification;
+use aruna_core::metadata::{MetadataEventRecord, ProfileValidationStatus};
 use aruna_core::profile_shapes::CRAQLE_BASE_IRI;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use oxrdf::Dataset;
@@ -47,9 +47,26 @@ pub(super) const DX_PROFILE: &str = "http://www.w3.org/ns/dx/prof/Profile";
 pub(super) const EVALUATOR_NAME: &str = "craqle-shacl-core/0.3";
 
 pub fn submission_profile_tag(jsonld: &str) -> bool {
-    data_graph(jsonld)
-        .map(|(data, root)| !profile_tags(&data, &root).is_empty())
-        .unwrap_or(true)
+    CrateRoot::read(jsonld).map_or(true, |root| !root.tags.is_empty())
+}
+
+/// What a write asks about the root of its crate, so that the crate is parsed for it once.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CrateRoot {
+    /// The Profiles the root names.
+    pub tags: Vec<String>,
+    /// Whether the root is a Profile itself.
+    pub is_profile: bool,
+}
+
+impl CrateRoot {
+    pub fn read(jsonld: &str) -> Result<Self, MetadataError> {
+        let (data, root) = data_graph(jsonld)?;
+        Ok(Self {
+            tags: profile_tags(&data, &root),
+            is_profile: has_type(&data, &root, DX_PROFILE),
+        })
+    }
 }
 
 /// Refuses a Profile root outside `profiles/`, the only path clients list as Profiles.
@@ -65,10 +82,6 @@ pub fn profile_path_rule(
         "Profiles must be stored under profiles/; use a document path that starts with profiles/"
             .to_string(),
     ))
-}
-
-pub fn crate_is_profile(jsonld: &str) -> bool {
-    data_graph(jsonld).is_ok_and(|(data, root)| has_type(&data, &root, DX_PROFILE))
 }
 
 pub fn batch_adds_profile(batch: &MetadataBatch) -> bool {
@@ -98,6 +111,15 @@ pub fn not_profiled_status(document_id: Ulid) -> ProfileValidationStatus {
         completeness: ProfileValidationCompleteness::Complete,
         stale_reason: None,
         dataset_digest: None,
+    }
+}
+
+/// The status of an accepted create without a Profile. It is not stored, since the event says it.
+pub fn unprofiled_create(event: &MetadataEventRecord) -> ProfileValidationStatus {
+    ProfileValidationStatus {
+        dataset_revision: event.event_id,
+        validated_at_ms: Some(event.occurred_at_ms),
+        ..not_profiled_status(event.record.document_id)
     }
 }
 

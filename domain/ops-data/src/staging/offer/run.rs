@@ -15,7 +15,7 @@ use aruna_core::events::StagingSourceEvent;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, OFFERED_DIRECTORY_KEYSPACE, S3_BUCKET_KEYSPACE};
 use aruna_core::operation::Operation;
-use aruna_core::rows::{read_row, values};
+use aruna_core::rows::{HeldChange, read_row, values};
 use aruna_core::structs::execution::offered_directory::{OFFERED_DIRECTORY_ROOT, OfferedDirectory};
 use aruna_core::structs::execution::source_access::{
     ListCursor, ListRequest, ResolvedSourceAccess, SourceEntry,
@@ -263,11 +263,20 @@ impl Operation for WithdrawOfferOperation {
                     .ok_or_else(|| OfferError::NotOffered(bucket.clone()))?;
                 self.group_id = Some(OfferedDirectory::from_bytes(&row)?.group_id);
                 self.step = WithdrawStep::Delete;
-                let row = (OFFERED_DIRECTORY_KEYSPACE, offer_key(bucket));
-                Ok(Next::Call(IoCall::Delete(vec![row])))
+                let (space, key) = (OFFERED_DIRECTORY_KEYSPACE, offer_key(bucket));
+                let change = HeldChange {
+                    held: vec![(space, key.clone(), Some(row))],
+                    deletes: vec![(space, key)],
+                    ..HeldChange::default()
+                };
+                Ok(Next::Call(change.into_call()))
             }
             WithdrawStep::Delete => {
-                result.done()?;
+                // An offer made again meanwhile may name another group, so it is read again.
+                if !result.child::<bool, IoError>()?? {
+                    self.step = WithdrawStep::Read;
+                    return self.first();
+                }
                 let scope = ObservationScope {
                     bucket: self.input.bucket.clone(),
                     group_id: self.group_id.ok_or(IoError::Unfinished)?,
@@ -350,6 +359,8 @@ impl Operation for CheckRootOperation {
 struct RegisterBucketOperation {
     input: OfferDirectoryInput,
     step: RegisterStep,
+    /// The offer row as it was read.
+    offer: Option<Value>,
     created_at: Option<SystemTime>,
     now_ms: u64,
 }
@@ -385,6 +396,7 @@ impl Operation for RegisterBucketOperation {
         match self.step {
             RegisterStep::Rows => {
                 let [offer, bucket] = values::<2>(result)?;
+                self.offer = offer.clone();
                 match (offer, bucket) {
                     (Some(offer), _) => {
                         self.created_at = Some(OfferedDirectory::from_bytes(&offer)?.created_at);
@@ -397,14 +409,25 @@ impl Operation for RegisterBucketOperation {
                     (None, None) => self.create(now),
                 }
             }
-            RegisterStep::Create => {
-                result.child::<BucketInfo, CreateBucketError>()??;
-                self.record(now)
-            }
-            RegisterStep::Record => {
-                result.done()?;
-                Ok(Next::Done(()))
-            }
+            // Another registration may have created the bucket meanwhile.
+            RegisterStep::Create => match result.child::<BucketInfo, CreateBucketError>()? {
+                Err(CreateBucketError::BucketAlreadyExists) => {
+                    self.step = RegisterStep::Rows;
+                    self.first()
+                }
+                created => {
+                    created?;
+                    Ok(Next::Done(()))
+                }
+            },
+            // An offer that changed meanwhile, such as a withdrawn one, decides again.
+            RegisterStep::Record => match result.child::<bool, IoError>()?? {
+                true => Ok(Next::Done(())),
+                false => {
+                    self.step = RegisterStep::Rows;
+                    self.first()
+                }
+            },
         }
     }
 }
@@ -415,6 +438,7 @@ impl RegisterBucketOperation {
             now_ms: 0,
             input,
             step: RegisterStep::Rows,
+            offer: None,
             created_at: None,
         }
     }
@@ -427,13 +451,14 @@ impl RegisterBucketOperation {
             created_at: self.created_at.unwrap_or(now),
             created_by: self.input.user_id,
         };
-        let row = (
-            OFFERED_DIRECTORY_KEYSPACE,
-            offer_key(&self.input.bucket),
-            Value::from(record.to_bytes()?),
-        );
+        let (space, key) = (OFFERED_DIRECTORY_KEYSPACE, offer_key(&self.input.bucket));
+        let change = HeldChange {
+            held: vec![(space, key.clone(), self.offer.take())],
+            writes: vec![(space, key, Value::from(record.to_bytes()?))],
+            ..HeldChange::default()
+        };
         self.step = RegisterStep::Record;
-        Ok(Next::Call(IoCall::Write(vec![row])))
+        Ok(Next::Call(change.into_call()))
     }
 
     fn create(&mut self, now: SystemTime) -> RegisterTurn {
@@ -449,7 +474,8 @@ impl RegisterBucketOperation {
             distribution: None,
         };
         self.step = RegisterStep::Create;
-        let create = CreateBucketOperation::new(self.input.bucket.clone(), info);
+        let create = CreateBucketOperation::new(self.input.bucket.clone(), info)
+            .offering(self.input.root.clone());
         Ok(Next::Call(IoCall::child(create)))
     }
 }

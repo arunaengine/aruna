@@ -1,4 +1,4 @@
-//! Defines the storage crate's error type for fjall, conversion and channel failures.
+//! Defines the storage crate's error type for database, conversion and channel failures.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -8,7 +8,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum StorageLibError {
     #[error(transparent)]
-    FjallError(#[from] fjall::Error),
+    Database(#[from] commonstorage::Error),
     #[error(transparent)]
     Conversion(#[from] ConversionError),
     #[error("Crossfire error: {0}")]

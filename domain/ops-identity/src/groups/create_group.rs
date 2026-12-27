@@ -2,11 +2,12 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::auth::known_clocks::{clock_reads, known_clocks};
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
 };
 use aruna_core::admin_documents::{
-    AdminDocumentOperation, AdminDocumentTarget, AdminRoleDefinition,
+    AdminDocumentOperation, AdminDocumentTarget, AdminRoleDefinition, KnownClocks,
 };
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
@@ -144,6 +145,7 @@ struct GroupCreate {
     group: Option<Group>,
     auth_doc: Option<GroupAuthorizationDocument>,
     realm_config: Option<RealmConfigDocument>,
+    known_clocks: KnownClocks,
     /// Bucket the group's authorization rows publish onto, read inside the write transaction.
     fence: aruna_core::placement::fence::WriteFence,
     stage: Stage,
@@ -181,16 +183,17 @@ impl Operation for GroupCreate {
     }
 
     fn first(&mut self) -> CreateTurn {
-        Ok(Next::Call(IoCall::Read(vec![(
-            REALM_CONFIG_KEYSPACE,
-            ByteView::from(*self.config.actor.realm_id.as_bytes()),
-        )])))
+        let realm_id = self.config.actor.realm_id;
+        let config = (REALM_CONFIG_KEYSPACE, ByteView::from(*realm_id.as_bytes()));
+        let [nodes, rights] = clock_reads(realm_id);
+        Ok(Next::Call(IoCall::Read(vec![config, nodes, rights])))
     }
 
     fn next(&mut self, result: IoResult) -> CreateTurn {
         match self.stage {
             Stage::Config => {
-                let [value] = values::<1>(result)?;
+                let [value, nodes, rights] = values::<3>(result)?;
+                self.known_clocks = known_clocks(nodes, rights)?;
                 self.handle_config(value)
             }
             Stage::CountOwned => {
@@ -225,6 +228,7 @@ impl GroupCreate {
             group: None,
             auth_doc: None,
             realm_config: None,
+            known_clocks: KnownClocks::default(),
             fence: Default::default(),
             stage: Stage::Config,
             now_ms: 0,
@@ -338,14 +342,14 @@ impl GroupCreate {
                 display_name: self.config.display_name.clone(),
                 owner: self.config.actor.user_id,
             },
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?);
         admin_events.push(reducer_state.apply_operation(
             &self.config.actor,
             AdminDocumentOperation::GroupLocationSet {
                 location: Some(DatasetLocation::group_default(group_id)),
             },
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?);
 
         for role in &roles {
@@ -354,7 +358,7 @@ impl GroupCreate {
                 AdminDocumentOperation::GroupRoleCreated {
                     role: AdminRoleDefinition::from(*role),
                 },
-                self.ids.mint(self.now_ms),
+                self.ids.mint_event(self.now_ms),
             )?);
         }
 
@@ -369,7 +373,7 @@ impl GroupCreate {
                     role_id: admin_role.role_id,
                     user_id,
                 },
-                self.ids.mint(self.now_ms),
+                self.ids.mint_event(self.now_ms),
             )?);
         }
 
@@ -387,7 +391,7 @@ impl GroupCreate {
                 self.config.actor.node_id,
                 document_target.clone(),
                 Vec::new(),
-                DocumentOutboxEvent::admin(event),
+                DocumentOutboxEvent::known_admin(event, &self.known_clocks),
                 placement,
                 true,
             )

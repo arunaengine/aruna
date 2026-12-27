@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoResult, Next};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::sync_relationship::SyncRelationship;
 
 use super::{
@@ -33,6 +33,11 @@ impl DeleteRelationshipOperation {
 impl Operation for DeleteRelationshipOperation {
     type Output = ();
     type Error = SyncRelationshipError;
+
+    /// The record goes whatever it holds by now.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<()>, SyncRelationshipError> {
         let call = delete_call(self.direction, &self.relationship)?;

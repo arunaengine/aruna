@@ -19,11 +19,11 @@ use aruna_core::document_apply::reads::{
     dependency_available as dependency_available_in, reducer_state,
 };
 use aruna_core::document_apply::reconcile::ReconcileTopicsOperation;
-use aruna_core::document_apply::registry::{
-    DeleteRegistryPlan, DocumentLifecyclePlan, GraphLifecyclePlan, RegistryUpsertPlan,
-};
+use aruna_core::document_apply::registry::{DocumentLifecyclePlan, GraphLifecyclePlan};
 use aruna_core::document_apply::validate::{ConfigSnapshot, ValidateAdminPlan};
-use aruna_core::document_apply::validate::{validate_group_authority, validate_user_authority};
+use aruna_core::document_apply::validate::{
+    realm_snapshot, validate_group_authority, validate_user_authority,
+};
 use aruna_core::document_apply::{ApplyError, PlacementOutcome};
 use aruna_core::effects::{Effect, NetEffect};
 use aruna_core::events::NetEvent;
@@ -32,12 +32,13 @@ use aruna_core::row_plan::{PlanOperation, PlanRows, Planned, RowPlan};
 use aruna_core::types::Effects;
 use aruna_core::types::TxnId;
 
-use super::super::{DocumentSyncService, FRAME_LEN_LIMIT, node_to_peer};
+use super::super::{DocumentSyncService, FRAME_LEN_LIMIT, ShardPublisherPolicy, node_to_peer};
 use super::*;
 use crate::document_sync::cursor::applied_cursor_value;
 use crate::error::{NetError, Result};
-use ::irokle::Event as _;
 use ::irokle::oplog::Oplog;
+use ::irokle::{ActorClock, Event as _, EventEnvelope};
+use aruna_core::document::DocumentBatch;
 use aruna_core::document::DocumentEvent;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
@@ -46,7 +47,7 @@ use aruna_core::id::NodeId;
 use aruna_core::structs::sync_quarantine::SyncQuarantineIdentity;
 use aruna_core::types::Value;
 use byteview::ByteView;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl From<ApplyError> for NetError {
     fn from(error: ApplyError) -> Self {
@@ -83,7 +84,7 @@ impl<'a> Backends<'a> {
                         DocumentEffect::ReconcileBatch {
                             topic,
                             stored_cursor,
-                        } => service.reconcile_batch_event(topic, stored_cursor),
+                        } => service.reconcile_batch_event(topic, stored_cursor).await,
                         DocumentEffect::OverflowPage {
                             topic,
                             start,
@@ -265,9 +266,13 @@ impl RowPlan for CheckPlan {
     type Error = ApplyError;
 
     fn plan(&self, rows: &mut PlanRows) -> Step<Planned<AdminEventValidation>> {
+        let (Self::Group(event, state) | Self::User(event, state)) = self;
+        let known = event.known_clocks.clone().unwrap_or_default();
+        let realm = realm_snapshot(rows, &mut None, event.actor.realm_id, &known)?;
+        let state = state.as_ref();
         let validation = match self {
-            Self::Group(event, state) => validate_group_authority(rows, event, state.as_ref())?,
-            Self::User(event, state) => validate_user_authority(rows, event, state.as_ref())?,
+            Self::Group(..) => validate_group_authority(rows, event, state, &realm)?,
+            Self::User(..) => validate_user_authority(rows, event, state, &realm)?,
         };
         Ok(Planned::output(validation))
     }
@@ -414,7 +419,6 @@ pub(crate) struct ConfigValidationCache {
 pub(crate) async fn validate_admin_event(
     storage: &dyn StoragePort,
     topic_id: ::irokle::TopicId,
-    actor_id: ::irokle::ActorId,
     target: &DocumentTarget,
     event: &AdminDocumentEvent,
     realm_id: RealmId,
@@ -424,30 +428,17 @@ pub(crate) async fn validate_admin_event(
 ) -> Result<AdminEventValidation> {
     let plan = ValidateAdminPlan {
         topic_id,
-        actor_id,
         target: target.clone(),
         event: event.clone(),
         realm_id,
         placement: *placement,
         signature: *signature,
+        ahead: Default::default(),
         cache: cache.snapshot.clone(),
     };
     let (validation, snapshot) = run_plan(storage, plan).await?;
     cache.snapshot = snapshot;
     Ok(validation)
-}
-
-pub(crate) async fn store_registry_upsert(
-    storage: &dyn StoragePort,
-    record: MetadataRegistryRecord,
-    primary_bytes: Vec<u8>,
-) -> Result<PlacementOutcome<()>> {
-    let build = || RegistryUpsertPlan {
-        node: None,
-        record: record.clone(),
-        primary_bytes: primary_bytes.clone(),
-    };
-    retry_plan(storage, build).await
 }
 
 pub(crate) async fn store_graph_lifecycle(
@@ -474,22 +465,6 @@ pub(crate) async fn store_document_lifecycle(
     retry_plan(storage, build).await
 }
 
-pub(crate) async fn delete_registry_record(
-    storage: &dyn StoragePort,
-    delete: &MetadataLifecycleRecord,
-) -> Result<()> {
-    let MetadataLifecycleRecord::Delete { event } = delete else {
-        panic!("expected a delete, got {delete:?}");
-    };
-    let build = || DeleteRegistryPlan {
-        realm_id: event.tombstone.realm_id,
-        group_id: event.tombstone.group_id,
-        document_id: event.tombstone.document_id,
-        change: metadata_lifecycle_change(delete, node(9)),
-    };
-    retry_plan(storage, build).await
-}
-
 pub(crate) async fn store_watch_change(
     storage: &dyn StoragePort,
     target: DocumentTarget,
@@ -505,35 +480,72 @@ pub(crate) async fn store_watch_change(
 }
 
 impl DocumentSyncService {
-    pub(crate) fn document_topic_ids(&self) -> Result<Vec<::irokle::TopicId>> {
-        let topics = self
-            .node
-            .list_topics()
-            .map_err(|error| NetError::Bootstrap(error.to_string()))?;
-        Ok(topics
-            .into_iter()
-            .filter(|topic| topic.event_type_id == DocumentEvent::TYPE_ID)
-            .map(|topic| topic.topic_id)
-            .collect())
-    }
-
     pub(crate) fn document_events_after(
         &self,
         topic_id: ::irokle::TopicId,
         cursor: &::irokle::ActorClock,
     ) -> Result<Vec<(DocumentEvent, ::irokle::ActorId, u64)>> {
-        Ok(self
-            .document_event_batch(topic_id, cursor, FRAME_LEN_LIMIT)?
-            .events)
+        let assumed = self.assume_holders([topic_id]);
+        let batch = self.document_event_batch(topic_id, cursor, FRAME_LEN_LIMIT);
+        self.forget_holders(assumed);
+        Ok((batch?.events.into_iter())
+            .map(|(event, identity)| (event, identity.actor, identity.actor_seq))
+            .collect())
     }
 
-    /// One reconcile pass, holding the reconcile lock as the runner does.
+    /// The clock up to which this node applied the topic, by its passes and by its publishes.
+    pub(crate) async fn applied_test_clock(&self, topic_id: ::irokle::TopicId) -> ActorClock {
+        let genesis = self.topic_genesis(topic_id).expect("the topic reads");
+        let genesis = genesis.expect("the topic exists");
+        let stored = self.storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id));
+        let stored = stored.await.expect("the cursor reads");
+        self.applied_clock((topic_id, genesis), stored)
+            .expect("the clock reads")
+    }
+
+    /// Takes the members of each topic as its holders where no set is installed, and names those.
+    pub(crate) fn assume_holders(
+        &self,
+        topics: impl IntoIterator<Item = ::irokle::TopicId>,
+    ) -> Vec<::irokle::TopicId> {
+        let mut sets = self.shard_publishers.write();
+        let mut assumed = Vec::new();
+        for topic in topics {
+            let state = self.node.storage().topic_state(&topic);
+            if let (false, Ok(Some(state))) = (sets.contains_key(&topic), state) {
+                let current = state.members.iter().copied().collect();
+                let limits = BTreeMap::new();
+                sets.insert(topic, ShardPublisherPolicy { current, limits });
+                assumed.push(topic);
+            }
+        }
+        assumed
+    }
+
+    fn forget_holders(&self, assumed: Vec<::irokle::TopicId>) {
+        let mut sets = self.shard_publishers.write();
+        assumed.iter().for_each(|topic| drop(sets.remove(topic)));
+    }
+
+    /// One reconcile pass with the members as holders of every topic whose set no test installed.
     pub(crate) async fn reconcile_document_topics(
         &self,
         topics: impl IntoIterator<Item = ::irokle::TopicId>,
     ) -> Result<DocumentReconcileResult> {
+        let topics: Vec<_> = topics.into_iter().collect();
+        let assumed = self.assume_holders(topics.iter().copied());
+        let result = self.reconcile_known_topics(topics).await;
+        self.forget_holders(assumed);
+        result
+    }
+
+    /// One reconcile pass, holding the reconcile lock as the runner does.
+    pub(crate) async fn reconcile_known_topics(
+        &self,
+        topics: Vec<::irokle::TopicId>,
+    ) -> Result<DocumentReconcileResult> {
         let _guard = self.hold_reconcile().await;
-        let operation = ReconcileTopicsOperation::new(self.realm_id, topics.into_iter().collect());
+        let operation = ReconcileTopicsOperation::new(self.realm_id, topics);
         let backends = Backends {
             storage: &self.storage,
             service: Some(self),
@@ -609,21 +621,19 @@ impl DocumentSyncService {
         let oplog = Oplog::with_storage(self.node.storage().clone());
         let actor_id = ::irokle::actor_id_for(topic_id, self.node.peer_id());
         let envelope = EventEnvelope {
-            type_id: DocumentEvent::TYPE_ID.to_string(),
+            type_id: DocumentBatch::TYPE_ID.to_string(),
             payload: payload.into(),
         };
-        let (op, _) = self.publish_event_op(
-            &oplog,
-            (topic_id, actor_id, envelope),
-            &BTreeSet::new(),
-            (true, true, None),
-            (&mut 0, &mut 0),
-        )?;
+        let genesis = self.prepare_topic(topic_id, &BTreeSet::new(), ((true, true), None))?;
+        let op = oplog
+            .create_event_on(topic_id, actor_id, envelope, self.node.signer(), genesis)
+            .map_err(|error| NetError::Bootstrap(error.to_string()))?;
         self.flush_database()?;
         Ok(SyncQuarantineIdentity {
             topic: topic_id,
             actor: op.signed.body.actor_id,
             actor_seq: op.signed.body.actor_seq,
+            position: 0,
         })
     }
 

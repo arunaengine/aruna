@@ -109,7 +109,7 @@ async fn setup_fixture() -> Fixture {
         root.path().join("metadata"),
         node_id,
         None,
-        None,
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .unwrap();

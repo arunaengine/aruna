@@ -95,6 +95,15 @@ pub(super) fn fanout_node_span(
             hit_count = field::Empty,
             result = field::Empty,
         ),
+        MetadataFanoutOperation::List
+        | MetadataFanoutOperation::Path
+        | MetadataFanoutOperation::Count
+        | MetadataFanoutOperation::Record => debug_span!(
+            "metadata.operation.document_node",
+            peer = ?node_id,
+            local,
+            operation = operation.label(),
+        ),
         MetadataFanoutOperation::IdentifierLookup => debug_span!(
             "metadata.operation.identifier_lookup_node",
             peer = ?node_id,

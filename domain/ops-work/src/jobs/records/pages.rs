@@ -10,7 +10,7 @@ use aruna_core::effects::{Effect, NetEffect};
 use aruna_core::events::{Event, MetadataAnswer, NetEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::INPUT_PAGE_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::resolve_shard_holders;
 use aruna_core::rows::read_row;
 use aruna_core::scheduling::PlannedInput;
@@ -207,6 +207,11 @@ fn answered_page(answer: MetadataAnswer, digest: &[u8; 32]) -> Result<Option<Inp
 impl Operation for LoadChainOperation {
     type Output = Vec<InputPage>;
     type Error = PageReadError;
+
+    /// A page is stored under its own digest.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> ChainNext {
         self.read_next()
@@ -499,6 +504,11 @@ fn paged<T: serde::Serialize + Clone>(
 impl Operation for StoreEntriesOperation {
     type Output = Option<PageManifest>;
     type Error = PageReadError;
+
+    /// A page is stored under its submission and its digest, so any write of it is the same.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> Result<Next<Option<PageManifest>>, PageReadError> {
         let Some((manifest, pages)) = std::mem::replace(&mut self.paged, Ok(None))? else {

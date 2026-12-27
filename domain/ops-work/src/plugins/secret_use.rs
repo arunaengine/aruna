@@ -13,7 +13,7 @@ use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::NODE_SECRETS_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_installs::{BoundScope, InstallState, PluginInstall, SecretBinding};
 use aruna_core::plugins::{Refusal, ReleaseError, ReleaseRequest, Released};
 use aruna_core::realm_vault::{RealmSealed, RealmSecretRef, RealmVaultRecord};
@@ -110,6 +110,11 @@ enum ReleasePhase {
 impl Operation for ReleaseSecret {
     type Output = Released;
     type Error = ReleaseFailure;
+
+    /// Only a new audit row is written here.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn seed(&mut self, entropy: u128) {
         self.ids = IdMint::new(entropy);

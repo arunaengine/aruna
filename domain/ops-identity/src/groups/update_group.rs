@@ -2,14 +2,13 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::admin_documents::{AdminDocumentOperation, AdminDocumentTarget};
+use aruna_core::admin_documents::{AdminDocumentOperation, AdminDocumentTarget, KnownClocks};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE, REALM_CONFIG_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::reducer::paths::DISPLAY_NAME_PATH;
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::rows::values;
 use aruna_core::storage_entries::{
@@ -27,6 +26,7 @@ use tracing::warn;
 
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
 use crate::auth::checked_write::CheckedWrite;
+use crate::auth::known_clocks::{clock_reads, known_clocks};
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
 };
@@ -251,24 +251,25 @@ impl Operation for GroupUpdate {
 
     fn first(&mut self) -> UpdateTurn {
         let target = self.admin_target();
-        Ok(Next::Call(IoCall::Read(vec![
+        let realm_id = self.config.actor.realm_id;
+        let rows = [
             (
                 GROUP_KEYSPACE,
                 ByteView::from(self.config.group_id.to_bytes()),
             ),
             (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
-            (
-                REALM_CONFIG_KEYSPACE,
-                ByteView::from(*self.config.actor.realm_id.as_bytes()),
-            ),
-        ])))
+            (REALM_CONFIG_KEYSPACE, ByteView::from(*realm_id.as_bytes())),
+        ];
+        let rows = rows.into_iter().chain(clock_reads(realm_id));
+        Ok(Next::Call(IoCall::Read(rows.collect())))
     }
 
     fn next(&mut self, result: IoResult) -> UpdateTurn {
         match self.stage {
             Stage::Read => {
-                let [group, reducer, config] = values::<3>(result)?;
-                self.emit_write_state(group, reducer, config)
+                let [group, reducer, realm_config, config, rights] = values::<5>(result)?;
+                let known = known_clocks(config, rights)?;
+                self.emit_write_state(group, reducer, realm_config, &known)
             }
             Stage::Write if !self.deletes.is_empty() => {
                 result.done()?;
@@ -326,6 +327,7 @@ impl GroupUpdate {
         group_value: Option<Value>,
         reducer_state_value: Option<Value>,
         realm_config_value: Option<Value>,
+        known: &KnownClocks,
     ) -> UpdateTurn {
         let change = admin_change(&self.config)?;
         let group_value = group_value.ok_or(UpdateGroupError::GroupNotFound)?;
@@ -354,7 +356,7 @@ impl GroupUpdate {
         let admin_event = reducer_state.apply_operation(
             &self.config.actor,
             change.clone(),
-            self.ids.mint(self.now_ms),
+            self.ids.mint_event(self.now_ms),
         )?;
         if let AdminDocumentOperation::DisplayNameSet { display_name } = change {
             group.display_name = display_name;
@@ -389,7 +391,7 @@ impl GroupUpdate {
             self.config.actor.node_id,
             document_target,
             Vec::new(),
-            DocumentOutboxEvent::admin(admin_event),
+            DocumentOutboxEvent::known_admin(admin_event, known),
             placement,
             false,
         )
@@ -436,12 +438,9 @@ fn admin_change(config: &UpdateGroupConfig) -> Result<AdminDocumentOperation, Up
     }
 }
 
-/// Keeps the stored name when the reducer withheld the field on a conflict, so
-/// a concurrent rename never blanks the group label (decision Q2).
+/// Shows the latest name, also when two administrators rename the group at the same moment.
 fn overlay_reducer_name(group: &mut Group, reducer_state: &AdminDocumentState) {
-    if !reducer_state.conflicts.contains_key(DISPLAY_NAME_PATH)
-        && let Some(display_name) = reducer_state.materialized_group_name()
-    {
+    if let Some(display_name) = reducer_state.materialized_group_name() {
         group.display_name = display_name;
     }
 }
@@ -511,10 +510,12 @@ mod pure_tests {
         }
     }
 
-    /// The group row, no admin state yet, and no realm config.
+    /// The group row, no admin state yet, no realm config and nothing known of the realm.
     fn read_values() -> Vec<Option<ByteView>> {
         vec![
             Some(stored_group().to_bytes(&actor()).unwrap().into()),
+            None,
+            None,
             None,
             None,
         ]
@@ -551,7 +552,7 @@ mod pure_tests {
             panic!("expected the group reads");
         };
         let target = AdminDocumentTarget::Group { group_id: group() };
-        assert_eq!(reads.len(), 3);
+        assert_eq!(reads.len(), 5);
         assert_eq!(reads[0].0, GROUP_KEYSPACE);
         assert_eq!(reads[0].1.as_ref(), group().to_bytes().as_slice());
         assert_eq!(reads[1].0, DOCUMENT_STATE_KEYSPACE);

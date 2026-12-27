@@ -15,11 +15,12 @@ use aruna_core::events::{BlobEvent, Event};
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     BACKEND_IMPORT_KEYSPACE, BUCKET_CREATION_KEYSPACE, BUCKET_OVERFLOW_KEYSPACE, GROUP_KEYSPACE,
-    S3_BUCKET_KEYSPACE, STORAGE_BACKEND_KEYSPACE, STORAGE_ROUTING_KEYSPACE, TABLE_BUCKET_KEYSPACE,
-    TABLE_GROUP_KEYSPACE,
+    OFFERED_DIRECTORY_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
+    STORAGE_ROUTING_KEYSPACE, TABLE_BUCKET_KEYSPACE, TABLE_GROUP_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{StagedCall, outside_answer, read_row};
+use aruna_core::structs::execution::offered_directory::OfferedDirectory;
 use aruna_core::structs::identity::group::Group;
 use aruna_core::structs::identity::group_delete::check_group_write;
 use aruna_core::structs::storage::backend_import::BackendImport;
@@ -107,6 +108,8 @@ pub struct CreateBucketOperation {
     ensured: Option<(ulid::Ulid, String, bool)>,
     /// Registers the bucket as a table bucket in its creation transaction.
     table: bool,
+    /// The local directory the bucket offers, registered in its creation transaction.
+    offered_root: Option<String>,
 }
 
 impl Operation for CreateBucketOperation {
@@ -197,12 +200,19 @@ impl CreateBucketOperation {
             preflight: false,
             ensured: None,
             table: false,
+            offered_root: None,
         }
     }
 
     /// Creates a table bucket: its registration commits with the bucket, bound to its incarnation.
     pub fn as_table(mut self) -> Self {
         self.table = true;
+        self
+    }
+
+    /// Creates the read-only bucket of the offered directory `root`; its offer commits with it.
+    pub(crate) fn offering(mut self, root: String) -> Self {
+        self.offered_root = Some(root);
         self
     }
 
@@ -430,6 +440,17 @@ impl CreateBucketOperation {
             let index = group_key(self.bucket_info.group_id, &self.bucket);
             let index = (TABLE_GROUP_KEYSPACE, index.into(), Vec::new().into());
             writes.push(index);
+        }
+        if let Some(root) = self.offered_root.clone() {
+            let offer = OfferedDirectory {
+                bucket: self.bucket.clone(),
+                group_id: self.bucket_info.group_id,
+                root,
+                created_at: self.bucket_info.created_at,
+                created_by: self.bucket_info.created_by,
+            };
+            let key: Key = self.bucket.as_bytes().into();
+            writes.push((OFFERED_DIRECTORY_KEYSPACE, key, offer.to_bytes()?.into()));
         }
         Ok(Next::Call(IoCall::Write(writes)))
     }

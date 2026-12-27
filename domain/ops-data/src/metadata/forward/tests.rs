@@ -58,7 +58,7 @@ fn validation_status(revision: Ulid) -> ProfileValidationStatus {
 }
 
 #[test]
-fn raw_includes_candidate() {
+fn raw_notes_findings() {
     let document_id = Ulid::generate();
     let mut replica = ReplicaRecord::new(
         document_id,
@@ -68,21 +68,22 @@ fn raw_includes_candidate() {
     );
     replica.displayed_jsonld = "displayed".to_string();
     replica.dataset_digest = Some([3u8; 32]);
-    replica.findings = 2;
-    let revision = device_raw_revision(
-        &replica.displayed_jsonld,
-        replica.dataset_digest,
-        replica.findings,
-        Ulid::from_bytes([4u8; 16]),
-        Some("candidate".to_string()),
-    );
+    for findings in [0, 2] {
+        let revision = device_raw_revision(
+            &replica.displayed_jsonld,
+            replica.dataset_digest,
+            findings,
+            Ulid::from_bytes([4u8; 16]),
+        );
 
-    assert_eq!(revision.jsonld, "displayed");
-    assert_eq!(revision.dataset_digest, Some([3u8; 32]));
-    assert!(matches!(
-        revision.merged,
-        Some(MetadataMergedRevision { jsonld, findings: 2 }) if jsonld == "candidate"
-    ));
+        assert_eq!(revision.jsonld, "displayed");
+        assert_eq!(revision.dataset_digest, Some([3u8; 32]));
+        let note = MetadataMergedRevision {
+            jsonld: "displayed".to_string(),
+            findings,
+        };
+        assert_eq!(revision.merged, (findings > 0).then_some(note));
+    }
 }
 
 #[test]

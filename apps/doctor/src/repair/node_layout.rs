@@ -8,33 +8,34 @@ use super::decode_error;
 use crate::explorer::ExplorerError;
 use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
 use aruna_core::structs::identity::node_layout::{LAYOUT_NUMBER, LAYOUT_ROW, decode_layout};
-use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, Readable};
+use commonstorage::{Database, ErrorKind, OpenOptions, Readable};
 
-/// The file Fjall keeps in every database folder; opening a folder without it creates a database.
-pub(crate) const FJALL_MARKER: &str = "version";
+/// Opens the database a stopped node's `folder` holds, whichever it is, and never creates one. A
+/// running node holds its lock, so it is refused, and it cannot start while the database is open.
+pub(crate) fn open_stopped(
+    folder: impl AsRef<Path>,
+    options: OpenOptions,
+) -> Result<Database, ExplorerError> {
+    let folder = folder.as_ref();
+    Database::open_existing(folder, options).map_err(|error| match error.kind() {
+        ErrorKind::Missing => ExplorerError::MissingDatabase(folder.display().to_string()),
+        ErrorKind::Locked => ExplorerError::InUse(folder.display().to_string()),
+        _ => ExplorerError::Database(error),
+    })
+}
 
 /// The layout number of the stopped node's database at `database_path`, without creating one.
 pub(crate) fn read_layout(database_path: &str) -> Result<Option<u32>, ExplorerError> {
-    stored_layout(&open_database(database_path)?)
-}
-
-/// Opens the stopped node's database at `database_path`. Fjall would create a missing one.
-pub(crate) fn open_database(database_path: &str) -> Result<OptimisticTxDatabase, ExplorerError> {
-    let path = Path::new(database_path);
-    if !path.join(FJALL_MARKER).is_file() {
-        return Err(ExplorerError::MissingDatabase(database_path.to_string()));
-    }
-    Ok(OptimisticTxDatabase::builder(path).open()?)
+    let db = open_stopped(database_path, OpenOptions::new().read_only(true))?;
+    stored_layout(&db)
 }
 
 /// The stored layout number, or `None` when the database holds none yet.
-pub(crate) fn stored_layout(db: &OptimisticTxDatabase) -> Result<Option<u32>, ExplorerError> {
-    // Opening a missing keyspace would create it.
-    if !db.keyspace_exists(NODE_STATE_KEYSPACE) {
+pub(crate) fn stored_layout(db: &Database) -> Result<Option<u32>, ExplorerError> {
+    let Some(rows) = db.existing_keyspace(NODE_STATE_KEYSPACE)? else {
         return Ok(None);
-    }
-    let rows = db.keyspace(NODE_STATE_KEYSPACE, KeyspaceCreateOptions::default)?;
-    let Some(value) = db.read_tx().get(&rows, LAYOUT_ROW)? else {
+    };
+    let Some(value) = db.snapshot().get(&rows, LAYOUT_ROW)? else {
         return Ok(None);
     };
     decode_layout(&value)
@@ -57,6 +58,7 @@ pub(crate) fn refuse_newer(stored: Option<u32>) -> Result<(), ExplorerError> {
 mod tests {
     use super::super::tests::{node_state, write};
     use super::*;
+    use crate::tests::fixtures::open_database;
     use tempfile::tempdir;
 
     #[test]
@@ -82,11 +84,11 @@ mod tests {
         let temp = tempdir().unwrap();
         let path = temp.path().join("db");
         node_state(&path);
-        let _running = OptimisticTxDatabase::builder(&path).open().unwrap();
+        let _running = open_database(&path);
 
         let error = read_layout(path.to_str().unwrap()).unwrap_err();
 
-        assert!(matches!(error, ExplorerError::Fjall(fjall::Error::Locked)));
+        assert!(matches!(error, ExplorerError::InUse(_)), "{error}");
     }
 
     #[test]

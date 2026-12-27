@@ -31,6 +31,9 @@ static TIMER_LOCKS: LazyLock<Vec<tokio::sync::Mutex<()>>> = LazyLock::new(|| {
 /// Holds the key of a timer change that has a durable row, until its caller handed the change to
 /// the scheduler too; a change without a row holds nothing.
 pub async fn hold_change(effect: &TaskEffect) -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    if !timer_has_row(effect) {
+        return None;
+    }
     let key = match effect {
         TaskEffect::ResetTimer { key, .. }
         | TaskEffect::ShortenTimer { key, .. }
@@ -110,7 +113,8 @@ fn timer_is_restored(effect: &TaskEffect) -> bool {
     };
     matches!(
         key,
-        TaskKey::DrainMaterializationQueue
+        TaskKey::DrainProjectionQueue
+            | TaskKey::DrainMaterializationQueue
             | TaskKey::DrainPruneQueue
             | TaskKey::DrainReplicationQueue
             | TaskKey::DrainRefreshQueue

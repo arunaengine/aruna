@@ -5,6 +5,7 @@
 use super::bucket_overflow::purge;
 use crate::job_calls::insert_job;
 use crate::job_calls::{claim_job, complete_job, transition_to_running};
+use crate::topology::open_store;
 use aruna::tasks::job_host::run_backend_import;
 use aruna::tasks::job_host::run_storage_purge;
 use aruna_blob::blob::BlobHandler;
@@ -71,7 +72,6 @@ use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aruna_runner::jobs::context::JobContext;
 use aruna_runner::testing::write_entries;
 use aruna_storage::scan::iter_prefix_page;
-use aruna_storage::storage;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -170,7 +170,7 @@ async fn setup_pattern(pattern: &str) -> TestContext {
 pub(super) async fn setup_link(inside: &str, pattern: &str) -> TestContext {
     let temp_dir = tempfile::tempdir().unwrap();
     let root = temp_dir.path().to_str().unwrap().to_string();
-    let storage_handle = storage::worker::FjallStorage::open(&root).unwrap();
+    let storage_handle = open_store(&root, Default::default()).unwrap();
     storage_handle.open_vault(aruna_core::node::vault::NodeVaultKey::random());
     let net_handle = NetHandle::new(aruna_runner::testing::local_net(), storage_handle.clone())
         .await

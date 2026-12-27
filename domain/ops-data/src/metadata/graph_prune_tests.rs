@@ -3,10 +3,11 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use crate::metadata::registry_cache::{Registry, RegistryReadOperation};
+use crate::metadata::listing_page::{RecordPageOperation, RecordWalk};
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::StorageEvent;
 use aruna_core::keyspaces::PRUNE_JOB_KEYSPACE;
+use aruna_core::metadata::api::MetadataListOrder;
 use aruna_core::storage_entries::{graph_lifecycle_entry, registry_write_entries};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
@@ -168,7 +169,7 @@ async fn lifecycle_tombstone_processing() {
         metadata_dir.path(),
         node_id,
         None,
-        None,
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .expect("metadata handle opens");
@@ -191,17 +192,17 @@ async fn lifecycle_tombstone_processing() {
         registry_write_entries(&record).expect("registry entries"),
     )
     .await;
-    graph_handle.expire_caches();
-    let in_group = |registry: Registry| -> Vec<_> {
-        let in_group = registry
-            .iter()
-            .filter(|row| row.group_id == record.group_id);
-        in_group.cloned().collect()
+    let listed = async || {
+        let walk = RecordWalk {
+            group_id: Some(record.group_id),
+            order: MetadataListOrder::Recent,
+            after: None,
+            pending: false,
+        };
+        let page = drive(RecordPageOperation::new(walk, 10), &context).await;
+        page.expect("the group is listed").records
     };
-    let stale = drive(RegistryReadOperation::new(), &context)
-        .await
-        .expect("registry cache fills");
-    assert_eq!(in_group(stale), vec![record.clone()]);
+    assert_eq!(listed().await, vec![record.clone()]);
     let tombstone = GraphLifecycleRecord::deleted(
         record.graph_iri.clone(),
         record.realm_id,
@@ -218,10 +219,7 @@ async fn lifecycle_tombstone_processing() {
     let processed = process_graph_tombstones(&context, vec![tombstone.clone()]).await;
 
     assert_eq!(processed.enqueued, 1);
-    let listed = drive(RegistryReadOperation::new(), &context)
-        .await
-        .expect("registry cache reads");
-    assert!(in_group(listed).is_empty());
+    assert_eq!(listed().await, Vec::new());
     let jobs = read_jobs(&storage).await;
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].graph_iri, record.graph_iri);
@@ -237,7 +235,7 @@ async fn prunes_index_rows() {
         metadata_dir.path(),
         node_id,
         None,
-        None,
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .expect("metadata handle opens");
@@ -260,8 +258,11 @@ async fn prunes_index_rows() {
         "https://example.test/profile",
         record.document_id,
     );
-    let document_row =
-        aruna_core::structs::storage::data::link::document_key(record.document_id, &index_key);
+    let list_key = aruna_core::structs::storage::data::link::document_key(
+        record.document_id,
+        &0u32.to_be_bytes(),
+    );
+    let list = ByteView::from(index_key[..64].to_vec());
     write_entries(
         &storage,
         vec![
@@ -272,8 +273,8 @@ async fn prunes_index_rows() {
             ),
             (
                 aruna_core::keyspaces::DOCUMENT_IRI_KEYSPACE,
-                ByteView::from(document_row),
-                ByteView::from(Vec::new()),
+                ByteView::from(list_key),
+                list,
             ),
         ],
     )
@@ -302,7 +303,7 @@ async fn indexed_tombstone(
         metadata_dir,
         node_id,
         None,
-        None,
+        storage.clone(),
         aruna_rdf_graph::GraphOptions::default(),
     )
     .expect("metadata handle opens");
@@ -313,17 +314,16 @@ async fn indexed_tombstone(
         "https://example.test/profile",
         record.document_id,
     );
-    let document_row =
-        aruna_core::structs::storage::data::link::document_key(record.document_id, &index_key);
+    let list_key = aruna_core::structs::storage::data::link::document_key(
+        record.document_id,
+        &0u32.to_be_bytes(),
+    );
+    let list = ByteView::from(index_key[..64].to_vec());
     let index = aruna_core::keyspaces::IRI_INDEX_KEYSPACE;
     let document = aruna_core::keyspaces::DOCUMENT_IRI_KEYSPACE;
     let rows = vec![
         (index, index_key.clone(), ByteView::from(vec![1u8])),
-        (
-            document,
-            ByteView::from(document_row),
-            ByteView::from(Vec::new()),
-        ),
+        (document, ByteView::from(list_key), list),
     ];
     write_entries(storage, rows).await;
     let tombstone = GraphLifecycleRecord::deleted(

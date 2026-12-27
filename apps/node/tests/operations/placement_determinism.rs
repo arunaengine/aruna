@@ -9,11 +9,13 @@ use aruna_core::document::{DocumentEffect, DocumentNetEvent, DocumentSyncPublish
 use aruna_core::effects::{Effect, NetEffect, StorageEffect};
 use aruna_core::events::{Event, NetEvent, StorageEvent};
 use aruna_core::handle::Handle;
+use aruna_core::keyspaces::EVENT_LOG_KEYSPACE;
 use aruna_core::metadata::api::CreateDocumentPayload;
 use aruna_core::node::state::ReadInfoOperation;
 use aruna_core::placement::resolve_shard_holders;
 use aruna_core::placement::resolver::{build_view, resolve_holders};
 use aruna_core::reducer::AdminDocumentState;
+use aruna_core::storage_entries::{create_event_key, reducer_state_entry};
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::{
@@ -34,12 +36,12 @@ use aruna_ops_identity::sync::replicate_documents::{
 use aruna_ops_work::node::info::flows::SeedInfoOperation;
 use aruna_runner::driver::node_facts;
 use aruna_runner::driver::{drive, drive_retry};
-use aruna_test_harness::documents::sync_topics;
+use aruna_runner::testing::write_entries;
 use ulid::Ulid;
 
 use crate::convergence;
 use crate::topology::store_realm_config;
-use crate::topology::{TestNode, spawn_replicas};
+use crate::topology::{TestNode, join_topic, settle_replicas, spawn_replicas};
 use convergence::wait_for_convergence;
 
 // #261 Definition of Done: placement policy converges over the real admin topic, every node
@@ -68,16 +70,12 @@ async fn policy_converges_inventory() -> Result<(), Box<dyn std::error::Error>> 
     // it holds; every record of the document rides that bucket.
     let created = create_metadata_document(&nodes[0], realm_id, group_id, document_id).await?;
     let placement = created.placement;
-    let target = DocumentTarget::MetadataCreateEvent {
-        document_id,
-        event_id: created.last_event_id,
-    };
 
     let mut expected_initial = resolve_shard_holders(&initial_config, &placement);
     sort_node_ids(&mut expected_initial);
     assert_eq!(expected_initial.len(), 2);
     assert!(expected_initial.contains(&nodes[0].net.node_id()));
-    wait_holder_document(&nodes, &expected_initial, &target).await?;
+    wait_holder_document(&nodes, &expected_initial, document_id).await?;
 
     let obsolete = expected_initial[0];
     let old_entry = initial_config
@@ -135,7 +133,7 @@ async fn policy_converges_inventory() -> Result<(), Box<dyn std::error::Error>> 
             .any(|holder| !expected_initial.contains(holder)),
         "policy change should add replacement/top-up holders"
     );
-    wait_holder_document(&nodes, &expected_final, &target).await?;
+    wait_holder_document(&nodes, &expected_final, document_id).await?;
 
     shutdown_nodes(nodes).await;
     Ok(())
@@ -265,21 +263,21 @@ async fn create_metadata_document(
 async fn wait_holder_document(
     nodes: &[TestNode],
     holders: &[aruna_core::id::NodeId],
-    target: &DocumentTarget,
+    document_id: Ulid,
 ) -> Result<(), Box<dyn std::error::Error>> {
     for holder in holders {
         let node = nodes
             .iter()
             .find(|node| node.net.node_id() == *holder)
             .expect("holder should be a fixture node");
-        wait_for_document(node, target).await?;
+        wait_for_document(node, document_id).await?;
     }
     Ok(())
 }
 
 async fn wait_for_document(
     node: &TestNode,
-    target: &DocumentTarget,
+    document_id: Ulid,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let context = format!("document did not reach final holder {}", node.net.node_id());
     wait_for_convergence::<_, _, Box<dyn std::error::Error>>(&context, || async {
@@ -287,8 +285,8 @@ async fn wait_for_document(
             .context
             .storage_handle
             .send_effect(Effect::Storage(StorageEffect::Read {
-                key_space: target.storage_keyspace(),
-                key: target.storage_key(),
+                key_space: EVENT_LOG_KEYSPACE,
+                key: create_event_key(document_id),
                 txn_id: None,
             }))
             .await
@@ -500,27 +498,7 @@ async fn install_realm_config(
     seed_config_topic(nodes, realm_id, &config).await?;
     // Config apply hook: restore shared topics and converge shard membership
     // before the fixture starts publishing or changing placement.
-    for _ in 0..5 {
-        for node in nodes {
-            aruna_runner::driver::drive(
-                aruna_ops_identity::shard::restore::RestoreTopicsOperation::new(
-                    node.net.node_id(),
-                    realm_id,
-                ),
-                &node.context,
-            )
-            .await
-            .expect("shard topics restore");
-        }
-        let mut retry = false;
-        for node in nodes {
-            retry |= aruna_runner::driver::drive(aruna_ops_identity::placement::process_placements::ReconcilePlacementsOperation::new(realm_id, node.net.node_id(), true), &node.context).await.unwrap_or_else(|_| aruna_ops_identity::placement::process_placements::PlacementReconcileOutcome::storage_failure())
-            .retry_scheduled;
-        }
-        if !retry {
-            break;
-        }
-    }
+    settle_replicas(nodes, realm_id).await;
     Ok(())
 }
 
@@ -550,6 +528,9 @@ async fn seed_config_topic(
         },
         ulid::Ulid::generate(),
     )?;
+    // The sender has the event in its own state, as the outbox writes both at once.
+    let state = reducer_state_entry(&reducer_state)?;
+    write_entries(&nodes[1].context.storage_handle, vec![state]).await;
 
     match nodes[1]
         .net
@@ -564,6 +545,7 @@ async fn seed_config_topic(
                 }],
                 peers: Vec::new(),
                 expected: Vec::new(),
+                rows: Vec::new(),
             },
         )))
         .await
@@ -574,7 +556,7 @@ async fn seed_config_topic(
         }
     }
 
-    sync_topics(nodes[0].context.as_ref(), vec![topic], Vec::new()).await?;
+    join_topic(&nodes[0], topic).await?;
     Ok(())
 }
 

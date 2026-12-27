@@ -4,17 +4,14 @@
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
-use std::path::Path;
 
 use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE, prefix_upper_bound};
 use aruna_core::persistence::CACHE_BYTES;
 use aruna_core::structs::identity::node_layout::LAYOUT_NUMBER;
-use fjall::{
-    KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable, Snapshot,
-};
+use commonstorage::{Database, Keyspace, OpenOptions, Readable, Snapshot};
 
 use super::ExplorerError;
-use crate::repair::node_layout::{FJALL_MARKER, stored_layout};
+use crate::repair::node_layout::{open_stopped, stored_layout};
 
 /// A stored key with its value.
 pub(super) type StoredPair = (Vec<u8>, Vec<u8>);
@@ -24,22 +21,18 @@ pub(super) type StoredPairs = Box<dyn Iterator<Item = Result<StoredPair, Explore
 /// The database of a stopped node. It writes no row and opens only keyspaces that exist, so it
 /// creates none.
 pub(super) struct Reader {
-    db: OptimisticTxDatabase,
+    db: Database,
     snapshot: Snapshot,
-    keyspaces: BTreeMap<String, OptimisticTxKeyspace>,
+    keyspaces: BTreeMap<String, Keyspace>,
 }
 
 impl Reader {
     /// Refuses a folder without a database, a database in use and one of another layout, whose
     /// rows would decode into the wrong fields.
     pub(super) fn open(database_path: &str) -> Result<Self, ExplorerError> {
-        let path = Path::new(database_path);
-        if !path.join(FJALL_MARKER).is_file() {
-            return Err(ExplorerError::MissingDatabase(database_path.to_string()));
-        }
-        let builder = OptimisticTxDatabase::builder(path).cache_size(CACHE_BYTES);
-        let db = match builder.open() {
-            Err(fjall::Error::Locked) => {
+        let options = OpenOptions::new().read_only(true).cache_bytes(CACHE_BYTES);
+        let db = match open_stopped(database_path, options) {
+            Err(ExplorerError::InUse(_)) => {
                 return Err(ExplorerError::Refused(format!(
                     "the database at {database_path} is in use; stop the node first, or name a \
                      restored backup"
@@ -48,12 +41,13 @@ impl Reader {
             opened => opened?,
         };
         let mut keyspaces = BTreeMap::new();
-        for name in db.list_keyspace_names() {
-            let rows = db.keyspace(&name, KeyspaceCreateOptions::default)?;
-            keyspaces.insert(name.to_string(), rows);
+        for name in db.keyspace_names()? {
+            if let Some(rows) = db.existing_keyspace(&name)? {
+                keyspaces.insert(name, rows);
+            }
         }
         let reader = Self {
-            snapshot: db.read_tx(),
+            snapshot: db.snapshot(),
             db,
             keyspaces,
         };

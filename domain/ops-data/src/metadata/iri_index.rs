@@ -2,8 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-// Rows are keyed object first, so a backlink lookup is a seek, and each document keeps its
-// own rows, so a materialization replaces exactly its own postings.
+// Rows are keyed object first, so a backlink lookup is a seek, and each document lists its own
+// postings, so a materialization replaces exactly those.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
@@ -20,12 +20,13 @@ use aruna_core::metadata::{
     MetadataError, MetadataEvent,
 };
 use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::rows::PrefixPages;
 use aruna_core::storage_entries::{
     iri_object_prefix, iri_reference_entry, iri_reference_prefix, materialization_status_key,
 };
 use aruna_core::structs::storage::data::link::{DataLink, LinkPosting, document_key};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
-use aruna_core::types::Key;
+use aruna_core::types::{Key, Value};
 use byteview::ByteView;
 use thiserror::Error;
 use ulid::Ulid;
@@ -36,12 +37,17 @@ use crate::metadata::live_records::{LiveRecordsError, LiveRecordsOperation};
 use crate::metadata::record_reads::DocumentRecordOperation;
 
 use super::data_links::{
-    AssociateVersionsOperation, DataLinkError, DocumentRowsOperation, LinkBudget, LinkRows,
-    LinkRowsOperation,
+    AssociateVersionsOperation, DataLinkError, LinkBudget, LinkRows, LinkRowsOperation,
 };
 use aruna_core::errors::StorageReadError;
 
 const INDEX_PAGE_SIZE: usize = 128;
+/// The bytes of a posting key before its document: the hashed object, then the hashed predicate.
+const POSTING_BYTES: usize = 64;
+/// The postings one list row of a document holds at most, which keeps it at 64 KiB.
+const LIST_POSTINGS: usize = 1024;
+/// The list rows of a document read at once.
+pub(super) const LIST_PAGE: usize = 64;
 
 type BacklinkTurn = Result<Next<(BacklinkPage, LinkBudget)>, BacklinkError>;
 
@@ -356,12 +362,43 @@ pub fn iri_freshness(
     })
 }
 
+/// The index keys of the postings a list row of the document names.
+pub(super) fn listed_postings(document_id: Ulid, row: &[u8]) -> impl Iterator<Item = Vec<u8>> {
+    let (postings, _) = row.as_chunks::<POSTING_BYTES>();
+    (postings.iter()).map(move |posting| group_key(posting, document_id))
+}
+
+/// The index rows a list row of the document names, and the list row itself.
+pub(super) fn listed_rows(document_id: Ulid, (key, row): (Key, Value)) -> Vec<(&'static str, Key)> {
+    let postings = listed_postings(document_id, &row);
+    let mut rows: Vec<_> = (postings.map(|key| (IRI_INDEX_KEYSPACE, Key::from(key)))).collect();
+    rows.push((DOCUMENT_IRI_KEYSPACE, key));
+    rows
+}
+
+/// The rows that list the postings `keys` of the document.
+pub fn list_rows(document_id: Ulid, keys: &[Key]) -> Vec<(&'static str, ByteView, ByteView)> {
+    let rows = (0u32..).zip(keys.chunks(LIST_POSTINGS));
+    rows.map(|(number, keys)| {
+        let postings = keys.iter().filter_map(|key| key.get(..POSTING_BYTES));
+        (
+            DOCUMENT_IRI_KEYSPACE,
+            document_key(document_id, &number.to_be_bytes()).into(),
+            ByteView::from(postings.collect::<Vec<_>>().concat()),
+        )
+    })
+    .collect()
+}
+
 /// Replaces the document's IRI postings: writes the projection and deletes every older row of
 /// the document that the projection does not write again.
 #[derive(Debug, PartialEq)]
 pub struct IriRowsOperation {
     document_id: Ulid,
     records: Vec<IriIndexRecord>,
+    lists: PrefixPages,
+    /// The index and list rows of the document so far.
+    existing: Vec<(&'static str, ByteView)>,
 }
 
 impl Operation for IriRowsOperation {
@@ -369,41 +406,46 @@ impl Operation for IriRowsOperation {
     type Error = MetadataIriError;
 
     fn first(&mut self) -> Result<Next<LinkRows>, MetadataIriError> {
-        let rows = DocumentRowsOperation::new(DOCUMENT_IRI_KEYSPACE, self.document_id);
-        Ok(Next::Call(IoCall::child(rows)))
+        Ok(Next::Call(self.lists.call()))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<LinkRows>, MetadataIriError> {
-        let existing = result.child::<Vec<Vec<u8>>, DataLinkError>()??;
-        let document_id = self.document_id;
-        let mut rows = LinkRows::default();
-        let mut written = HashSet::new();
-        for record in &self.records {
-            let (key_space, key, value) = iri_reference_entry(record)?;
-            rows.writes.push((
-                DOCUMENT_IRI_KEYSPACE,
-                document_key(document_id, &key).into(),
-                ByteView::from(Vec::new()),
-            ));
-            written.insert(key.to_vec());
-            rows.writes.push((key_space, key, value));
+        for row in self.lists.take(result)? {
+            (self.existing).extend(listed_rows(self.document_id, row));
         }
-        for key in existing {
-            if !written.contains(&key) {
-                let document_row = document_key(document_id, &key).into();
-                rows.deletes.push((IRI_INDEX_KEYSPACE, key.into()));
-                rows.deletes.push((DOCUMENT_IRI_KEYSPACE, document_row));
-            }
+        if !self.lists.done() {
+            return Ok(Next::Call(self.lists.call()));
         }
+        let existing = std::mem::take(&mut self.existing);
+        let rows = iri_rows(self.document_id, &self.records, existing)?;
         Ok(Next::Done(rows))
     }
 }
 
+/// The rows that replace the `existing` index and list rows of a document by `records`.
+pub(super) fn iri_rows(
+    document_id: Ulid,
+    records: &[IriIndexRecord],
+    existing: Vec<(&'static str, Key)>,
+) -> Result<LinkRows, ConversionError> {
+    let index = records.iter().map(iri_reference_entry);
+    let mut writes = index.collect::<Result<Vec<_>, _>>()?;
+    let keys: Vec<Key> = writes.iter().map(|(_, key, _)| key.clone()).collect();
+    writes.extend(list_rows(document_id, &keys));
+    let written: HashSet<_> = writes.iter().map(|(space, key, _)| (*space, key)).collect();
+    let mut deletes = existing;
+    deletes.retain(|(space, key)| !written.contains(&(*space, key)));
+    Ok(LinkRows { writes, deletes })
+}
+
 impl IriRowsOperation {
     pub fn new(document_id: Ulid, records: Vec<IriIndexRecord>) -> Self {
+        let prefix = document_id.to_bytes().to_vec();
         Self {
             document_id,
             records,
+            lists: PrefixPages::new(DOCUMENT_IRI_KEYSPACE, prefix, LIST_PAGE),
+            existing: Vec::new(),
         }
     }
 }

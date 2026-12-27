@@ -9,12 +9,12 @@ use crate::metadata::api::export::ExportOperation;
 use crate::metadata::api::read_types::metadata_read_request;
 use crate::metadata::forward::routed::export::ExportWithinOperation;
 use crate::metadata::profile::validation::RevalidateOperation;
+use crate::metadata::raw_events::RawRevisionState;
 use crate::metadata::raw_revision::{PrepareMergedOperation, PrepareRawOperation, RawStateCache};
-use crate::metadata::registry_cache::RegistryReadOperation;
 use aruna_core::metadata::{
     GraphLifecycleRecord, MaterializationState, MaterializationStatusRecord, MetadataBatchSource,
     MetadataCrateRequest, MetadataEffect, MetadataEvent, MetadataGraphPolicy,
-    MetadataRequestDurability,
+    MetadataMergedRevision, MetadataRawRevision, MetadataRequestDurability,
 };
 use aruna_core::storage_entries::{materialization_status_entry, registry_write_entries};
 use aruna_core::testing::batch_payload;
@@ -231,10 +231,10 @@ async fn judges_named_revision() {
     assert!(reason.contains("revision changed"), "{reason}");
 }
 
-// A change that breaks its Profile leaves the last valid text beside it. Whoever that change let in
-// reads this text only if it was for everybody already.
+// A row from before holds the last text that fitted beside the joined one of an opening that broke
+// its Profile. Whoever that opening let in reads the joined text, and never the one before it.
 #[tokio::test]
-async fn kept_text_hidden() {
+async fn older_text_hidden() {
     for open_before in [false, true] {
         let test = metadata_test();
         let mut row = public_record(Ulid::generate(), Ulid::generate());
@@ -258,7 +258,10 @@ async fn kept_text_hidden() {
         let cache = RawStateCache::default();
         let valid = PrepareRawOperation::new(event(&row, payload), cache.clone());
         let valid = drive(valid, &test.context).await.expect("a raw state");
-        write_entry(&test, valid.state_write).await;
+        assert_eq!(
+            valid.state_write, None,
+            "the log holds the text of a create"
+        );
 
         row.last_event_id = row.last_event_id.increment().expect("a later event");
         row.updated_at_ms += 1;
@@ -269,10 +272,19 @@ async fn kept_text_hidden() {
         });
         seed_raw_document(&test, &row, payload.clone()).await;
         let opening = event(&row, payload);
-        let broken = (request.jsonld.clone(), 1);
-        let broken = PrepareMergedOperation::new(opening.clone(), broken, cache);
+        let broken = PrepareMergedOperation::new(opening.clone(), request.jsonld.clone(), cache);
         let broken = drive(broken, &test.context).await.expect("a raw state");
-        write_entry(&test, broken.state_write).await;
+        let (space, key, value) = broken.state_write.expect("a state row");
+        let mut state: RawRevisionState = postcard::from_bytes(&value).unwrap();
+        state.revision = valid.revision.map(|before| MetadataRawRevision {
+            merged: Some(MetadataMergedRevision {
+                jsonld: request.jsonld.clone(),
+                findings: 1,
+            }),
+            ..before
+        });
+        let value = postcard::to_allocvec(&state).unwrap();
+        write_entry(&test, (space, key, value.into())).await;
         let graph = test.context.graph_handle.as_ref().expect("graph store");
         graph.run(MetadataEffect::ApplyRoCrate { request }).await;
         let mut status = MaterializationStatusRecord::pending(&opening, 1);
@@ -285,10 +297,8 @@ async fn kept_text_hidden() {
             panic!("expected the raw view, got {shown:?}");
         };
         let shows = |name| raw.revision.jsonld.contains(name);
-        assert_eq!(
-            (shows("Before"), shows("After")),
-            (open_before, !open_before)
-        );
+        assert_eq!((shows("Before"), shows("After")), (false, true));
+        assert_eq!(raw.revision.merged.map(|note| note.findings), Some(1));
     }
 }
 
@@ -446,7 +456,10 @@ async fn pending_summary_listed() {
     write_pending_marker(&test, &record).await;
 
     let result = drive(
-        ListVisibleOperation::new(TEST_REALM_ID, summary_request(record.group_id, true)),
+        ListVisibleOperation::new(
+            (TEST_REALM_ID, None),
+            summary_request(record.group_id, true),
+        ),
         &test.context,
     )
     .await
@@ -456,7 +469,10 @@ async fn pending_summary_listed() {
     assert!(result.documents[0].rocrate_summary_jsonld.is_none());
 
     let plain = drive(
-        ListVisibleOperation::new(TEST_REALM_ID, summary_request(record.group_id, false)),
+        ListVisibleOperation::new(
+            (TEST_REALM_ID, None),
+            summary_request(record.group_id, false),
+        ),
         &test.context,
     )
     .await
@@ -464,17 +480,11 @@ async fn pending_summary_listed() {
     assert!(plain.documents.is_empty());
 }
 
-pub(super) async fn seed_registry_cache(test: &MetadataTest, record: &MetadataRegistryRecord) {
+pub(super) async fn seed_registry(test: &MetadataTest, record: &MetadataRegistryRecord) {
     seed_policy_docs(test, record.group_id).await;
-    let graph = test.context.graph_handle.as_ref().expect("graph store");
-    drive(RegistryReadOperation::new(), &test.context)
-        .await
-        .expect("registry cache fills");
-    let cache = MetadataEffect::CacheRecords {
-        records: vec![record.clone()],
-        generation: None,
-    };
-    graph.run(cache).await;
+    let entries = aruna_core::storage_entries::registry_write_entries(record);
+    let entries = entries.expect("registry entries encode");
+    aruna_runner::testing::write_entries(&test.context.storage_handle, entries).await;
 }
 
 // Policy loading fails closed without realm config and group documents.

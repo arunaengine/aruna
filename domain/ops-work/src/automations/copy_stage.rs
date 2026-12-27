@@ -13,7 +13,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{AUTOMATION_INTENTS_KEYSPACE, AUTOMATION_RUNS_KEYSPACE};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::permission_path::permission_pattern_matches;
 use aruna_core::plugin_runs::CallIntent;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
@@ -77,6 +77,11 @@ pub struct CopyStageOp {
 impl Operation for CopyStageOp {
     type Output = StageOutcome;
     type Error = AutomationError;
+
+    /// The intent is stored before the copy, and only this stage writes its intent and plan.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

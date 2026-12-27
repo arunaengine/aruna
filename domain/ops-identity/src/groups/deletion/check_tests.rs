@@ -21,9 +21,8 @@ use std::time::SystemTime;
 use ulid::Ulid;
 
 fn keyspaces(fixture: &Fixture) -> usize {
-    std::fs::read_dir(fixture.dir.path().join("keyspaces"))
-        .unwrap()
-        .count()
+    let database = fixture.context.storage_handle.database().unwrap();
+    database.keyspace_names().unwrap().len()
 }
 
 fn stranger(fixture: &Fixture) -> AuthContext {

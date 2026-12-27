@@ -11,7 +11,7 @@ use aruna_core::document_apply::ApplyError;
 use aruna_core::effects::{Effect, NetEffect};
 use aruna_core::events::{Event, NetEvent};
 use aruna_core::id::NodeId;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::row_plan::PlanOperation;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::task::TaskKey;
@@ -78,6 +78,11 @@ impl Operation for FinishBatchOperation {
     type Output = FinishedBatch;
     type Error = IoError;
 
+    /// Each refresh reads its own rows, and an outbox row goes only as it was published.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }
@@ -142,6 +147,11 @@ impl Operation for FinishBatchOperation {
             FinishStep::Mail => {
                 if let Err(error) = result.child::<(), IoError>()? {
                     warn!(%error, "Mail settings refresh stopped after an outbox drain");
+                }
+                // Without a row to keep and an own follow-up nothing here waits for that drain,
+                // which whoever receives documents arms for them.
+                if self.record_keys.is_empty() && self.applied.is_empty() && !self.retrying {
+                    return self.check_lineages();
                 }
                 // Each apply stored its metadata follow-up with it, and the applied drain owns it;
                 // the records stay for a rerun while its leftover work has no armed timer.
@@ -308,6 +318,9 @@ impl FinishBatchOperation {
 
     fn delete(&mut self, rows: Vec<(Vec<u8>, Option<[u8; 32]>)>) -> FinishTurn {
         self.attempted = rows.len();
+        if self.record_keys.is_empty() {
+            return self.deleted(Ok(Vec::new()));
+        }
         let delete = PlanOperation::new(DeleteUnchanged { rows });
         self.ask(FinishStep::Delete, delete)
     }
@@ -435,6 +448,47 @@ mod tests {
         assert_eq!(finished.outcome.deleted, 1);
     }
 
+    // The drain of applied documents is asked for as soon as a row is left, something was applied or
+    // a topic failed. Otherwise the batch ends after its refreshes and still tells the dashboards.
+    #[test]
+    fn settles_only_own() {
+        let requested = || DocumentTarget::MetadataGraphLifecycle {
+            graph_iri: "urn:aruna:graph".to_string(),
+        };
+        let mailed = |keys: Vec<Vec<u8>>, synced: Event| {
+            let (generation, outcome) = (Ulid::from_parts(1, 1), DrainSyncOutcome::default());
+            let batch = (keys, vec![requested()]);
+            let mut run = FinishBatchOperation::new(None, generation, batch, synced, outcome);
+            let mail = run.first();
+            assert!(matches!(mail, Ok(Next::Call(IoCall::Child(_)))));
+            let turn = run.next(child::<(), IoError>(Ok(())));
+            (run.step, turn)
+        };
+        let (_, turn) = mailed(Vec::new(), reconciled(Vec::new()));
+        let Ok(Next::Then { output, calls }) = turn else {
+            panic!("a batch without rows ends after its refreshes: {turn:?}");
+        };
+        assert!(output == FinishedBatch::default() && calls.len() == 1);
+
+        let mut failed = reconciled(Vec::new());
+        if let Event::Net(NetEvent::DocumentSync(DocumentNetEvent::DocumentsReconciled {
+            failed,
+            ..
+        })) = &mut failed
+        {
+            *failed = Some("broken".to_string());
+        }
+        for (keys, synced) in [
+            (vec![b"record".to_vec()], reconciled(Vec::new())),
+            (Vec::new(), reconciled(vec![requested()])),
+            (Vec::new(), failed),
+        ] {
+            let (step, turn) = mailed(keys, synced);
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+            assert_eq!(step, FinishStep::Settle);
+        }
+    }
+
     // A failed sync of a record whose topic moved to another lineage reports it lost, so its
     // successors do not take the same-topic exception.
     #[test]
@@ -446,6 +500,7 @@ mod tests {
         let stamp = RowStamp {
             lineage: Some([1; 32]),
             digest: None,
+            settled: false,
         };
         let synced = Event::Net(NetEvent::DocumentSync(error));
         let mut run = finish(synced).guarded(vec![(TopicId::hash(b"topic"), stamp)]);
@@ -468,6 +523,7 @@ mod tests {
         let stamp = RowStamp {
             lineage: Some([1; 32]),
             digest: None,
+            settled: false,
         };
         let mut run = finish(reconciled(Vec::new())).guarded(vec![(topic, stamp)]);
         run.first().unwrap();

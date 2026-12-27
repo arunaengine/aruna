@@ -6,6 +6,8 @@
 pub mod drain;
 pub mod timers;
 
+use aruna_core::rows::{SettleRowsOperation, SettledRow};
+use aruna_core::types::Value;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -94,10 +96,12 @@ pub enum PublishOutcome {
 
 /// One queued record offered to the family holders at once. The entry is cleared only
 /// after every current holder durably accepted it; an unreachable family keeps it queued, and so
-/// does a cancelled one until the runs here were stopped.
+/// does a cancelled one until the runs here were stopped. An entry queued again meanwhile stays.
 #[derive(Debug, PartialEq)]
 pub struct PublishRecordOperation {
     config: PublishRecordConfig,
+    /// The entry row as it was read.
+    seen: Option<Value>,
     entry: OutboxEntry,
     /// The holders asked in this offer, in the order of the group's members.
     asked: Vec<NodeId>,
@@ -159,6 +163,7 @@ impl Operation for PublishRecordOperation {
                     return Ok(Next::Done(PublishOutcome::Cleared));
                 };
                 let mut entry = from_bytes::<OutboxEntry>(&value)?;
+                self.seen = Some(value);
                 entry
                     .delivered
                     .retain(|holder| self.config.holders.contains(holder));
@@ -174,7 +179,10 @@ impl Operation for PublishRecordOperation {
                     self.store()
                 }
             },
-            IoResult::Done => Ok(Next::Done(self.outcome())),
+            settled @ IoResult::Child(_) => {
+                settled.child::<(), IoError>()??;
+                Ok(Next::Done(self.outcome()))
+            }
             _ => Err(LifecycleError::UnexpectedEvent {
                 state: "publish".to_string(),
                 expected: "outbox row, holder answers or a write",
@@ -188,6 +196,7 @@ impl PublishRecordOperation {
     pub fn new(config: PublishRecordConfig) -> Self {
         Self {
             config,
+            seen: None,
             entry: OutboxEntry {
                 queued_at_ms: 0,
                 delivered: Vec::new(),
@@ -238,19 +247,25 @@ impl PublishRecordOperation {
 
     fn clear(&mut self) -> Next<PublishOutcome> {
         self.clearing = true;
-        Next::Call(IoCall::Delete(vec![(
-            FAMILY_OUTBOX_KEYSPACE,
-            self.row_key(),
-        )]))
+        self.settle(None)
     }
 
     fn store(&mut self) -> Result<Next<PublishOutcome>, LifecycleError> {
         let value = to_bytes(&self.entry)?;
-        Ok(Next::Call(IoCall::Write(vec![(
-            FAMILY_OUTBOX_KEYSPACE,
-            self.row_key(),
-            value.into(),
-        )])))
+        Ok(self.settle(Some(value.into())))
+    }
+
+    /// Deletes the entry or stores its `next` state, unless it was queued again meanwhile.
+    fn settle(&mut self, next: Option<Value>) -> Next<PublishOutcome> {
+        let (space, key) = (FAMILY_OUTBOX_KEYSPACE, self.row_key());
+        let rows = self.seen.take().map(|seen| SettledRow {
+            space,
+            key: key.clone(),
+            seen,
+            write: next.map(|next| (space, key, next)),
+        });
+        let settle = SettleRowsOperation::new(rows.into_iter().collect());
+        Next::Call(settle.into_call())
     }
 
     /// Asks the next bounded set of holders that do not have the record yet, all at once.
@@ -534,6 +549,7 @@ mod tests {
     use crate::tests::records::{Family, REALM, node};
     use aruna_core::structs::execution::job::family::JobRecordError;
     use aruna_core::types::Value;
+    use aruna_runner::testing::{RowChanges, child_changes};
 
     type Step = Result<Next<PublishOutcome>, LifecycleError>;
 
@@ -560,6 +576,22 @@ mod tests {
         IoResult::Values(vec![Some(Value::from(
             to_bytes(entry).expect("outbox entry").as_slice(),
         ))])
+    }
+
+    /// The entry a step stores while the row still holds `seen`; `None` when it deletes the row.
+    fn settled_entry(step: Step, seen: &OutboxEntry) -> Option<OutboxEntry> {
+        let Ok(Next::Call(call)) = step else {
+            panic!("expected the outbox row change, got {step:?}")
+        };
+        let seen = Value::from(to_bytes(seen).expect("outbox entry").as_slice());
+        let changes = child_changes(call, |_| Some(seen.clone()));
+        let stored = changes.writes.first();
+        assert_ne!(stored.is_some(), !changes.deletes.is_empty());
+        stored.map(|(_, _, value)| from_bytes(value).expect("outbox entry decodes"))
+    }
+
+    fn settled() -> IoResult {
+        child_result(Ok::<_, IoError>(()))
     }
 
     fn entry(next_holder: u32, rejections: u32) -> OutboxEntry {
@@ -622,12 +654,11 @@ mod tests {
         let offer = operation.next(stored(&entry(0, MAX_PUBLISH_REJECTIONS - 1)));
         assert_eq!(asked(offer), vec![node(10)]);
         let results = vec![refused(node(10))];
-        assert!(matches!(
-            operation.next(IoResult::Group(GroupEvent::Finished { results })),
-            Ok(Next::Call(IoCall::Delete(_)))
-        ));
+        let dropped = operation.next(IoResult::Group(GroupEvent::Finished { results }));
+        let seen = entry(0, MAX_PUBLISH_REJECTIONS - 1);
+        assert_eq!(settled_entry(dropped, &seen), None);
         assert_eq!(
-            operation.next(IoResult::Done),
+            operation.next(settled()),
             Ok(Next::Done(PublishOutcome::Cleared))
         );
     }
@@ -650,16 +681,13 @@ mod tests {
             (JobRecordRejection::FamilyPruned, PublishOutcome::Cleared),
         ] {
             let (mut operation, answer) = refused(reason);
-            assert!(matches!(answer, Ok(Next::Call(IoCall::Delete(_)))));
-            assert_eq!(operation.next(IoResult::Done), Ok(Next::Done(outcome)));
+            assert_eq!(settled_entry(answer, &entry(0, 0)), None);
+            assert_eq!(operation.next(settled()), Ok(Next::Done(outcome)));
         }
         let (mut operation, answer) = refused(JobRecordRejection::SpecNeeded);
-        let Ok(Next::Call(IoCall::Write(rows))) = answer else {
-            panic!("expected the outbox row write")
-        };
-        let kept = from_bytes::<OutboxEntry>(&rows[0].2).expect("outbox entry decodes");
+        let kept = settled_entry(answer, &entry(0, 0)).expect("the entry stays");
         assert_eq!(kept.rejections, 0);
-        let done = operation.next(IoResult::Done);
+        let done = operation.next(settled());
         assert_eq!(done, Ok(Next::Done(PublishOutcome::SpecNeeded)));
     }
 
@@ -675,16 +703,12 @@ mod tests {
         let results = (0..MAX_RECORD_HOLDERS)
             .map(|_| GroupResult::Unfinished)
             .collect();
-        let Ok(Next::Call(IoCall::Write(rows))) =
-            first.next(IoResult::Group(GroupEvent::Finished { results }))
-        else {
-            panic!("expected the outbox row write")
-        };
-        let stored_entry = from_bytes::<OutboxEntry>(&rows[0].2).expect("outbox entry decodes");
+        let kept = first.next(IoResult::Group(GroupEvent::Finished { results }));
+        let stored_entry = settled_entry(kept, &entry(0, 0)).expect("the entry stays");
         assert!(stored_entry.delivered.is_empty());
         assert_eq!(stored_entry.next_holder as usize, MAX_RECORD_HOLDERS);
         assert_eq!(
-            first.next(IoResult::Done),
+            first.next(settled()),
             Ok(Next::Done(PublishOutcome::Queued))
         );
 
@@ -709,7 +733,7 @@ mod tests {
         let accepted = MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) };
         let results = vec![GroupResult::Unfinished, replied(node(11), &accepted)];
         let kept = lost.next(IoResult::Group(GroupEvent::Finished { results }));
-        assert!(matches!(kept, Ok(Next::Call(IoCall::Write(_)))));
+        assert!(settled_entry(kept, &entry(0, 0)).is_some());
         assert_eq!(lost.unreached, vec![node(10)]);
 
         let away = BTreeSet::from([node(10)]);
@@ -723,10 +747,8 @@ mod tests {
         };
         let mut fresh = owed();
         fresh.first().expect("outbox read");
-        let Ok(Next::Call(IoCall::Write(rows))) = fresh.next(stored(&entry(0, 0))) else {
-            panic!("expected the outbox row write")
-        };
-        let marked = from_bytes::<OutboxEntry>(&rows[0].2).expect("outbox entry decodes");
+        let marked = fresh.next(stored(&entry(0, 0)));
+        let marked = settled_entry(marked, &entry(0, 0)).expect("the entry stays");
         assert!(!never_offered(&marked));
         let mut failed = owed();
         failed.first().expect("outbox read");
@@ -783,12 +805,8 @@ mod tests {
     }
 
     /// Whether `step` writes the entry back with no holder delivered.
-    fn keeps_entry(step: &Step) -> bool {
-        let Ok(Next::Call(IoCall::Write(rows))) = step else {
-            return false;
-        };
-        let kept = from_bytes::<OutboxEntry>(&rows[0].2).expect("outbox entry decodes");
-        kept.delivered.is_empty()
+    fn keeps_entry(step: Step) -> bool {
+        settled_entry(step, &entry(0, 0)).is_some_and(|kept| kept.delivered.is_empty())
     }
 
     // The executor stores the holder's cancel and stops its runs before the entry goes. A failed
@@ -802,15 +820,15 @@ mod tests {
             let (mut operation, next) = cancelled(&family, admission);
             assert_eq!(next, Ok(Next::Call(stop())));
             let cleared = operation.next(child_result(Ok::<_, IoError>(())));
-            assert!(matches!(cleared, Ok(Next::Call(IoCall::Delete(_)))));
-            let done = operation.next(IoResult::Done);
+            assert_eq!(settled_entry(cleared, &entry(0, 0)), None);
+            let done = operation.next(settled());
             assert_eq!(done, Ok(Next::Done(PublishOutcome::Cleared)));
         }
         let (mut operation, next) = cancelled(&family, Admission::Authentic);
         assert_eq!(next, Ok(Next::Call(stop())));
         let failed = operation.next(child_result(Err::<(), _>(IoError::Unfinished)));
-        assert!(keeps_entry(&failed), "{failed:?}");
-        let done = operation.next(IoResult::Done);
+        assert!(keeps_entry(failed));
+        let done = operation.next(settled());
         assert_eq!(done, Ok(Next::Done(PublishOutcome::Queued)));
     }
 
@@ -821,21 +839,18 @@ mod tests {
         let family = Family::new([15u8; 32]);
         let refused = Admission::Rejected(JobRecordError::BadSignature);
         let (_, next) = cancelled(&family, refused);
-        assert!(
-            matches!(next, Ok(Next::Call(IoCall::Delete(_)))),
-            "{next:?}"
-        );
+        assert_eq!(settled_entry(next, &entry(0, 0)), None);
         let waiting = Admission::Pending(PendingNeed::HolderView);
         let (mut operation, next) = cancelled(&family, waiting);
-        assert!(keeps_entry(&next), "{next:?}");
-        let done = operation.next(IoResult::Done);
+        assert!(keeps_entry(next));
+        let done = operation.next(settled());
         assert_eq!(done, Ok(Next::Done(PublishOutcome::Queued)));
         let spec = config(&family, Vec::new()).record;
         let foreign = Box::new(cancel_frame(&Family::new([16u8; 32])));
         for cancel in [spec, foreign] {
             let reply = MetadataTransportMessage::CancelledJobRecord { cancel };
             let (_, next) = answered(&family, &reply);
-            assert!(keeps_entry(&next), "{next:?}");
+            assert!(keeps_entry(next));
         }
     }
 
@@ -845,12 +860,27 @@ mod tests {
         let family = Family::new([17u8; 32]);
         let reply = MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) };
         let (mut operation, next) = answered(&family, &reply);
-        assert!(
-            matches!(next, Ok(Next::Call(IoCall::Delete(_)))),
-            "{next:?}"
-        );
-        let done = operation.next(IoResult::Done);
+        assert_eq!(settled_entry(next, &entry(0, 0)), None);
+        let done = operation.next(settled());
         assert_eq!(done, Ok(Next::Done(PublishOutcome::Cleared)));
+    }
+
+    // An entry queued again while its holders are asked, as after a new holder joined, stays.
+    #[test]
+    fn requeued_entry_stays() {
+        let family = Family::new([19u8; 32]);
+        let reply = MetadataTransportMessage::ForwardedJobRecord { result: Ok(()) };
+        let (_, next) = answered(&family, &reply);
+        let Ok(Next::Call(clear)) = next else {
+            panic!("expected the outbox row change");
+        };
+        let queued = OutboxEntry {
+            queued_at_ms: 9,
+            ..entry(0, 0)
+        };
+        let queued = Value::from(to_bytes(&queued).expect("outbox entry").as_slice());
+        let changes = child_changes(clear, |_| Some(queued.clone()));
+        assert_eq!(changes, RowChanges::default());
     }
 
     #[test]

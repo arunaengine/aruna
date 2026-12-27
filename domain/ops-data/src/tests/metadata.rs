@@ -5,11 +5,15 @@
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
+use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::{
     MetadataAuditOperation, MetadataAuditRecord, MetadataRegistryRecord,
 };
+use aruna_core::types::Value;
 use aruna_storage::storage::handle::StorageHandle;
 use byteview::ByteView;
+use ulid::Ulid;
 
 pub(crate) async fn storage_key_exists(
     storage: &StorageHandle,
@@ -42,4 +46,32 @@ pub(crate) fn create_audit(record: &MetadataRegistryRecord) -> MetadataAuditReco
         occurred_at_ms: record.updated_at_ms,
         details: None,
     }
+}
+
+pub(crate) fn document(seed: u8) -> Ulid {
+    Ulid::from_bytes([seed; 16])
+}
+
+pub(crate) fn record_bytes(document_id: Ulid, updated_at_ms: u64) -> Value {
+    let record = MetadataRegistryRecord {
+        realm_id: RealmId([1; 32]),
+        group_id: Ulid::from_bytes([2; 16]),
+        document_id,
+        document_path: format!("doc/{document_id}"),
+        graph_iri: MetadataRegistryRecord::graph_iri_for(document_id),
+        public: false,
+        permission_path: "/p".to_string(),
+        placement: PlacementRef {
+            strategy_id: Ulid::nil(),
+            shard: 0,
+        },
+        holder_node_ids: Vec::new(),
+        created_at_ms: 1,
+        updated_at_ms,
+        establishing_event_id: Ulid::from_bytes([8; 16]),
+        last_event_id: Ulid::from_bytes([9; 16]),
+    };
+    postcard::to_allocvec(&record)
+        .expect("record encodes")
+        .into()
 }

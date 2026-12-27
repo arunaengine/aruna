@@ -12,7 +12,7 @@ use aruna_core::events::BlobEvent;
 #[cfg(test)]
 use aruna_core::events::Event;
 use aruna_core::keyspaces::{ARTIFACT_TOMBSTONE_KEYSPACE, SCHEDULE_INDEX_KEYSPACE};
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::identity::{JobId, PRUNE_INDEX_PREFIX};
 use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::job::local::{
@@ -191,6 +191,11 @@ type PruneNext = Result<Next<JobPruneOutcome>, PruneError>;
 impl Operation for PruneJobsOperation {
     type Output = JobPruneOutcome;
     type Error = PruneError;
+
+    /// An expired job never changes, and its keys are free only once it is gone.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> PruneNext {
         self.call(PruneStep::Held, IoCall::child(HeldReservations::all()))

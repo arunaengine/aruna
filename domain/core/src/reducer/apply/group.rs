@@ -44,7 +44,7 @@ impl AdminDocumentState {
                 owner,
             } => self.apply_group_created(event, realm_id, display_name, owner),
             AdminDocumentOperation::GroupRoleAdded { role_id } => {
-                self.apply_group_role(event, role_id, role_id.to_string());
+                self.apply_group_role(event, role_id, self.added_role(event, *role_id));
             }
             AdminDocumentOperation::GroupRoleCreated { role } => {
                 self.apply_group_role(event, &role.role_id, role_definition_value(role));

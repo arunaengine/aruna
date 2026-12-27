@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::topology::open_store;
 use aruna_blob::blob::BlobHandler;
 use aruna_core::blob_records::HeadAliasContext;
 use aruna_core::effects::StorageEffect;
@@ -60,7 +61,6 @@ use aruna_ops_data::transfer::copy::{
 };
 use aruna_p2p::NetHandle;
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_storage::storage;
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
 use tempfile::TempDir;
@@ -1343,6 +1343,7 @@ async fn report_matches_admission() {
 struct Faulty {
     h: Harness,
     real: StorageHandle,
+    proxy: StorageHandle,
     fault: Arc<Mutex<Option<bool>>>,
     hit: tokio::sync::mpsc::UnboundedReceiver<()>,
     stop: Arc<AtomicBool>,
@@ -1351,7 +1352,7 @@ struct Faulty {
 
 async fn setup_faulty() -> Faulty {
     let temp_dir = tempfile::tempdir().unwrap();
-    let real = storage::worker::FjallStorage::open(temp_dir.path().to_str().unwrap()).unwrap();
+    let real = open_store(temp_dir.path().to_str().unwrap(), Default::default()).unwrap();
     let (proxy, receivers) = real.proxy_channels();
     let fault: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
     let stop = Arc::new(AtomicBool::new(false));
@@ -1403,8 +1404,9 @@ async fn setup_faulty() -> Faulty {
         }));
     }
     Faulty {
-        h: setup_on(temp_dir, proxy).await,
+        h: setup_on(temp_dir, proxy.clone()).await,
         real,
+        proxy,
         fault,
         hit,
         stop,
@@ -1435,6 +1437,10 @@ impl Faulty {
             node_id,
             created_by,
         } = self.h;
+        // The monitor of the blob store holds the network handle, and that one the database.
+        if let Some(blob_handle) = driver.blob_handle.as_ref() {
+            assert!(blob_handle.drain_writes(Duration::from_secs(30)).await);
+        }
         if let Some(net_handle) = driver.net_handle.as_ref() {
             net_handle.shutdown().await;
         }
@@ -1447,9 +1453,10 @@ impl Faulty {
         })
         .await
         .unwrap();
+        self.proxy.leave_origin();
         self.real.close().await;
         let storage_handle =
-            storage::worker::FjallStorage::open(_temp_dir.path().to_str().unwrap()).unwrap();
+            open_store(_temp_dir.path().to_str().unwrap(), Default::default()).unwrap();
         Harness {
             _temp_dir,
             driver: DriverContext {

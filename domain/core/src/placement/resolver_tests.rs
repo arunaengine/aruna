@@ -352,7 +352,7 @@ fn filtered_nodes_zero() {
     let mut strategy = strategy(Some(1), false);
     strategy.affinity = vec![filter_rule("tier", "hot")];
 
-    let weights: BTreeMap<String, u64> = ranked_locations(&view, &strategy, b"subject")
+    let weights: BTreeMap<String, u64> = ranked_locations(&view.nodes, &strategy, b"subject")
         .into_iter()
         .map(|location| (location.name.to_string(), location.w_loc))
         .collect();
@@ -924,11 +924,11 @@ proptest! {
         };
 
         let strategy = strategy(None, false);
-        let baseline: Vec<String> = ranked_locations(&build(false), &strategy, b"subject")
+        let baseline: Vec<String> = ranked_locations(&build(false).nodes, &strategy, b"subject")
             .iter()
             .map(|location| location.name.to_string())
             .collect();
-        let flipped: Vec<String> = ranked_locations(&build(true), &strategy, b"subject")
+        let flipped: Vec<String> = ranked_locations(&build(true).nodes, &strategy, b"subject")
             .iter()
             .map(|location| location.name.to_string())
             .collect();
@@ -961,7 +961,7 @@ proptest! {
 
         // W_loc counts only sync-eligible node weights; User weights never
         // contribute to a location's rendezvous weight.
-        for location in ranked_locations(&view, &strategy, b"subject") {
+        for location in ranked_locations(&view.nodes, &strategy, b"subject") {
             let expected: u64 = nodes
                 .iter()
                 .filter(|node| {

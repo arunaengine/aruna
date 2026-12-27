@@ -666,9 +666,10 @@ dependencies = [
  "aruna-core",
  "async-trait",
  "blake3",
+ "bytes",
  "byteview",
+ "commonstorage",
  "crossfire",
- "fjall",
  "futures",
  "governor",
  "iroh",
@@ -678,7 +679,6 @@ dependencies = [
  "postcard",
  "serde",
  "smallvec",
- "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
@@ -708,8 +708,8 @@ version = "3.0.0-alpha.238"
 dependencies = [
  "aruna-core",
  "chrono",
+ "commonstorage",
  "craqle",
- "fjall",
  "futures-util",
  "irokle",
  "lru 0.19.2",
@@ -809,8 +809,8 @@ dependencies = [
  "async-trait",
  "blake3",
  "byteview",
+ "commonstorage",
  "crossfire",
- "fjall",
  "getrandom 0.4.4",
  "hex",
  "lru 0.19.2",
@@ -1956,6 +1956,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonstorage"
+version = "0.1.0"
+source = "git+https://github.com/arunaengine/commonstorage?rev=5a6b66406dfa4e3926ef43f42edf46dc8fa3007c#5a6b66406dfa4e3926ef43f42edf46dc8fa3007c"
+dependencies = [
+ "blake3",
+ "byteview",
+ "fjall",
+ "lsm-tree",
+ "rusqlite",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.24",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "compare"
 version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2102,11 +2118,11 @@ dependencies = [
 [[package]]
 name = "craqle"
 version = "0.3.2"
-source = "git+https://github.com/arunaengine/craqle?rev=ad2cb3fee05fcba00508a8dab6c9a0e027d0c7de#ad2cb3fee05fcba00508a8dab6c9a0e027d0c7de"
+source = "git+https://github.com/arunaengine/craqle?rev=86797447ef80d3ff2dd97576e73cfe931c4a8624#86797447ef80d3ff2dd97576e73cfe931c4a8624"
 dependencies = [
  "blake3",
  "chrono",
- "fjall",
+ "commonstorage",
  "globset",
  "irokle",
  "oxjsonld",
@@ -2802,6 +2818,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fallible-iterator"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
+
+[[package]]
+name = "fallible-streaming-iterator"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+
+[[package]]
 name = "fastcdc"
 version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3346,6 +3374,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
  "foldhash 0.2.0",
+]
+
+[[package]]
+name = "hashlink"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
+dependencies = [
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -4040,12 +4077,12 @@ dependencies = [
 [[package]]
 name = "irokle"
 version = "0.3.2"
-source = "git+https://github.com/arunaengine/irokle.git?rev=f40f2467e970a30f341604d4abb8b0bebaf919f5#f40f2467e970a30f341604d4abb8b0bebaf919f5"
+source = "git+https://github.com/arunaengine/irokle.git?rev=8f3259b05c4f2bd621aa1a815076065e4ab399ba#8f3259b05c4f2bd621aa1a815076065e4ab399ba"
 dependencies = [
  "blake3",
  "bytes",
+ "commonstorage",
  "ed25519-dalek",
- "fjall",
  "fs4 1.1.1",
  "getrandom 0.4.4",
  "iroh",
@@ -4061,7 +4098,7 @@ dependencies = [
 [[package]]
 name = "irokle-derive"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/irokle.git?rev=f40f2467e970a30f341604d4abb8b0bebaf919f5#f40f2467e970a30f341604d4abb8b0bebaf919f5"
+source = "git+https://github.com/arunaengine/irokle.git?rev=8f3259b05c4f2bd621aa1a815076065e4ab399ba#8f3259b05c4f2bd621aa1a815076065e4ab399ba"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4427,6 +4464,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "libsqlite3-sys"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "vcpkg",
 ]
 
 [[package]]
@@ -6325,9 +6373,9 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.107"
+version = "1.0.112"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
 dependencies = [
  "unicode-ident",
 ]
@@ -7198,6 +7246,20 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.24",
+]
+
+[[package]]
+name = "rusqlite"
+version = "0.44.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18c59678a9392184cbb205d0b162dd5a96950101ed44679c7afbe676dd6e2cb9"
+dependencies = [
+ "bitflags",
+ "fallible-iterator",
+ "fallible-streaming-iterator",
+ "hashlink",
+ "libsqlite3-sys",
+ "smallvec",
 ]
 
 [[package]]
@@ -9181,6 +9243,12 @@ name = "varint-rs"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bfa6c38708f6257f1ec2ca7e5a11f9bbf58a27d7060078b6b333624968183d96"
+
+[[package]]
+name = "vcpkg"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version_check"

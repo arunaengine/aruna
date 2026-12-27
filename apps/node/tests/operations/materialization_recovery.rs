@@ -511,7 +511,7 @@ async fn build_context(with_metadata: bool) -> Result<TestContext, Box<dyn std::
                 dir.path(),
                 node_id,
                 None,
-                None,
+                storage_handle.clone(),
                 Default::default(),
             )?)
         }

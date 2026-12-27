@@ -9,7 +9,9 @@ use aruna_core::events::Event;
 use aruna_core::handle::Handle;
 use aruna_core::structs::execution::job::identity::JobState;
 use aruna_core::structs::execution::job::input::JobPayload;
-use aruna_core::structs::execution::job::local::{AttemptIntent, JobClaim, due_index_key};
+use aruna_core::structs::execution::job::local::{
+    AttemptIntent, JobClaim, due_index_key, external_due_key,
+};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::task::TaskEvent;
 use aruna_core::time::unix_timestamp_millis;
@@ -90,15 +92,17 @@ fn empty_budget_sweeps() {
     let mut pass = DrainJobsOperation::new(node_id(3), JobClassBudget::default(), 100);
     assert!(is_child(&pass.first()));
     assert_eq!(pass.step, DrainStep::LeasePage);
-    assert!(pass.result.deferred_saturated);
 }
 
-// A future due row ends the claim pass, and a malformed one is dropped first.
+// A future due row ends the claims of its queue, and a malformed one is dropped first.
 #[test]
 fn due_rows_judged() {
     let job = job_id(1);
     let mut pass = drain();
     let future = due_index_key(200, job);
+    let paged = pass.next(page_of(vec![future], None));
+    assert_eq!(paged, due_page(EXTERNAL_DUE_PREFIX));
+    let future = external_due_key(200, job);
     assert!(is_child(&pass.next(page_of(vec![future], None))));
     assert_eq!(pass.step, DrainStep::LeasePage);
 
@@ -106,6 +110,40 @@ fn due_rows_judged() {
     let bad = Key::from(vec![1u8]);
     assert!(is_child(&pass.next(page_of(vec![bad], None))));
     assert!(matches!(pass.step, DrainStep::DueDrop(_)));
+}
+
+/// The first page of a due queue.
+fn due_page(prefix: &[u8]) -> DrainNext {
+    let page = schedule_page(prefix, None, DRAIN_BATCH_SIZE);
+    Ok(Next::Call(IoCall::child(page)))
+}
+
+// Only the queues of classes with a free slot are scanned, so waiting jobs of the other class
+// cost a pass nothing.
+#[test]
+fn saturated_queue_skipped() {
+    let budget = |in_process, external| JobClassBudget {
+        in_process,
+        external,
+    };
+    let mut pass = DrainJobsOperation::new(node_id(3), budget(0, 1), 100);
+    assert_eq!(pass.first(), due_page(EXTERNAL_DUE_PREFIX));
+    let mut pass = DrainJobsOperation::new(node_id(3), budget(1, 0), 100);
+    assert_eq!(pass.first(), due_page(DUE_INDEX_PREFIX));
+    assert!(is_child(&pass.next(page_of(Vec::new(), None))));
+    assert_eq!(pass.step, DrainStep::LeasePage);
+
+    // The last free slot of a class ends its queue, also with more rows on the page.
+    let mut pass = DrainJobsOperation::new(node_id(3), budget(1, 1), 100);
+    pass.rows = vec![(due_index_key(1, job_id(2)), Value::from(Vec::new()))];
+    pass.step = DrainStep::DueClaim {
+        key: due_index_key(1, job_id(1)),
+        job_id: job_id(1),
+    };
+    let claimed = ClaimOutcome::Claimed(queued_record(job_id(1), 1));
+    let turn = pass.next(child(Ok::<_, JobMutationError>(claimed)));
+    assert_eq!(turn, due_page(EXTERNAL_DUE_PREFIX));
+    assert!(pass.rows.is_empty());
 }
 
 // A claim failure stops the batch but keeps what it already claimed.
@@ -120,7 +158,7 @@ fn claim_failure_stops() {
     };
     let failed = child(Err::<ClaimOutcome, _>(JobMutationError::TokenMismatch));
     assert!(is_child(&pass.next(failed)));
-    assert_eq!(pass.step, DrainStep::DueHead);
+    assert_eq!(pass.step, DrainStep::DueHead(0, None));
     assert!(pass.result.retry_after_error);
     assert_eq!(pass.result.claimed.len(), 1);
 }
@@ -153,16 +191,18 @@ fn lease_paging_bounded() {
     pass.expired_count = DRAIN_BATCH_SIZE;
     pass.next_page = Some(Key::from(vec![1u8]));
     assert!(is_child(&pass.lease_round_done()));
-    assert_eq!(pass.step, DrainStep::DueHead);
+    assert_eq!(pass.step, DrainStep::DueHead(0, None));
 }
 
 // The next delay is the nearer head, and an already-due lease waits for the floor.
 #[test]
 fn heads_set_delay() {
     let mut pass = drain();
-    pass.step = DrainStep::DueHead;
-    let due = child(Ok::<_, JobMutationError>(Some((150u64, job_id(1)))));
-    assert!(is_child(&pass.next(due)));
+    pass.step = DrainStep::DueHead(0, None);
+    for due_at in [150u64, 170] {
+        let due = child(Ok::<_, JobMutationError>(Some((due_at, job_id(1)))));
+        assert!(is_child(&pass.next(due)));
+    }
     let lease = child(Ok::<_, JobMutationError>(Some((50u64, job_id(2)))));
     let Next::Done(result) = pass.next(lease).unwrap() else {
         panic!("expected the result");
@@ -171,24 +211,49 @@ fn heads_set_delay() {
         result.next_due_after,
         Some(Duration::from_millis(50).min(JOB_RECONCILE_REARM))
     );
+    assert!(!result.deferred_saturated);
+}
+
+// A due job is deferred only while its own class has no free slot.
+#[test]
+fn deferred_by_class() {
+    for (external, deferred) in [(0, true), (1, false)] {
+        let budget = JobClassBudget {
+            in_process: 0,
+            external,
+        };
+        let mut pass = DrainJobsOperation::new(node_id(3), budget, 100);
+        pass.step = DrainStep::DueHead(1, None);
+        let due = child(Ok::<_, JobMutationError>(Some((50u64, job_id(1)))));
+        assert!(is_child(&pass.next(due)));
+        assert_eq!(pass.step, DrainStep::LeaseHead(Some(Duration::ZERO)));
+        assert_eq!(pass.result.deferred_saturated, deferred);
+    }
 }
 
 // The timer moves only when a head exists.
 #[test]
 fn timer_follows_heads() {
-    let mut timer = DrainTimerOperation::new(100);
-    assert!(matches!(timer.first(), Ok(Next::Call(IoCall::Child(_)))));
     let none = || child(Ok::<Option<(u64, JobId)>, JobMutationError>(None));
-    assert!(matches!(
-        timer.next(none()),
-        Ok(Next::Call(IoCall::Child(_)))
-    ));
+    let mut timer = DrainTimerOperation::new(100);
+    for prefix in [DUE_INDEX_PREFIX, EXTERNAL_DUE_PREFIX, LEASE_INDEX_PREFIX] {
+        let head = IoCall::child(first_schedule_entry(prefix));
+        let turn = match prefix {
+            DUE_INDEX_PREFIX => timer.first(),
+            _ => timer.next(none()),
+        };
+        assert_eq!(turn, Ok(Next::Call(head)));
+    }
     assert!(matches!(timer.next(none()), Ok(Next::Done(()))));
 
-    let mut timer = DrainTimerOperation::new(100);
-    let due = child(Ok::<_, JobMutationError>(Some((150u64, job_id(1)))));
-    timer.next(due).unwrap();
-    assert!(matches!(timer.next(none()), Ok(Next::Then { .. })));
+    for head in 0..2 {
+        let mut timer = DrainTimerOperation::new(100);
+        for queue in 0..2 {
+            let due = (queue == head).then_some((150u64, job_id(1)));
+            timer.next(child(Ok::<_, JobMutationError>(due))).unwrap();
+        }
+        assert!(matches!(timer.next(none()), Ok(Next::Then { .. })));
+    }
 }
 
 fn node_id(seed: u8) -> NodeId {
@@ -248,8 +313,8 @@ async fn claims_within_capacity() {
 
 #[tokio::test]
 async fn skips_saturated_class() {
-    // External slots are gone while in-process slots are free: the shared due
-    // index must not claim and release the external row it cannot run.
+    // External slots are gone while in-process slots are free: the pass must not
+    // claim and release the external job it cannot run.
     let storage = MemoryStorage::open();
     let context = aruna_runner::testing::test_context(storage.clone());
     let external = job_id(1);
@@ -289,6 +354,47 @@ async fn skips_saturated_class() {
     assert!(stored.claim.is_none());
     assert_eq!(stored.updated_at_ms, 1, "the record was never rewritten");
     assert_eq!(stored.due_at_ms, 1);
+}
+
+// An external attempt queued before it had a queue of its own is still claimed, and leaves no
+// row behind.
+#[tokio::test]
+async fn shared_queue_claimed() {
+    use aruna_core::effects::StorageEffect;
+
+    let storage = MemoryStorage::open();
+    let context = aruna_runner::testing::test_context(storage.clone());
+    let mut record = queued_record(job_id(1), 1);
+    record.execution_class = JobExecutionClass::ExternalAttempt;
+    insert_job(&context, &record).await.unwrap();
+    let moved = [
+        StorageEffect::Delete {
+            key_space: SCHEDULE_INDEX_KEYSPACE,
+            key: external_due_key(1, record.job_id),
+            txn_id: None,
+        },
+        StorageEffect::Write {
+            key_space: SCHEDULE_INDEX_KEYSPACE,
+            key: due_index_key(1, record.job_id),
+            value: ByteView::from(vec![2]),
+            txn_id: None,
+        },
+    ];
+    for effect in moved {
+        storage.send_storage_effect(effect).await;
+    }
+
+    let result = drain_job_batch(&context, node_id(7), budget_of(1))
+        .await
+        .unwrap();
+    assert_eq!(result.claimed.len(), 1);
+    let rows = MemoryStorage::rows(&storage).into_keys();
+    let left: Vec<_> = rows
+        .filter(|(space, _)| *space == SCHEDULE_INDEX_KEYSPACE)
+        .map(|(_, key)| key)
+        .collect();
+    assert!(left.iter().all(|key| key.starts_with(LEASE_INDEX_PREFIX)));
+    assert_eq!(left.len(), 1);
 }
 
 #[tokio::test]

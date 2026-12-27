@@ -12,6 +12,7 @@ use aruna_core::events::{Event, NetEvent};
 use aruna_core::handle::Handle;
 use aruna_core::keys::generate_signing_key;
 use aruna_core::reducer::AdminDocumentState;
+use aruna_core::storage_entries::reducer_state_entry;
 use aruna_core::structs::identity::auth::{Actor, TokenClaims};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
 use aruna_core::structs::placement::record::NodePlacementEntry;
@@ -25,8 +26,8 @@ use aruna_ops_identity::auth::revoke_token::{
     RevokeTokenAdmission, RevokeTokenConfig, RevokeTokenOperation,
 };
 use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::write_entries;
 use aruna_storage::storage::handle::StorageHandle;
-use aruna_test_harness::documents::sync_topics;
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
@@ -35,7 +36,7 @@ use ulid::Ulid;
 
 use crate::convergence::wait_for_convergence;
 use crate::topology::store_realm_config;
-use crate::topology::{TestNode, spawn_replicas};
+use crate::topology::{TestNode, join_topic, spawn_replicas};
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// Mirrors how production wires revocation: enforcement reads the replicated
@@ -302,6 +303,9 @@ async fn seed_sync_topic(
         },
         ulid::Ulid::generate(),
     )?;
+    // The sender has the event in its own state, as the outbox writes both at once.
+    let state = reducer_state_entry(&reducer_state)?;
+    write_entries(&nodes[1].context.storage_handle, vec![state]).await;
 
     match nodes[1]
         .net
@@ -316,6 +320,7 @@ async fn seed_sync_topic(
                 }],
                 peers: Vec::new(),
                 expected: Vec::new(),
+                rows: Vec::new(),
             },
         )))
         .await
@@ -324,7 +329,7 @@ async fn seed_sync_topic(
         other => return Err(format!("unexpected config seed publish event: {other:?}").into()),
     }
 
-    sync_topics(nodes[0].context.as_ref(), vec![topic], Vec::new()).await?;
+    join_topic(&nodes[0], topic).await?;
     Ok(())
 }
 

@@ -340,6 +340,15 @@ impl PolicyEvaluator {
         self.realm.needs_path || self.group.as_ref().is_some_and(|group| group.needs_path)
     }
 
+    /// What tells the policies of the realm and of the group apart from others; `None` for a
+    /// scope that has none, which decides the same for every request.
+    pub fn hashes(&self) -> [Option<[u8; 32]>; 2] {
+        [
+            self.realm.hash,
+            self.group.as_ref().and_then(|group| group.hash),
+        ]
+    }
+
     pub fn evaluate(&self, request: &PolicyRequest) -> Result<(), PolicyEnforcementError> {
         decide(&self.realm, request, "realm")?;
         if let Some(group) = &self.group {

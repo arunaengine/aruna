@@ -7,7 +7,7 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::VFS_WATCH_KEYSPACE;
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::stream::{BackendStream, ByteStream};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::routing::NodeRouting;
@@ -140,6 +140,11 @@ impl RetryCloseOperation {
 impl Operation for RetryCloseOperation {
     type Output = RetryCloseOutcome;
     type Error = VfsError;
+
+    /// The claim and its generation guard each change; a kept stage has a key of its own.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn first(&mut self) -> RetryCloseTurn {
         let claim = ClaimCloseOperation::new(

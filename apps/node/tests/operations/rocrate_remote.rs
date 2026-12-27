@@ -315,7 +315,7 @@ async fn build_node(
             &metadata_path,
             net.node_id(),
             None,
-            None,
+            storage.clone(),
             Default::default(),
         )?;
         storage.install_metadata_indexes(&metadata_path);

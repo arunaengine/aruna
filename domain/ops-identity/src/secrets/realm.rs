@@ -248,7 +248,7 @@ impl RealmSecretOperation {
             events.push(state.apply_operation(
                 &actor,
                 operation,
-                self.ids.mint(self.input.now_ms),
+                self.ids.mint_event(self.input.now_ms),
             )?);
         }
         // Only values this write supersedes retire: the name's old value and those of its lost
@@ -265,7 +265,7 @@ impl RealmSecretOperation {
                 events.push(state.apply_operation(
                     &actor,
                     retire,
-                    self.ids.mint(self.input.now_ms),
+                    self.ids.mint_event(self.input.now_ms),
                 )?);
             }
         }

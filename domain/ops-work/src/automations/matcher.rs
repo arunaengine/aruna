@@ -20,7 +20,7 @@ use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     APPLETS_KEYSPACE, AUTOMATIONS_KEYSPACE, EVENT_JOURNAL_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
 };
-use aruna_core::operation::Operation;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::{AUTO_PENDING_ROW, SourceEvent, SourceKind, finished_run_key};
 use aruna_core::structs::execution::workflow_run::{
     FinishedRun, RunState, WorkflowRunRecord, run_key,
@@ -84,6 +84,11 @@ pub struct MatchEventsOperation {
 impl Operation for MatchEventsOperation {
     type Output = MatchReport;
     type Error = AutomationError;
+
+    /// Only the matcher timer keeps events; a firing checks the source in its own transaction.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;

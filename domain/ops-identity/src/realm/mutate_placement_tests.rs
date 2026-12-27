@@ -115,7 +115,11 @@ pub(crate) fn strategy(strategy_id: Ulid) -> PlacementStrategy {
     }
 }
 
-fn create_event(actor: &Actor, strategy_id: Ulid, document_seed: u8) -> MetadataEventRecord {
+pub(crate) fn create_event(
+    actor: &Actor,
+    strategy_id: Ulid,
+    document_seed: u8,
+) -> MetadataEventRecord {
     let document_id = Ulid::from_bytes([document_seed; 16]);
     let event_id = Ulid::from_bytes([document_seed.wrapping_add(1); 16]);
     MetadataEventRecord {
@@ -1364,9 +1368,11 @@ fn reports_require_roles() {
     );
 
     let drained = |reported_by| RealmPlacementMutation::ReportDrained {
+        limit: None,
         transition_id,
         bucket: bucket.bucket,
         reported_by,
+        generation: None,
     };
     assert_eq!(
         drained(old).authorize(&document, &issuer(realm_id, old)),
@@ -1403,6 +1409,48 @@ fn reports_require_roles() {
             .authorize(&document, &issuer(realm_id, outsider))
             .is_err()
     );
+}
+
+// A former holder closes its bucket for documents and reads its last number. If the bucket is
+// activated again before the report is stored, that number may miss a change, so the report waits.
+#[tokio::test]
+async fn outrun_report_refused() {
+    let context = memory_context();
+    let (mut document, strategy_id) = transition_document();
+    let plan = plan_transition(&document, transition_request(strategy_id)).unwrap();
+    let left = plan.buckets.iter().find_map(|bucket| {
+        let mut old = bucket.old_holders.iter();
+        let old = old.find(|node| !bucket.target_holders.contains(node))?;
+        Some((bucket.bucket, *old))
+    });
+    let (shard, old) = left.expect("the fixture replaces a holder");
+    let transition_id = plan.transition_id;
+    document
+        .placement_transitions
+        .push(PlacementTransition::new(plan));
+    let author = issuer(document.realm_id, old);
+    let target = DocumentTarget::RealmConfig {
+        realm_id: document.realm_id,
+    };
+    let row = (
+        target.storage_keyspace(),
+        target.storage_key(),
+        document.to_bytes(&author).unwrap().into(),
+    );
+    aruna_runner::testing::write_entries(&context.storage_handle, vec![row]).await;
+    let placement = PlacementRef { strategy_id, shard };
+    let present = write_generation(&document, &placement).unwrap();
+    for (closed, is_refused) in [(present - 1, true), (present, false)] {
+        let report = RealmPlacementMutation::ReportDrained {
+            transition_id,
+            bucket: shard,
+            reported_by: old,
+            limit: None,
+            generation: Some(closed),
+        };
+        let result = mutate(&context, &author, report).await;
+        assert_eq!(result.is_err(), is_refused, "{result:?}");
+    }
 }
 
 #[tokio::test]

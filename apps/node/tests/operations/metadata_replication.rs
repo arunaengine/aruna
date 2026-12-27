@@ -17,9 +17,7 @@ use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, NetEvent, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::{
-    EVENT_LOG_KEYSPACE, METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE,
-};
+use aruna_core::keyspaces::METADATA_INDEX_KEYSPACE;
 use aruna_core::metadata::api::{CreateDocumentPayload, UpdateDocumentMutation};
 use aruna_core::metadata::{
     GraphLifecycleRecord, MetadataBatchSource, MetadataDeleteRecord, MetadataEffect, MetadataEvent,
@@ -30,7 +28,8 @@ use aruna_core::placement::resolver::{
 };
 use aruna_core::placement::{choose_origin_bucket, held_buckets, resolve_shard_holders};
 use aruna_core::storage_entries::{
-    create_event_entry, event_log_key, lifecycle_revision_change, metadata_registry_key,
+    create_event_entry, lifecycle_revision_change, logged_event_reads, logged_event_value,
+    metadata_registry_key,
 };
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
@@ -68,7 +67,9 @@ use ulid::Ulid;
 use crate::convergence;
 use crate::topology::mesh;
 use crate::topology::store_realm_config;
-use crate::topology::{TestNode, spawn_replica, spawn_replica_with};
+use crate::topology::{
+    TestNode, settle_replicas, spawn_replica, spawn_replica_with, spawn_replicas,
+};
 use convergence::wait_for_convergence;
 
 /// How long a write that loses commit races to background work is tried again: a hang cap.
@@ -243,7 +244,7 @@ async fn replan_reaches_replacement() -> Result<(), Box<dyn std::error::Error>> 
         nodes[0].context.as_ref(),
     )
     .await?;
-    let (latest_registry, _) = read_holder_set(&nodes[0], group_id, document_id)
+    let latest_registry = read_registry(&nodes[0], group_id, document_id)
         .await?
         .expect("origin persisted latest metadata update");
     let latest_update_id = latest_registry.last_event_id;
@@ -298,8 +299,6 @@ async fn replan_reaches_replacement() -> Result<(), Box<dyn std::error::Error>> 
     )
     .await?;
     assert_eq!(registry.last_event_id, latest_update_id);
-    // The registry row rides the everywhere-bound registry class, so it can land on the
-    // replacement before the document's own bucket topic delivers the event.
     let refreshed_event =
         wait_event_value(replacement_node, document_id, latest_update_id, None).await?;
     let refreshed_event: MetadataEventRecord = postcard::from_bytes(&refreshed_event)?;
@@ -339,13 +338,9 @@ async fn flush_after_drain() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
 
-    // The update's two records sit undrained on the hand-driven origin.
+    // The update's one event sits undrained on the hand-driven origin.
     let pending = read_outbox_records(&nodes[0].context.storage_handle, &[], None, 16).await?;
-    assert_eq!(
-        pending.records.len(),
-        2,
-        "update enqueues two outbox records"
-    );
+    assert_eq!(pending.records.len(), 1, "an update is one event");
 
     // Drain the origin first, then release its outbox drain into that config.
     let replacement = drain_origin(&nodes, realm_id, &placement, &initial_holders).await?;
@@ -1232,10 +1227,7 @@ async fn build_realm_nodes(
     realm_id: &RealmId,
     count: usize,
 ) -> Result<(Vec<TestNode>, RealmConfigDocument), Box<dyn std::error::Error>> {
-    let mut nodes = Vec::with_capacity(count);
-    for _ in 0..count {
-        nodes.push(spawn_replica(*realm_id, true, true).await?);
-    }
+    let nodes = spawn_replicas(*realm_id, count, true, true).await?;
     let config = finish_realm_setup(&nodes, realm_id, &[]).await?;
     Ok((nodes, config))
 }
@@ -1342,27 +1334,7 @@ async fn install_realm_config(
         store_realm_config(&node.net, &node.context, *realm_id, &config).await?;
     }
     // Run startup reconciliation until no missing genesis schedules another pass.
-    for _ in 0..3 {
-        for node in nodes {
-            aruna_runner::driver::drive(
-                aruna_ops_identity::shard::restore::RestoreTopicsOperation::new(
-                    node.net.node_id(),
-                    *realm_id,
-                ),
-                &node.context,
-            )
-            .await
-            .expect("shard topics restore");
-        }
-        let mut retry = false;
-        for node in nodes {
-            retry |= aruna_runner::driver::drive(aruna_ops_identity::placement::process_placements::ReconcilePlacementsOperation::new(*realm_id, node.net.node_id(), true), &node.context).await.unwrap_or_else(|_| aruna_ops_identity::placement::process_placements::PlacementReconcileOutcome::storage_failure())
-            .retry_scheduled;
-        }
-        if !retry {
-            break;
-        }
-    }
+    settle_replicas(nodes, *realm_id).await;
 
     Ok(config)
 }
@@ -1388,6 +1360,7 @@ async fn publish_to_peer(
                 }],
                 peers: vec![peer],
                 expected: Vec::new(),
+                rows: Vec::new(),
             },
         )))
         .await
@@ -1449,52 +1422,36 @@ async fn read_event_value(
     match node
         .context
         .storage_handle
-        .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: EVENT_LOG_KEYSPACE,
-            key: event_log_key(document_id, event_id),
-            txn_id: None,
-        }))
-        .await
-    {
-        Event::Storage(StorageEvent::ReadResult { value, .. }) => Ok(value),
-        Event::Storage(StorageEvent::Error { error }) => Err(error.into()),
-        other => Err(format!("unexpected event log read event: {other:?}").into()),
-    }
-}
-
-async fn read_holder_set(
-    node: &TestNode,
-    group_id: Ulid,
-    document_id: Ulid,
-) -> Result<Option<(MetadataRegistryRecord, Vec<aruna_core::id::NodeId>)>, Box<dyn std::error::Error>>
-{
-    let key = metadata_registry_key(group_id, document_id);
-    match node
-        .context
-        .storage_handle
         .send_effect(Effect::Storage(StorageEffect::BatchRead {
-            reads: vec![
-                (METADATA_INDEX_KEYSPACE, key.clone()),
-                (METADATA_HOLDERS_KEYSPACE, key),
-            ],
+            reads: logged_event_reads(document_id, event_id).to_vec(),
             txn_id: None,
         }))
         .await
     {
         Event::Storage(StorageEvent::BatchReadResult { values }) => {
-            let [(_, registry), (_, holders)] = values.as_slice() else {
-                return Err(
-                    format!("unexpected metadata index read count: {}", values.len()).into(),
-                );
-            };
-            match (registry, holders) {
-                (Some(registry), Some(holders)) => Ok(Some((
-                    postcard::from_bytes(registry)?,
-                    postcard::from_bytes(holders)?,
-                ))),
-                (None, None) => Ok(None),
-                _ => Err("metadata registry and holder indexes diverged".into()),
-            }
+            let mut values = values.into_iter().map(|(_, value)| value);
+            Ok(logged_event_value(event_id, &mut values))
+        }
+        Event::Storage(StorageEvent::Error { error }) => Err(error.into()),
+        other => Err(format!("unexpected event log read event: {other:?}").into()),
+    }
+}
+
+async fn read_registry(
+    node: &TestNode,
+    group_id: Ulid,
+    document_id: Ulid,
+) -> Result<Option<MetadataRegistryRecord>, Box<dyn std::error::Error>> {
+    let read = StorageEffect::Read {
+        key_space: METADATA_INDEX_KEYSPACE,
+        key: metadata_registry_key(group_id, document_id),
+        txn_id: None,
+    };
+    let storage = &node.context.storage_handle;
+    match storage.send_effect(Effect::Storage(read)).await {
+        Event::Storage(StorageEvent::ReadResult { value, .. }) => {
+            let record = value.map(|bytes| postcard::from_bytes(&bytes));
+            Ok(record.transpose()?)
         }
         Event::Storage(StorageEvent::Error { error }) => Err(error.into()),
         other => Err(format!("unexpected metadata index read event: {other:?}").into()),
@@ -1536,16 +1493,16 @@ async fn wait_persisted_update(
         &format!("replacement did not converge to update {expected_event_id}"),
         || async {
             renew_presence(renew).await;
-            Ok(match read_holder_set(node, group_id, document_id).await? {
-                Some((registry, _)) if registry.last_event_id == expected_event_id => 0,
+            Ok(match read_registry(node, group_id, document_id).await? {
+                Some(registry) if registry.last_event_id == expected_event_id => 0,
                 _ => 1,
             })
         },
     )
     .await?;
-    let (registry, _) = read_holder_set(node, group_id, document_id)
+    let registry = read_registry(node, group_id, document_id)
         .await?
-        .filter(|(registry, _)| registry.last_event_id == expected_event_id)
+        .filter(|registry| registry.last_event_id == expected_event_id)
         .ok_or_else(|| -> Box<dyn std::error::Error> {
             format!("replacement did not converge to update {expected_event_id}").into()
         })?;
@@ -1570,10 +1527,9 @@ async fn wait_holder_set(
                     .iter()
                     .find(|node| node.net.node_id() == *node_id)
                     .ok_or("holder fixture node missing")?;
-                match read_holder_set(node, group_id, document_id).await? {
-                    Some((registry, holders))
-                        if same_holder_set(&registry.holder_node_ids, expected_holders)
-                            && same_holder_set(&holders, expected_holders) => {}
+                match read_registry(node, group_id, document_id).await? {
+                    Some(registry)
+                        if same_holder_set(&registry.holder_node_ids, expected_holders) => {}
                     _ => pending += 1,
                 }
             }
@@ -1646,6 +1602,8 @@ async fn wait_metadata_state(
     .await
 }
 
+/// Waits until no node shows the document any more. Each keeps its graph, for a change that the
+/// deletion had not seen.
 async fn wait_metadata_absence(
     nodes: &[TestNode],
     group_id: Ulid,
@@ -1662,8 +1620,8 @@ async fn wait_metadata_absence(
             .await
             .is_err();
             let export = export_rocrate_jsonld(&node.context, graph_iri.to_string());
-            let graph_absent = export.await.is_err();
-            if !(document_absent && graph_absent) {
+            let graph_kept = export.await.is_ok();
+            if !(document_absent && graph_kept) {
                 pending += 1;
             }
         }

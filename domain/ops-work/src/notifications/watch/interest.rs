@@ -147,6 +147,11 @@ impl Operation for PublishInterestOperation {
     type Output = bool;
     type Error = PublishError;
 
+    /// A marker set again meanwhile stays and starts another run.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Separate
+    }
+
     fn first(&mut self) -> PublishTurn {
         if self.node.is_none() {
             warn!("Cannot publish watch interest without net handle");

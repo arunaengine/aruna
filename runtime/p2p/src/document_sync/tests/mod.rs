@@ -7,12 +7,13 @@ use super::*;
 use crate::test_support::sync_options;
 use crate::test_support::test_endpoint;
 use ::irokle::Storage as _;
+use ::irokle::TopicPayload;
 use ::irokle::sync::SyncData;
-use ::irokle::{EventEnvelope, TopicPayload};
 use aruna_clock::{unix_timestamp_millis, unix_timestamp_secs};
 use aruna_core::admin_checks::{has_write_permission, revocation_origin_known};
 use aruna_core::admin_documents::{
     AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
+    KnownClocks,
 };
 use aruna_core::auth::{MAX_TOKEN_LIFETIME, REVOCATION_GRACE_SECS, valid_revocation_expiry};
 use aruna_core::config_authority::{AdminEventValidation, validate_config_authority};
@@ -21,18 +22,18 @@ use aruna_core::deferred_topics::{
     register_deferred_topic,
 };
 use aruna_core::document::{
-    DocumentChange, DocumentChangeKind, DocumentNetEvent, DocumentOutboxEvent, DocumentSyncPublish,
-    DocumentSyncRevision, DocumentTarget,
+    DocumentBatch, DocumentChange, DocumentChangeKind, DocumentNetEvent, DocumentOutboxEvent,
+    DocumentSyncPublish, DocumentSyncRevision, DocumentTarget,
 };
 use aruna_core::document_apply::admin::AdminOperationPlan;
 use aruna_core::document_apply::{deferred_topics_key, topic_cursor_key};
 use aruna_core::errors::StorageError;
 use aruna_core::events::Event;
+use aruna_core::id_mint::named_id;
 use aruna_core::keyspaces::{
-    APPLIED_OPS_KEYSPACE, AUTH_KEYSPACE, CREATE_ACCEPTANCE_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE,
-    DOCUMENT_INDEX_KEYSPACE, DOCUMENT_STATE_KEYSPACE, EVENT_LOG_KEYSPACE, GROUP_KEYSPACE,
-    METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE, OWNER_INDEX_KEYSPACE, PRUNE_JOB_KEYSPACE,
-    SUBJECT_CLAIMS_KEYSPACE, SUBJECT_INDEX_KEYSPACE, USER_KEYSPACE,
+    APPLIED_OPS_KEYSPACE, AUTH_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE, DOCUMENT_STATE_KEYSPACE,
+    EVENT_LOG_KEYSPACE, GROUP_KEYSPACE, ID_MAPPING_KEYSPACE, OWNER_INDEX_KEYSPACE,
+    PRUNE_JOB_KEYSPACE, SUBJECT_CLAIMS_KEYSPACE, SUBJECT_INDEX_KEYSPACE, USER_KEYSPACE,
 };
 use aruna_core::metadata::{
     GraphLifecycleRecord, GraphPruneRecord, MetadataDeleteRecord, MetadataEventRecord,
@@ -48,9 +49,8 @@ use aruna_core::reducer::paths::{
 use aruna_core::reducer::revocation::REVOCATIONS_PER_ORIGIN;
 use aruna_core::reducer::{AdminDocumentState, decode_reducer_state};
 use aruna_core::storage_entries::{
-    create_acceptance_key, event_log_key, metadata_document_key, metadata_registry_key,
-    reducer_conflict_key, reducer_state_entry, reducer_state_key, registry_write_entries,
-    subject_index_key, subject_index_value,
+    create_event_key, document_event_key, reducer_conflict_key, reducer_state_entry,
+    reducer_state_key, subject_index_key, subject_index_value,
 };
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::notification_watch::WatchInterestDigest;
@@ -63,7 +63,8 @@ use aruna_core::structs::identity::realm::{
 };
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::persistent_id::{
-    PersistentIdMapping, persistent_id_change, persistent_id_key, persistent_id_target,
+    PersistentIdMapping, PersistentIdRevision, persistent_id_change, persistent_id_key,
+    persistent_id_target,
 };
 use aruna_core::structs::placement::policy::document::{
     PlacementPolicyDocument, placement_policy_target,
@@ -91,15 +92,18 @@ use tempfile::TempDir;
 use ulid::Ulid;
 
 mod admin_validation;
+mod delivery;
 mod distribution;
 mod fanout;
 mod federated;
 mod git;
 mod group_targets;
-mod handover;
+mod joining;
 mod lifecycle;
 mod links;
+mod packed_events;
 mod publish_eviction;
+mod publish_runs;
 mod quarantine;
 mod realm_config;
 mod reconcile;
@@ -109,6 +113,7 @@ pub(crate) mod runner;
 mod shard;
 mod validation;
 mod vault;
+mod whole_commits;
 
 use crate::tests::document_sync_support::*;
 use aruna_core::document_apply::quarantine::quarantine_entries;
@@ -116,6 +121,21 @@ use aruna_core::document_apply::registry::{document_delete_entries, record_fence
 use aruna_core::document_apply::{ApplyError, PlacementOutcome, Step};
 use aruna_core::row_plan::{PlanRows, Planned, RowPlan};
 use runner::*;
+
+/// The persistent id of `document_id`, minted by `actor` with `event_id`.
+fn pid_mapping(document_id: Ulid, actor: NodeId, event_id: Ulid) -> PersistentIdMapping {
+    let owner = UserId::nil(RealmId::from_bytes([42; 32]));
+    let path = "/documents/test".to_string();
+    let revision = PersistentIdRevision {
+        event_id,
+        actor,
+        occurred_at_ms: 100,
+    };
+    let mut mapping =
+        PersistentIdMapping::requested(document_id, false, owner, None, true, path, revision);
+    assert!(mapping.activate(owner, revision));
+    mapping
+}
 
 /// Asks whether a stored delete or graph tombstone fences a registry record out.
 #[derive(Debug, PartialEq)]
@@ -150,13 +170,10 @@ impl RowPlan for EvidencePlan {
 async fn eviction_preserves_event() {
     let (_dir_a, storage_a) = test_storage();
     let (_dir_b, storage_b) = test_storage();
-    let doc_a = tempfile::tempdir().expect("doc a");
-    let doc_b = tempfile::tempdir().expect("doc b");
     let realm_id = RealmId::from_bytes([71; 32]);
     let service_a = DocumentSyncService::open_with_policy(
         test_endpoint(71).await,
         storage_a,
-        doc_a.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -165,7 +182,6 @@ async fn eviction_preserves_event() {
     let service_b = DocumentSyncService::open_with_policy(
         test_endpoint(72).await,
         storage_b,
-        doc_b.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -349,16 +365,18 @@ async fn eviction_preserves_event() {
         winner_genesis
     );
 
-    // The loser published, so its applied-ops cursor covers the chain the
-    // tie-break just replaced.
-    assert!(
-        loser
-            .storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id),)
-            .await
-            .expect("cursor read")
-            .is_some(),
-        "the publish left an applied-ops cursor to invalidate"
+    // The loser published, which counts as applied only while its chain stands. A pass of it left
+    // a cursor of that chain as well.
+    let applied = loser.own_mark(topic_id).expect("the mark reads");
+    assert_eq!(applied, None, "the mark outlived the replaced chain");
+    let row = (
+        APPLIED_OPS_KEYSPACE,
+        topic_cursor_key(topic_id),
+        vec![1].into(),
     );
+    batch_write_to(&loser.storage, vec![row])
+        .await
+        .expect("the cursor is stored");
 
     // The evicted admin event re-emits with its original event id and
     // placement preserved, and allow_genesis cleared.
@@ -424,9 +442,7 @@ async fn eviction_preserves_event() {
             actor_id: ::irokle::actor_id_for(topic_id, winner_peer),
             author: winner_peer,
             actor_seq: 2,
-            payload: TopicPayload::Event(
-                EventEnvelope::encode_event(&foreign_payload).expect("event encodes"),
-            ),
+            payload: TopicPayload::Event(DocumentBatch::single(&foreign_payload)),
         }],
     });
     assert_eq!(foreign.len(), 1);
@@ -454,12 +470,10 @@ async fn eviction_preserves_event() {
 #[tokio::test]
 async fn deferred_admin_retries() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     let realm_id = RealmId::from_bytes([68; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(68).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -469,14 +483,19 @@ async fn deferred_admin_retries() {
     let admin_user_id = UserId::local(Ulid::from_parts(1_625, 1), realm_id);
     let bootstrap_actor = test_actor(68, UserId::nil(realm_id), realm_id);
     let admin_actor = test_actor(68, admin_user_id, realm_id);
-    let role_id = Ulid::from_parts(1_626, 1);
+    let role_id = named_id(realm_id.as_bytes(), "realm_admin");
     let auth_target = DocumentTarget::RealmAuthorization { realm_id };
     let auth_topic = auth_target.sync_topic_id(realm_id, &PlacementRef::NIL);
     let config_target = DocumentTarget::RealmConfig { realm_id };
     let config_topic = config_target.sync_topic_id(realm_id, &PlacementRef::NIL);
     assert_ne!(auth_topic, config_topic);
 
-    let role = test_admin_event(
+    // Every change names the config event that made this node a member.
+    let known = KnownClocks {
+        nodes: AdminDocumentClock::default().with_observed(bootstrap_actor.node_id, 1),
+        ..KnownClocks::default()
+    };
+    let mut role = test_admin_event(
         Ulid::from_parts(1_627, 1),
         AdminDocumentTarget::Realm { realm_id },
         &bootstrap_actor,
@@ -490,6 +509,7 @@ async fn deferred_admin_retries() {
             ),
         },
     );
+    role.known_clocks = Some(known.clone());
     let mut assignment = test_admin_event(
         Ulid::from_parts(1_628, 1),
         AdminDocumentTarget::Realm { realm_id },
@@ -501,6 +521,7 @@ async fn deferred_admin_retries() {
         },
     );
     assignment.observed.advance(admin_actor.node_id, 1);
+    assignment.known_clocks = Some(known.clone());
     let ensure = test_admin_event(
         Ulid::from_parts(1_629, 1),
         AdminDocumentTarget::RealmConfig { realm_id },
@@ -553,55 +574,28 @@ async fn deferred_admin_retries() {
     service
         .reconcile_document_topics([auth_topic])
         .await
-        .expect("realm authorization reconciliation defers the assignment");
-    let auth_before_config = read_realm_auth(&storage, realm_id).await;
-    assert!(
-        auth_before_config
-            .roles
-            .get(&role_id)
-            .expect("bootstrap role exists")
-            .assigned_users
-            .is_empty(),
-        "the assignment must wait for realm configuration"
-    );
-    let deferred_cursor = read_test_cursor(&storage, auth_topic)
+        .expect("the role and its assignment wait for the realm config");
+    let role_key = auth_target.storage_key();
+    let stored = read_storage_value(&storage, AUTH_KEYSPACE, role_key).await;
+    assert!(stored.is_none(), "nothing counts without the realm config");
+    let waiting_cursor = read_test_cursor(&storage, auth_topic)
         .await
-        .unwrap_or_default();
+        .expect("the topic goes on behind waiting events");
     let auth_clock = service
         .node()
         .storage()
         .actor_clock(&auth_topic)
         .expect("auth topic clock");
-    assert!(!deferred_cursor.dominates(&auth_clock));
-    let deferred_topics: BTreeMap<DocumentSyncDependency, BTreeSet<::irokle::TopicId>> =
-        postcard::from_bytes(
-            &read_storage_value(&storage, APPLIED_OPS_KEYSPACE, deferred_topics_key())
-                .await
-                .expect("deferred topic registry is persisted"),
-        )
-        .expect("deferred topic registry decodes");
-    assert_eq!(
-        deferred_topics
-            .get(&DocumentSyncDependency::RealmConfig(realm_id))
-            .and_then(|topics| topics.get(&auth_topic)),
-        Some(&auth_topic)
-    );
-    assert!(
-        service
-            .document_topic_ids()
-            .expect("document topics list")
-            .contains(&auth_topic),
-        "deferred auth topic must remain discoverable"
-    );
+    assert!(waiting_cursor.dominates(&auth_clock));
 
     let result = service
         .reconcile_document_topics([config_topic])
         .await
-        .expect("realm config reconciliation retries deferred admin topics");
+        .expect("realm config reconciliation releases what waits");
     assert!(result.targets.contains(&config_target));
     assert!(
         result.targets.contains(&auth_target),
-        "realm authorization target was not retried: {:?}",
+        "realm authorization target was not released: {:?}",
         result.targets
     );
     let auth = read_realm_auth(&storage, realm_id).await;
@@ -611,12 +605,8 @@ async fn deferred_admin_retries() {
             .expect("realm admin role exists")
             .assigned_users
             .contains(&admin_user_id),
-        "the deferred assignment must apply after realm configuration"
+        "the waiting assignment must apply after realm configuration"
     );
-    let applied_cursor = read_test_cursor(&storage, auth_topic)
-        .await
-        .expect("applied cursor is stored");
-    assert!(applied_cursor.dominates(&auth_clock));
 
     let group_id = Ulid::from_parts(1_631, 1);
     let group_target = DocumentTarget::GroupAuthorization { group_id };
@@ -644,7 +634,8 @@ async fn deferred_admin_retries() {
         },
     );
     group_role.observed.advance(admin_actor.node_id, 1);
-    let group_create = test_admin_event(
+    group_role.known_clocks = Some(known.clone());
+    let mut group_create = test_admin_event(
         Ulid::from_parts(1_634, 1),
         AdminDocumentTarget::Group { group_id },
         &admin_actor,
@@ -655,6 +646,7 @@ async fn deferred_admin_retries() {
             owner: admin_user_id,
         },
     );
+    group_create.known_clocks = Some(known);
     assert!(matches!(
         service
             .publish_documents(
@@ -703,13 +695,11 @@ async fn deferred_admin_retries() {
 #[tokio::test]
 async fn quarantine_malformed_payloads() {
     let (_storage_dir, storage) = test_storage();
-    let doc_dir = tempfile::tempdir().expect("doc dir");
     // `registry_record` binds its permission path to this realm.
     let realm_id = RealmId::from_bytes([42; 32]);
     let service = DocumentSyncService::open_with_policy(
         test_endpoint(78).await,
         storage.clone(),
-        doc_dir.path().join("document-sync"),
         &[],
         sync_options(),
         realm_id,
@@ -725,7 +715,6 @@ async fn quarantine_malformed_payloads() {
 
     let strategy_id = Ulid::from_parts(3_201, 1);
     let handle = PlacementHandle::new(METADATA_HANDLE).unwrap();
-    let group_id = Ulid::from_parts(3_202, 1);
     let mut config = RealmConfigDocument::new(realm_id, Vec::new(), 3);
     config.ensure_node(local_node, RealmNodeKind::Management);
     config.placement_bindings.push(PlacementBinding {
@@ -767,11 +756,7 @@ async fn quarantine_malformed_payloads() {
             .unwrap()
             .as_ulid()
     };
-    let topic_id = DocumentTarget::MetadataRegistry {
-        group_id,
-        document_id: document(3_210),
-    }
-    .sync_topic_id(realm_id, &placement);
+    let topic_id = persistent_id_target(document(3_210)).sync_topic_id(realm_id, &placement);
     service
         .ensure_sync_topics(&[topic_id], Vec::new())
         .expect("metadata shard topic genesis");
@@ -803,35 +788,16 @@ async fn quarantine_malformed_payloads() {
             allow_genesis: true,
         }
     };
-    // A registry payload that decodes but names another document.
+    // A mapping that decodes but names another document.
     let mismatched_event = Ulid::from_parts(3_226, 1);
-    let mut mismatched = registry_record(
-        group_id,
-        document(3_211),
-        "datasets/mismatched",
-        100,
-        mismatched_event,
-    );
-    mismatched.placement = placement;
+    let mismatched = pid_mapping(document(3_211), local_node, mismatched_event);
     let valid_event = Ulid::from_parts(3_227, 1);
-    let valid_document = document(3_212);
-    let mut valid = registry_record(group_id, valid_document, "datasets/valid", 100, valid_event);
-    valid.placement = placement;
-    let valid_target = DocumentTarget::MetadataRegistry {
-        group_id,
-        document_id: valid_document,
-    };
+    let valid = pid_mapping(document(3_212), local_node, valid_event);
+    let valid_target = persistent_id_target(valid.target);
 
     let published = service
         .publish_documents(
             vec![
-                poison(
-                    3_220,
-                    DocumentTarget::MetadataRegistry {
-                        group_id,
-                        document_id: document(3_213),
-                    },
-                ),
                 poison(
                     3_221,
                     DocumentTarget::MetadataCreateEvent {
@@ -859,19 +825,16 @@ async fn quarantine_malformed_payloads() {
                 ),
                 DocumentSyncPublish::Upsert {
                     event_id: mismatched_event,
-                    target: DocumentTarget::MetadataRegistry {
-                        group_id,
-                        document_id: document(3_218),
-                    },
-                    bytes: postcard::to_allocvec(&mismatched).expect("registry serializes"),
-                    change: change(mismatched_event),
+                    target: persistent_id_target(document(3_218)),
+                    bytes: mismatched.to_bytes().expect("mapping serializes"),
+                    change: persistent_id_change(&mismatched, placement),
                     allow_genesis: true,
                 },
                 DocumentSyncPublish::Upsert {
                     event_id: valid_event,
                     target: valid_target.clone(),
-                    bytes: postcard::to_allocvec(&valid).expect("registry serializes"),
-                    change: change(valid_event),
+                    bytes: valid.to_bytes().expect("mapping serializes"),
+                    change: persistent_id_change(&valid, placement),
                     allow_genesis: true,
                 },
             ],
@@ -901,18 +864,13 @@ async fn quarantine_malformed_payloads() {
     assert!(quarantine_rows(&storage).await.is_empty());
     // Applies are idempotent and monotone; the cursor is what may not move
     // past evidence that is not durable, so the whole batch redelivers.
-    assert!(!cursor_advanced(&service, &storage, topic_id).await);
+    assert!(!cursor_advanced(&service, topic_id).await);
 
     write_usage(&storage, SyncQuarantineUsage::default()).await;
-    let applied = service
+    service
         .reconcile_document_topics([topic_id])
         .await
         .expect("malformed payloads are quarantined");
-    assert!(
-        applied.targets.contains(&valid_target),
-        "{:?}",
-        applied.targets
-    );
     assert!(
         read_storage_value(
             &storage,
@@ -923,10 +881,10 @@ async fn quarantine_malformed_payloads() {
         .is_some(),
         "the valid successor applies"
     );
-    assert!(cursor_advanced(&service, &storage, topic_id).await);
+    assert!(cursor_advanced(&service, topic_id).await);
 
     let records = quarantine_rows(&storage).await;
-    assert_eq!(records.len(), 7, "{records:?}");
+    assert_eq!(records.len(), 6, "{records:?}");
     let raw = records
         .iter()
         .find(|record| record.identity == raw_identity)
@@ -935,7 +893,6 @@ async fn quarantine_malformed_payloads() {
     assert_eq!(raw.evidence.bytes(), raw_payload.as_slice());
     assert!(raw.reason.starts_with("undecodable sync payload of type"));
     for (event_id, reason) in [
-        (3_220, "undecodable metadata registry record"),
         (3_221, "undecodable metadata create event"),
         (3_222, "undecodable metadata document lifecycle record"),
         (3_223, "undecodable metadata graph lifecycle record"),
@@ -944,9 +901,11 @@ async fn quarantine_malformed_payloads() {
         let quarantined = quarantined_reason(&records, Ulid::from_parts(event_id, 1));
         assert!(quarantined.starts_with(reason), "{quarantined}");
     }
-    assert!(quarantined_reason(&records, mismatched_event).starts_with("metadata registry target"));
+    assert!(
+        quarantined_reason(&records, mismatched_event).starts_with("invalid persistent id mapping")
+    );
     let usage = quarantine_usage(&storage).await;
-    assert_eq!(usage.records, 7);
+    assert_eq!(usage.records, 6);
 
     // Redelivery is the same evidence under the same transport identity.
     reset_test_cursor(&service, topic_id).await;
@@ -954,7 +913,7 @@ async fn quarantine_malformed_payloads() {
         .reconcile_document_topics([topic_id])
         .await
         .expect("replay reconciles");
-    assert_eq!(quarantine_rows(&storage).await.len(), 7);
+    assert_eq!(quarantine_rows(&storage).await.len(), 6);
     assert_eq!(quarantine_usage(&storage).await, usage);
 
     service.shutdown().await;

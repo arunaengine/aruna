@@ -3,7 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use crate::calls::{IoCall, IoError, IoResult, Next};
 use crate::effects::{Effect, IterStart, StorageEffect};
@@ -11,6 +12,7 @@ use crate::errors::ConversionError;
 use crate::events::{Event, StorageEvent};
 use crate::operation::{Operation, TransactionMode};
 use crate::structs::identity::realm::RealmConfigDocument;
+use crate::structs::placement::binding_directory::BindingDirectory;
 use crate::types::{Key, KeySpace, Value};
 
 /// A plan asked for rows that are not known yet.
@@ -48,7 +50,7 @@ struct ScanRequest {
 /// The rows a plan has read so far and the time of its run.
 #[derive(Debug, Default, PartialEq)]
 pub struct PlanRows {
-    known: BTreeMap<(KeySpace, Key), Option<Value>>,
+    known: HashMap<(KeySpace, Key), Option<Value>>,
     wanted: BTreeSet<(KeySpace, Key)>,
     scans: BTreeMap<ScanRequest, Vec<(Key, Value)>>,
     wanted_scan: Option<ScanRequest>,
@@ -56,7 +58,9 @@ pub struct PlanRows {
     staged: BTreeMap<(KeySpace, Key), Option<Value>>,
     now_ms: u64,
     /// The realm config decoded from its row; decoding checks every node key, so replays reuse it.
-    config: Option<(Value, RealmConfigDocument)>,
+    config: Option<(Value, Arc<RealmConfigDocument>)>,
+    /// The directory of the config beside it, which replays reuse as well.
+    directory: Option<(Arc<RealmConfigDocument>, Arc<BindingDirectory>)>,
 }
 
 impl PlanRows {
@@ -77,15 +81,33 @@ impl PlanRows {
     }
 
     /// The realm config `bytes` hold, decoded once for every replay of the plan.
-    pub fn decode_config(&mut self, bytes: Value) -> Result<RealmConfigDocument, ConversionError> {
+    pub fn decode_config(
+        &mut self,
+        bytes: Value,
+    ) -> Result<Arc<RealmConfigDocument>, ConversionError> {
         if let Some((known, config)) = &self.config
             && *known == bytes
         {
             return Ok(config.clone());
         }
-        let config = RealmConfigDocument::from_bytes(&bytes)?;
+        let config = Arc::new(RealmConfigDocument::from_bytes(&bytes)?);
         self.config = Some((bytes, config.clone()));
         Ok(config)
+    }
+
+    /// The directory of the handles `config` binds, built once for every replay of the plan.
+    pub fn binding_directory(
+        &mut self,
+        config: &Arc<RealmConfigDocument>,
+    ) -> Arc<BindingDirectory> {
+        if let Some((known, directory)) = &self.directory
+            && Arc::ptr_eq(known, config)
+        {
+            return directory.clone();
+        }
+        let directory = Arc::new(config.binding_directory());
+        self.directory = Some((config.clone(), directory.clone()));
+        directory
     }
 
     /// Starts a run of plans that change rows together; each replay starts the run again.
@@ -471,18 +493,21 @@ mod tests {
         let bytes =
             |config: &RealmConfigDocument| Value::from(postcard::to_allocvec(config).unwrap());
         let mut rows = PlanRows::default();
-        assert_eq!(rows.decode_config(bytes(&first)), Ok(first.clone()));
+        assert_eq!(
+            rows.decode_config(bytes(&first)),
+            Ok(Arc::new(first.clone()))
+        );
         assert_eq!(
             rows.config,
-            Some((bytes(&first), first.clone())),
+            Some((bytes(&first), Arc::new(first.clone()))),
             "a replay reuses it"
         );
-        assert_eq!(rows.decode_config(bytes(&first)), Ok(first));
+        assert_eq!(rows.decode_config(bytes(&first)), Ok(Arc::new(first)));
         assert_eq!(
             rows.decode_config(bytes(&second)),
-            Ok(second.clone()),
+            Ok(Arc::new(second.clone())),
             "new bytes decode"
         );
-        assert_eq!(rows.config, Some((bytes(&second), second)));
+        assert_eq!(rows.config, Some((bytes(&second), Arc::new(second))));
     }
 }
