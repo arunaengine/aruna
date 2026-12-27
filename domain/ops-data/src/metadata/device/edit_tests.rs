@@ -453,6 +453,41 @@ fn plan_refusal_surfaces() {
     assert_eq!(answer, Err(DeviceEditError::Invalid("bad".to_string())));
 }
 
+// A refresh can bring a private text after the edit read the replica, and it stays private.
+#[test]
+fn newer_record_kept() {
+    use crate::device::replica_store::store_replica;
+    use aruna_core::calls::{ChildOutcome, IoCall, IoError, Next};
+    use aruna_core::operation::Operation;
+    let mut edit = editing(true);
+    let mut current = edit.replica.clone();
+    current.record.as_mut().unwrap().public = false;
+    edit.record.as_mut().unwrap().public = true;
+    edit.step = EditStep::Current;
+    edit.batch = Some(MetadataBatch {
+        graph_iri: record().graph_iri,
+        actor: [7u8; 32],
+        counter: 1,
+        base_clock: VectorClock::default(),
+        ops: Vec::new(),
+        timestamp_millis: 9,
+    });
+    let read = Ok::<_, IoError>(Some(current.clone()));
+    edit.next(IoResult::Child(ChildOutcome::new(read))).unwrap();
+    let text = Ok::<_, DeviceEditError>("{}".to_string());
+    let stored = edit.next(IoResult::Child(ChildOutcome::new(text)));
+    current
+        .local_clock
+        .advance(craqle::ActorId::from_bytes([7; 32]), 1);
+    current.displayed_jsonld = "{}".to_string();
+    let canonical = craqle::canonicalize_jsonld("{}").ok();
+    current.dataset_digest = canonical.map(|canonical| canonical.digest);
+    assert_eq!(
+        stored,
+        Ok(Next::Call(IoCall::child(store_replica(&current))))
+    );
+}
+
 // A refused edit without an actor row changes nothing.
 #[test]
 fn reject_needs_actor() {
