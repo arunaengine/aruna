@@ -3883,12 +3883,13 @@ async fn refuses_split_folders() {
     use aruna_core::structs::identity::auth::Permission;
     use aruna_core::structs::storage::blob::BucketInfo;
     use aruna_core::structs::storage::distribution::snapshot::{DistributionView, SignedSnapshot};
-    use aruna_ops_data::distribution::test_record::{binding, realm, replicated, secret};
+    use aruna_ops_data::distribution::test_record::{binding, realm, record, replicated, secret};
     use aruna_runner::testing::read_value;
 
     let runs = runs().await;
     let context = &runs.fixture.context;
-    seed_object(&runs, "results", "a/one.txt", Ulid::from_bytes([84; 16])).await;
+    let version_id = Ulid::from_bytes([84; 16]);
+    seed_object(&runs, "results", "a/one.txt", version_id).await;
     let run = runs.started().await;
     let name = b"results".to_vec();
     let row = read_value(&context.storage_handle, S3_BUCKET_KEYSPACE, name.clone()).await;
@@ -3980,6 +3981,8 @@ async fn refuses_split_folders() {
         incomplete(list(folder)).await;
         incomplete(stat(folder)).await;
     }
+    // A version names one file, so its address is none of a folder that is listed instead.
+    refused(ask(stat(&format!("s3://results/z/?version={}", run.run_id))).await);
     for call in [
         download("s3://results/z/two.txt"),
         stat("s3://results/z/two.txt"),
@@ -4010,6 +4013,46 @@ async fn refuses_split_folders() {
             "{reads}: {started:?}"
         );
     }
+    // A pin replaces the folder, so nobody is asked for it.
+    let mut pinned = runs.request(None, json!({ "reads": "s3://results/z/" }));
+    let pin =
+        json!({ "bucket": "results", "key": "a/one.txt", "version_id": version_id.to_string() });
+    pinned.inputs_json = Some(json!({ "reads": pin }).to_string());
+    pinned.inputs = vec![PinnedInput {
+        name: "reads".into(),
+        bucket: "results".into(),
+        key: "a/one.txt".into(),
+        version_id,
+        source_node_id: None,
+    }];
+    runs.start(&runs.fixture.alice, pinned).await.unwrap();
+    // Before each member is admitted, its node may have another bucket of this name.
+    let (snapshot, pending) = record(false);
+    let id = snapshot.set_id().to_bytes().to_vec();
+    write(context, DISTRIBUTION_KEYSPACE, id, pending).await;
+    for call in [list("s3://results/"), stat("s3://results/z")] {
+        let read = ReadDataOperation::new(run.clone(), runs.fixture.node, call);
+        let answer = drive(read, context).await;
+        assert!(
+            matches!(&answer, Err(CatalogError::Unavailable(text)) if text.contains("still being admitted"))
+                || matches!(&answer, Ok(HostRpcResult::Failed(error)) if error.to_string().contains("still being admitted")),
+            "{answer:?}"
+        );
+    }
+    let started = start(json!({ "reads": "s3://results/" }), "hello").await;
+    assert!(
+        matches!(&started, Err(CatalogError::Unavailable(text)) if text.contains("still being admitted")),
+        "{started:?}"
+    );
+    // The own area of the run is listed here, whoever has its part by now.
+    join(2, 0, "m").await;
+    let (_, area) = super::data::area_of(&run).unwrap();
+    let area = ask(list(&format!("s3://results/{area}"))).await;
+    assert!(
+        matches!(area, HostRpcResult::StorageList { .. }),
+        "{area:?}"
+    );
+    join(1, 0, "m").await;
     for prefix in ["", "z", "zebra/out/"] {
         let started = start(json!({}), prefix).await;
         assert!(

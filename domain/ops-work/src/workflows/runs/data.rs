@@ -25,10 +25,10 @@ use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::blob::{
     BackendLocation, BucketInfo, bucket_permission_path, object_permission_path,
 };
-use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::hint::mint_version;
-use aruna_core::structs::storage::distribution::route::ReadRoute;
+use aruna_core::structs::storage::distribution::route::{ReadRoute, RouteError};
 use aruna_core::structs::storage::distribution::snapshot::DistributionView;
+use aruna_core::structs::storage::distribution::{DistributionBinding, SetPhase};
 use aruna_core::structs::storage::link::LinkTarget;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
 use aruna_core::structs::storage::origin::VersionOrigin;
@@ -435,7 +435,7 @@ pub(super) fn whole_folder(
 }
 
 /// Who knows the `file` named `key`, and with `below` the folder of its name. In a split bucket a cut
-/// may lie between the two.
+/// may lie between the two. Another node counts only once each member is admitted.
 pub(super) fn known_part(
     view: &DistributionView,
     member: Ulid,
@@ -443,13 +443,19 @@ pub(super) fn known_part(
     (file, below): (bool, bool),
 ) -> Result<ReadRoute, GuardError> {
     let snapshot = view.snapshot();
+    let admitted = |route| match route {
+        ReadRoute::Holder { .. } if snapshot.phase == SetPhase::Pending => {
+            Err(RouteError::Pending(snapshot.set_id()).into())
+        }
+        route => Ok(route),
+    };
     if file {
         let route = snapshot.read_route(member, key, false)?;
         if !below || matches!(route, ReadRoute::Holder { .. }) {
-            return Ok(route);
+            return admitted(route);
         }
     }
-    Ok(snapshot.read_route(member, &folder(key), true)?)
+    admitted(snapshot.read_route(member, &folder(key), true)?)
 }
 
 /// A read-only data call of the coordinator.
