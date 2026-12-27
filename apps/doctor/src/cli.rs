@@ -8,6 +8,7 @@
 )]
 
 use crate::migrate::release::Release;
+use aruna_core::id::NodeId;
 use clap::{Parser, Subcommand, ValueEnum};
 use commonstorage::DatabaseKind;
 use std::path::PathBuf;
@@ -200,6 +201,11 @@ pub enum Commands {
         /// that never started completely.
         #[arg(long)]
         release: Option<Release>,
+        /// Go on without this server, which is gone for good, also on a migrated node that still waits.
+        /// What only it knew cannot be compared, such as a right that it had taken back. It can only
+        /// join again as a new server. Repeat the option for more.
+        #[arg(long, value_name = "NODE_ID")]
+        without: Vec<NodeId>,
         /// Leave job attempts on outside executors behind. Their jobs are deleted, so nobody ends or
         /// cleans them up afterwards.
         #[arg(long)]

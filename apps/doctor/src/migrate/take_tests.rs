@@ -200,7 +200,13 @@ fn marks_need_proof() {
     let folder = &folders[1];
     folder.run(false).unwrap();
     let marks = || {
-        store_part(&open_database(&folder.to), Vec::new(), true).unwrap();
+        store_part(
+            &open_database(&folder.to),
+            Vec::new(),
+            &BTreeSet::new(),
+            true,
+        )
+        .unwrap();
         part_of(&folder.to).replaced_saves.len()
     };
     let before = marks();
@@ -265,7 +271,7 @@ fn proof_needs_head() {
             None => saves.remove(key.clone()).unwrap(),
             Some(other) => saves.insert(key.clone(), other).unwrap(),
         }
-        let error = store_part(&database, Vec::new(), true)
+        let error = store_part(&database, Vec::new(), &BTreeSet::new(), true)
             .unwrap_err()
             .to_string();
         assert!(error.contains(&second.revision_id.to_string()), "{error}");
@@ -354,7 +360,7 @@ async fn deleted_saves_stay() {
 async fn refuses_other_parts() {
     let (nodes, cut) = decided([1, 2, 3]);
     let folder = &nodes[0].to;
-    store_part(&open_database(folder), Vec::new(), true).unwrap();
+    store_part(&open_database(folder), Vec::new(), &BTreeSet::new(), true).unwrap();
     let before = node_rows(folder);
     let changed = part_of(folder);
     let refused = take(folder, &cut).await;

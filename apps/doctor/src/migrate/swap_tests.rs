@@ -43,6 +43,7 @@ fn request(old: &OldFolder) -> MigrateRequest {
         craqle_path: None,
         sync_path: None,
         open_shards: None,
+        without: Default::default(),
         abandon_attempts: false,
         dry_run: false,
     }
@@ -80,7 +81,7 @@ fn migrates_in_place() {
     assert_eq!(names(&graphs), BTreeSet::from([OLD_NODE.to_string()]));
     assert!(names(&graphs.join(OLD_NODE)).contains("store"));
     let report = std::fs::read_to_string(aside.join(REPORT_FILE)).unwrap();
-    assert!(report.contains("\"keyspaces\""));
+    assert!(report.contains("\"keyspaces\"") && report.contains("Way back"));
     assert!(!leftovers(&old.from) && !old.from.join(PLACED_NODE).exists());
     let (rows, entries) = (node_rows(&old.from), names(&old.from));
     assert!(matches!(run(&request).unwrap(), Migration::Current));

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::node_part::store_part;
+use super::node_part::{leave_out, store_part};
 use super::peer_tests::CAP;
 use super::tests::OldFolder;
 use crate::migrate::refused;
@@ -68,10 +68,12 @@ pub(super) fn decided_by(nodes: [OldFolder; 3]) -> ([OldFolder; 3], Signed<Realm
 pub(super) fn decide(folders: &[PathBuf]) -> Result<Signed<RealmDecision>, BackupError> {
     let parts: Vec<_> = folders.iter().map(|folder| part_of(folder)).collect();
     for (part, folder) in parts.iter().zip(folders) {
-        let step = next_step(&parts, part.node_id).map_err(|error| refused(error.to_string()))?;
+        let step = next_step(&parts, &BTreeSet::new(), part.node_id)
+            .map_err(|error| refused(error.to_string()))?;
         if step == NextStep::Decide {
             let key = realm_key(&open_stopped(folder, OpenOptions::new()).unwrap())?;
-            let decided = RealmDecision::of(parts.clone(), (part.node_id, &key), Ulid::generate);
+            let (decider, nobody) = ((part.node_id, &key), BTreeSet::new());
+            let decided = RealmDecision::of(parts.clone(), &nobody, decider, Ulid::generate);
             return decided.map_err(|error| refused(error.to_string()));
         }
     }
@@ -138,7 +140,12 @@ fn decides_packed_realm() {
     let decided = &decision.payload;
     let parts: Vec<_> = nodes.iter().map(|node| part_of(&node.to)).collect();
     // Ten groups of this realm are missing on one node each, and nothing else differs.
-    let told = Decision::of(&parts, decided.members[0].0, &mut Ulid::generate);
+    let told = Decision::of(
+        &parts,
+        &BTreeSet::new(),
+        decided.members[0].0,
+        &mut Ulid::generate,
+    );
     let told = told.unwrap().differences;
     assert_eq!(told.others.len(), 10, "{told}");
     let is_missing = |entry: &String| entry.contains("which gets it");
@@ -244,6 +251,11 @@ impl Server {
         }
     }
 
+    async fn stop(self) {
+        self.net.shutdown().await;
+        self.context.storage_handle.clone().close().await;
+    }
+
     /// Starts the meeting, which ends once all nodes of the realm came.
     fn meet(&self) -> JoinHandle<Result<(), DecisionError>> {
         let (context, key) = (self.context.clone(), self.key.clone());
@@ -269,7 +281,10 @@ async fn servers_meet_themselves() {
     let two = Server::start(&folders[1].to).await;
     one.learn(&[&two]).await;
     let mut meetings = vec![one.meet(), two.meet()];
-    let waits = |server: &Server| server.readiness.waiting() == Some(StartWait::Migrated);
+    let waits = |server: &Server| match server.readiness.waiting() {
+        Some(StartWait::Migrated(reason)) => reason.contains("does not answer"),
+        _ => false,
+    };
     let waiting = poll_until(CAP, async || (waits(&one) && waits(&two)).then_some(())).await;
     assert!(waiting.is_some());
     assert!(one.is_open().await && two.is_open().await);
@@ -298,6 +313,64 @@ async fn servers_meet_themselves() {
     for server in [one, two, three] {
         server.net.shutdown().await;
     }
+}
+
+// The third server burnt down. The two others name it, wait until somebody says so on each server
+// that names it, and the report tells what that means. It stays closed if it comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gone_server_ends() {
+    let folders = [1, 2, 3].map(migrated);
+    let ids = folders.each_ref().map(|folder| part_of(&folder.to).node_id);
+    let manager = (0..3).find(|number| {
+        let node = open_stopped(&folders[*number].to, OpenOptions::new().read_only(true));
+        realm_key(&node.unwrap()).is_ok()
+    });
+    // The server that decides holds the key of the realm.
+    let one = manager.unwrap();
+    let [two, gone] = [(one + 1) % 3, (one + 2) % 3];
+    let first = Server::start(&folders[one].to).await;
+    let second = Server::start(&folders[two].to).await;
+    first.learn(&[&second]).await;
+    let meeting = first.meet();
+    let hint = format!("`aruna-doctor migrate --without {}` here", ids[gone]);
+    let named = poll_until(CAP, async || match first.readiness.waiting() {
+        Some(StartWait::Migrated(reason)) if reason.contains(&hint) => Some(reason),
+        _ => None,
+    });
+    let reason = named.await.unwrap();
+    assert!(!reason.contains(&ids[two].to_string()), "{reason}");
+    meeting.abort();
+    first.stop().await;
+
+    let folder = &folders[one].to;
+    let leave = |node| leave_out(folder, &BTreeSet::from([node]));
+    let stranger = iroh::SecretKey::from_bytes(&[77; 32]).public();
+    for wrong in [stranger, ids[one]] {
+        let refused = leave(wrong).unwrap_err().to_string();
+        assert!(
+            refused.contains("no other server of this realm"),
+            "{refused}"
+        );
+    }
+    leave(ids[gone]).unwrap();
+    let first = Server::start(folder).await;
+    first.learn(&[&second]).await;
+    for meeting in [first.meet(), second.meet()] {
+        let ended = tokio::time::timeout(CAP, meeting).await;
+        ended.unwrap().unwrap().unwrap();
+    }
+    let read = ReadValueOperation::new(None, MigratedValue::Decision);
+    let decision = drive(read, &second.context).await.unwrap().unwrap();
+    let decision: Signed<RealmDecision> = postcard::from_bytes(&decision.unwrap()).unwrap();
+    let decided = &decision.payload;
+    assert_eq!(decided.members.len(), 2);
+    let line = format!("Node {} was left out", ids[gone]);
+    assert!(decided.report.iter().any(|told| told.starts_with(&line)));
+    let refused = take(&folders[gone].to, &decision).await.unwrap_err();
+    assert!(refused.to_string().contains("decided without this node"));
+    first.stop().await;
+    second.stop().await;
+    assert!(leave(ids[gone]).is_err(), "nobody is waited for any more");
 }
 
 #[test]
@@ -331,7 +404,7 @@ fn refuses_bare_documents() {
     let group = targets.find(is_group).unwrap();
     let node = open_stopped(&folder.to, OpenOptions::new()).unwrap();
     let rows = |name| node.keyspace(name, KeyspaceOptions::default()).unwrap();
-    let store = || store_part(&node, Vec::new(), true);
+    let store = || store_part(&node, Vec::new(), &BTreeSet::new(), true);
     let states = rows(DOCUMENT_STATE_KEYSPACE);
     let key = reducer_state_key(&group);
     let written = states.get(&*key).unwrap().unwrap();

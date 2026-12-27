@@ -72,6 +72,7 @@ fn run(
         craqle_path: None,
         sync_path: None,
         open_shards: folder.compared(),
+        without: Default::default(),
         abandon_attempts: false,
         dry_run,
     };

@@ -227,6 +227,7 @@ async fn run_command() -> Result<(), CliError> {
             sync_path,
             open_shards,
             release,
+            without,
             abandon_attempts,
             dry_run,
         } => {
@@ -237,6 +238,7 @@ async fn run_command() -> Result<(), CliError> {
                 craqle_path,
                 sync_path,
                 open_shards,
+                without: without.into_iter().collect(),
                 abandon_attempts,
                 dry_run,
             };

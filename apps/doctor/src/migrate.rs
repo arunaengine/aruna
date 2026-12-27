@@ -8,6 +8,7 @@ use crate::bundle::check_target_path;
 use crate::error::CliError;
 use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
 use crate::storage::ensure_target_path;
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, IMPORT_INTENT_KEYSPACE, NODE_STATE_KEYSPACE};
 use aruna_core::structs::identity::node_layout::SOURCE_ROW;
 use aruna_ops_identity::migrated::part::OpenChange;
@@ -18,11 +19,12 @@ use compare::{OpenShards, read_shards};
 use irokle::DatabaseStorage;
 use irokle::storage::StoragePressure;
 use kinds::{Entry, Kind, graph_entry, node_entry};
-use node_part::store_part;
+use node_part::{check_gone, leave_out, store_part};
 use old_copy::COPY_PREFIX;
 use release::{Release, TAKEN};
 use rows::{Fate, NewRows, OldFolders, OldNode, RowCount, Run, Written, count_written};
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use swap::{REPORT_FILE, Swap, is_own};
@@ -79,6 +81,8 @@ pub struct MigrateRequest {
     pub sync_path: Option<PathBuf>,
     /// The list that `compare` wrote of the shards whose holders differ.
     pub open_shards: Option<PathBuf>,
+    /// Nodes that are gone for good, for which the realm does not wait.
+    pub without: BTreeSet<NodeId>,
     /// Leaves attempts on outside executors behind, whose jobs do not exist any more afterwards.
     pub abandon_attempts: bool,
     pub dry_run: bool,
@@ -104,6 +108,8 @@ pub struct MigrateOutput {
     notes: Vec<String>,
     /// Why the node cannot be migrated, or nothing.
     problems: Vec<String>,
+    /// How to go back to the old release, once the new node has the place of the old one.
+    way_back: Option<String>,
 }
 
 /// Migrates a node of the release `named`, or of the one that its data shows.
@@ -120,8 +126,9 @@ pub async fn migrate_node(request: MigrateRequest, named: Option<Release>) -> Re
         Migration::Continued => {
             println!("An earlier run was stopped shortly before its end, which is done now.");
             tell_end(&swap);
-            return Ok(());
+            return tell_gone(&request).await;
         }
+        Migration::Current if !request.without.is_empty() => return tell_gone(&request).await,
         Migration::Current => {
             println!(
                 "{} has the form of this release already. Nothing was changed.",
@@ -161,6 +168,22 @@ pub async fn migrate_node(request: MigrateRequest, named: Option<Release>) -> Re
     }
     println!("This node is migrated, and each of its rows was compared.");
     tell_end(&swap);
+    Ok(())
+}
+
+/// Lets a migrated node that still waits go on without the nodes that the call names.
+async fn tell_gone(request: &MigrateRequest) -> Result<(), CliError> {
+    let (main, without) = (request.from.clone(), request.without.clone());
+    if without.is_empty() || request.dry_run {
+        return Ok(());
+    }
+    let leave = tokio::task::spawn_blocking(move || leave_out(&main, &without));
+    leave.await??;
+    println!(
+        "This node now goes on without these servers if they do not answer. What only they knew \
+         cannot be compared, and they can only join again as new servers with an empty folder. Start \
+         this node."
+    );
     Ok(())
 }
 
@@ -226,6 +249,10 @@ fn migrate_from(
             check_space(copy + new, beside, &free)
         },
     )?;
+    if !request.without.is_empty() {
+        let config = old.config().map_err(|error| refused(error.to_string()))?;
+        check_gone(config, old.node, &request.without)?;
+    }
     let open_shards = match &request.open_shards {
         Some(path) => Some(read_shards(path, (&old.realm, &old.node))?),
         None => None,
@@ -253,6 +280,7 @@ fn migrate_from(
         open_changes: Vec::new(),
         notes,
         problems,
+        way_back: is_swap.then(|| swap.way_back()),
     };
     let Some(to) = target else {
         output.take_rows(&old, NewRows::counted(), open_shards.as_ref())?;
@@ -288,7 +316,13 @@ fn migrate_from(
     drop(new);
     let new = open_stopped(folder, OpenOptions::new().transactions(false))?;
     let is_first = old.release == Release::Alpha159;
-    store_part(&new, output.open_changes.clone(), is_first)?;
+    let open_changes = output.open_changes.clone();
+    if let Some(stop) = store_part(&new, open_changes, &request.without, is_first)? {
+        output.notes.push(format!(
+            "ATTENTION: if the other nodes know nothing more than this one, the realm stops at its \
+             first start: {stop}"
+        ));
+    }
     new.sync(Durability::SyncAll)?;
     drop(new);
     output.to = Some(request.to.as_ref().unwrap_or(from).display().to_string());

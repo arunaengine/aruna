@@ -159,6 +159,7 @@ impl Checked {
             craqle_path: None,
             sync_path: None,
             open_shards: open_shards.or_else(|| self.old.compared()),
+            without: Default::default(),
             abandon_attempts: false,
             dry_run: false,
         };

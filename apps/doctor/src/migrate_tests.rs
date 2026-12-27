@@ -84,6 +84,7 @@ impl OldFolder {
             craqle_path: None,
             sync_path: None,
             open_shards,
+            without: Default::default(),
             abandon_attempts: false,
             dry_run,
         };
@@ -386,6 +387,7 @@ fn refuses_foreign_shards() {
         craqle_path: None,
         sync_path: None,
         open_shards: Some(path.clone()),
+        without: Default::default(),
         abandon_attempts: false,
         dry_run: true,
     };
@@ -424,6 +426,7 @@ fn needs_free_space() {
         craqle_path: None,
         sync_path: None,
         open_shards: None,
+        without: Default::default(),
         abandon_attempts: false,
         dry_run: false,
     };

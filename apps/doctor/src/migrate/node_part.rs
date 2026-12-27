@@ -5,6 +5,7 @@
 use super::rows::{RowError, decode};
 use crate::bundle::node_id;
 use crate::migrate::refused;
+use crate::repair::node_layout::open_stopped;
 use crate::repair::node_state;
 use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::document::{DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget};
@@ -19,29 +20,36 @@ use aruna_core::structs::execution::notification_watch::parse_watch_key;
 use aruna_core::structs::identity::auth::Role;
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, MigratedValue};
-use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmId};
+use aruna_core::structs::identity::realm::{
+    RealmAuthorizationDocument, RealmConfigDocument, RealmId,
+};
 use aruna_core::sync_checks::check_vault_record;
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
+use aruna_ops_identity::migrated::decide::{Decision, joined_config};
+use aruna_ops_identity::migrated::meet::{gone_nodes, gone_row};
 use aruna_ops_identity::migrated::part::{NodePart, OpenChange};
 use aruna_ops_identity::migrated::registers::{REGISTER_SPACES, RegisterWrite};
 use commonstorage::backup::BackupError;
-use commonstorage::{Database, KeyspaceOptions, Readable};
-use std::collections::BTreeMap;
+use commonstorage::{Database, Durability, KeyspaceOptions, OpenOptions, Readable};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use ulid::Ulid;
 
 type Row = (Vec<u8>, Vec<u8>);
 
-/// Stores the part of the migrated `node`, which does not serve before its realm has decided.
-/// `is_first` tells whether it comes from the first release that `migrate` takes.
+/// Stores the part of the migrated `node`, which does not serve before its realm has decided, and
+/// the nodes that are `gone` for good. `is_first` tells whether it comes from the first release that
+/// `migrate` takes. Answers what would stop the realm if the other nodes know nothing more.
 pub(super) fn store_part(
     node: &Database,
     open_changes: Vec<OpenChange>,
+    gone: &BTreeSet<NodeId>,
     is_first: bool,
-) -> Result<(), BackupError> {
+) -> Result<Option<String>, BackupError> {
     // A node that never joined a realm has nothing to decide.
     if node_state(node)?.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     let part = read_part(node, open_changes, is_first)?;
     let bytes = part.to_bytes().map_err(std::io::Error::other)?;
@@ -49,8 +57,62 @@ pub(super) fn store_part(
     for (key, page) in MigratedValue::Part.pages(&bytes) {
         rows.insert(key, page)?;
     }
-    rows.insert(MIGRATION_ROW, &[][..])?;
+    rows.insert(MIGRATION_ROW, gone_row(gone))?;
+    let config = joined_config(std::slice::from_ref(&part)).map_err(std::io::Error::other)?;
+    let others = other_nodes(&config, part.node_id)?;
+    let own_id = part.node_id;
+    let Err(error) = Decision::of(&[part], &others, own_id, &mut Ulid::generate) else {
+        return Ok(None);
+    };
+    match others.is_subset(gone) {
+        true => Err(refused(error.to_string())),
+        false => Ok(Some(error.to_string())),
+    }
+}
+
+/// Adds `gone` to the nodes that the migrated node in `main` leaves out, unless its realm has decided
+/// already.
+pub(super) fn leave_out(main: &Path, gone: &BTreeSet<NodeId>) -> Result<(), BackupError> {
+    let node = open_stopped(main, OpenOptions::new())?;
+    let rows = node.keyspace(NODE_STATE_KEYSPACE, KeyspaceOptions::default())?;
+    let Some(row) = rows.get(MIGRATION_ROW)? else {
+        return Err(refused(
+            "this node does not wait for others any more, so it leaves nobody out".to_string(),
+        ));
+    };
+    let state = node_state(&node)?.ok_or_else(|| refused("the node has no realm".to_string()))?;
+    let configs = node.keyspace(REALM_CONFIG_KEYSPACE, KeyspaceOptions::default())?;
+    let config = configs.get(state.realm_id.as_bytes())?;
+    let config = config.ok_or_else(|| refused("the realm has no settings".to_string()))?;
+    let config: RealmConfigDocument = decode(&config).map_err(unreadable)?;
+    let node_id = NodeId::from_bytes(&node_id(&node)?).map_err(std::io::Error::other)?;
+    check_gone(&config, node_id, gone)?;
+    let mut all = gone_nodes(&row).map_err(std::io::Error::other)?;
+    all.extend(gone);
+    rows.insert(MIGRATION_ROW, gone_row(&all))?;
+    node.sync(Durability::SyncAll)?;
     Ok(())
+}
+
+/// Refuses a name in `gone` that is no other node of the realm, such as a mistyped one.
+pub(super) fn check_gone(
+    config: &RealmConfigDocument,
+    own: NodeId,
+    gone: &BTreeSet<NodeId>,
+) -> Result<(), BackupError> {
+    match gone.difference(&other_nodes(config, own)?).next() {
+        None => Ok(()),
+        Some(node_id) => Err(refused(format!(
+            "{node_id} is no other server of this realm, so it cannot be left out"
+        ))),
+    }
+}
+
+fn other_nodes(config: &RealmConfigDocument, own: NodeId) -> Result<BTreeSet<NodeId>, BackupError> {
+    let nodes = config
+        .sync_eligible_nodes()
+        .map_err(std::io::Error::other)?;
+    Ok(nodes.into_iter().filter(|node| *node != own).collect())
 }
 
 fn read_part(
