@@ -43,8 +43,8 @@ impl SetCounts {
         })
     }
 
-    /// Counts the sets whose member buckets the node totals hold; a failed member never made one.
-    /// A committed deletion is counted apart, since its members purge at their own pace.
+    /// Counts the sets whose member buckets the node totals hold: a member not admitted made none,
+    /// a leaving one keeps an ordinary bucket. A committed deletion is apart: members purge later.
     pub fn of<'a>(snapshots: impl IntoIterator<Item = &'a DistributionSnapshot>) -> Self {
         let mut counts = Self {
             complete: true,
@@ -60,7 +60,7 @@ impl SetCounts {
         let deleted =
             (snapshot.lifecycle.deletion.as_ref()).is_some_and(|deletion| deletion.committed);
         let members = (snapshot.config.members.iter())
-            .filter(|member| member.state != MemberState::Failed)
+            .filter(|member| matches!(member.state, MemberState::CatchingUp | MemberState::Ready))
             .count() as u64;
         if members == 0 {
             return;

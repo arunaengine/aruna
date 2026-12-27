@@ -9,12 +9,14 @@ use aruna_core::metadata::api::{LinkNodeRequest, LinkQuery};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{bucket_permission_path, object_permission_path};
 use aruna_core::structs::storage::data::link::{DataLink, LinkScope};
+use aruna_ops_data::distribution::routing::read_coordinator;
 use aruna_ops_data::metadata::api::links::types::{LINKS_MAX_LIMIT, LinkPage};
 use aruna_ops_data::metadata::api::links::{
     file_queries, links_distributed, part_of, resolve_part,
 };
 use aruna_runner::driver::drive;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, RawQuery, State};
+use axum::http::HeaderMap;
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
@@ -25,7 +27,7 @@ use crate::auth::{ValidatedBearer, ensure_permission, permission_granted, requir
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::metadata::bearer_token_string;
-use crate::routes::relay::{node_read, query_path};
+use crate::routes::relay::{RestRead, missed_json, node_read, query_path, relayed_set};
 use crate::server::state::ServerState;
 
 const DEFAULT_LIMIT: usize = 25;
@@ -181,6 +183,9 @@ pub async fn data_links(
 - With `prefix`: documents that link exactly that folder; an empty prefix is the bucket root.
 - A distributed bucket is named by its set, so every member answers the same; an ordinary bucket
   is named by this node.
+- In a distributed bucket the coordinator of the key's range answers for `key`, with the caller's
+  token, since a copy may be behind. While it cannot, this member answers from its own rows and
+  `complete` is false.
 - Completeness as for `/metadata/links`.
 
 **Limits**
@@ -203,15 +208,38 @@ pub async fn bucket_links(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Extension(bearer_token): Extension<Option<ValidatedBearer>>,
+    headers: HeaderMap,
     Path(bucket): Path<String>,
+    RawQuery(query): RawQuery,
     Query(params): Query<BucketLinksParams>,
 ) -> ServerResult<Json<DataLinksResponse>> {
     let info = bucket_info(&state, &bucket).await?;
     let (realm_id, node_id) = (state.get_realm_id(), state.get_node_id());
+    let mut current = true;
     let queries = match (params.key, params.prefix) {
         (Some(key), None) => {
             let path = object_permission_path(realm_id, info.group_id, node_id, &bucket, &key);
             ensure_permission(&state, &auth, path, Permission::READ).await?;
+            relayed_set(&info, &headers)?;
+            // Linked parts name no version, so any member finds them.
+            if let Some(binding) = info.distribution.as_ref().filter(|_| !params.parts_only) {
+                let coordinator = read_coordinator(binding, &key);
+                let coordinator = drive(coordinator, state.get_ctx().as_ref()).await;
+                current = matches!(coordinator, Ok(None));
+            }
+            if !current {
+                let query = query.unwrap_or_default();
+                let read = RestRead {
+                    info: &info,
+                    key: &key,
+                    headers: &headers,
+                    path: &format!("/data/buckets/{bucket}/datasets?{query}"),
+                    bearer: bearer_token.as_ref(),
+                };
+                if let Ok(Some(answer)) = missed_json(&state, &read).await {
+                    return Ok(Json(answer));
+                }
+            }
             let queries = file_queries((realm_id, node_id), &bucket, &key, params.version_id);
             drive(queries, state.get_ctx().as_ref())
                 .await
@@ -246,7 +274,9 @@ pub async fn bucket_links(
         limit: page_limit(params.limit),
         confirm: None,
     };
-    run(&state, auth, bearer_token, request, params.after).await
+    let Json(mut answer) = run(&state, auth, bearer_token, request, params.after).await?;
+    answer.complete &= current;
+    Ok(Json(answer))
 }
 
 fn page_limit(limit: Option<usize>) -> usize {
