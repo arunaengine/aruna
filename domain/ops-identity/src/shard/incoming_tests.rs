@@ -9,6 +9,7 @@ use aruna_core::document::{
 };
 use aruna_core::structs::identity::node_layout::MigratedValue;
 use aruna_core::structs::identity::realm::RealmNodeKind;
+use aruna_core::types::Value;
 use ulid::Ulid;
 
 fn node(seed: u8) -> NodeId {
