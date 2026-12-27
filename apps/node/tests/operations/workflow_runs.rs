@@ -8,7 +8,10 @@ use std::sync::Arc;
 use aruna_compute::registry::ExecutorRegistry;
 use aruna_core::compute::Secret;
 use aruna_core::effects::StorageEffect;
-use aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE;
+use aruna_core::keyspaces::{
+    AUTH_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, DISTRIBUTION_KEYSPACE, S3_BUCKET_KEYSPACE,
+    USER_KEYSPACE,
+};
 use aruna_core::node::vault::NodeVaultKey;
 use aruna_core::secrets::{
     Delivery, ResponseExposure, SecretConsumer, SecretFields, SecretKind, SecretName, UseRule,
@@ -20,11 +23,17 @@ use aruna_core::structs::execution::workflow::{StoredWorkflowLanguage, WorkflowV
 use aruna_core::structs::execution::workflow_run::{
     RunOutput, RunState, WorkflowSecretBinding, WorkflowSecretScope,
 };
+use aruna_core::structs::identity::group::GroupAuthorizationDocument;
+use aruna_core::structs::identity::user::User;
+use aruna_core::structs::storage::blob::BucketInfo;
+use aruna_core::structs::storage::distribution::snapshot::{DistributionView, SignedSnapshot};
 use aruna_core::structs::storage::encryption::{BucketEncryption, EncryptionMode};
 use aruna_core::structs::storage::routing::{NodeRouting, RoutingSnapshot};
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
+use aruna_core::user::validation::DEACTIVATED_ATTRIBUTE;
 use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowHost};
+use aruna_ops_data::distribution::test_record::{binding, realm as test_realm, record, secret};
 use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
 use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectInput, PutObjectOperation};
 use aruna_ops_identity::secrets::SecretChange;
@@ -48,7 +57,7 @@ use aruna_ops_work::workflows::runs::run::{
 use aruna_ops_work::workflows::runs::tasks::{task_key_of, task_spec};
 use aruna_ops_work::workflows::versions::GetVersionOperation;
 use aruna_runner::driver::{DriverContext, drive};
-use aruna_runner::testing::seed_bucket;
+use aruna_runner::testing::{read_value, seed_bucket, write_value};
 use aruna_workflow_contract::host::{SecretPlaceholder, StartTask, TaskFolders, TaskResources};
 use aruna_workflow_contract::message::{LiveWorkflowEvent, TaskChange, TaskState};
 use aruna_workflow_contract::preflight::{GraphNode, NodeKind, SourceFile, WorkflowGraph};
@@ -58,7 +67,7 @@ use aruna_workflow_contract::{
 use serde_json::json;
 use ulid::Ulid;
 
-use crate::topology::{TestNode, TestResult, Topology, wait_until};
+use crate::topology::{TestNode, TestResult, Topology, stop_node, wait_until};
 
 const CWL: &str = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\n";
 const SAMPLE: &[u8] = b"sample-input\n";
@@ -537,5 +546,182 @@ async fn protects_encrypted_workflow() -> TestResult<()> {
         drive(RunCrateOperation::new(&stranger, run.run_id), &ctx).await,
         Err(CatalogError::NotFound)
     );
+    Ok(())
+}
+
+/// Splits a bucket at "m" between two nodes, or joins it again to write into one part of it.
+async fn split_bucket(nodes: [&TestNode; 2], bucket: &str, split: bool) -> TestResult<()> {
+    let (mut snapshot, _) = record(true);
+    snapshot.config.bucket = bucket.to_owned();
+    for (member, node) in snapshot.config.members.iter_mut().zip(nodes) {
+        member.node_id = node.node_id();
+    }
+    let head = SignedSnapshot::sign(snapshot.clone(), test_realm(), &secret(1))?;
+    let view = DistributionView {
+        head,
+        conflict: None,
+    };
+    for (seed, node) in (1..).zip(nodes) {
+        let storage = &node.context.storage_handle;
+        let set_id = snapshot.set_id().to_bytes().to_vec();
+        write_value(storage, DISTRIBUTION_KEYSPACE, set_id, view.to_bytes()?).await;
+        let name = bucket.as_bytes().to_vec();
+        let row = read_value(storage, S3_BUCKET_KEYSPACE, name.clone()).await;
+        let mut info = BucketInfo::from_bytes(&row.ok_or("the bucket exists")?)?;
+        info.distribution = split.then(|| binding(&snapshot, seed, 5));
+        write_value(storage, S3_BUCKET_KEYSPACE, name, info.to_bytes()?).await;
+    }
+    Ok(())
+}
+
+/// A run reads a named file in the part of another node, which checks the creator at every read:
+/// the right, the account and the encryption. A changed file is read at its version.
+#[tokio::test]
+async fn reads_other_part() -> TestResult<()> {
+    let realm = Topology::spawn(2, 0, 1).await?;
+    let group_id = realm.seed_group().await?;
+    let person = UserId::local(Ulid::generate(), realm.realm_id);
+    realm.grant_group_user(group_id, person).await?;
+    let here = realm.family_nodes()[0];
+    let there = (realm.node_ids().into_iter()).find(|node| *node != here.node_id());
+    let there = realm.find(there.ok_or("the realm has a second node")?);
+    let nodes = [here, there];
+    let ctx = with_workflow(here);
+    let creator = realm.auth_for(person);
+    seed_bucket(&ctx, "results", group_id, realm.user_id, Vec::new()).await;
+    for node in nodes {
+        seed_bucket(&node.context, "split", group_id, realm.user_id, Vec::new()).await;
+    }
+    let key = "z/two.txt";
+    let first = put_object(&realm, there, group_id, "split", key, b"first").await?;
+    split_bucket(nodes, "split", true).await?;
+
+    let workflow = CreateWorkflowOperation::new(&creator, here.node_id(), new_workflow(group_id));
+    let created = drive(workflow, &ctx).await?;
+    let request = RunRequest {
+        group_id,
+        workflow_id: created.workflow_id,
+        version: created.version,
+        values: json!({}),
+        inputs: Vec::new(),
+        inputs_json: None,
+        output: Some(RunOutput {
+            bucket: "results".to_owned(),
+            prefix: "out/".to_owned(),
+            node_id: None,
+            dataset_json: None,
+        }),
+        provenance_crate: false,
+        idempotency_key: None,
+        placement_site: None,
+        secrets: BTreeMap::new(),
+    };
+    let serving = (here.node_id(), realm.realm_id);
+    let run = drive(StartRunOperation::new(&creator, serving, request), &ctx).await?;
+    let ask = async |request: HostRpcRequest| {
+        let node = CallNode {
+            node_id: here.node_id(),
+            realm_id: realm.realm_id,
+            routing: NodeRouting::default(),
+            ingress: IngressNode {
+                local: here.node_id(),
+                realm_id: realm.realm_id,
+                now_ms: aruna_core::time::unix_timestamp_millis(),
+                fresh: BTreeMap::new(),
+            },
+            disabled: Default::default(),
+        };
+        let call = AnswerCallOperation::new(run.record.clone(), node, 1, request);
+        drive(call, &ctx).await.unwrap()
+    };
+    let stat = async |address: &str| {
+        let address = address.to_owned();
+        ask(HostRpcRequest::StorageStat { address }).await
+    };
+    let refusal = async |address: &str| match stat(address).await {
+        HostRpcResult::Failed(error) => error.to_string(),
+        other => panic!("{address}: {other:?}"),
+    };
+    let current = async || match stat("s3://split/z/two.txt").await {
+        HostRpcResult::StorageStat { entry: Some(entry) } => entry,
+        other => panic!("{other:?}"),
+    };
+    let content = async |address: String| {
+        let offset = 0;
+        match ask(HostRpcRequest::StorageDownload { address, offset }).await {
+            HostRpcResult::StorageChunk { bytes, version, .. } => (bytes, version),
+            other => panic!("{other:?}"),
+        }
+    };
+
+    let entry = current().await;
+    assert_eq!((entry.size, entry.version), (5, Some(first.to_string())));
+    assert!(entry.sha256.is_some());
+    // An overwrite there is found by the name, and the first version stays what it was.
+    split_bucket(nodes, "split", false).await?;
+    let second = put_object(&realm, there, group_id, "split", key, b"second").await?;
+    split_bucket(nodes, "split", true).await?;
+    assert_eq!(current().await.version, Some(second.to_string()));
+    let named = content("s3://split/z/two.txt".to_owned()).await;
+    assert_eq!(named, (b"second".to_vec(), Some(second.to_string())));
+    let exact = format!("s3://split/{key}?version={first}");
+    let kept = content(exact.clone()).await;
+    assert_eq!(kept, (b"first".to_vec(), Some(first.to_string())));
+
+    let unknown = format!("s3://split/{key}?version={}", run.record.run_id);
+    assert!(refusal(&unknown).await.contains("moving to another node"));
+    assert!(
+        refusal("s3://split/z/none.txt")
+            .await
+            .contains("on other nodes")
+    );
+
+    let storage = &there.context.storage_handle;
+    let sealed = BucketEncryption {
+        mode: EncryptionMode::VaultLocked,
+        bucket_id: Some(Ulid::generate()),
+        key_generation: 1,
+        ..BucketEncryption::default()
+    };
+    let space = BUCKET_ENCRYPTION_KEYSPACE;
+    write_value(storage, space, b"split".to_vec(), sealed.to_bytes()?).await;
+    assert!(refusal(&exact).await.contains("the file is encrypted"));
+    let plain = BucketEncryption::default().to_bytes()?;
+    write_value(storage, space, b"split".to_vec(), plain).await;
+    current().await;
+
+    // Only the other node knows yet that the account is off, then that the right is gone.
+    let account = |attributes| User {
+        user_id: person,
+        name: "person".to_owned(),
+        subject_ids: Vec::new(),
+        alias_user_ids: Default::default(),
+        attributes,
+    };
+    let off = [(DEACTIVATED_ATTRIBUTE.to_owned(), "admin".to_owned())];
+    let (id, actor) = (person.to_bytes().to_vec(), realm.actor(there));
+    let user = account(off.into()).to_bytes(&actor)?;
+    write_value(storage, USER_KEYSPACE, id.clone(), user).await;
+    assert!(refusal(&exact).await.contains("switched off"));
+    let user = account(Default::default()).to_bytes(&actor)?;
+    write_value(storage, USER_KEYSPACE, id, user).await;
+    current().await;
+    let group = group_id.to_bytes().to_vec();
+    let row = read_value(storage, AUTH_KEYSPACE, group.clone()).await;
+    let mut rights = GroupAuthorizationDocument::from_bytes(&row.ok_or("the group exists")?)?;
+    for role in rights.roles.values_mut() {
+        role.assigned_users.remove(&person);
+    }
+    write_value(storage, AUTH_KEYSPACE, group, rights.to_bytes(&actor)?).await;
+    assert!(refusal(&exact).await.contains("may not read it"));
+    let shown = refusal("s3://split/z/two.txt").await;
+    assert!(shown.contains("does not show the file"), "{shown}");
+
+    realm.limit_dials(there.node_id()).await;
+    stop_node(there).await;
+    for address in ["s3://split/z/two.txt", &exact] {
+        let away = refusal(address).await;
+        assert!(away.contains("does not answer"), "{address}: {away}");
+    }
     Ok(())
 }
