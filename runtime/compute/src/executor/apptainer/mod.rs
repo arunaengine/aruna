@@ -557,9 +557,11 @@ impl ExecutorBackend for ApptainerBackend {
         })?;
         let root = directory.join("workspace/root");
         let socket = host_path(&root, Path::new(&workdir)).join(SESSION_SOCKET_PATH);
-        let stream = UnixStream::connect(&socket).await.map_err(|error| {
+        let unreachable = |error: std::io::Error| {
             BackendError::Conflict(format!("session socket is not reachable: {error}"))
-        })?;
+        };
+        let (_folder, short) = runtime::short_socket(&socket).map_err(unreachable)?;
+        let stream = UnixStream::connect(short).await.map_err(unreachable)?;
         let (output, input) = stream.into_split();
         Ok(SessionChannel {
             input: Box::pin(input),

@@ -88,6 +88,42 @@ async fn binds_final_folder() {
 }
 
 #[tokio::test]
+async fn reaches_deep_socket() {
+    // The path of an attempt is longer than the address of a socket may be.
+    let root = tempdir().unwrap();
+    let backend = test_backend(&root.path().join("s".repeat(120)));
+    let context = FenceContext {
+        attempt: AttemptRef::new("job", 1),
+        attempt_epoch: 1,
+        controller_generation: 1,
+    };
+    let mut spec = TaskSpec::new(context.attempt.clone(), "alpine");
+    spec.session = true;
+    spec.workdir = Some("/work".to_string());
+    let guard = backend.state.control(&context).unwrap();
+    let metadata = OciMetadata {
+        entrypoint: vec!["/bin/true".to_string()],
+        command: Vec::new(),
+    };
+    let (_guard, directory) = backend
+        .prepare_attempt(
+            guard,
+            &context,
+            &spec,
+            PathBuf::from("/image.sif"),
+            metadata,
+        )
+        .await
+        .unwrap();
+    let socket = (directory.join("workspace/root/work")).join(SESSION_SOCKET_PATH);
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let (_folder, short) = runtime::short_socket(&socket).unwrap();
+    let _listener = std::os::unix::net::UnixListener::bind(short).unwrap();
+
+    backend.open_session(&context).await.unwrap();
+}
+
+#[tokio::test]
 async fn enforces_cgroup_ceilings() {
     // Every attempt runs inside a cgroup limit: the stored ceiling when it
     // has one, the backend default otherwise, and never none at all.
