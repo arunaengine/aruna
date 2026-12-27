@@ -243,6 +243,9 @@ impl MutatePlacementOperation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RealmPlacementMutation {
     UpsertNode(NodePlacementEntry),
+    /// Places a joining node. A repeated join keeps the location and labels stored for it, which
+    /// an administrator may have changed since.
+    PlaceJoiner(NodePlacementEntry),
     RemoveNode(NodeId),
     /// Edits the placement attributes of a node the realm already knows. An
     /// absent field keeps its stored value; a changed one advances that node's
@@ -310,6 +313,14 @@ impl RealmPlacementMutation {
             Self::UpsertNode(entry) => AdminDocumentOperation::NodePlacementSet {
                 entry: entry.clone(),
             },
+            Self::PlaceJoiner(entry) => {
+                let mut entry = entry.clone();
+                if let Some(held) = document.placement_entry(entry.node_id) {
+                    entry.location.clone_from(&held.location);
+                    entry.labels.clone_from(&held.labels);
+                }
+                AdminDocumentOperation::NodePlacementSet { entry }
+            }
             Self::SetNodeAttributes {
                 node_id,
                 location,
@@ -1151,6 +1162,7 @@ impl PlacementWrite {
             matches!(
                 mutation,
                 RealmPlacementMutation::UpsertNode(_)
+                    | RealmPlacementMutation::PlaceJoiner(_)
                     | RealmPlacementMutation::RemoveNode(_)
                     | RealmPlacementMutation::SetNodeAttributes { .. }
             )

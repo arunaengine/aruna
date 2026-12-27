@@ -4,13 +4,16 @@
 
 use super::{
     BootstrapFinalizeError, BootstrapFinalizeInput, FinalizeBootstrapOperation,
-    OnboardedNoticeOperation, SyncTopicsOperation, onboarding_node_kind,
+    OnboardedNoticeOperation, SyncTopicsOperation, onboarding_node_kind, realm_actor,
 };
 use crate::document_repository::{GetConfigError, GetConfigOperation};
 use crate::onboarding::create_secret::{CreateSecretInput, CreateSecretOperation};
 use crate::onboarding::reserve_secret::ReserveSecretError;
 use crate::onboarding::secret_state::secret_state_key;
 use crate::realm::create_realm::{CreateRealmConfig, CreateRealmOperation};
+use crate::realm::mutate_placement::{
+    MutatePlacementConfig, MutatePlacementOperation, RealmPlacementMutation,
+};
 use aruna_core::document::DocumentTarget;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
@@ -364,17 +367,31 @@ async fn finalizing_retry_completes() {
     .await;
     assert_eq!(first, Err(BootstrapFinalizeError::NetHandleUnavailable));
 
+    // What an administrator changed meanwhile stays, and the weight follows the retry.
+    let mut retry_input = finalize_input(&fixture, fixture.joiner_node_id, SECRET_EXPIRES_AT + 1);
+    retry_input.node_weight = Some(300);
+    let edit = MutatePlacementOperation::new(MutatePlacementConfig {
+        actor: realm_actor(&retry_input),
+        mutation: RealmPlacementMutation::SetNodeAttributes {
+            node_id: fixture.joiner_node_id,
+            location: Some("west".to_string()),
+            labels: None,
+        },
+    });
+    drive(edit, fixture.context.as_ref()).await.unwrap();
+
     let (retry_context, net_handle) = context_with_net(&fixture).await;
-    let retry = drive(
-        FinalizeBootstrapOperation::new(finalize_input(
-            &fixture,
-            fixture.joiner_node_id,
-            SECRET_EXPIRES_AT + 1,
-        )),
-        &retry_context,
+    let retry = drive(FinalizeBootstrapOperation::new(retry_input), &retry_context)
+        .await
+        .unwrap();
+    assert_placement_entry(
+        retry_context.as_ref(),
+        fixture.realm_id,
+        fixture.joiner_node_id,
+        "west",
+        300,
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(retry.mode, OnboardingMode::Server);
     assert!(!retry.onboarding_sync_ticket.is_empty());
     assert_eq!(

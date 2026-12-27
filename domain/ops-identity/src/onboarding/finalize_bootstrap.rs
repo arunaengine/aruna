@@ -332,8 +332,8 @@ impl FinalizeBootstrapOperation {
         let entry = (self.entry.take())
             .ok_or_else(|| BootstrapFinalizeError::Step("no placement entry".into()))?;
         self.stage = FinalizeStage::Joiner;
-        let upsert = RealmPlacementMutation::UpsertNode(entry);
-        Ok(Next::Call(mutate_call(&realm_actor(&self.input), upsert)))
+        let place = RealmPlacementMutation::PlaceJoiner(entry);
+        Ok(Next::Call(mutate_call(&realm_actor(&self.input), place)))
     }
 
     fn issue(&mut self) -> FinalizeTurn {
@@ -345,8 +345,7 @@ impl FinalizeBootstrapOperation {
                 realm_id: input.realm_id,
                 node_id: input.node_id,
                 issuer_node_id: input.local_node_id,
-                // Its lifetime starts here, as the steps before can take long.
-                now: input.now.max(self.now_ms / 1_000),
+                now: input.now,
                 ttl_secs: TICKET_TTL_SECS,
             },
         ))))
@@ -355,13 +354,12 @@ impl FinalizeBootstrapOperation {
     /// A device carries no sync responsibility, so enrolling one must not add it
     /// to any topic every realm node then dials for the rest of its life.
     fn admit(&mut self, ticket: OnboardingTicket) -> FinalizeTurn {
-        self.encoded_ticket = Some(ticket.encode()?);
+        let topics = SyncTopicsOperation::new(self.input.realm_id, self.input.node_id, &ticket);
+        self.ticket = Some(ticket);
         if !onboarding_node_kind(self.mode()?).is_sync_eligible() {
             return self.consume();
         }
         self.stage = FinalizeStage::Topics;
-        let topics = SyncTopicsOperation::new(self.input.realm_id, self.input.node_id, &ticket);
-        self.ticket = Some(ticket);
         Ok(Next::Call(IoCall::child(topics)))
     }
 
@@ -378,9 +376,22 @@ impl FinalizeBootstrapOperation {
         Ok(Next::Call(IoCall::Effect(Box::new(Effect::Net(effect)))))
     }
 
+    /// Signs the ticket anew, as the steps since its documents were read can outlast its lifetime.
     fn consume(&mut self) -> FinalizeTurn {
-        self.stage = FinalizeStage::Consume;
+        let ticket =
+            (self.ticket.take()).ok_or_else(|| BootstrapFinalizeError::Step("no ticket".into()))?;
         let input = &self.input;
+        let now = input.now.max(self.now_ms / 1_000);
+        let ticket = OnboardingTicket::issue_with_deletions(
+            &input.realm_signing_key,
+            &input.realm_id,
+            input.node_id,
+            now.saturating_add(TICKET_TTL_SECS),
+            ticket.payload.documents,
+            ticket.payload.group_deletions,
+        )?;
+        self.encoded_ticket = Some(ticket.encode()?);
+        self.stage = FinalizeStage::Consume;
         Ok(Next::Call(IoCall::child(ConsumeSecretOperation::new(
             ConsumeSecretInput {
                 enrollment_id: input.enrollment_id,

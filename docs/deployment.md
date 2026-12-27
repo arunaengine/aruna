@@ -1422,6 +1422,8 @@ require workflows). Node operators can hard-disable features per node with `ARUN
 1. Mint a one-time server onboarding secret as a realm admin in the portal or via the API.
 2. On the new node with an empty `DATABASE_DIR`, set `ONBOARDING_SECRET=<secret>` plus optional
    `ARUNA_NODE_LOCATION`, `ARUNA_NODE_WEIGHT`, and `ARUNA_NODE_LABELS` (`k=v,...`) before boot.
+   The realm keeps the location and labels of the first try, also when the join is repeated. An
+   administrator changes them later in the placement settings of the realm.
 3. Start the node, wait for sync to complete, and remove `ONBOARDING_SECRET` from `aruna.env` once
    it has joined.
 
