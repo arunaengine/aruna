@@ -585,12 +585,17 @@ impl DeviceExportOperation {
         &self,
         record: aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord,
     ) -> ExportMetadataResult {
+        // No holder has checked a text with changes that are still to be sent.
+        let findings = match self.replica.pending_edits {
+            0 => self.replica.findings,
+            _ => 0,
+        };
         ExportMetadataResult::Raw {
             raw: MetadataRawView {
                 revision: device_raw_revision(
                     &self.replica.displayed_jsonld,
                     self.replica.dataset_digest,
-                    self.replica.findings,
+                    findings,
                     record.last_event_id,
                 ),
                 projection_state: MaterializationState::Materialized,

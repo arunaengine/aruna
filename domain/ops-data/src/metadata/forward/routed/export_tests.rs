@@ -274,7 +274,8 @@ fn device_matches_holder() {
 }
 
 // An offline copy that does not fit its Profile shows the joined text of its graph and the note,
-// also when it was made while holders still sent the older text.
+// also when it was made while holders still sent the older text. A text with changes that are still
+// to be sent has no note.
 #[test]
 fn misfit_copy_joined() {
     let ExportMetadataResult::Full { record, .. } = export() else {
@@ -283,10 +284,11 @@ fn misfit_copy_joined() {
     let text = |name: &str| {
         format!(r#"{{"@context":"https://w3id.org/ro/crate/1.2/context","@graph":["{name}"]}}"#)
     };
-    for (view, held) in [
-        (RoCrateExportView::Raw, "older"),
-        (RoCrateExportView::Raw, "joined"),
-        (RoCrateExportView::Full, "older"),
+    for (view, held, pending) in [
+        (RoCrateExportView::Raw, "older", 0),
+        (RoCrateExportView::Raw, "joined", 0),
+        (RoCrateExportView::Raw, "joined", 1),
+        (RoCrateExportView::Full, "older", 0),
     ] {
         let mut replica = ReplicaRecord::new(
             record.document_id,
@@ -297,6 +299,7 @@ fn misfit_copy_joined() {
         replica.record = Some(Box::new(record.clone()));
         replica.displayed_jsonld = text(held);
         replica.findings = 2;
+        replica.pending_edits = pending;
         let request = ExportMetadataRequest {
             view,
             ..export_request(record.document_id)
@@ -317,8 +320,8 @@ fn misfit_copy_joined() {
         match device.next(IoResult::Child(same)) {
             Ok(Next::Done(ExportMetadataResult::Raw { raw, .. })) => {
                 assert_eq!(raw.revision.jsonld, text("joined"));
-                let note = raw.revision.merged.expect("the note is there");
-                assert_eq!((note.jsonld, note.findings), (text("joined"), 2));
+                let note = raw.revision.merged.map(|note| (note.jsonld, note.findings));
+                assert_eq!(note, (pending == 0).then(|| (text("joined"), 2)));
             }
             Ok(Next::Done(ExportMetadataResult::Full { jsonld, .. })) => {
                 assert_eq!(jsonld, text("joined"));
