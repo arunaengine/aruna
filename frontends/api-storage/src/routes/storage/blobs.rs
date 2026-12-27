@@ -497,6 +497,7 @@ pub async fn blob_locations(
     let relayed = RestRead {
         info: &info,
         key: &query.path,
+        version: version_id,
         headers: &headers,
         path: &path,
         bearer: bearer.as_ref(),

@@ -13,6 +13,7 @@ use aruna_core::structs::identity::s3_session::S3Session;
 use aruna_core::types::{Key, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
+use tracing::warn;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PurgeSessionsResult {
@@ -189,7 +190,13 @@ impl PurgeSessionsOperation {
             return Err(S3SessionError::IndexInconsistent);
         }
         for ((key, removals), value) in std::mem::take(&mut self.removals).into_iter().zip(values) {
-            let mut index = decode_index(value.as_ref())?;
+            let mut index = match decode_index(value.as_ref()) {
+                Ok(index) => index,
+                Err(error) => {
+                    warn!(%error, "Skipping unreadable S3 session owner index row");
+                    continue;
+                }
+            };
             for access_key in removals {
                 index.remove(&access_key);
             }
@@ -288,5 +295,44 @@ mod tests {
         }];
         let short = purge.next(IoResult::Values(Vec::new()));
         assert_eq!(short, Err(S3SessionError::IndexInconsistent));
+    }
+
+    #[test]
+    fn skips_damaged_owner() {
+        let mut purge = PurgeSessionsOperation::new(SystemTime::UNIX_EPOCH);
+        purge.phase = PurgePhase::Owners;
+        let bad = vec![1u8; 64];
+        let good = vec![2u8; 64];
+        let key = |seed| {
+            S3Session::build_access_key(&ulid::Ulid::from_bytes([seed; 16]).to_string()).unwrap()
+        };
+        let (first, second, live) = (key(1), key(2), key(3));
+        purge.removals.insert(bad, BTreeSet::from([first]));
+        purge
+            .removals
+            .insert(good.clone(), BTreeSet::from([second.clone()]));
+        let keep = encode_index(&BTreeSet::from([second, live.clone()])).unwrap();
+        let turn = purge.next(IoResult::Values(vec![
+            Some(Value::from(vec![0xFF])),
+            Some(keep),
+        ]));
+        let expected = encode_index(&BTreeSet::from([live])).unwrap();
+        assert_eq!(
+            turn,
+            Ok(Next::Call(IoCall::Write(vec![(
+                SESSION_OWNER_KEYSPACE,
+                good.into(),
+                expected,
+            )])))
+        );
+        // Damaged owner row is neither overwritten nor deleted; it stays for the operator.
+        assert_eq!(
+            purge.next(IoResult::Done),
+            Ok(Next::Call(IoCall::Delete(Vec::new())))
+        );
+        assert_eq!(
+            purge.next(IoResult::Done),
+            Ok(Next::Done(PurgeSessionsResult::default()))
+        );
     }
 }

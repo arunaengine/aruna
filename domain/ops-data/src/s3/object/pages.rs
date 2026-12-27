@@ -29,6 +29,7 @@ use ulid::Ulid;
 
 use crate::distribution::guard::GuardError;
 use crate::distribution::routing::{bound_view, local_fence};
+use crate::s3::listing::skip_group;
 use crate::s3::object::link::{LinkCaller, LinkError, LinkNode};
 use crate::s3::object::list::{
     ListBucketError, ListBucketInput, ListBucketOperation, ListBucketResult, ListContinuationToken,
@@ -548,9 +549,17 @@ impl<O: PageObject> MergedPageOperation<O> {
     }
 
     fn next_range(&mut self) -> PageTurn<O> {
+        let (last, request) = (self.last_group.as_deref(), &self.request);
+        let filter = (request.prefix.as_deref(), request.delimiter.as_deref());
+        let inside = self.resumed.is_none() && skip_group(&mut self.ranges, last, filter);
         let Some(range) = self.ranges.pop_front() else {
             return self.finish();
         };
+        if inside {
+            // The range starts within the prefix listed last, so it is listed from past it.
+            self.after = Some((range.lower.clone(), self.last_group.clone()));
+            self.first = true;
+        }
         let visited = self.visited;
         self.visited += 1;
         let listed = self.page.objects.len() + self.page.prefixes.len();
@@ -1092,7 +1101,9 @@ impl ListingKeys for AccessKeys {
     }
 
     fn groups(&self, prefix: &str) -> bool {
-        self.allows(prefix)
+        // The probe checks `allows` on actual keys below the prefix, so a grant on a deeper
+        // path still shows its parent folders.
+        self.0.reads_some(prefix)
     }
 }
 
@@ -1354,6 +1365,36 @@ mod tests {
         assert_eq!(page.first(), Err(PageError::Cursor));
     }
 
+    // The next range that holds more of a listed folder starts past it and lists it no second time.
+    #[test]
+    fn group_crosses_ranges() {
+        use crate::distribution::test_record::{binding, split_lower};
+
+        let (snapshot, record) = split_lower(0, "d/m");
+        let resume = Resume::After {
+            key: "d/".to_string(),
+            group: Some("d/".to_string()),
+        };
+        let request = ListRequest {
+            delimiter: Some("/".to_string()),
+            ..step_request(Some(&encode_resume(&resume).unwrap()))
+        };
+        let mut page = MergedPageOperation::<Key>::new(
+            step_node(),
+            MemberAccess::Bearer(None),
+            (step_info(), binding(&snapshot, 1, 5)),
+            None,
+            request,
+        );
+        page.view = Some(DistributionView::from_bytes(&record).unwrap());
+        page.fence = Some(LocalFence::default());
+        page.plan().unwrap();
+        let node = step_node().node_id;
+        page.apply(ObjectPage::default(), node, false).unwrap();
+        let start = page.current.unwrap().start;
+        assert_eq!(start, Some(("d/m".to_string(), Some("d/".to_string()))));
+    }
+
     #[test]
     fn plain_listing_children() {
         let access = MemberAccess::Bearer(None);
@@ -1390,5 +1431,52 @@ mod tests {
         assert_eq!(token.last_common_prefix.as_deref(), Some("d/"));
         let head = BlobHeadKey::from_bytes(&token.last_key).unwrap();
         assert_eq!(head.key, "d/");
+    }
+
+    #[test]
+    fn access_groups_subpaths() {
+        use aruna_core::events::{Event, StorageEvent};
+        use aruna_core::request_policy::{CompiledPolicySet, CompiledSets};
+        use aruna_core::structs::identity::auth::Role;
+        use aruna_core::user::id::UserId;
+        use aruna_ops_identity::auth::enforcement::compiled_policies;
+        use aruna_ops_identity::auth::permission_rules::{CollectedRole, PermissionRules};
+        use std::collections::{HashMap, HashSet};
+
+        let realm_id = RealmId([1; 32]);
+        let auth = AuthContext {
+            user_id: UserId::local(Ulid::from_bytes([2; 16]), realm_id),
+            realm_id,
+            path_restrictions: None,
+            session: None,
+        };
+        let bucket = "/r/g/G/data/n1/study".to_string();
+        let role = Role {
+            role_id: Ulid::from_bytes([3; 16]),
+            name: "sub".to_string(),
+            permissions: HashMap::from([(format!("{bucket}/results/sub/**"), Permission::READ)]),
+            assigned_users: HashSet::new(),
+        };
+        let rules = PermissionRules::from_roles(
+            vec![CollectedRole {
+                role,
+                direct: true,
+                public: false,
+            }],
+            None,
+        )
+        .unwrap();
+        let compiled = Arc::new(CompiledPolicySet::compile(&[]).unwrap());
+        let policies = compiled_policies(IoResult::Event(Box::new(Event::Storage(
+            StorageEvent::PoliciesCompiled(CompiledSets(vec![Ok(compiled)])),
+        ))))
+        .unwrap();
+        let keys = AccessKeys(Arc::new(BucketAccess::from_parts(
+            auth, bucket, rules, policies,
+        )));
+        assert!(!keys.allows("results/"));
+        assert!(keys.allows("results/sub/file.csv"));
+        assert!(keys.groups("results/"));
+        assert!(!keys.groups("raw/"), "no grant reaches the folder");
     }
 }

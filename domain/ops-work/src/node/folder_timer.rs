@@ -166,25 +166,30 @@ pub struct FolderTimerOperation {
     /// When the next folder pass is due, fixed once the folders finish, so the refreshes after
     /// them never push it later.
     deadline_ms: u64,
+    /// Delay of the next folder pass, bounding `finish` if the clock steps back mid-run.
+    after_ms: u64,
     step: TimerStep,
 }
 
 impl FolderTimerOperation {
     pub fn new(input: &TimerInput) -> Self {
+        let after_ms = RECONCILE_IDLE_AFTER.as_millis() as u64;
         Self {
             serving: input.serving,
             started_ms: input.now_ms,
             now_ms: input.now_ms,
             memory: input.memory.clone(),
-            deadline_ms: input
-                .now_ms
-                .saturating_add(RECONCILE_IDLE_AFTER.as_millis() as u64),
+            deadline_ms: input.now_ms.saturating_add(after_ms),
+            after_ms,
             step: TimerStep::Folders,
         }
     }
 
     fn fetch_documents(&mut self) -> Result<Next<TimerPlan>, IoError> {
-        if self.memory.due_ms > self.now_ms {
+        let max_wait = document_delay_ms(self.memory.attempts);
+        let remaining = self.memory.due_ms.saturating_sub(self.now_ms);
+        // A wait beyond the configured delay means the clock stepped back; fetch now.
+        if remaining > 0 && remaining <= max_wait {
             return self.start_replicas();
         }
         self.started_ms = self.now_ms;
@@ -200,7 +205,10 @@ impl FolderTimerOperation {
     }
 
     fn finish(&self) -> Result<Next<TimerPlan>, IoError> {
-        let left = self.deadline_ms.saturating_sub(self.now_ms);
+        let left = self
+            .deadline_ms
+            .saturating_sub(self.now_ms)
+            .min(self.after_ms);
         Ok(Next::Done(TimerPlan::keep(
             Some(Duration::from_millis(left)),
             self.memory.clone(),
@@ -232,7 +240,8 @@ impl Operation for FolderTimerOperation {
                     DrainOutcome::Recheck => RECONCILE_CONTINUE_AFTER,
                     DrainOutcome::Idle => RECONCILE_IDLE_AFTER,
                 };
-                self.deadline_ms = self.now_ms.saturating_add(after.as_millis() as u64);
+                self.after_ms = after.as_millis() as u64;
+                self.deadline_ms = self.now_ms.saturating_add(self.after_ms);
                 self.fetch_documents()
             }
             TimerStep::Documents => {
@@ -241,12 +250,10 @@ impl Operation for FolderTimerOperation {
                     true => 0,
                     false => self.memory.attempts.saturating_add(1),
                 };
-                let delay = match fetched {
-                    true => REALM_DOCUMENTS_AFTER.as_millis() as u64,
-                    false => retry_delay_ms(attempts),
-                };
+                let delay = document_delay_ms(attempts);
                 self.memory.attempts = attempts;
-                self.memory.due_ms = self.started_ms.saturating_add(delay);
+                let base = self.started_ms.min(self.now_ms);
+                self.memory.due_ms = base.saturating_add(delay);
                 let note = match fetched {
                     true => SyncNote::Contact,
                     false => SyncNote::Failure,
@@ -276,6 +283,13 @@ impl Operation for FolderTimerOperation {
                 self.finish()
             }
         }
+    }
+}
+
+fn document_delay_ms(attempts: u32) -> u64 {
+    match attempts {
+        0 => REALM_DOCUMENTS_AFTER.as_millis() as u64,
+        attempts => retry_delay_ms(attempts),
     }
 }
 
@@ -369,7 +383,7 @@ mod state_machine_tests {
         // A refresh that outlasts the folder delay leaves the next pass due at once.
         let mut input = TimerInput::new(10_000, serving().map(|(node, _)| node));
         input.serving = serving();
-        input.memory.due_ms = u64::MAX;
+        input.memory.due_ms = 20_000;
         let mut operation = FolderTimerOperation::new(&input);
         operation.first().unwrap();
         let recheck = ChildOutcome::new(Ok::<DrainOutcome, IoError>(DrainOutcome::Recheck));
@@ -380,5 +394,37 @@ mod state_machine_tests {
             panic!("timer ends with plan");
         };
         assert_eq!(plan.after, Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn clock_setback_fetches() {
+        // A clock stepped back an hour does not pause realm-document fetches for that hour.
+        let mut input = TimerInput::new(6_400_000, serving().map(|(node, _)| node));
+        input.serving = serving();
+        input.memory.due_ms = 10_060_000;
+        let mut operation = FolderTimerOperation::new(&input);
+        operation.first().unwrap();
+        let idle = ChildOutcome::new(Ok::<DrainOutcome, IoError>(DrainOutcome::Idle));
+        assert!(matches!(
+            operation.next(IoResult::Child(idle)),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        assert_eq!(operation.step, TimerStep::Documents);
+
+        // A setback mid-run also keeps both the next document deadline and folder delay bounded.
+        operation.stamp(3_000_000);
+        let fetched = ChildOutcome::new(Ok::<bool, IoError>(true));
+        operation.next(IoResult::Child(fetched)).unwrap();
+        let noted = ChildOutcome::new(Ok::<(), NoteError>(()));
+        operation.next(IoResult::Child(noted)).unwrap();
+        let refreshed = ChildOutcome::new(Ok::<usize, IoError>(0));
+        let Ok(Next::Done(plan)) = operation.next(IoResult::Child(refreshed)) else {
+            panic!("timer ends with plan");
+        };
+        assert_eq!(
+            plan.memory.due_ms,
+            3_000_000 + REALM_DOCUMENTS_AFTER.as_millis() as u64
+        );
+        assert_eq!(plan.after, Some(RECONCILE_IDLE_AFTER));
     }
 }

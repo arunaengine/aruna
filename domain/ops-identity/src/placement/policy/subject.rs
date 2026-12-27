@@ -3,9 +3,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::{MANAGED_COPY_KEYSPACE, NODE_SUBJECT_KEYSPACE};
 use aruna_core::operation::Operation;
+use aruna_core::row_plan::{PlanOperation, PlanRows, PlanStop, Planned, RowPlan};
 use aruna_core::rows::{PrefixPages, values};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::node_subject::{NODE_SUBJECT_KEY, NodeSubjectRecord};
@@ -82,7 +83,7 @@ enum ScanState {
     WriteRecord,
     Scan,
     Gate,
-    Transition,
+    Transition(ManagedCopyState),
     Clear,
 }
 
@@ -108,8 +109,10 @@ impl Operation for SubjectScanOperation {
             }
             ScanState::Scan => self.handle_page(result),
             ScanState::Gate => self.finish_gate(result),
-            ScanState::Transition => {
-                result.done()?;
+            ScanState::Transition(state) => {
+                if result.child::<bool, IoError>()?? {
+                    self.count(state);
+                }
                 self.next_copy()
             }
             ScanState::Clear => {
@@ -218,11 +221,15 @@ impl SubjectScanOperation {
             Ok(()) => ManagedCopyState::Registered,
             Err(_) => ManagedCopyState::Quarantined(quarantine),
         };
+        self.transition(record, state)
+    }
+
+    fn count(&mut self, state: ManagedCopyState) {
         match state {
             ManagedCopyState::Registered => self.result.restored += 1,
-            _ => self.result.quarantined += 1,
+            ManagedCopyState::Quarantined(_) => self.result.quarantined += 1,
+            ManagedCopyState::UnresolvedDeparted => {}
         }
-        self.transition(record, state)
     }
 
     /// A restored copy is rewritten under the subject that just admitted it, so
@@ -233,12 +240,19 @@ impl SubjectScanOperation {
             _ => record.subject_generation,
         };
         if record.state == state && record.subject_generation == generation {
+            self.count(state);
             return self.next_copy();
         }
         let mut record = record.stored_under(generation);
         record.state = state;
-        self.state = ScanState::Transition;
-        Ok(Next::Call(IoCall::Write(vec![copy_row(&record)?])))
+        let (_, key, value) = copy_row(&record)?;
+        self.state = ScanState::Transition(state);
+        let plan = WriteCopyPlan { key, value };
+        let seed = plan.key.clone();
+        Ok(Next::Call(IoCall::retry_with(
+            move || PlanOperation::new(plan.clone()),
+            seed.as_ref(),
+        )))
     }
 
     /// Serving resumes only once no non-compliant registration remains, and a
@@ -319,6 +333,30 @@ impl SubjectScanOperation {
     }
 }
 
+/// Rewrites one copy row only while it still exists, so a released file is not put back.
+#[derive(Clone, Debug, PartialEq)]
+struct WriteCopyPlan {
+    key: Key,
+    value: Value,
+}
+
+impl RowPlan for WriteCopyPlan {
+    type Output = bool;
+    type Error = IoError;
+
+    fn plan(&self, rows: &mut PlanRows) -> Result<Planned<bool>, PlanStop<IoError>> {
+        let (space, key) = (MANAGED_COPY_KEYSPACE, self.key.clone());
+        if rows.read(space, key.clone())?.is_none() {
+            return Ok(Planned::output(false));
+        }
+        Ok(Planned::changes(
+            true,
+            Vec::new(),
+            vec![(space, key, self.value.clone())],
+        ))
+    }
+}
+
 /// The stored row of one managed copy.
 fn copy_row(record: &ManagedCopyRecord) -> Result<(KeySpace, Key, Value), ManagedCopyError> {
     Ok((
@@ -332,6 +370,8 @@ fn copy_row(record: &ManagedCopyRecord) -> Result<(KeySpace, Key, Value), Manage
 mod pure_tests {
     use super::{ScanTurn, SubjectScanConfig, SubjectScanMode, SubjectScanOperation};
     use aruna_core::calls::{IoCall, IoResult, Next};
+    use aruna_core::effects::{Effect, StorageEffect};
+    use aruna_core::events::{Event, StorageEvent};
     use aruna_core::id::NodeId;
     use aruna_core::keyspaces::{MANAGED_COPY_KEYSPACE, NODE_SUBJECT_KEYSPACE};
     use aruna_core::operation::Operation;
@@ -343,6 +383,7 @@ mod pure_tests {
         VersionKey,
     };
     use aruna_core::structs::storage::format::StoredFormat;
+    use aruna_core::types::Value;
     use std::collections::{BTreeMap, HashMap};
     use std::time::UNIX_EPOCH;
     use ulid::Ulid;
@@ -430,15 +471,67 @@ mod pure_tests {
         }
     }
 
-    /// The managed copy row a turn writes.
-    fn copy_write(turn: &ScanTurn) -> ManagedCopyRecord {
-        let Ok(Next::Call(IoCall::Write(rows))) = turn else {
+    /// Runs the copy-update child with `stored` as the current row and returns any written row.
+    fn run_write(turn: ScanTurn, stored: Option<Value>) -> (Option<ManagedCopyRecord>, IoResult) {
+        let Ok(Next::Call(IoCall::Child(mut child))) = turn else {
             panic!("expected one copy transition");
         };
-        let [(_, _, value)] = rows.as_slice() else {
-            panic!("expected one copy transition");
+        let txn_id = Ulid::from_bytes([9u8; 16]);
+        let effects = child.start();
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Storage(StorageEffect::StartTransaction {
+                read: false
+            })]
+        ));
+        let effects = child.step(Event::Storage(StorageEvent::TransactionStarted { txn_id }));
+        let key = match effects.as_slice() {
+            [Effect::Storage(StorageEffect::BatchRead { reads, .. })] => {
+                assert_eq!(reads.len(), 1);
+                assert_eq!(reads[0].0, MANAGED_COPY_KEYSPACE);
+                reads[0].1.clone()
+            }
+            other => panic!("expected one copy read, got {other:?}"),
         };
-        ManagedCopyRecord::from_bytes(value.as_ref()).expect("record decodes")
+        let read = StorageEvent::BatchReadResult {
+            values: vec![(key.clone(), stored)],
+        };
+        let effects = child.step(Event::Storage(read));
+        let written = match effects.as_slice() {
+            [Effect::Storage(StorageEffect::BatchWrite { writes, .. })] => {
+                assert_eq!(writes.len(), 1);
+                assert_eq!(writes[0].0, MANAGED_COPY_KEYSPACE);
+                let record =
+                    ManagedCopyRecord::from_bytes(writes[0].2.as_ref()).expect("record decodes");
+                let ack = StorageEvent::BatchWriteResult {
+                    entries: vec![(MANAGED_COPY_KEYSPACE, key)],
+                };
+                let effects = child.step(Event::Storage(ack));
+                assert!(matches!(
+                    effects.as_slice(),
+                    [Effect::Storage(StorageEffect::CommitTransaction { .. })]
+                ));
+                Some(record)
+            }
+            [Effect::Storage(StorageEffect::CommitTransaction { .. })] => None,
+            other => panic!("unexpected copy update effects: {other:?}"),
+        };
+        let commit = StorageEvent::TransactionCommitted {
+            txn_id,
+            sequence: 1,
+        };
+        let effects = child.step(Event::Storage(commit));
+        assert!(effects.is_empty() && child.is_complete());
+        let Event::Child(outcome) = child.finalize() else {
+            panic!("expected child outcome");
+        };
+        (written, IoResult::Child(outcome))
+    }
+
+    /// The managed copy row a turn writes when the row still exists.
+    fn copy_write(turn: ScanTurn) -> (ManagedCopyRecord, IoResult) {
+        let (written, result) = run_write(turn, Some(Value::from(Vec::new())));
+        (written.expect("expected one copy write"), result)
     }
 
     #[test]
@@ -488,9 +581,10 @@ mod pure_tests {
             Vec::new(),
         );
         let turn = operation.next(page(vec![quarantined]));
-        assert_eq!(copy_write(&turn).state, ManagedCopyState::Registered);
+        let (restored, done) = copy_write(turn);
+        assert_eq!(restored.state, ManagedCopyState::Registered);
 
-        let turn = operation.next(IoResult::Done);
+        let turn = operation.next(done);
         assert!(
             !written(&turn)
                 .expect("the block is cleared")
@@ -509,7 +603,7 @@ mod pure_tests {
 
         let turn = operation.next(page(vec![copy(ManagedCopyState::Registered, Vec::new())]));
         assert_eq!(
-            copy_write(&turn).state,
+            copy_write(turn).0.state,
             ManagedCopyState::UnresolvedDeparted
         );
     }
@@ -549,6 +643,10 @@ mod pure_tests {
                     rows.into_iter().map(|(space, _, _)| space).collect()
                 }
                 Ok(Next::Call(IoCall::Page { space, .. })) => vec![space],
+                turn @ Ok(Next::Call(IoCall::Child(_))) => {
+                    copy_write(turn);
+                    continue;
+                }
                 _ => continue,
             };
             for space in spaces {
@@ -578,9 +676,42 @@ mod pure_tests {
             ManagedCopyState::Quarantined(ManagedCopyQuarantine::Rejoin),
             Vec::new(),
         );
-        let restored = copy_write(&operation.next(page(vec![stale])));
+        let (restored, _) = copy_write(operation.next(page(vec![stale])));
         assert_eq!(restored.state, ManagedCopyState::Registered);
         assert_eq!(restored.subject_generation, 4);
+    }
+
+    #[test]
+    fn released_stays_gone() {
+        // A row deleted after the page scan must not be rewritten as registered.
+        let mut operation = operation(
+            SubjectScanMode::Revalidate(ManagedCopyQuarantine::Rejoin),
+            "eu-west",
+        );
+        operation.first().unwrap();
+        let mut record = NodeSubjectRecord::seed(subject("eu-west")).expect("subject is valid");
+        record.serving_blocked = true;
+        operation.next(stored(&record)).unwrap();
+
+        let quarantined = copy(
+            ManagedCopyState::Quarantined(ManagedCopyQuarantine::Rejoin),
+            Vec::new(),
+        );
+        let turn = operation.next(page(vec![quarantined]));
+        let (rewritten, done) = run_write(turn, None);
+        assert!(rewritten.is_none());
+
+        let turn = operation.next(done);
+        assert!(
+            !written(&turn)
+                .expect("the block is cleared")
+                .serving_blocked
+        );
+        let Ok(Next::Done(summary)) = operation.next(IoResult::Done) else {
+            panic!("expected scan completion");
+        };
+        assert_eq!(summary.restored, 0);
+        assert_eq!(summary.quarantined, 0);
     }
 
     #[test]

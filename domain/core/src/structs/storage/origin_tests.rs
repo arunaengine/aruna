@@ -307,3 +307,29 @@ fn workspace_writes_job() {
         }
     );
 }
+
+#[test]
+fn encodes_source_url() {
+    use crate::structs::execution::source_connector::SourceConnectorKind;
+    use std::collections::HashMap;
+    let descriptor = PortableSourceDescriptor {
+        kind: SourceConnectorKind::S3,
+        public_config: HashMap::from([
+            ("endpoint".to_string(), "https://s3.example.org".to_string()),
+            ("bucket".to_string(), "lab".to_string()),
+        ]),
+        source_path: "my dir/run#1?v=2.gbff".to_string(),
+        version_selector: None,
+        namespace: None,
+        capabilities: Vec::new(),
+        origin_node_id: None,
+        root: None,
+    };
+    let built = public_source_url(&descriptor).unwrap();
+    assert_eq!(
+        built,
+        "https://s3.example.org/lab/my%20dir/run%231%3Fv=2.gbff"
+    );
+    let parsed = url::Url::parse(&built).unwrap();
+    assert_eq!((parsed.query(), parsed.fragment()), (None, None));
+}

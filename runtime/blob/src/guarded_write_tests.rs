@@ -688,6 +688,67 @@ async fn moves_file_aside() {
     );
 }
 
+// A newer edit that raced into the file before the move to trash goes back to the owner's folder.
+#[tokio::test]
+async fn restores_drifted_move() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().to_string_lossy().to_string();
+    let trash = root.path().join(SYNC_TRASH_DIR);
+    tokio::fs::create_dir_all(&trash).await.unwrap();
+    let source = root.path().join("note.txt");
+    let moved = trash.join("note.txt");
+    let guard = WriteGuard::MatchesBase {
+        fingerprint: String::new(),
+        blake3: *::blake3::hash(b"base").as_bytes(),
+    };
+
+    tokio::fs::write(&moved, b"owner edit").await.unwrap();
+    let to = format!("{SYNC_TRASH_DIR}/note.txt");
+    let event = finish_move(&source, &moved, to.clone(), &guard).await;
+    assert_eq!(
+        event,
+        LocalFileEvent::Refused {
+            reason: LocalFileRefusal::Drifted
+        }
+    );
+    assert!(!moved.exists());
+    assert_eq!(tokio::fs::read(&source).await.unwrap(), b"owner edit");
+
+    // If another save already took the name, the raced edit lands beside it instead of in trash.
+    tokio::fs::write(&source, b"newer save").await.unwrap();
+    tokio::fs::write(&moved, b"raced edit").await.unwrap();
+    let event = finish_move(&source, &moved, to, &guard).await;
+    assert_eq!(
+        event,
+        LocalFileEvent::Refused {
+            reason: LocalFileRefusal::Drifted
+        }
+    );
+    assert!(!moved.exists());
+    assert_eq!(tokio::fs::read(&source).await.unwrap(), b"newer save");
+    assert_eq!(
+        listed_bytes(root.path()).await,
+        vec![b"newer save".to_vec(), b"raced edit".to_vec()]
+    );
+
+    // An unchanged file under a base guard still moves into trash.
+    let kept = root.path().join("kept.txt");
+    tokio::fs::write(&kept, b"base").await.unwrap();
+    let (fingerprint, blake3) = identity(&kept).await;
+    let matched = WriteGuard::MatchesBase {
+        fingerprint,
+        blake3,
+    };
+    let LocalFileEvent::Moved { to } = move_aside(&path, "kept.txt", &matched).await else {
+        panic!("a matching file must move into trash");
+    };
+    assert!(!kept.exists());
+    assert_eq!(
+        tokio::fs::read(root.path().join(&to)).await.unwrap(),
+        b"base"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn refuses_escaping_write() {

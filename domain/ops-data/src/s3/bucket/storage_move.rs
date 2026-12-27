@@ -143,6 +143,42 @@ pub struct StartMoveOperation {
     output: Option<CompressionMigration>,
 }
 
+impl Operation for StartMoveOperation {
+    type Output = CompressionMigration;
+    type Error = StartMoveError;
+
+    fn first(&mut self) -> Step {
+        let guards = (self.guards.iter()).map(|(space, key, _)| (*space, key.clone()));
+        let mut reads = move_reads(&self.bucket);
+        let key: Key = self.bucket.as_bytes().to_vec().into();
+        reads.push((LINKED_JOB_KEYSPACE, key.clone()));
+        reads.push((RENAME_TOTAL_KEYSPACE, key.clone()));
+        reads.push((RENAME_MOVE_KEYSPACE, key));
+        reads.extend(guards);
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Step {
+        let Some(record) = self.output.take() else {
+            return self.write(result.values()?);
+        };
+        result.done()?;
+        let wake = TaskEffect::ShortenTimer {
+            key: TaskKey::MigrateCompression,
+            after: Duration::ZERO,
+        };
+        let calls = vec![IoCall::Effect(Box::new(Effect::Task(wake)))];
+        Ok(Next::Then {
+            output: record,
+            calls,
+        })
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+}
+
 impl StartMoveOperation {
     pub fn new(bucket: String, group_id: GroupId, prefix: String, now_ms: u64) -> Self {
         Self {
@@ -181,6 +217,11 @@ impl StartMoveOperation {
         if seen.len() != self.guards.len() || !seen.iter().eq(expected) {
             return Err(StartMoveError::RuleChanged);
         }
+        let current = values.pop().flatten();
+        let current = current
+            .as_deref()
+            .map(RenameRequest::from_bytes)
+            .transpose()?;
         let total = values.pop().flatten();
         let total = total.as_deref().map(RenameTotal::from_bytes).transpose()?;
         // A re-mapping or duplicate cleanup of the bucket holds it until it ends.
@@ -190,7 +231,7 @@ impl StartMoveOperation {
         {
             return Err(StartMoveError::JobRunning);
         }
-        let writes = self.rows(values, total)?;
+        let writes = self.rows(values, total, current)?;
         Ok(Next::Call(IoCall::Write(writes)))
     }
 
@@ -199,6 +240,7 @@ impl StartMoveOperation {
         &mut self,
         values: Vec<Option<Value>>,
         planned: Option<RenameTotal>,
+        current: Option<RenameRequest>,
     ) -> Result<Vec<(&'static str, Key, Value)>, StartMoveError> {
         let Ok([info, settings, transition, stored]) = <[_; 4]>::try_from(values) else {
             return Err(StartMoveError::NotFinished);
@@ -213,6 +255,20 @@ impl StartMoveOperation {
             transition.as_deref(),
             stored.as_deref(),
         )?;
+        let running = stored
+            .as_ref()
+            .filter(|record| record.moving && record.finished_at_ms.is_none());
+        let active_rename = running.is_some_and(|record| {
+            current.as_ref().is_some_and(|request| {
+                request.started_at_ms == record.started_at_ms && request.aborted_at_ms.is_none()
+            })
+        });
+        if self.renaming.is_some()
+            && let Some(record) = running
+            && !active_rename
+        {
+            return Err(StartMoveError::MoveRunning(record.prefix.clone()));
+        }
         let record = move_record(stored, info.compression, &self.prefix, self.now_ms)?;
         let mut writes = move_rows(&self.bucket, &record)?;
         if let Some((auth, node_id, grant, total)) = self.renaming.clone() {
@@ -238,41 +294,6 @@ impl StartMoveOperation {
         }
         self.output = Some(record);
         Ok(writes)
-    }
-}
-
-impl Operation for StartMoveOperation {
-    type Output = CompressionMigration;
-    type Error = StartMoveError;
-
-    fn first(&mut self) -> Step {
-        let guards = (self.guards.iter()).map(|(space, key, _)| (*space, key.clone()));
-        let mut reads = move_reads(&self.bucket);
-        let key: Key = self.bucket.as_bytes().to_vec().into();
-        reads.push((LINKED_JOB_KEYSPACE, key.clone()));
-        reads.push((RENAME_TOTAL_KEYSPACE, key));
-        reads.extend(guards);
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Step {
-        let Some(record) = self.output.take() else {
-            return self.write(result.values()?);
-        };
-        result.done()?;
-        let wake = TaskEffect::ShortenTimer {
-            key: TaskKey::MigrateCompression,
-            after: Duration::ZERO,
-        };
-        let calls = vec![IoCall::Effect(Box::new(Effect::Task(wake)))];
-        Ok(Next::Then {
-            output: record,
-            calls,
-        })
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
     }
 }
 
@@ -359,7 +380,7 @@ mod tests {
             }
             let info = Some(info.to_bytes().unwrap().into());
             let values = vec![info, None, None, None];
-            let writes = operation.rows(values, None).unwrap();
+            let writes = operation.rows(values, None, None).unwrap();
             let asked = writes
                 .iter()
                 .find(|(space, ..)| *space == RENAME_MOVE_KEYSPACE);
@@ -385,9 +406,17 @@ mod tests {
             };
             assert_eq!(total, renaming.then_some(planned));
         }
-        // A start repeated for the running move keeps its first total; an older one's goes.
+        // A start repeated for the running rename keeps its first total; an older one's goes.
         let mut running = CompressionMigration::new(Compression::Off, 5);
         (running.moving, running.prefix) = (true, "in/".to_string());
+        let active = RenameRequest {
+            started_at_ms: 5,
+            auth: asker(),
+            node_id: node(),
+            grant: grant(),
+            paused: false,
+            aborted_at_ms: None,
+        };
         for (started_at_ms, kept) in [(5, 10), (4, 3)] {
             let operation = StartMoveOperation::new("b".into(), group_id, "in/".into(), 7);
             let mut operation = operation.renaming((asker(), node()), grant(), 3);
@@ -398,13 +427,50 @@ mod tests {
                 started_at_ms,
                 total: 10,
             };
-            let writes = operation.rows(values, Some(total)).unwrap();
+            let writes = operation
+                .rows(values, Some(total), Some(active.clone()))
+                .unwrap();
             let total = writes
                 .iter()
                 .find(|(space, ..)| *space == RENAME_TOTAL_KEYSPACE)
                 .map(|(_, _, value)| RenameTotal::from_bytes(value).unwrap().total);
             assert_eq!(total, Some(kept));
         }
+    }
+
+    #[test]
+    fn refuses_plain_move() {
+        // A rename must not attach to an ordinary move that already moved past earlier files.
+        let group_id = ulid::Ulid::from_parts(1, 1);
+        let info = BucketInfo {
+            group_id,
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+            created_by: Default::default(),
+            cors_configuration: None,
+            storage_routing: Vec::new(),
+            placement_policies: Vec::new(),
+            placement_policy_generation: 0,
+            compression: Compression::Off,
+            distribution: None,
+        };
+        let mut plain = running("in/");
+        plain.cursor = Some(b"in/m".to_vec());
+        let mut operation = StartMoveOperation::new("b".into(), group_id, "in/".into(), 7)
+            .renaming((asker(), node()), grant(), 3);
+        operation.first().unwrap();
+        let values = vec![
+            Some(info.to_bytes().unwrap().into()),
+            None,
+            None,
+            Some(plain.to_bytes().unwrap().into()),
+            None,
+            None,
+            None,
+        ];
+        assert_eq!(
+            operation.next(IoResult::Values(values)),
+            Err(StartMoveError::MoveRunning("in/".to_string()))
+        );
     }
 
     #[test]
@@ -421,7 +487,7 @@ mod tests {
             panic!("expected the reads, got {first:?}")
         };
         assert_eq!(reads.last().map(|(space, _)| *space), Some("rules"));
-        let mut values: Vec<Option<Value>> = vec![None; 6];
+        let mut values: Vec<Option<Value>> = vec![None; 7];
         values.push(Some(vec![3].into()));
         let refused = operation.next(IoResult::Values(values));
         assert_eq!(refused, Err(StartMoveError::RuleChanged));

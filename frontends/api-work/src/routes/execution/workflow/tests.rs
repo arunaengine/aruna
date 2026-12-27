@@ -813,3 +813,40 @@ async fn serves_edam_formats() {
             && item["label"] == "FASTQ"
     }));
 }
+
+#[tokio::test]
+async fn refuses_two_sources() {
+    let node = node(Some(Arc::new(Scripted))).await;
+    let both = json!({
+        "group_id": node.group_id.to_string(),
+        "name": "Conflicting",
+        "uwe_yaml": "uwe_version: \"1\"\nsteps: {}\n",
+        "upload": {
+            "entrypoint": "hello.cwl",
+            "files": [{ "path": "hello.cwl", "content": CWL }]
+        }
+    });
+    let (status, _) = node
+        .call(&node.owner, "POST", "/compute/workflows", Some(both))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let version_url = format!("/compute/workflows/{}/versions", Ulid::from_bytes([9; 16]));
+    let two = json!({
+        "git": { "url": "https://example.org/repo.git" },
+        "wir": { "wir_version": "1" }
+    });
+    let (status, _) = node
+        .call(&node.owner, "POST", &version_url, Some(two))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let missing = json!({
+        "group_id": node.group_id.to_string(),
+        "name": "Missing"
+    });
+    let (status, _) = node
+        .call(&node.owner, "POST", "/compute/workflows", Some(missing))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

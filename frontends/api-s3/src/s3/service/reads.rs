@@ -340,6 +340,7 @@ pub(super) async fn get_object_attributes(
     let catching_up = adapter
         .read_scope(bucket_info.as_ref(), &key, false)
         .await?;
+    forward::refuse_behind(catching_up, version_id.is_some(), bucket_info.as_ref())?;
 
     let result = drive(
         GetAttributesOperation::new(GetAttributesInput {

@@ -140,7 +140,7 @@ pub struct UploadSourceBody {
 }
 
 /// Exactly one source of the files of a version.
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowSourceBody {
     Git(GitSourceBody),
@@ -523,6 +523,34 @@ pub struct ToolSuggestion {
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct SuggestResponse {
     pub suggestions: Vec<ToolSuggestion>,
+}
+
+impl<'de> Deserialize<'de> for WorkflowSourceBody {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            git: Option<GitSourceBody>,
+            objects: Option<ObjectsSourceBody>,
+            upload: Option<UploadSourceBody>,
+            wir: Option<Value>,
+            uwe_yaml: Option<String>,
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        let mut sources = [
+            fields.git.map(Self::Git),
+            fields.objects.map(Self::Objects),
+            fields.upload.map(Self::Upload),
+            fields.wir.map(Self::Wir),
+            fields.uwe_yaml.map(Self::UweYaml),
+        ]
+        .into_iter()
+        .flatten();
+        match (sources.next(), sources.next()) {
+            (Some(source), None) => Ok(source),
+            (Some(_), Some(_)) => Err(serde::de::Error::custom("give only one workflow source")),
+            _ => Err(serde::de::Error::custom("give a workflow source")),
+        }
+    }
 }
 
 impl From<WorkflowLanguage> for StoredWorkflowLanguage {

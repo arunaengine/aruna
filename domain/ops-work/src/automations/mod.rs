@@ -382,14 +382,22 @@ pub fn automation_auth_for(
     })
 }
 
-/// Reads an automation and checks the caller's group access (`Read` or `Write`).
+#[derive(Debug, PartialEq)]
+enum AccessStep {
+    Record,
+    Need(Box<Automation>),
+    Visible,
+}
+
+/// Reads an automation and checks the caller's group access (`Read` or `Write`). A caller
+/// without READ gets `NotFound`; a reader without WRITE gets `Forbidden`.
 #[derive(Debug, PartialEq)]
 pub struct AutomationAccessOperation {
     auth: AuthContext,
     id: Ulid,
     local: NodeId,
     need: Need,
-    record: Option<Automation>,
+    step: AccessStep,
 }
 
 impl AutomationAccessOperation {
@@ -399,7 +407,7 @@ impl AutomationAccessOperation {
             id,
             local,
             need,
-            record: None,
+            step: AccessStep::Record,
         }
     }
 }
@@ -409,29 +417,40 @@ impl Operation for AutomationAccessOperation {
     type Error = AutomationError;
 
     fn first(&mut self) -> Result<Next<Automation>, AutomationError> {
+        self.step = AccessStep::Record;
         Ok(Next::Call(read_auto(self.id)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Automation>, AutomationError> {
-        let Some(record) = self.record.take() else {
-            let record = auto_answer(result)?
-                .filter(|item| item.lifecycle != Lifecycle::Removed || self.need == Need::History)
-                .ok_or(AutomationError::NotFound)?;
-            let perm = match self.need {
-                Need::Read | Need::History => Permission::READ,
-                Need::Write => Permission::WRITE,
-            };
-            let path = group_permission_path(self.auth.realm_id, record.group_id, self.local);
-            self.record = Some(record);
-            return Ok(Next::Call(authorize_path(&self.auth, &path, perm)));
-        };
-        if !allowed(result)? {
-            return Err(match self.need {
-                Need::Read | Need::History => AutomationError::NotFound,
-                Need::Write => AutomationError::Forbidden,
-            });
+        match std::mem::replace(&mut self.step, AccessStep::Visible) {
+            AccessStep::Record => {
+                let record = auto_answer(result)?
+                    .filter(|item| {
+                        item.lifecycle != Lifecycle::Removed || self.need == Need::History
+                    })
+                    .ok_or(AutomationError::NotFound)?;
+                let perm = match self.need {
+                    Need::Read | Need::History => Permission::READ,
+                    Need::Write => Permission::WRITE,
+                };
+                let path = group_permission_path(self.auth.realm_id, record.group_id, self.local);
+                self.step = AccessStep::Need(Box::new(record));
+                Ok(Next::Call(authorize_path(&self.auth, &path, perm)))
+            }
+            AccessStep::Need(record) => match (allowed(result)?, self.need) {
+                (true, _) => Ok(Next::Done(*record)),
+                (false, Need::Read | Need::History) => Err(AutomationError::NotFound),
+                (false, Need::Write) => Ok(Next::Call(group_read(
+                    &self.auth,
+                    record.group_id,
+                    self.local,
+                ))),
+            },
+            AccessStep::Visible => match allowed(result)? {
+                true => Err(AutomationError::Forbidden),
+                false => Err(AutomationError::NotFound),
+            },
         }
-        Ok(Next::Done(record))
     }
 
     fn expected_error(error: &AutomationError) -> bool {

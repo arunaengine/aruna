@@ -9,6 +9,7 @@ use crate::structs::storage::global_id::GlobalId;
 use crate::structs::storage::replication::{
     ArunaArn, ArunaArnType, VersionedObjectArn, W3idIdentifier,
 };
+use percent_encoding::percent_decode_str;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
@@ -30,6 +31,18 @@ impl ObjectLocation {
             bucket: bucket.to_string(),
             key: key.to_string(),
         })
+    }
+
+    fn parse_encoded(value: &str) -> Option<Self> {
+        let mut location = Self::parse(value)?;
+        let decoded = percent_decode_str(&location.key)
+            .decode_utf8()
+            .ok()
+            .map(std::borrow::Cow::into_owned);
+        if let Some(key) = decoded {
+            location.key = key;
+        }
+        Some(location)
     }
 
     pub fn to_url(&self) -> String {
@@ -59,7 +72,9 @@ impl DataIdentity {
             location: same_place.and_then(|url| ObjectLocation::parse(url)),
             ..Self::default()
         };
-        for value in std::iter::once(entity_id).chain(content_urls.iter().map(String::as_str)) {
+        for (from_id, value) in std::iter::once((true, entity_id))
+            .chain(content_urls.iter().map(|url| (false, url.as_str())))
+        {
             if let Ok(identifier) = W3idIdentifier::parse(value) {
                 match identifier {
                     W3idIdentifier::ContentHash(hash) => identity.hash = Some(hash),
@@ -75,7 +90,10 @@ impl DataIdentity {
                 identity.hash = Some(hash);
                 identity.hash_realm = Some(arn.realm_id);
             } else if identity.location.is_none() {
-                identity.location = ObjectLocation::parse(value);
+                identity.location = match from_id {
+                    true => ObjectLocation::parse_encoded(value),
+                    false => ObjectLocation::parse(value),
+                };
             }
         }
         identity
@@ -328,5 +346,14 @@ mod tests {
         assert_eq!(parse_hash(&format!("blake3/{hex}")), Some([0xab; 32]));
         assert_eq!(parse_hash(&hex.to_uppercase()), None);
         assert_eq!(parse_hash("ab"), None);
+    }
+
+    #[test]
+    fn decodes_id_location() {
+        let only_id = DataIdentity::read("s3://b/my%20file%5B1%5D.csv", &[]);
+        assert_eq!(only_id.location.unwrap().key, "my file[1].csv");
+        // A matching contentUrl keeps a literal percent sequence verbatim.
+        let literal = DataIdentity::read("s3://b/a%20b", &["s3://b/a%20b".to_string()]);
+        assert_eq!(literal.location.unwrap().key, "a%20b");
     }
 }

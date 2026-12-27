@@ -781,3 +781,69 @@ async fn resume_replaces_approver() {
         env.write_row(USER_KEYSPACE, former.clone(), row).await;
     }
 }
+
+// A caller without read access gets NotFound for write checks on existing and missing ids alike;
+// a group reader without write access still gets Forbidden.
+#[tokio::test]
+async fn write_hides_missing() {
+    let env = Env::new().await;
+    let auto = env.create_active(env.base_spec()).await;
+    let missing = Ulid::from_bytes([99; 16]);
+
+    for id in [auto.automation_id, missing] {
+        let access = AutomationAccessOperation::new(&env.stranger, id, env.node, Need::Write);
+        assert_eq!(
+            drive(access, &env.ctx).await,
+            Err(AutomationError::NotFound)
+        );
+        let delete = ChangeAutomationOperation::new(
+            &env.stranger,
+            (id, None),
+            AutomationChange::Delete,
+            env.node,
+        );
+        assert_eq!(
+            drive(delete, &env.ctx).await,
+            Err(AutomationError::NotFound)
+        );
+    }
+
+    let viewer = AuthContext::new(
+        UserId::local(Ulid::from_bytes([4; 16]), env.realm),
+        env.realm,
+    );
+    let mut auth = env.group_auth().await;
+    let role_id = Ulid::from_bytes([46; 16]);
+    let path = format!(
+        "{}**",
+        group_permission_path(env.realm, env.group, env.node)
+    );
+    auth.roles.insert(
+        role_id,
+        Role {
+            role_id,
+            name: "reader".into(),
+            permissions: HashMap::from([(path, Permission::READ)]),
+            assigned_users: HashSet::from([viewer.user_id]),
+        },
+    );
+    env.write_row(
+        AUTH_KEYSPACE,
+        env.group.to_bytes().to_vec(),
+        auth.to_bytes(&env.actor()).unwrap(),
+    )
+    .await;
+
+    let read = AutomationAccessOperation::new(&viewer, auto.automation_id, env.node, Need::Read);
+    assert!(drive(read, &env.ctx).await.is_ok());
+    let write = AutomationAccessOperation::new(&viewer, auto.automation_id, env.node, Need::Write);
+    assert_eq!(
+        drive(write, &env.ctx).await,
+        Err(AutomationError::Forbidden)
+    );
+    let absent = AutomationAccessOperation::new(&viewer, missing, env.node, Need::Write);
+    assert_eq!(
+        drive(absent, &env.ctx).await,
+        Err(AutomationError::NotFound)
+    );
+}

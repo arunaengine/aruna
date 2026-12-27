@@ -302,6 +302,77 @@ async fn pins_listed_version() {
     assert_eq!(asked, Ok(Next::Call(IoCall::child(read))));
 }
 
+// A file without an exact version id or stored size fails the release instead of being skipped.
+#[tokio::test]
+async fn broken_origin_refused() {
+    use crate::s3::object::list::{ListBucketError, ListBucketResult, ListedObject};
+    use crate::transfer::origin::{OriginError, OriginView};
+    use aruna_core::structs::storage::blob::BlobHeadKey;
+
+    let fixture = fixture().await;
+    let info = info(fixture.group_id);
+    let op = operation(&fixture, (&fixture.owner, info.clone()), vec![], None).await;
+    let scope = BucketScope {
+        realm_id: fixture.realm_id,
+        node_id: fixture.node_id,
+        bucket: BUCKET,
+        info: &info,
+    };
+    let id = Ulid::from_bytes([10; 16]);
+    let run = |key: &str, size: Option<u64>| {
+        let names = ("", "db/release.json");
+        let mut files =
+            publish::ReleaseFilesOperation::new(scope, &op.config.access, names, (None, None));
+        files.first().unwrap();
+        let listed = ListedObject {
+            head: BlobHeadKey::new(BUCKET, key),
+            version_id: id,
+            location: None,
+            source_metadata: None,
+            referenced: false,
+            kind: None,
+            source_path: None,
+            connector_id: None,
+            origin_node_id: None,
+            last_refresh: None,
+            version_created_at: None,
+            link: None,
+        };
+        let page = Ok::<_, ListBucketError>(ListBucketResult {
+            objects: vec![listed],
+            common_prefixes: Vec::new(),
+            continuation_token: None,
+        });
+        files
+            .next(IoResult::Child(aruna_core::calls::ChildOutcome::new(page)))
+            .unwrap();
+        let view = Ok::<_, OriginError>(OriginView {
+            version_id: id,
+            global: None,
+            created_by: fixture.owner.user_id,
+            created_at: SystemTime::UNIX_EPOCH,
+            origin: None,
+            hop: None,
+            source: None,
+            projection: Vec::new(),
+            bucket_metadata: None,
+            identifiers: Vec::new(),
+            content_hash: None,
+            size,
+        });
+        files.next(IoResult::Child(aruna_core::calls::ChildOutcome::new(view)))
+    };
+
+    assert!(matches!(
+        run("", Some(4)),
+        Err(publish::PublishError::Unavailable(_))
+    ));
+    assert!(matches!(
+        run("db/a.fasta", None),
+        Err(publish::PublishError::Unavailable(_))
+    ));
+}
+
 #[tokio::test]
 async fn access_and_tags() {
     let fixture = fixture().await;

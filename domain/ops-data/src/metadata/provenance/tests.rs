@@ -210,6 +210,58 @@ fn stored_dataset_parts() {
 }
 
 #[test]
+fn id_only_version() {
+    // A version named only as `@id` or `identifier`, without `contentUrl`, is still followed.
+    let realm_id = aruna_core::structs::identity::realm::RealmId::from_bytes([1; 32]);
+    let by_id = arn(3, "by-id.txt");
+    let global = GlobalId::Version {
+        realm_id,
+        version_id: Ulid::from_bytes([4; 16]),
+    }
+    .to_url();
+    let by_ident = arn(5, "by-ident.txt");
+    let set = GlobalId::Set {
+        realm_id,
+        set_id: Ulid::from_bytes([6; 16]),
+        prefix: String::new(),
+    }
+    .to_url();
+    let document = json!({ "@graph": [
+        { "@id": "./", "@type": "Dataset", "hasPart": [
+            { "@id": by_id }, { "@id": global }, { "@id": "#c" }, { "@id": set }
+        ]},
+        { "@id": by_id, "@type": "File" },
+        { "@id": global, "@type": "MediaObject" },
+        { "@id": "#c", "@type": "File", "identifier": by_ident },
+        { "@id": set, "@type": "File" }
+    ]});
+    let mut built = built("dataset", "2026-10-27T12:00:00Z");
+    let (hops, _) = built.dataset(&document);
+    let targets: Vec<_> = hops.into_iter().map(|hop| hop.target).collect();
+    assert_eq!(
+        targets,
+        vec![
+            Target::Version(by_id.clone()),
+            Target::Version(global.clone()),
+            Target::Version(by_ident)
+        ]
+    );
+
+    // Run inputs named only by exact version id (with or without a graph entity) are followed.
+    let direct = arn(7, "direct.txt");
+    let run_crate = json!({ "@graph": [
+        { "@id": "#run", "@type": "CreateAction",
+          "object": [{ "@id": by_id }, { "@id": direct }] },
+        { "@id": by_id, "@type": "File" }
+    ]});
+    let found = inputs(&run_crate);
+    assert_eq!(
+        found,
+        vec![(by_id.clone(), Some(by_id)), (direct.clone(), Some(direct))]
+    );
+}
+
+#[test]
 fn run_results_linked() {
     // Two outputs of one run, the second reached from the first, are both results of the run.
     let (first, second) = (arn(1, "a.txt"), arn(2, "b.txt"));

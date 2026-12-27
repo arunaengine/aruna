@@ -73,6 +73,10 @@ fn refusal(status: u16, code: Option<&str>) -> MemberRefusal {
 }
 
 fn rest_read(stream: bool) -> MemberReadOperation {
+    rest_version(stream, None)
+}
+
+fn rest_version(stream: bool, version: Option<Ulid>) -> MemberReadOperation {
     let ask = RestAsk {
         local: node(1),
         path: "/x".to_string(),
@@ -86,7 +90,7 @@ fn rest_read(stream: bool) -> MemberReadOperation {
         incarnation: 0,
         revision: DistributionRevision::default(),
     };
-    MemberReadOperation::rest(binding, "a", ask)
+    MemberReadOperation::rest(binding, MemberKey::get("", "a", version), ask)
 }
 
 fn rest_routed(read: &mut MemberReadOperation, holders: Vec<NodeId>) {
@@ -586,4 +590,27 @@ fn rest_retries_outage() {
     busy.status = 503;
     stream.next(rest_answer(RestAnswer::Body(busy))).unwrap();
     assert_eq!(stream.holder, Some(node(2)));
+}
+
+#[test]
+fn catching_up_forwards() {
+    // A catching-up member asks the coordinator for the current version, as its own copy may be
+    // behind, and reads a named version here.
+    let catching = || child::<_, GuardError>(Ok(ReadRoute::Local { catching_up: true }));
+    let mut read = rest_version(false, Some(Ulid::from_bytes([5; 16])));
+    read.first().unwrap();
+    assert_eq!(
+        read.next(catching()),
+        Ok(Next::Done(MemberRead::Local(None)))
+    );
+    let mut read = rest_read(false);
+    read.first().unwrap();
+    assert!(matches!(
+        read.next(catching()),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert_eq!(read.step, ReadStep::Coordinator);
+    read.next(at_coordinator(Some((range(), node(2))))).unwrap();
+    assert_eq!(read.holder, Some(node(2)));
+    assert_eq!(read.step, ReadStep::RestAnswer);
 }

@@ -672,7 +672,15 @@ impl Operation for MemberReadOperation {
                     };
                     Ok(Next::Call(IoCall::child(holders)))
                 }
-                Ok(ReadRoute::Local { .. }) => Ok(Next::Done(MemberRead::Local(None))),
+                // A named version never changes, so only the current one may be behind here.
+                Ok(ReadRoute::Local { catching_up }) if !catching_up || self.pinned() => {
+                    Ok(Next::Done(MemberRead::Local(None)))
+                }
+                Ok(ReadRoute::Local { .. }) => {
+                    self.step = ReadStep::Coordinator;
+                    let read = read_coordinator(&self.binding, &self.object.key);
+                    Ok(Next::Call(IoCall::child(read)))
+                }
                 Err(error) => self.failed(MemberRefusal::Route(error)),
             },
             ReadStep::RestHolders => {
@@ -790,9 +798,8 @@ impl MemberReadOperation {
         Self::with_access(ids, ReadAccess::Delegated(caller), binding, object)
     }
 
-    /// A read through the REST route `ask` names, for the key `key`.
-    pub fn rest(binding: DistributionBinding, key: &str, ask: RestAsk) -> Self {
-        let object = MemberKey::get("", key, None);
+    /// A read of `object` through the REST route `ask` names.
+    pub fn rest(binding: DistributionBinding, object: MemberKey, ask: RestAsk) -> Self {
         Self::with_access(None, ReadAccess::Rest(ask), binding, object)
     }
 

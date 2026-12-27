@@ -689,3 +689,38 @@ async fn skips_huge_keys() {
         (vec!["a.faa.gz"], 1, false)
     );
 }
+
+#[tokio::test]
+async fn job_skips_huge() {
+    // A key with more versions than one job page scans is skipped so the job moves on and finishes.
+    let (_directory, context) = setup().await;
+    let version = BlobVersion::deleted(SystemTime::UNIX_EPOCH, Default::default());
+    let value = version.to_bytes().unwrap();
+    for index in 0..=20 * VERSION_PAGE as u64 {
+        let key = VersionKey::new(BUCKET, "long.faa.gz", Ulid::from_parts(100 + index, 1));
+        put(
+            &context,
+            BLOB_VERSIONS_KEYSPACE,
+            key.to_bytes().unwrap(),
+            value.clone(),
+        )
+        .await;
+    }
+    twins(&context, "tail.faa.gz", 10).await;
+    let access = load(&context).await;
+    let mut job = unifying(&context).await;
+    let mut finished = false;
+    for _ in 0..4 {
+        let step = job_page(&context, (BUCKET, ""), &access, &job)
+            .await
+            .unwrap();
+        job = job_row(&context).await;
+        job.cursor = step.cursor;
+        if step.finished {
+            finished = true;
+            break;
+        }
+    }
+    assert!(finished);
+    assert_eq!((job.done, job.skipped), (1, 1));
+}

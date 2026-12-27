@@ -3160,7 +3160,14 @@ async fn missing_kept_refused() {
     };
     let read = handler.read_blob_range(location.clone(), 1..4).await;
     assert!(matches!(read, BlobEvent::ReadFinished { .. }));
+    // An open read keeps the copy: the deletion is refused until the read ends.
     let key = HiddenBlobKey::try_from(&location).unwrap();
+    let deleted = handler.delete_hidden_blob(key.clone()).await;
+    assert!(matches!(
+        deleted,
+        BlobEvent::Error(BlobError::DeleteError(_))
+    ));
+    drop(read);
     let deleted = handler.delete_hidden_blob(key).await;
     assert!(matches!(deleted, BlobEvent::HiddenDeleted));
     let read = handler.read_blob_range(location.clone(), 1..4).await;

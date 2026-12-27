@@ -258,23 +258,23 @@ pub fn public_source_url(descriptor: &PortableSourceDescriptor) -> Option<String
         return None;
     }
     let config = &descriptor.public_config;
-    let mut url = bare_endpoint(descriptor)?
-        .as_str()
-        .trim_end_matches('/')
-        .to_string();
-    for part in ["bucket", "root"]
-        .iter()
-        .filter_map(|name| config.get(*name))
-        .map(|part| part.trim_matches('/'))
-        .chain(std::iter::once(
-            descriptor.source_path.trim_start_matches('/'),
-        ))
-        .filter(|part| !part.is_empty())
+    let mut url = bare_endpoint(descriptor)?;
     {
-        url.push('/');
-        url.push_str(part);
+        let mut segments = url.path_segments_mut().ok()?;
+        segments.pop_if_empty();
+        for part in ["bucket", "root"]
+            .iter()
+            .filter_map(|name| config.get(*name))
+            .map(|part| part.trim_matches('/'))
+            .chain(std::iter::once(
+                descriptor.source_path.trim_start_matches('/'),
+            ))
+            .filter(|part| !part.is_empty())
+        {
+            segments.extend(part.split('/'));
+        }
     }
-    Some(url)
+    Some(url.into())
 }
 
 /// The source endpoint without user info, query or fragment, which may carry credentials.

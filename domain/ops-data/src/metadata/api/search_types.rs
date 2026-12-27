@@ -223,10 +223,14 @@ pub(super) struct ObjectCursorPayload {
     pub(super) layout: RangeLayout,
 }
 
+/// Buckets a cursor notes at most, about 10 KiB of it.
+const MAX_BUCKET_MARKS: usize = 128;
+
 /// The key ranges of the distributed buckets the pages of one search were answered under.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct RangeLayout {
-    /// The layout digest each distributed set answered with first, by set id.
+    /// The layout digest each distributed set answered with first, by set id, and the marks of
+    /// the buckets a realm-wide search began on.
     pub(super) seen: Vec<(ulid::Ulid, [u8; 32])>,
     /// A set's ranges changed coordinator or bounds between pages or between nodes, so a
     /// member may have skipped keys another member no longer searched.
@@ -241,6 +245,25 @@ impl RangeLayout {
         }
         self
     }
+
+    /// Whether the search of a distributed bucket already began on an earlier page.
+    pub(super) fn began(&self, bucket: &str) -> bool {
+        self.seen.contains(&bucket_mark(bucket))
+    }
+
+    /// Notes that the search of a distributed bucket began, as far as the cursor has room.
+    pub(super) fn begin(&mut self, bucket: &str) {
+        if !self.began(bucket) && self.seen.len() < MAX_BUCKET_MARKS {
+            self.seen.push(bucket_mark(bucket));
+        }
+    }
+}
+
+/// A bucket as an entry of the layouts, under an id that its name gives.
+fn bucket_mark(bucket: &str) -> (ulid::Ulid, [u8; 32]) {
+    let digest = *blake3::hash(bucket.as_bytes()).as_bytes();
+    let id = std::array::from_fn(|index| digest[index]);
+    (ulid::Ulid::from_bytes(id), digest)
 }
 
 /// A distributed bucket a realm-wide search still owes: its name and the cursor of its own

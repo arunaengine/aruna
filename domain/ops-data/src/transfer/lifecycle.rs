@@ -839,10 +839,10 @@ impl Operation for HandOverOperation {
                 }
                 self.fence()
             }
-            HandStep::Keep => {
-                result.child::<(), ImportError>()?.map_err(failed)?;
-                self.fence()
-            }
+            HandStep::Keep => match result.child::<bool, ImportError>()?.map_err(failed)? {
+                true => self.fence(),
+                false => self.waiting(),
+            },
             HandStep::Fence => self.fenced(fence_of(result)?),
             HandStep::Uploads => match result.child::<bool, PurgeError>()?? {
                 true => self.waiting(),

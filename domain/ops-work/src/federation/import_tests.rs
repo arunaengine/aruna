@@ -726,3 +726,71 @@ async fn racing_binding_checked() {
     let replaced = write_import(&context, "key", second, &record).await;
     assert_eq!(replaced, Ok(second));
 }
+
+#[tokio::test]
+async fn older_consent_ignored() {
+    // Rebinding a bound upload keeps a newer consent when an older retry arrives later, while
+    // re-confirming the same consent or writing an even newer consent updates it.
+    let (_dir, context) = context();
+    let upload_id = Ulid::from_bytes([9; 16]);
+    let consent = |issued: u64, id: u8, confirmed: bool| {
+        let mut base = record();
+        let mut intent = base.intent.payload;
+        intent.issued_at = issued;
+        intent.expires_at = issued + MAX_TRANSFER_SECS;
+        intent.intent_id = Ulid::from_bytes([id; 16]);
+        let signed = Signed::sign(intent, &signer(2)).unwrap();
+        let mut grant = base.grant.payload;
+        grant.intent_digest = aruna_core::transfer::intent_digest(&signed).unwrap();
+        grant.issued_at = issued;
+        grant.expires_at = issued + MAX_TRANSFER_SECS;
+        base.intent = signed;
+        base.grant = Signed::sign(grant, &signer(1)).unwrap();
+        base.confirmed = confirmed;
+        base
+    };
+    let older = consent(10, 4, true);
+    let newer = consent(50, 5, true);
+    let newest = consent(100, 6, true);
+
+    assert_eq!(
+        write_import(&context, "key", upload_id, &newer).await,
+        Ok(upload_id)
+    );
+    assert_eq!(
+        write_import(&context, "key", upload_id, &older).await,
+        Ok(upload_id)
+    );
+    assert_eq!(
+        read_import(&context, upload_id).await,
+        Ok(Some(newer.clone()))
+    );
+
+    confirm_source(&context, &spec(upload_id), TIMEOUT)
+        .await
+        .unwrap();
+    assert_eq!(
+        write_import(&context, "key", upload_id, &older).await,
+        Ok(upload_id)
+    );
+    let unconfirmed = ImportRecord {
+        confirmed: false,
+        ..newer.clone()
+    };
+    assert_eq!(
+        read_import(&context, upload_id).await,
+        Ok(Some(unconfirmed))
+    );
+
+    assert_eq!(
+        write_import(&context, "key", upload_id, &newer).await,
+        Ok(upload_id)
+    );
+    assert_eq!(read_import(&context, upload_id).await, Ok(Some(newer)));
+
+    assert_eq!(
+        write_import(&context, "key", upload_id, &newest).await,
+        Ok(upload_id)
+    );
+    assert_eq!(read_import(&context, upload_id).await, Ok(Some(newest)));
+}

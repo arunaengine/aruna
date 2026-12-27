@@ -784,6 +784,32 @@ fn refused_match_kept() {
 }
 
 #[test]
+fn refused_quota_kept() {
+    // A quota refusal marks its intents refused on disk so import recovery never adopts it.
+    let error = || CompleteUploadError::QuotaExceeded {
+        limit: 10,
+        usage: 12,
+    };
+    for rule_gone in [false, true] {
+        let mut operation = in_place(Ulid::from_parts(6, 6));
+        written_in_place(&mut operation);
+        let refused = Err::<CompleteUploadResult, _>(error());
+        let turn = operation.next(IoResult::Child(ChildOutcome::new(refused)));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))), "{turn:?}");
+        assert_eq!(operation.state, CompleteUploadState::MarkRefusedIntent);
+        let turn = match rule_gone {
+            true => operation.next(fenced(Ok(Fenced::RuleGone))),
+            false => {
+                let turn = operation.next(fenced(Ok(Fenced::Written)));
+                assert!(matches!(turn, Ok(Next::Call(IoCall::Sync))));
+                operation.next(IoResult::Done)
+            }
+        };
+        assert_eq!(turn.err(), Some(error()));
+    }
+}
+
+#[test]
 fn match_reads_registered() {
     // A listed target without a head may already be published by import recovery under
     // the same guard: its registered version finishes the upload, else the refusal stands.

@@ -1490,6 +1490,37 @@ fn locked_copy_refused() {
     assert_eq!(refusal_from(&turn), BaoReadRefusal::BucketLocked(bucket_id));
 }
 
+// A locked first copy of a hash does not hide a second one; without another it is the reason.
+#[test]
+fn locked_hash_continues() {
+    use aruna_core::errors::BlobError;
+    use aruna_core::structs::storage::blob::HashIndex;
+    use aruna_core::structs::storage::encryption::BucketKeyError;
+
+    let bucket_id = Ulid::from(30u128);
+    let (mut operation, location) = sealed_serve(bucket_id);
+    operation.request.target = BaoReadTarget::Blake3([4; 32]);
+    let other = HashIndex::new(
+        [4; 32],
+        Ulid::from(50u128),
+        test_realm(),
+        Ulid::from(5u128),
+        node_from_seed(1),
+        "other",
+        "file",
+    );
+    let paths = HashSet::from([other.permission_path()]);
+    let mut operation = operation
+        .with_policy_paths(paths)
+        .with_policy_candidates(vec![other], false);
+    operation.send_accepted(location).unwrap();
+    let locked = BlobError::BucketKey(BucketKeyError::Locked(bucket_id));
+    let turn = operation.next(blob(BlobEvent::Error(locked)));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))), "{turn:?}");
+    let turn = operation.next(row(None));
+    assert_eq!(refusal_from(&turn), BaoReadRefusal::BucketLocked(bucket_id));
+}
+
 #[test]
 fn unlocked_copy_leased() {
     use aruna_core::structs::storage::blob::ArchiveKey;
