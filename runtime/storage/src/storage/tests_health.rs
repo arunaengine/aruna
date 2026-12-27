@@ -216,6 +216,10 @@ mod refused {
             assert_eq!(call().await.1, None);
             database.fail_next(Failure::BeforeChange, full());
             assert_eq!(call().await.1, Some(StorageFault::DiskFull));
+            // A transaction without a write still ends well and does not hide the full disk.
+            let txn_id = handle.begin_write().await;
+            let commit = StorageEffect::CommitTransaction { txn_id };
+            handle.send_storage_effect(commit).await;
             assert_eq!(call().await.1, Some(StorageFault::DiskFull));
             assert_eq!(handle.fault(), Some(StorageFault::DiskFull));
         })

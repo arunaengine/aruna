@@ -97,9 +97,10 @@ impl StorageMetrics {
         }
     }
 
-    /// Notes a stored write, which a full disk would have refused.
+    /// Notes a stored write, which a full disk would have refused. A database that refuses writes
+    /// still ends transactions without any.
     pub(super) fn note_stored(&self) {
-        if self.disk_full.load(Ordering::Relaxed) {
+        if self.disk_full.load(Ordering::Relaxed) && !self.writes_refused.load(Ordering::Relaxed) {
             self.disk_full.store(false, Ordering::Relaxed);
         }
     }

@@ -74,7 +74,12 @@ impl StorageHandle {
         let unanswered = Arc::new(AtomicBool::new(false));
         let done = UNANSWERED.scope(unanswered.clone(), work).await;
         let late = unanswered.load(Ordering::Relaxed);
-        let fault = (self.metrics.refused()).or(late.then_some(StorageFault::Unanswered));
+        let late = late.then_some(StorageFault::Unanswered);
+        let fault = match self.metrics.refused() {
+            // Another request may have found the disk full, and this change may be stored.
+            Some(StorageFault::SpaceNeeded) if late.is_some() => late,
+            refused => refused.or(late),
+        };
         (done, fault)
     }
 
