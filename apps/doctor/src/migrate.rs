@@ -110,8 +110,6 @@ pub struct MigrateOutput {
     notes: Vec<String>,
     /// Why the node cannot be migrated, or nothing.
     problems: Vec<String>,
-    /// How to go back to the old release, once the new node has the place of the old one.
-    way_back: Option<String>,
 }
 
 /// Migrates a node of the release `named`, or of the one that its data shows.
@@ -127,7 +125,7 @@ pub async fn migrate_node(request: MigrateRequest, named: Option<Release>) -> Re
         Migration::Done(output) => *output,
         Migration::Continued => {
             println!("An earlier run was stopped shortly before its end, which is done now.");
-            tell_end(&swap);
+            tell_end(&swap)?;
             return tell_gone(&request).await;
         }
         Migration::Current if !request.without.is_empty() => return tell_gone(&request).await,
@@ -176,8 +174,7 @@ pub async fn migrate_node(request: MigrateRequest, named: Option<Release>) -> Re
         "This node is migrated, and each of its rows was compared. The report holds {} notes.",
         output.notes.len()
     );
-    tell_end(&swap);
-    Ok(())
+    tell_end(&swap)
 }
 
 /// Lets a migrated node that still waits go on without the nodes that the call names.
@@ -196,13 +193,14 @@ async fn tell_gone(request: &MigrateRequest) -> Result<(), CliError> {
     Ok(())
 }
 
-fn tell_end(swap: &Swap<'_>) {
+fn tell_end(swap: &Swap<'_>) -> Result<(), CliError> {
     println!("Report: {}", swap.report().display());
-    println!("{}.", swap.way_back());
+    print!("{}", swap.way_back()?);
     println!(
         "Start the node with the new release. The nodes of a realm agree by themselves over their \
          rights, users and settings once all of them run, and serve nobody before."
     );
+    Ok(())
 }
 
 /// What became of a call.
@@ -227,6 +225,7 @@ fn migrate_from(
     let is_swap = request.to.is_none() && !request.dry_run;
     if is_swap && swap.is_begun()? {
         swap.finish()?;
+        swap.clear_work()?;
         return Ok(Migration::Continued);
     }
     if is_current(&folders)? {
@@ -258,10 +257,7 @@ fn migrate_from(
             check_space(copy + new, beside, &free)
         },
     )?;
-    if !request.without.is_empty() {
-        let config = old.config().map_err(|error| refused(error.to_string()))?;
-        check_gone(config, old.node, &request.without)?;
-    }
+    check_gone(old.node, &request.without)?;
     let open_shards = match &request.open_shards {
         Some(path) => Some(read_shards(path, (&old.realm, &old.node))?),
         None => None,
@@ -289,7 +285,6 @@ fn migrate_from(
         open_changes: Vec::new(),
         notes,
         problems,
-        way_back: is_swap.then(|| swap.way_back()),
     };
     let Some(to) = target else {
         output.take_rows(&old, NewRows::counted(), open_shards.as_ref())?;

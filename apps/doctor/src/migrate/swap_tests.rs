@@ -60,6 +60,8 @@ fn migrates_in_place() {
     let old = OldFolder::new(DatabaseKind::Fjall, 1);
     let graphs = old.from.with_file_name("graphs");
     std::fs::rename(old.from.join("craqle"), &graphs).unwrap();
+    let sync = old.from.join("sync");
+    std::fs::rename(old.from.join("document-sync"), &sync).unwrap();
     let file = old.from.join("blobstore/file");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, b"kept").unwrap();
@@ -70,6 +72,7 @@ fn migrates_in_place() {
     let before = node_rows(&old.from);
     let mut request = request(&old);
     request.craqle_path = Some(graphs.clone());
+    request.sync_path = Some(sync);
 
     let done = run(&request).unwrap();
 
@@ -81,7 +84,13 @@ fn migrates_in_place() {
     assert_eq!(names(&graphs), BTreeSet::from([OLD_NODE.to_string()]));
     assert!(names(&graphs.join(OLD_NODE)).contains("store"));
     let report = std::fs::read_to_string(aside.join(REPORT_FILE)).unwrap();
-    assert!(report.contains("\"keyspaces\"") && report.contains("Way back"));
+    assert!(report.contains("\"keyspaces\""));
+    // Only these stay when somebody goes back, also a folder of another name.
+    let back = std::fs::read_to_string(aside.join(BACK_FILE)).unwrap();
+    let kept = format!("In {}, delete everything but", old.from.display());
+    let kept = format!("{kept} `{OLD_NODE}`, `blobstore`, `lost+found`, `sync`,");
+    assert!(back.contains(&kept), "{back}");
+    assert!(back.contains(&format!("In {}, delete", graphs.display())));
     assert!(!leftovers(&old.from) && !old.from.join(PLACED_NODE).exists());
     let (rows, entries) = (node_rows(&old.from), names(&old.from));
     assert!(matches!(run(&request).unwrap(), Migration::Current));
@@ -116,13 +125,17 @@ fn continues_after_kill() {
             break;
         }
         assert_eq!(is_begun, kills > 0);
+        // The old release finds no database any more once something has moved.
+        assert_eq!(main.join(OLD_MARK).is_file(), !is_begun);
         if is_begun {
+            std::fs::create_dir(main.join(".migrate-copy")).unwrap();
             swap.finish().unwrap();
+            swap.clear_work().unwrap();
             let mut entries = database.clone();
             entries.extend(["blobstore", OLD_NODE].map(str::to_string));
             assert_eq!(names(&main), entries, "{kills}");
             let mut aside = database;
-            aside.extend(["document-sync", REPORT_FILE].map(str::to_string));
+            aside.extend(["document-sync", REPORT_FILE, BACK_FILE].map(str::to_string));
             assert_eq!(names(&main.join(OLD_NODE)), aside, "{kills}");
             assert_eq!(names(&craqle.join(OLD_NODE)).len(), 1, "{kills}");
             assert!(swap.check_aside().is_err());

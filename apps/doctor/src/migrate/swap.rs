@@ -17,6 +17,11 @@ use std::path::{Path, PathBuf};
 pub(super) const OLD_NODE: &str = "before-migration";
 /// What the migration did and what the operator has to know, beside the old entries.
 pub(super) const REPORT_FILE: &str = "report.json";
+/// How to go back to the old release, beside the old entries.
+const BACK_FILE: &str = "way-back.txt";
+/// A file that every Fjall database needs. The old one goes first, and a folder has its name until the
+/// last move, so the old release cannot start in between and change what a later run puts aside.
+const OLD_MARK: &str = "version";
 
 /// The change of places in one node folder. Each step can be repeated after a kill.
 pub(super) struct Swap<'a> {
@@ -51,13 +56,19 @@ impl<'a> Swap<'a> {
             return Ok(false);
         }
         let _lock = lock_database(self.main)?;
+        self.clear_work()?;
+        Ok(false)
+    }
+
+    /// Removes the working folders of runs that ended. They hold copies of the old rows.
+    pub(super) fn clear_work(&self) -> std::io::Result<()> {
         for entry in std::fs::read_dir(self.main)? {
             let name = entry?.file_name();
             if name.to_string_lossy().starts_with(COPY_PREFIX) || name == NEW_NODE {
                 std::fs::remove_dir_all(self.main.join(name))?;
             }
         }
-        Ok(false)
+        Ok(())
     }
 
     /// Refuses a node whose old entries would mix with those of an earlier migration.
@@ -90,10 +101,17 @@ impl<'a> Swap<'a> {
         let is_waiting = new.exists();
         let _lock = lock_folder(if is_waiting { &new } else { &placed })?;
         if is_waiting {
-            let kind = DatabaseKind::Fjall;
-            // Release 3.0.0-alpha.232 kept open writes of its file server there.
-            let old = |name: &str| name == "vfs-stage" || is_old(node_entry(name, kind));
-            set_aside(self.main, &old)?;
+            let (mark, aside) = (self.main.join(OLD_MARK), self.main.join(OLD_NODE));
+            if !aside.exists() {
+                std::fs::create_dir(&aside)?;
+            }
+            if !aside.join(OLD_MARK).exists() {
+                move_entry(&mark, &aside.join(OLD_MARK))?;
+            }
+            if !mark.exists() {
+                std::fs::create_dir(&mark)?;
+            }
+            set_aside(self.main, &|name| name != OLD_MARK && is_node_entry(name))?;
             if let Some(craqle) = self.craqle.filter(|craqle| craqle.exists()) {
                 set_aside(craqle, &|name| is_old(graph_entry(name)))?;
             }
@@ -104,28 +122,63 @@ impl<'a> Swap<'a> {
             let name = entry?.file_name();
             let to = match name == REPORT_FILE {
                 true => self.report(),
+                false if name == OLD_MARK => continue,
                 false => self.main.join(&name),
             };
             move_entry(&placed.join(name), &to)?;
         }
+        let mark = self.main.join(OLD_MARK);
+        if mark.is_dir() {
+            std::fs::remove_dir(&mark)?;
+        }
+        // Not every database has such a file.
+        if placed.join(OLD_MARK).exists() {
+            move_entry(&placed.join(OLD_MARK), &mark)?;
+        }
+        std::fs::write(self.main.join(OLD_NODE).join(BACK_FILE), self.way_back()?)?;
         sync_folder(&self.main.join(OLD_NODE))?;
         sync_folder(self.main)?;
         std::fs::remove_dir(&placed)?;
         Ok(())
     }
 
-    /// How to go back to the old release.
-    pub(super) fn way_back(&self) -> String {
-        let folders = [Some(self.main), self.craqle];
-        let folders = folders.into_iter().flatten();
-        let names: Vec<_> = folders.map(|name| name.display().to_string()).collect();
-        format!(
-            "Way back, which loses what was written since: stop all nodes of the realm. In {}, \
-             delete the new entries (all but {OLD_NODE} and files of buckets) and move those of \
-             {OLD_NODE} back. Then start the old release",
-            names.join(" and in ")
-        )
+    /// How to go back to the old release, with everything that is not of the new node by name.
+    pub(super) fn way_back(&self) -> std::io::Result<String> {
+        // Folders on disks of their own kept their entries.
+        let nested = ["craqle", "document-sync"].map(|name| self.main.join(name));
+        let folders = [Some(self.main), self.craqle].into_iter().flatten();
+        let folders = folders.map(Path::to_path_buf).chain(nested);
+        let mut steps = Vec::new();
+        for folder in folders.filter(|folder| folder.join(OLD_NODE).exists()) {
+            let mut stays = Vec::new();
+            for entry in std::fs::read_dir(&folder)? {
+                let name = entry?.file_name().to_string_lossy().into_owned();
+                let is_new = is_node_entry(&name) || is_old(graph_entry(&name));
+                if !is_new && name != OLD_NODE && name != PLACED_NODE {
+                    stays.push(format!("`{name}`"));
+                }
+            }
+            stays.sort();
+            stays.insert(0, format!("`{OLD_NODE}`"));
+            steps.push(format!(
+                "In {}, delete everything but {}, and move what is in `{OLD_NODE}` back there.",
+                folder.display(),
+                stays.join(", ")
+            ));
+        }
+        Ok(format!(
+            "Way back, which loses what was written since: stop all nodes of the realm. {} Then \
+             start the old release on all nodes.\n",
+            steps.join(" ")
+        ))
     }
+}
+
+/// Whether the node database of any kind or something that a node makes again has this name.
+fn is_node_entry(name: &str) -> bool {
+    // Release 3.0.0-alpha.232 kept open writes of its file server in the first one.
+    let mut kinds = DatabaseKind::DURABLE.iter();
+    name == "vfs-stage" || kinds.any(|kind| is_old(node_entry(name, *kind)))
 }
 
 /// Locks the folder `new` against a second run, which would move the same entries.
