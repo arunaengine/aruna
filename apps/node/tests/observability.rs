@@ -286,19 +286,23 @@ mod process {
         s3: TcpListener,
     }
 
-    fn bind_port() -> TcpListener {
-        TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port")
+    /// A free port below those the system gives to any other process, as the node binds it only
+    /// after it was let go here. Each test process starts at places of its own.
+    fn bind_free<T>(bind: impl Fn((&'static str, u16)) -> std::io::Result<T>) -> T {
+        let start = std::process::id() * 4 % 12_000;
+        let mut ports = (0..12_000).map(|step| 20_000 + ((start + step) % 12_000) as u16);
+        (ports.find_map(|port| bind(("127.0.0.1", port)).ok())).expect("a free port")
     }
 
-    fn bind_udp() -> UdpSocket {
-        UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral port")
+    fn bind_port() -> TcpListener {
+        bind_free(TcpListener::bind)
     }
 
     impl Ports {
         fn new() -> Self {
             Self {
                 http: bind_port(),
-                p2p: bind_udp(),
+                p2p: bind_free(UdpSocket::bind),
                 ops: bind_port(),
                 s3: bind_port(),
             }
