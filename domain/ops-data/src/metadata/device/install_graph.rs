@@ -33,7 +33,8 @@ pub enum InstallError {
 pub struct InstallGraphOperation {
     replica: ReplicaRecord,
     graph: Option<GraphState>,
-    /// What a graph without a synced row still holds, as after its dataset was deselected.
+    /// What the local graph holds if its row cannot tell, as after its dataset was deselected or
+    /// after an edit that was not rendered.
     left: VectorClock,
     now_ms: u64,
     step: InstallStep,
@@ -44,7 +45,7 @@ pub struct InstallGraphOperation {
 enum InstallStep {
     /// Whether the document is still kept here.
     Kept,
-    /// The local graph of a row that no holder has filled yet.
+    /// The local graph, which can hold more than the clock of its row says.
     Left,
     /// The staged snapshot, which begins the transaction.
     Stage,
@@ -145,7 +146,7 @@ impl Operation for InstallGraphOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<bool>, InstallError> {
         match self.step {
             InstallStep::Kept => match result.child::<Option<ReplicaRecord>, IoError>()?? {
-                Some(kept) if kept.record.is_some() => self.stage(),
+                Some(kept) if kept.record.is_some() && !kept.render_behind => self.stage(),
                 Some(kept) => {
                     self.step = InstallStep::Left;
                     let graph_iri = kept.graph_iri;
@@ -368,8 +369,23 @@ mod tests {
             install.next(installed()).unwrap();
             install.next(stored(&replica())).unwrap();
             assert_eq!(install.replica.render_behind, !public);
+            assert!(install.replica.serves_reads());
             assert_eq!(install.replica.record.unwrap().public, public);
         }
+        // The clock of a row whose last edit was not rendered lacks that edit.
+        let mut behind = replica();
+        behind.record = Some(Box::new(crate::tests::device::record()));
+        behind.record.as_mut().unwrap().public = false;
+        behind.render_behind = true;
+        let mut incoming = graph(1);
+        incoming.record.public = true;
+        let mut install = InstallGraphOperation::new(behind.clone(), incoming, 9);
+        install.first().unwrap();
+        install.next(kept(Some(behind.clone()))).unwrap();
+        install.next(left(2)).unwrap();
+        install.next(installed()).unwrap();
+        install.next(stored(&behind)).unwrap();
+        assert!(!install.replica.record.unwrap().public);
         let mut unread = InstallGraphOperation::new(replica(), graph(1), 9);
         unread.first().unwrap();
         unread.next(kept(Some(replica()))).unwrap();

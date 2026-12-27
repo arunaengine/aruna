@@ -123,9 +123,10 @@ impl ReplicaRecord {
         Ok(postcard::from_bytes(bytes)?)
     }
 
-    /// Whether a local read may be answered from this replica alone.
+    /// Whether a local read may be answered from this replica alone. A render that is behind is
+    /// made from the graph.
     pub fn serves_reads(&self) -> bool {
-        self.record.is_some() && !self.displayed_jsonld.is_empty()
+        self.record.is_some() && (self.render_behind || !self.displayed_jsonld.is_empty())
     }
 }
 

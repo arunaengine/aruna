@@ -300,6 +300,22 @@ async fn refresh_keeps_count() {
     assert_eq!((stored.last_synced_ms, stored.pending_edits), (Some(9), 1));
 }
 
+// A row that was deselected while the edit was made comes back, but only for its owner.
+#[tokio::test]
+async fn returned_row_private() {
+    use crate::device::replica_store::read_replica;
+    let (_dir, context, record) = device().await;
+    let owner = UserId::local(Ulid::generate(), record.realm_id);
+    let mut read = replica(&record);
+    read.record.as_mut().unwrap().public = true;
+    let edit = apply_local_edit(owner, node(1), &read, contact("ada"), 0);
+    drive(edit, &context).await.expect("edit applies");
+    let stored = drive(read_replica(record.document_id), &context).await;
+    let stored = stored.unwrap().expect("the row is back");
+    assert_eq!(stored.pending_edits, 1);
+    assert!(!stored.record.unwrap().public);
+}
+
 #[tokio::test]
 async fn queue_preserves_graph() {
     // Planning must not expose an edit that cannot enter the durable queue.

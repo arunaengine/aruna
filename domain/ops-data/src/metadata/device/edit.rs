@@ -258,9 +258,14 @@ impl ApplyEditOperation {
             authored,
             self.now_ms,
         );
+        // Stored only if the row is gone by then, and nobody knows who may read the graph now.
+        let mut absent = self.replica.clone();
+        if let Some(record) = &mut absent.record {
+            record.public = false;
+        }
         let enqueue = EnqueueDraftOperation::new(EnqueueDraftInput { entry })
             .with_actor(actor)
-            .with_replica(self.replica.clone())
+            .with_replica(absent)
             .with_batch(batch.clone())
             .with_fence(self.issued_at);
         self.batch = Some(batch);
