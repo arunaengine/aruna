@@ -1608,3 +1608,116 @@ async fn pages_spread_folder() -> TestResult<()> {
     assert_eq!(captured(&spread.split.begin(READS).await?), files);
     Ok(())
 }
+
+/// No run goes on with a part of a folder: neither when a node is away or waits, also with a copy of
+/// its part elsewhere, nor when it refuses the person, whom the node of the run still knows.
+#[tokio::test]
+async fn refuses_partial_folder() -> TestResult<()> {
+    let spread = SpreadRun::start().await?;
+    spread.fill().await?;
+    let there = spread.nodes()[1];
+    let denied = async |reason: &str| {
+        let (start, calls) = spread.refusals().await;
+        let CatalogError::Refused(start) = &start else {
+            panic!("{start:?}");
+        };
+        for text in [start].into_iter().chain(&calls) {
+            assert!(text.contains("Files of spread/reads/ cannot be"), "{text}");
+            assert!(text.contains(reason), "{text}");
+        }
+    };
+    spread.split.switch_off(true).await?;
+    denied("Account is deactivated").await;
+    spread.split.switch_off(false).await?;
+    spread.split.begin(READS).await?;
+    let leave = |role: &mut Role, _: &str| {
+        role.assigned_users.remove(&spread.split.person);
+    };
+    let known = &there.context.storage_handle;
+    let group = spread.split.group_id.to_bytes().to_vec();
+    let rights = read_value(known, AUTH_KEYSPACE, group.clone()).await;
+    spread.change_role(&[there], leave).await?;
+    denied("Permission denied").await;
+    let rights = rights.ok_or("the group exists")?.to_vec();
+    write_value(known, AUTH_KEYSPACE, group, rights).await;
+
+    let (readiness, shutdown) = (Readiness::new(), Shutdown::new());
+    readiness.set_waiting(Some(StartWait::Restored));
+    initialize_held_holder(
+        there.context.clone(),
+        RoCrateLimits::default(),
+        BTreeSet::new(),
+        JobsRuntime::new(),
+        &shutdown,
+        readiness.clone(),
+    );
+    let waits = spread.split.begin(READS).await;
+    assert!(
+        matches!(&waits, Err(CatalogError::Unavailable(text)) if text.contains("does not answer")),
+        "{waits:?}"
+    );
+    // A complete copy here may still be behind the names that the node listed.
+    spread.cut(true, Some(0)).await?;
+    let behind = spread.split.begin(READS).await;
+    assert!(
+        matches!(&behind, Err(CatalogError::Unavailable(text)) if text.contains("Try again later")),
+        "{behind:?}"
+    );
+    spread.cut(true, None).await?;
+    readiness.set_waiting(None);
+    spread.split.begin(READS).await?;
+
+    spread.servers[0].abort();
+    for copy in [None, Some(2), Some(0)] {
+        spread.cut(true, copy).await?;
+        let (start, calls) = spread.refusals().await;
+        assert!(matches!(start, CatalogError::Unavailable(_)), "{start:?}");
+        for text in [start.to_string()].into_iter().chain(calls) {
+            let reason = "cannot be listed completely, since a node does not answer";
+            assert!(text.contains(reason), "{copy:?}: {text}");
+        }
+    }
+    shutdown
+        .drain(crate::convergence::NO_PROGRESS_TIMEOUT)
+        .await;
+    Ok(())
+}
+
+/// The storage rules of each file of a folder count from the start of the run on. One that does not
+/// allow the node of the run refuses the start and names the file.
+#[tokio::test]
+async fn folder_keeps_rules() -> TestResult<()> {
+    let spread = SpreadRun::start().await?;
+    spread.fill().await?;
+    let (nodes, group) = (spread.nodes(), spread.split.group_id);
+    let [here, there, _] = nodes;
+    let both = [here, there];
+    let closed = seed_policy(&spread.split.realm, group, &[there], &both).await?;
+    let open = seed_policy(&spread.split.realm, group, &both, &both).await?;
+    let mut starts = Vec::new();
+    for policy in [open, closed] {
+        spread.cut(false, None).await?;
+        let (storage, name) = (&there.context.storage_handle, b"spread".to_vec());
+        let row = read_value(storage, S3_BUCKET_KEYSPACE, name.clone()).await;
+        let mut info = BucketInfo::from_bytes(&row.ok_or("the bucket exists")?)?;
+        info.placement_policies = vec![policy];
+        write_value(storage, S3_BUCKET_KEYSPACE, name, info.to_bytes()?).await;
+        seed_blob(
+            &spread.split.realm,
+            there,
+            group,
+            "spread",
+            "reads/k.txt",
+            5,
+        )
+        .await?;
+        spread.cut(true, None).await?;
+        starts.push(spread.split.begin(READS).await);
+    }
+    assert_eq!(starts[0].as_ref().unwrap().storage_rules, vec![open]);
+    assert!(
+        matches!(&starts[1], Err(CatalogError::StorageRules(text)) if text.contains("reads/k.txt")),
+        "{starts:?}"
+    );
+    Ok(())
+}
