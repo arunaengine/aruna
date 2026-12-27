@@ -2209,3 +2209,45 @@ fn refused_retry_retains() {
         Ok(Next::Done(RetryCloseOutcome::Pending { .. }))
     ));
 }
+
+#[test]
+fn saved_delete_waits() {
+    // A new file is marked for deletion and then saved, as an NFS program goes on reading it. The
+    // queued delete waits for that program, and after a restart it deletes the saved file.
+    let mut record = sample_record(None);
+    (record.write, record.delete_on_close) = (false, true);
+    let retried = |boot| {
+        let mut op =
+            RetryCloseOperation::new(serving(), NodeRouting::default(), record.clone(), 900);
+        op.first().unwrap();
+        op.next(answered(Some(record.clone()))).unwrap();
+        op.next(IoResult::Values(vec![boot_value(boot)])).unwrap();
+        op
+    };
+    let mut op = retried(4);
+    let life_id = Ulid::from_parts(5, 5);
+    let held = InstanceSummary {
+        identity: HandleIdentity::File(FileIdentity::Committed { life_id }),
+        delete_pending: true,
+        open_count: 1,
+        ..sample_summary(false)
+    };
+    op.next(answered(Some(held))).unwrap();
+    let marker = Ok::<_, PreparePutError>(sample_prepared(&record, "", 0));
+    op.next(IoResult::Child(ChildOutcome::new(marker))).unwrap();
+    op.next(answered(CloseOutcome::DeleteDeferred)).unwrap();
+    let turn = op.next(answered(3_u64));
+    assert!(matches!(
+        turn,
+        Ok(Next::Done(RetryCloseOutcome::Pending { .. }))
+    ));
+
+    // The row still names the file as it was before the save.
+    let mut op = retried(5);
+    let stale = Err::<(), _>(VfsError::StaleHandle);
+    op.next(IoResult::Child(ChildOutcome::new(stale))).unwrap();
+    let turn = op.next(answered(()));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    let turn = op.next(answered(()));
+    assert_eq!(turn, Ok(Next::Done(RetryCloseOutcome::Ended)));
+}
