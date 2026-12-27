@@ -88,6 +88,11 @@ fn unlock_follows_lock() {
     publish.build(std::slice::from_ref(&claim)).unwrap();
     let unlock = publish.record.clone().unwrap();
     assert_eq!(unlock.occurred_at_ms, 10);
+    assert_eq!(
+        publish.mint.mint(10).timestamp_ms(),
+        10,
+        "ids of the outbox"
+    );
     let state = super::super::state::reduce(&[unlock, claim], &Default::default()).0;
     assert!(state.locks.is_empty());
 }

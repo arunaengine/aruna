@@ -254,8 +254,10 @@ impl PublishRecordOperation {
         // Records apply in id order, so a slow clock must not sort this one before those it saw.
         let seen = existing.iter().map(|record| record.event_id).max();
         let after = seen.map_or(0, |newest| newest.timestamp_ms() + 1);
+        // Only this id may lie ahead of the clock; the outbox tells the age of its rows by theirs.
+        let minted = self.mint.mint(self.now_ms);
         let record = GitRecord {
-            event_id: self.mint.mint(self.now_ms.max(after)),
+            event_id: Ulid::from_parts(minted.timestamp_ms().max(after), minted.random()),
             realm_id: document.realm_id,
             group_id: document.group_id,
             document_id: document.document_id,
