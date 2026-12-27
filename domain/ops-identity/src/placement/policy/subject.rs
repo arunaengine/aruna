@@ -267,7 +267,7 @@ impl SubjectScanOperation {
         )))
     }
 
-    /// Serving resumes only once no non-compliant or undecided registration remains, and a
+    /// Serving resumes only once no non-compliant registration remains, and a
     /// departing node never resumes at all.
     fn finish(&mut self) -> ScanTurn {
         let record = self
@@ -275,7 +275,11 @@ impl SubjectScanOperation {
             .clone()
             .ok_or(SubjectScanError::InvalidEvent("Clear"))?;
         let departs = matches!(self.config.mode, SubjectScanMode::Depart);
-        if self.result.quarantined > 0 || self.changed || departs {
+        // The timer scans again after an error only.
+        if self.changed && !departs {
+            return Err(IoError::Conflict.into());
+        }
+        if self.result.quarantined > 0 || departs {
             return Ok(self.complete());
         }
         self.write_record(record.cleared(), ScanState::Clear)
@@ -686,8 +690,8 @@ mod pure_tests {
         assert_eq!(restored.subject_generation, 4);
     }
 
-    // A row deleted after the page scan is not rewritten as registered, and one that changed keeps
-    // the block until the next scan decides it.
+    // A row deleted after the page scan is not rewritten as registered, and one that changed ends
+    // the scan with an error, so that the node stays blocked and scans again.
     #[test]
     fn released_stays_gone() {
         for (answer, blocked) in [(None, false), (Some(false), true)] {
@@ -711,12 +715,13 @@ mod pure_tests {
             assert!(child_changes(call, |_| None).writes.is_empty());
 
             let answer = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(answer)));
-            let mut turn = operation.next(answer);
-            if !blocked {
-                assert!(!written(turn, &record).serving_blocked);
-                turn = operation.next(stored_subject());
+            let turn = operation.next(answer);
+            if blocked {
+                assert_eq!(turn, Err(IoError::Conflict.into()));
+                continue;
             }
-            let Ok(Next::Done(summary)) = turn else {
+            assert!(!written(turn, &record).serving_blocked);
+            let Ok(Next::Done(summary)) = operation.next(stored_subject()) else {
                 panic!("expected scan completion");
             };
             assert_eq!((summary.restored, summary.quarantined), (0, 0));
