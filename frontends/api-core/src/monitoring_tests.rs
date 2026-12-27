@@ -311,6 +311,26 @@ async fn readyz_reports_draining() {
     );
 }
 
+// A restored node that waits for the others is alive, not ready, and says why.
+#[tokio::test]
+async fn readyz_reports_waiting() {
+    let ctx = memory_ctx();
+    let readiness = Readiness::new();
+    let ops = MonitoringState::new(ctx, Arc::new(NodeMetrics::new()), readiness.clone());
+    let router = router(ops);
+    readiness.set_waiting(true);
+    let (status, body) = request(&router, "/readyz").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let reason = "restored node has not caught up with the other nodes";
+    assert!(body.contains(reason), "{body}");
+    let (status, _) = request(&router, "/healthz").await;
+    assert_eq!(status, StatusCode::OK);
+    readiness.set_waiting(false);
+    readiness.set_ready();
+    let (_, body) = request(&router, "/readyz").await;
+    assert!(!body.contains(reason), "{body}");
+}
+
 #[tokio::test]
 async fn readiness_gauges_sampled() {
     let metrics = NodeMetrics::new();

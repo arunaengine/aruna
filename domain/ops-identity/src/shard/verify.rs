@@ -352,6 +352,65 @@ impl ShardVerifiedOperation {
     }
 }
 
+/// Counts the held shards with other holders that this node has not compared with one of them
+/// under their activation in `config`.
+#[derive(Debug, PartialEq)]
+pub struct OpenShardsOperation {
+    /// The marker of each shard, then the activation it has to be of.
+    markers: Vec<(Key, u64)>,
+}
+
+impl Operation for OpenShardsOperation {
+    type Output = usize;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<usize>, IoError> {
+        let keys = self.markers.iter().map(|(key, _)| key.clone());
+        let rows = keys.map(|key| (SHARD_VERIFICATION_KEYSPACE, key)).collect();
+        Ok(Next::Call(IoCall::Read(rows)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<usize>, IoError> {
+        let IoResult::Values(rows) = result else {
+            return Err(IoError::Unexpected {
+                expected: "the verification markers",
+                got: result.label(),
+            });
+        };
+        let compared = self.markers.iter().zip(rows).filter(|((_, epoch), row)| {
+            let marker = (row.as_ref())
+                .and_then(|row| postcard::from_bytes::<ShardVerificationRecord>(row).ok());
+            marker.is_some_and(|marker| marker.activation_epoch == *epoch)
+        });
+        Ok(Next::Done(self.markers.len() - compared.count()))
+    }
+}
+
+impl OpenShardsOperation {
+    pub fn new(node_id: NodeId, realm_id: RealmId, config: &RealmConfigDocument) -> Self {
+        let shards = held_shards(config, node_id).into_iter();
+        let shared = shards.filter(|(_, co_holders)| !co_holders.is_empty());
+        let markers = shared.map(|(placement, _)| {
+            let key = verification_key(realm_id, &placement);
+            (key, activation_epoch(config, &placement))
+        });
+        Self {
+            markers: markers.collect(),
+        }
+    }
+}
+
+/// The sync topics of the shards that `config` gives to `node_id`.
+pub fn held_topics(
+    config: &RealmConfigDocument,
+    node_id: NodeId,
+    realm_id: RealmId,
+) -> Vec<irokle::TopicId> {
+    let shards = held_shards(config, node_id).into_iter();
+    let topics = shards.map(|(placement, _)| shard_topic_id(realm_id, &placement));
+    topics.collect()
+}
+
 /// Deletes a shard's verification marker (e.g. when the local node leaves the
 /// shard's holder set), so a later re-entry re-verifies from scratch.
 pub fn forget_verification(realm_id: RealmId, placement: &PlacementRef) -> IoCall {

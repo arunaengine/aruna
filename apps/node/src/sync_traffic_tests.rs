@@ -207,6 +207,7 @@ async fn failed_bao_closes() {
         BTreeSet::new(),
         JobsRuntime::new(),
         Shutdown::new(),
+        Readiness::new(),
     );
 
     let mut outbound = net_a.open_stream(net_b.node_id(), Alpn::Bao).await.unwrap();
@@ -635,6 +636,7 @@ impl BaoBoundary {
             BTreeSet::new(),
             JobsRuntime::new(),
             Shutdown::new(),
+            Readiness::new(),
         );
         Self {
             net_a,

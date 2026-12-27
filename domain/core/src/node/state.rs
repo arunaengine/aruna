@@ -192,6 +192,10 @@ pub const RESTORE_TIME_KEY: &[u8] = b"restore_time";
 /// events in the series of that name, since peers may hold later ones than the backup.
 pub const AUTHOR_SERIES_KEY: &[u8] = b"author_series";
 
+/// Written by `aruna-doctor restore`. While it exists this node serves nobody after a start, since
+/// its data can be older than what the other nodes closed or revoked. Catching up deletes it.
+pub const START_HOLD_KEY: &[u8] = b"start_hold";
+
 /// The stored bytes of a heartbeat floor.
 pub fn encode_floor(floor: u64) -> [u8; 8] {
     floor.to_be_bytes()
@@ -205,6 +209,11 @@ pub fn decode_floor(bytes: &[u8]) -> Result<u64, std::array::TryFromSliceError> 
 /// The restore mark row of this node.
 pub fn restored_row() -> (KeySpace, Key) {
     (COMPUTE_DEPARTURE_KEYSPACE, Key::from(RESTORED_KEY))
+}
+
+/// The row that keeps a restored node closed until it caught up.
+pub fn hold_row() -> (KeySpace, Key) {
+    (COMPUTE_DEPARTURE_KEYSPACE, Key::from(START_HOLD_KEY))
 }
 
 /// The rows `is_behind` compares: the time of the restore, then the last contact.

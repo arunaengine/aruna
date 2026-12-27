@@ -938,6 +938,8 @@ pub enum CatchUpEffect {
         topic: irokle::TopicId,
         targets: Vec<irokle::ActorClock>,
     },
+    /// Whether this node applied all that it stored of these topics.
+    Stored { topics: Vec<irokle::TopicId> },
 }
 
 #[derive(Debug, Clone, PartialEq)]

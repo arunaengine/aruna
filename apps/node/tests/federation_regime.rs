@@ -38,6 +38,8 @@ mod quarantine_capacity;
 mod read_through;
 #[path = "replication.rs"]
 mod replication;
+#[path = "operations/restored_start.rs"]
+mod restored_start;
 #[path = "operations/shard_manifest.rs"]
 mod shard_manifest;
 #[path = "operations/synced_folders.rs"]

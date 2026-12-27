@@ -133,16 +133,25 @@ pub enum Commands {
     /// folder. The started node checks every bucket and lists versions whose blob is missing.
     #[command(
         after_help = "The restored node numbers its changes in a new random series, so its peers \
-                      take them and return the changes that the backup lacks. A storage folder \
-                      copied back by hand has no new series, so its peers ignore some of its \
-                      changes. Never run two copies of one node at the same time."
+                      take them and return the changes that the backup lacks. It serves nobody \
+                      until it caught up with them. A storage folder copied back by hand has \
+                      neither: write a `bundle` of it and restore that. Never run two copies of \
+                      one node at the same time."
     )]
     Restore {
+        /// Backup or bundle file. With `--no-wait` alone: the folder of a stopped node that was
+        /// restored before.
         backup_path: String,
-        target_path: String,
+        /// New folder for the node; it must not exist.
+        #[arg(required_unless_present = "no_wait")]
+        target_path: Option<String>,
         /// Database to create: `fjall` or `sqlite`. The node needs the same `ARUNA_DATABASE`.
         #[arg(long, default_value_t)]
         database: DatabaseKind,
+        /// Serve at the next start without catching up first, when all other nodes are gone for
+        /// good.
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Copy a stopped node into a new folder on another database: its rows, Git repositories,
     /// open file server writes and full text index. Compares every row and file before the new
