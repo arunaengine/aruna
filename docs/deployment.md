@@ -940,19 +940,25 @@ release. All nodes of a realm migrate together, and the settings stay as they ar
 3. Start all nodes. Then update `aruna-cli` and Aruna Desktop.
 
 If something cannot be brought along, the command names it and changes nothing, and the old release
-can start again. That is so while a workflow run, a job on an outside executor or a change of the data
-placement has not ended. `aruna-doctor migrate --dry-run` tells it beforehand on a stopped node. The
-command also stops if the disk has too little free space, up to three times the size of the old
-databases. After a kill, run it again. For SQLite, set `ARUNA_DATABASE=sqlite` before you run it.
+can start again. That is so while a workflow run, a job on an outside executor or a change of the
+data placement has not ended. `aruna-doctor migrate --dry-run` tells it beforehand on a stopped
+node. The command also stops if the disk has too little free space, up to three times the size of
+the old databases. After a kill, run it again. For SQLite, set `ARUNA_DATABASE=sqlite` before you
+run it.
 
-The nodes serve nobody until all of them have met once and agreed on their rights, users and settings.
-Meanwhile `/readyz` fails with the reason, and the log names the missing nodes. What was revoked or
-deleted on one node is then gone on all, and the log lists every such decision. Let Aruna Desktop send
-its edits before you stop the nodes.
+The nodes serve nobody until all of them have met once and agreed on their rights, users and
+settings. Meanwhile `/readyz` fails with the reason, and the log names the missing nodes. What was
+revoked or deleted on one node is then gone on all, and the log lists every such decision. Let Aruna
+Desktop send its edits before you stop the nodes.
 
-The old node stays in the folder `before-migration` below `DATABASE_DIR`, with a report. Delete it when
-you are satisfied. The command also prints how to go back to the old release, which all nodes have to
-do together and which loses what was written since.
+If a node is gone for good, the others would wait for it forever. Stop each node whose log names it
+and run the command from that line, `aruna-doctor migrate --without <node id>`. What only the lost
+node knew cannot be compared: a right that it had taken back can count again. It can only join again
+as a new node with an empty folder.
+
+The old node stays in the folder `before-migration` below `DATABASE_DIR`, with a report. Delete it
+when you are satisfied. The command also prints how to go back to the old release, which all nodes
+have to do together and which loses what was written since.
 
 #### Storage layout number
 
