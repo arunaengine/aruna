@@ -1103,30 +1103,42 @@ fn cancel_beats_retry() {
     save.first().unwrap();
     assert_eq!(save.next(rows(&cancelled)), Err(VfsError::Conflict));
 
-    let mut cancel = VfsDispositionOperation::new(DispositionInput {
-        context: smb_context(serving(), &leased, 600),
+    let scanned = |record: &PendingCloseRecord| {
+        let mut cancel = VfsDispositionOperation::new(DispositionInput {
+            context: smb_context(serving(), record, 600),
+            key: record.key.clone(),
+            kind: HandleKind::File,
+            instance_id: record.instance_id,
+            open_id: Ulid::from_parts(99, 99),
+            pending: false,
+            owner: None,
+        });
+        cancel.first().unwrap();
+        cancel.next(granted()).unwrap();
+        let permit_id = Ulid::from_parts(21, 21);
+        let permit = VfsEvent::PermitAcquired { permit_id };
+        cancel.next(vfs_result(permit)).unwrap();
+        let kept = VfsEvent::Instance(Some(sample_summary(false)));
+        cancel.next(vfs_result(kept)).unwrap();
+        cancel.next(IoResult::Values(vec![boot_value(4)])).unwrap();
+        let row = Value::from(record.to_bytes().expect("encodes"));
+        cancel.next(IoResult::Page {
+            rows: vec![(Key::from(vec![1u8]), row)],
+            next: None,
+        })
+    };
+    assert!(matches!(scanned(&leased), Ok(Next::Call(IoCall::Child(_)))));
+
+    // A retry that publishes has saved the marks it read, so it keeps its row and can retire it.
+    let mut publishing = leased.clone();
+    publishing.prior_publish = Some(PublishAttempt {
+        attempt_id: Ulid::from_parts(6, 6),
         key: leased.key.clone(),
-        kind: HandleKind::File,
-        instance_id: leased.instance_id,
-        open_id: Ulid::from_parts(99, 99),
-        pending: false,
-        owner: None,
+        logical_size: 4,
+        expected_edit: None,
     });
-    cancel.first().unwrap();
-    cancel.next(granted()).unwrap();
-    let permit_id = Ulid::from_parts(21, 21);
-    cancel
-        .next(vfs_result(VfsEvent::PermitAcquired { permit_id }))
-        .unwrap();
-    let kept = VfsEvent::Instance(Some(sample_summary(false)));
-    cancel.next(vfs_result(kept)).unwrap();
-    cancel.next(IoResult::Values(vec![boot_value(4)])).unwrap();
-    let row = Value::from(leased.to_bytes().expect("encodes"));
-    let turn = cancel.next(IoResult::Page {
-        rows: vec![(Key::from(vec![1u8]), row)],
-        next: None,
-    });
-    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(cleared(&publishing), Next::Done(false));
+    assert_eq!(scanned(&publishing), Ok(Next::Call(IoCall::Sync)));
 }
 
 #[test]
