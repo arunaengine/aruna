@@ -242,6 +242,35 @@ async fn stalled_write_ends() {
 }
 
 #[tokio::test]
+async fn cut_archive_fails() {
+    // An archive that was not closed ends its download with an error, a closed one does not.
+    let node = node_state().await;
+    let (writer, reader) = tokio::io::duplex(PIPE_BYTES);
+    drop(reader);
+    let version = arn(&node, node_id(LOCAL), "a.md", Ulid::from_bytes([3; 16]));
+    let state = ExportState::new(Ulid::generate(), &version, "2026-01-01T00:00:00Z");
+    let caller = caller(&node, recheck(&node.owner, 0));
+    let start = Start::Version(version);
+    assert!(!walk(caller, start, state, writer, CancellationToken::new()).await);
+
+    for whole in [false, true] {
+        let (mut writer, reader) = tokio::io::duplex(PIPE_BYTES);
+        tokio::io::AsyncWriteExt::write_all(&mut writer, b"PK")
+            .await
+            .unwrap();
+        drop(writer);
+        let (closed, ended) = oneshot::channel();
+        match whole {
+            true => closed.send(()).unwrap(),
+            false => drop(closed),
+        }
+        let body = Body::from_stream(crate_stream(reader, ended));
+        let read = axum::body::to_bytes(body, usize::MAX).await;
+        assert_eq!(read.ok().as_deref(), whole.then_some(&b"PK"[..]));
+    }
+}
+
+#[tokio::test]
 async fn crate_read_rechecks() {
     // A token revoked after the run read is checked again before its crate is read.
     let node = node_state().await;
