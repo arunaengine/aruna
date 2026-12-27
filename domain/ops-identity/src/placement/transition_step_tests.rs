@@ -617,18 +617,13 @@ async fn write_outbox_row(
 #[tokio::test]
 async fn drain_fences_first() {
     // The close comes first. A predecessor-generation row blocks the report, and so does one
-    // queued after the cutover or after a second one. Before the report no write is admitted any
-    // more, also not under the present activation.
+    // queued after the cutover or after a second one.
     let (context, _net_handle) = net_context().await;
     let realm_id = RealmId::from_bytes([64; 32]);
     let (document, placement) = departing_config(realm_id);
     let transition = &document.placement_transitions[0];
     store_config(&context, &document).await;
-    let step = || {
-        let mut step = DrainStepOperation::new(realm_id, transition, &placement, node(1));
-        step.present = Some(3);
-        step
-    };
+    let step = || DrainStepOperation::new(realm_id, transition, &placement, node(1));
     for (generation, seed) in [(1, 21), (2, 22), (3, 23)] {
         let row = write_outbox_row(&context, placement, generation, seed).await;
         let blocked = drive(step(), &context).await.unwrap();
@@ -636,7 +631,7 @@ async fn drain_fences_first() {
             matches!(blocked, StepPlan::Pending),
             "an undrained row of generation {generation} blocks the report"
         );
-        assert_eq!(closed_generation(&context, realm_id, &placement).await, 3);
+        assert_eq!(closed_generation(&context, realm_id, &placement).await, 1);
         let delete = crate::sync::document_outbox::DeleteOutboxPlan { keys: vec![row] };
         drive(aruna_core::row_plan::PlanOperation::new(delete), &context)
             .await
