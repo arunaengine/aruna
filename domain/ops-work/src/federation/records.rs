@@ -108,6 +108,7 @@ pub(crate) struct RecordOperation {
 enum Phase {
     Read,
     Job,
+    Record,
     Write,
 }
 
@@ -144,6 +145,7 @@ impl Operation for RecordOperation {
                 let held = job.is_some_and(|value| JobRecord::from_bytes(value.as_ref()).is_ok());
                 self.confirm(&stale, None, held)
             }
+            (Phase::Record, _) => self.update_record(result),
             (Phase::Write, _) => {
                 result.done()?;
                 let unfinished = RecordError::Io(IoError::Unfinished);
@@ -248,6 +250,19 @@ impl RecordOperation {
 
     /// Decides the change for the stored value of the key and writes it.
     fn apply(&mut self, stored: Option<&[u8]>) -> Turn {
+        if let RecordChange::BindImport {
+            record_key,
+            upload_id,
+            ..
+        } = &self.change
+            && stored == Some(upload_id.to_bytes().as_slice())
+        {
+            self.phase = Phase::Record;
+            return Ok(Next::Call(read_row(
+                FEDERATION_KEYSPACE,
+                record_key.clone(),
+            )));
+        }
         let (writes, outcome) = self.decide(stored)?;
         if writes.is_empty() {
             return Ok(Next::Done(outcome));
@@ -255,6 +270,33 @@ impl RecordOperation {
         self.pending = Some(outcome);
         self.phase = Phase::Write;
         Ok(Next::Call(IoCall::Write(writes)))
+    }
+
+    /// Keeps an existing consent for the same upload unless the incoming one is newer, or
+    /// confirms the exact same consent.
+    fn update_record(&mut self, result: IoResult) -> Turn {
+        let RecordChange::BindImport {
+            record_key,
+            upload_id,
+            record,
+            ..
+        } = &self.change
+        else {
+            return Err(IoError::Unfinished.into());
+        };
+        let [stored] = values::<1>(result)?;
+        let keep = stored.as_deref().is_some_and(|bytes| {
+            decode::<ImportRecord>(bytes).is_ok_and(|current| !replaces(&current, record))
+        });
+        if keep {
+            return Ok(Next::Done(RecordOutcome::Bound(*upload_id)));
+        }
+        self.pending = Some(RecordOutcome::Bound(*upload_id));
+        self.phase = Phase::Write;
+        Ok(Next::Call(IoCall::Write(vec![entry(
+            record_key,
+            encode(record)?,
+        )])))
     }
 
     /// Checks the bound stale upload again from the reads of this transaction.
@@ -305,6 +347,28 @@ pub(crate) fn change_call(change: RecordChange) -> IoCall {
 
 fn entry(key: &[u8], value: Value) -> (&'static str, Key, Value) {
     (FEDERATION_KEYSPACE, key.to_vec().into(), value)
+}
+
+fn replaces(current: &ImportRecord, incoming: &ImportRecord) -> bool {
+    let key = |record: &ImportRecord| {
+        let (intent, grant) = (&record.intent.payload, &record.grant.payload);
+        (
+            intent.issued_at,
+            grant.issued_at,
+            intent.expires_at.min(grant.expires_at),
+            intent.intent_id,
+        )
+    };
+    match key(incoming).cmp(&key(current)) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => {
+            incoming.confirmed
+                && !current.confirmed
+                && incoming.intent == current.intent
+                && incoming.grant == current.grant
+        }
+    }
 }
 
 #[cfg(test)]
