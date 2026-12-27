@@ -62,7 +62,6 @@ pub(super) mod tests {
     use aruna_core::structs::placement::record::PlacementRef;
     use aruna_core::structs::sync_quarantine::{QUARANTINE_USAGE_KEY, SyncQuarantineUsage};
     use tempfile::tempdir;
-    use ulid::Ulid;
 
     const REALM: RealmId = RealmId([3u8; 32]);
 

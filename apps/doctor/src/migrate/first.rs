@@ -1378,7 +1378,6 @@ mod tests {
         LegacyUpdate, migrate_output,
     };
     pub(super) use crate::repair::tests::{node_state, read, write};
-    use crate::tests::fixtures::open_database;
     use aruna_core::keyspaces::{CONNECTOR_SECRET_KEYSPACE, NODE_VAULT_KEYSPACE};
     use aruna_core::keyspaces::{
         FAMILY_CONFLICT_KEYSPACE, FAMILY_PENDING_KEYSPACE, FAMILY_PROJECTION_KEYSPACE,
@@ -1395,9 +1394,7 @@ mod tests {
     use aruna_core::structs::identity::features::{Feature, FeatureMode};
     use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
     use aruna_core::structs::placement::compute_config::{CATCH_UP_MS, IDLE_AFTER_MS};
-    use commonstorage::{KeyspaceOptions, Readable};
     use std::collections::BTreeMap;
-    use std::path::Path;
     use tempfile::tempdir;
     use ulid::Ulid;
 
