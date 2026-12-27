@@ -97,6 +97,24 @@ fn joins_coordinator_answers() {
     assert_eq!(moved.status, "superseded");
 }
 
+// A coordinator that ended with work left keeps the run open, also when the others end later.
+#[test]
+fn ended_work_counts() {
+    let answers = vec![answer("active", 0, None), answer("active", 0, Some("6b0d"))];
+    let mut cursor = SpreadCursor::default();
+    cursor.next.insert("b".to_string(), "6b0d".to_string());
+    let first = join(&request(), answers, cursor, Vec::new()).unwrap();
+    let mut cursor = SpreadCursor::decode(first.cursor.as_deref()).unwrap();
+    cursor.next.clear();
+    let answers = || vec![answer("completed", 0, None)];
+    let last = join(&request(), answers(), cursor, Vec::new()).unwrap();
+    assert_eq!((last.status.as_str(), last.complete), ("active", true));
+    // A cursor of the version before does not tell, and a new scan starts without work left.
+    let older = SpreadCursor::decode(Some(&hex::encode(r#"{"next":{},"done":["a"]}"#))).unwrap();
+    let last = join(&request(), answers(), older, Vec::new()).unwrap();
+    assert_eq!(last.status, "completed");
+}
+
 fn coverage(observed: usize, cursor: Option<&str>, limits: &[&str]) -> CoverageResponse {
     CoverageResponse {
         bucket: "spire".to_string(),
