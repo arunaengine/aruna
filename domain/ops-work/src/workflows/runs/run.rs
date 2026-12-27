@@ -991,6 +991,7 @@ impl AnswerCallOperation {
             HostRpcRequest::DeliverOutput {
                 source_ref,
                 target_path,
+                create_only,
             } => {
                 if target_path.ends_with('/') && source_ref.is_empty() {
                     let target = match delivery_target(&run, &target_path) {
@@ -1003,7 +1004,8 @@ impl AnswerCallOperation {
                         target,
                         WriteBody::Bytes(Vec::new()),
                     )
-                    .delivery(target_path);
+                    .delivery(target_path)
+                    .create_only(create_only);
                     return self.child(write);
                 }
                 let targets = resolve(&run, &source_ref)
@@ -1018,7 +1020,8 @@ impl AnswerCallOperation {
                     target,
                     WriteBody::Copy(source),
                 )
-                .delivery(target_path);
+                .delivery(target_path)
+                .create_only(create_only);
                 self.child(write)
             }
             HostRpcRequest::RunLogBegin { run_start_json } => {

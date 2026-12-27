@@ -3604,6 +3604,50 @@ async fn retains_local_pins() {
             assert!(entries[0].directory);
         }
         other => panic!("expected merged directory entry, got {other:?}"),
+// A delivery that must not overwrite keeps the file of an earlier run, and the run that goes on
+// names that file as delivered, but not as made by itself. Where nothing lies it writes as always.
+#[tokio::test]
+async fn keeps_published_file() {
+    let runs = runs().await;
+    let root = tempfile::tempdir().unwrap();
+    let context = &aruna_runner::testing::with_blob(&runs.fixture.context, root.path()).await;
+    let first = runs.started().await;
+    let deliver = async |run: &WorkflowRunRecord, target: &str, (source, create_only)| {
+        let request = HostRpcRequest::DeliverOutput {
+            source_ref: source,
+            target_path: target.into(),
+            create_only,
+        };
+        let call = AnswerCallOperation::new(run.clone(), runs.call_node(), 1, request);
+        match drive(call, context).await.unwrap() {
+            HostRpcResult::Delivered { location } => location,
+            other => panic!("{target} is delivered: {other:?}"),
+        }
+    };
+    let folder = deliver(&first, "made/", (String::new(), false)).await;
+    let source = || folder.clone();
+    let kept = deliver(&first, "a.txt", (source(), false)).await;
+
+    let second = runs.started().await;
+    assert_ne!(second.run_id, first.run_id);
+    for target in ["a.txt", "a.txt", "made/"] {
+        let named = deliver(&second, target, (source(), true)).await;
+        let there = if target == "a.txt" { &kept } else { &folder };
+        assert_eq!(&named, there, "{target}");
+    }
+    let made = stored_run(&runs, first.run_id).await;
+    let listed = stored_run(&runs, second.run_id).await;
+    let mut outputs = made.outputs.clone();
+    outputs.sort_by(|one, other| one.name.cmp(&other.name));
+    assert_eq!(listed.outputs, outputs);
+    assert!(made.origin.is_some() && listed.origin.is_none());
+
+    let fresh = deliver(&second, "b.txt", (source(), true)).await;
+    assert!(fresh.contains("hello/b.txt?version="), "{fresh}");
+    assert!(stored_run(&runs, second.run_id).await.origin.is_some());
+    assert_ne!(deliver(&second, "a.txt", (source(), false)).await, kept);
+}
+
     }
 }
 

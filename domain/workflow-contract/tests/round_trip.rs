@@ -344,6 +344,7 @@ fn rpc_requests() -> Vec<HostRpcRequest> {
         HostRpcRequest::DeliverOutput {
             source_ref: "aruna://object/abc".into(),
             target_path: "s3://bucket/results/out.txt".into(),
+            create_only: true,
         },
         HostRpcRequest::RunLogBegin {
             run_start_json: json!({"id": "run-1"}),
@@ -576,6 +577,20 @@ fn coordinator_messages_travel() {
         messages.push(CoordinatorToHost::LiveEvent { seq, event });
     }
     assert_frames(&messages);
+}
+
+// A coordinator that does not name the field delivers over a file that lies there, as before.
+#[test]
+fn reads_old_delivery() {
+    let old = json!({"call": "deliver_output", "source_ref": "a", "target_path": "b"});
+    let request = serde_json::from_value(old).unwrap();
+    assert!(matches!(
+        request,
+        HostRpcRequest::DeliverOutput {
+            create_only: false,
+            ..
+        }
+    ));
 }
 
 #[test]

@@ -1148,6 +1148,8 @@ impl Operation for WriteObjectOperation {
     type Error = CatalogError;
 
     fn stamp(&mut self, now_ms: u64) {
+    /// A file that lies at the target already stays and is the one delivered.
+    create_only: bool,
         self.now_ms = now_ms;
     }
 
@@ -1165,6 +1167,8 @@ impl Operation for WriteObjectOperation {
         Ok(Next::Call(self.access(&self.target, Permission::WRITE)))
     }
 
+    /// What lies at the target; with the bucket when nothing was written yet.
+    Existing(Option<Box<BucketInfo>>),
     fn next(&mut self, result: IoResult) -> WriteNext {
         match std::mem::replace(&mut self.step, WriteStep::Put) {
             WriteStep::Target => {
@@ -1173,10 +1177,24 @@ impl Operation for WriteObjectOperation {
                     Ok(info) => info,
                     Err(error) => return Self::failed(refusal(error, &address)?),
                 };
-                if let Some(pin) = self.link_pin.take() {
-                    return self.check_pin(info, pin);
+                match self.create_only {
+                    true => self.head_target(Some(Box::new(info))),
+                    false => self.start(info),
                 }
-                self.check_source(info)
+            }
+            WriteStep::Existing(info) => {
+                match (result.child::<HeadObjectResult, HeadObjectError>()?, info) {
+                    (Ok(head), _) => self.kept(&head),
+                    (
+                        Err(
+                            HeadObjectError::NoSuchKey
+                            | HeadObjectError::NoSuchVersion
+                            | HeadObjectError::DeleteMarker,
+                        ),
+                        Some(info),
+                    ) => self.start(*info),
+                    (Err(error), _) => Err(CatalogError::Storage(error.to_string())),
+                }
             }
             WriteStep::PinRemote(info) => match remote::read_answer(result)? {
                 Ok(BaoReadOutput::Authorized) => self.check_source(*info),
@@ -1423,6 +1441,7 @@ impl WriteObjectOperation {
 
     fn failed(error: ContractError) -> WriteNext {
         Ok(Next::Done(HostRpcResult::Failed(error)))
+                    Err(PutObjectError::ObjectExists) if self.create_only => self.head_target(None),
     }
 
     fn check_pin(&mut self, info: BucketInfo, pin: Target) -> WriteNext {
@@ -1465,6 +1484,7 @@ impl WriteObjectOperation {
         }
     }
 
+            create_only: false,
     /// A restricted creator's write is checked also in the run's own area, which its paths may
     /// not cover, like the staging folder below an output prefix granted exactly.
     fn access(&self, target: &Target, permission: Permission) -> IoCall {
@@ -1481,10 +1501,33 @@ impl WriteObjectOperation {
     }
 
     fn config(&mut self, info: BucketInfo) -> WriteNext {
+    /// Keeps a file that lies at the target already, instead of a new version over it.
+    pub fn create_only(mut self, create_only: bool) -> Self {
+        self.create_only = create_only;
+        self
+    }
+
         self.step = WriteStep::Config(Box::new(info));
         let read = GetConfigOperation::new(self.run.realm_id);
         Ok(Next::Call(IoCall::child(read)))
     }
+    fn start(&mut self, info: BucketInfo) -> WriteNext {
+        match self.link_pin.take() {
+            Some(pin) => self.check_pin(info, pin),
+            None => self.check_source(info),
+        }
+    }
+
+    fn head_target(&mut self, info: Option<Box<BucketInfo>>) -> WriteNext {
+        let head = HeadObjectOperation::new(HeadObjectInput {
+            bucket: self.target.bucket.clone(),
+            key: self.target.key.clone(),
+            version_id: None,
+        });
+        self.step = WriteStep::Existing(info);
+        Ok(Next::Call(IoCall::child(head)))
+    }
+
 
     /// The address of the object a copy reads; empty for other bytes.
     fn source_name(&self) -> String {
@@ -1560,12 +1603,36 @@ impl WriteObjectOperation {
     }
 
     fn written(&mut self, put: PutObjectResult) -> WriteNext {
-        let version = (!self.target.key.ends_with('/')).then_some(put.version_id);
+        let origin = RunOrigin {
+            bucket: self.target.bucket.clone(),
+            key: self.target.key.clone(),
+            version_id: put.version_id.to_string(),
+        };
+        let file = (put.version_id, put.location.blob_size);
+        self.record(file, Some(&put.location), Some(origin))
+    }
+
+    /// The file that lay at the target is delivered, but the run did not make it.
+    fn kept(&mut self, head: &HeadObjectResult) -> WriteNext {
+        let version = head.resolved_version_id.or(head.version_id);
+        let version =
+            version.ok_or_else(|| CatalogError::Storage("a file has no version".into()))?;
+        let file = (version, source_length(head).unwrap_or_default());
+        self.record(file, head.location.as_ref(), None)
+    }
+
+    fn record(
+        &mut self,
+        (version_id, size): (Ulid, u64),
+        location: Option<&BackendLocation>,
+        origin: Option<RunOrigin>,
+    ) -> WriteNext {
+        let version = (!self.target.key.ends_with('/')).then_some(version_id);
         let receipt = UploadReceipt {
             address: address_of(&self.target.bucket, &self.target.key, version),
-            size: put.location.blob_size,
+            size,
             version: version.map(|v| v.to_string()),
-            sha256: sha256_of(&put.location),
+            sha256: location.and_then(sha256_of),
         };
         let Some(path) = self.delivered.clone() else {
             return Ok(Next::Done(HostRpcResult::UploadAck {
@@ -1573,24 +1640,16 @@ impl WriteObjectOperation {
                 receipt: Some(receipt),
             }));
         };
-        let version_id = put.version_id.to_string();
         let file = RunFile {
             name: path,
             bucket: Some(self.target.bucket.clone()),
             key: Some(self.target.key.clone()),
-            version_id: Some(version_id.clone()),
+            version_id: Some(version_id.to_string()),
             node_id: Some(self.node_id),
-            size: Some(put.location.blob_size),
-            digest: put.location.get_blake3().map(hex::encode),
-        };
-        let origin = RunOrigin {
-            bucket: self.target.bucket.clone(),
-            key: self.target.key.clone(),
-            version_id,
-        };
-        let change = RunChange::Delivered {
-            file,
-            origin: Some(origin),
+            size: Some(size),
+            digest: location
+                .and_then(BackendLocation::get_blake3)
+                .map(hex::encode),
         };
         self.step = WriteStep::Record(Box::new(receipt));
         Ok(Next::Call(start_call(
@@ -1616,6 +1675,9 @@ fn not_found(message: impl Into<String>) -> ContractError {
 fn no_area() -> ContractError {
     ContractError::unsupported("the run names no output bucket to keep its task files in")
 }
+        if self.create_only {
+            put = put.create_only();
+        }
 
 /// A key as a folder prefix: empty, or ending in `/`.
 fn folder(key: &str) -> String {
@@ -1628,3 +1690,4 @@ fn folder(key: &str) -> String {
 fn sha256_of(location: &BackendLocation) -> Option<String> {
     location.hashes.get(HASH_SHA256).map(hex::encode)
 }
+        let change = RunChange::Delivered { file, origin };

@@ -449,6 +449,7 @@ impl MockNode {
             HostRpcRequest::DeliverOutput {
                 source_ref,
                 target_path,
+                ..
             } => {
                 if let Some(error) = &self.fail_delivery {
                     return Some(HostRpcResult::Failed(error.clone()));

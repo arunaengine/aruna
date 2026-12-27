@@ -718,6 +718,7 @@ async fn deliver_outputs(
         let call = HostRpcRequest::DeliverOutput {
             source_ref,
             target_path: item.target_path.clone(),
+            create_only: false,
         };
         let location = match rpc.call(call).await? {
             HostRpcResult::Delivered { location } => location,
@@ -751,6 +752,7 @@ async fn deliver_outputs(
             let call = HostRpcRequest::DeliverOutput {
                 source_ref: String::new(),
                 target_path: format!("{}/", dir.target_path.trim_end_matches('/')),
+                create_only: false,
             };
             match rpc.call(call).await? {
                 HostRpcResult::Delivered { location } => {

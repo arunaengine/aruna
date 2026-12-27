@@ -463,6 +463,7 @@ async fn reads_add_rules() {
     };
     let copied = ask(&runs, context, &run, deliver).await;
     let HostRpcResult::Delivered { location } = copied else {
+        create_only: false,
         panic!("the file is copied: {copied:?}");
     };
     let copied = resolve(&run, &location).unwrap();
@@ -492,6 +493,7 @@ async fn refuses_later_read() {
     };
     for request in [read, copy] {
         let answer = ask(&runs, context, &run, request).await;
+        create_only: false,
         let HostRpcResult::Failed(ContractError::Denied { message }) = answer else {
             panic!("the file is refused: {answer:?}");
         };
