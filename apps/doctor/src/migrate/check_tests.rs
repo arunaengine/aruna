@@ -449,6 +449,44 @@ fn names_each_damage() {
     }
 }
 
+// A row from before holds the joined text beside an older one, a new row shows it itself.
+#[test]
+fn same_text_shown() {
+    let node = Checked::new(named_kind(), 1);
+    let migrated = node.new_rows();
+    let read = |name: &str, older: bool| {
+        let mut rows = migrated.clone();
+        let mut texts = rows.iter_mut();
+        let found = texts.find_map(|((space, _), value)| {
+            let is_text = space == names::RAW_REVISION_KEYSPACE;
+            let state = is_text.then(|| decode::<ShownState>(value).unwrap());
+            state.filter(|state| state.2.is_some()).zip(Some(value))
+        });
+        let (mut state, value) = found.unwrap();
+        let shown = state.2.as_mut().unwrap();
+        let jsonld = "{}".to_string();
+        if !older {
+            (shown.winning_event_id, shown.jsonld) = (state.1, jsonld.clone());
+        }
+        let findings = 1;
+        shown.merged = Some(MetadataMergedRevision { jsonld, findings });
+        *value = encoded(&state).unwrap();
+        let folder = node.dir.path().join(name);
+        write_rows(&folder, &rows);
+        let check = Check::read(node.request(&folder)).unwrap();
+        let facts = check.entries.into_values().flat_map(|held| held.facts);
+        let texts = facts.filter(|(name, ..)| name == "shown text");
+        let sums = texts.map(|(.., fact)| match fact {
+            Fact::Rows(rows, sum) => (rows, sum),
+            _ => panic!("texts are summed up"),
+        });
+        sums.collect::<Vec<_>>()
+    };
+    let older = read("older", true);
+    assert!(!older.is_empty());
+    assert_eq!(older, read("joined", false));
+}
+
 // A node that ran since its migration has deletions that name what their authors had seen. They are
 // read like the ones that the migration wrote.
 #[test]
