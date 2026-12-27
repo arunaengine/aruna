@@ -91,6 +91,7 @@ pub fn is_transient_close(error: &VfsError) -> bool {
         VfsError::Denied
         | VfsError::NotFound
         | VfsError::InvalidName
+        | VfsError::NameTooLong
         | VfsError::NotEmpty
         | VfsError::Exists
         | VfsError::IsDirectory

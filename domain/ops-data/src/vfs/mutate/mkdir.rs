@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::super::handles::Held;
-use super::super::path::{NameUse, check_component, marker_key, split_parent};
+use super::super::path::{NameUse, check_component, check_key, marker_key, split_parent};
 use super::super::policy::{
     VfsAccess, VfsAccessContext, VfsGrant, VfsRequest, authorize_call, grant_of,
 };
@@ -153,8 +153,9 @@ impl Operation for VfsMkdirOperation {
             NameUse::Create,
             parent.is_empty(),
         )?;
-        let bucket = bucket_of(&self.context)?;
         let marker = marker_key(&self.key);
+        check_key(&marker)?;
+        let bucket = bucket_of(&self.context)?;
         let mut request = VfsRequest::new(VfsAccess::Put, &bucket, Some(&marker));
         request.length = Some(0);
         let call = authorize_call(&self.context, request);

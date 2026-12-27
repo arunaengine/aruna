@@ -868,6 +868,7 @@ pub(crate) fn nfs_refusal(error: VfsError) -> ServerError {
     let message = error.to_string();
     let (status, code) = match &error {
         VfsError::InvalidName => (StatusCode::BAD_REQUEST, "invalid_name"),
+        VfsError::NameTooLong => (StatusCode::BAD_REQUEST, "name_too_long"),
         VfsError::BadCookie => (StatusCode::BAD_REQUEST, "bad_cookie"),
         VfsError::Denied => return ServerError::Forbidden,
         VfsError::VaultLocked => (StatusCode::FORBIDDEN, "vault_locked"),

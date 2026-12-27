@@ -491,6 +491,7 @@ pub fn vfs_status(error: &VfsError) -> NfsStat4 {
         | VfsError::Quarantined
         | VfsError::DeletePending => NfsStat4::Access,
         VfsError::InvalidName => NfsStat4::Invalid,
+        VfsError::NameTooLong => NfsStat4::NameTooLong,
         VfsError::IsDirectory => NfsStat4::IsDirectory,
         VfsError::NotDirectory => NfsStat4::NotDirectory,
         VfsError::NotEmpty => NfsStat4::NotEmpty,

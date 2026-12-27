@@ -345,7 +345,8 @@ impl Operation for DeleteCloseOperation {
 }
 
 /// Syncs effective delete disposition and owner on one pending close row from `expected_boot`
-/// inside a write transaction, preserving per-open `delete_on_close` and bumping generation.
+/// inside a write transaction, preserving per-open `delete_on_close` and bumping generation. A row
+/// whose running retry did not save what it read with a publish attempt always gets a new one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SyncDeleteOperation {
     scope: BucketScope,
@@ -397,7 +398,8 @@ impl Operation for SyncDeleteOperation {
                     return Ok(Next::Done(false));
                 };
                 if record.boot_generation != self.expected_boot
-                    || (record.delete_pending == self.delete_pending
+                    || ((record.lease_until_ms == 0 || record.prior_publish.is_some())
+                        && record.delete_pending == self.delete_pending
                         && record.disposition_owner == self.disposition_owner)
                 {
                     return Ok(Next::Done(false));

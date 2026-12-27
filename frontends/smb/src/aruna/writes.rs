@@ -541,6 +541,7 @@ impl ArunaSmbBackend {
                             | VfsError::Quarantined
                             | VfsError::StaleHandle
                             | VfsError::KeyRequired
+                            | VfsError::NameTooLong
                     );
                 if transient || refused {
                     return match self.queue_pending(open, publish).await {
@@ -715,6 +716,9 @@ impl ArunaSmbBackend {
             }
             None => VfsRenameOperation::new(input),
         };
+        if replaces {
+            rename = rename.with_source_edit(summary.edit_generation, summary.logical_size);
+        }
         // A move out of an implicit directory keeps it with its own marker, if still needed.
         let (target_parent, _) = split_parent(&to).ok_or(BackendError::Invalid)?;
         if target_parent != source_parent

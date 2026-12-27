@@ -15,15 +15,15 @@ use aruna_core::structs::storage::vfs::{
     StageBase, VfsBootState, VfsKey, VfsRecord,
 };
 use aruna_core::vfs_effects::{ShareMode, VfsEffect, VfsEvent, VfsProtocol};
-use aruna_nfs::{NfsBackend, NfsStat4, ObjectRef};
+use aruna_nfs::{IoState, NfsBackend, NfsStat4, ObjectRef, StableHow};
 use aruna_ops_data::s3::object::put::{PreparePutInput, PreparePutOperation, PutObjectConfig};
 use aruna_ops_data::vfs::io::{OpenInput, OpenResult, StageChange, WriteInput, WriteStable};
 use aruna_ops_data::vfs::mutate::RenameInput;
 use aruna_ops_data::vfs::publish::PublishInput;
 use aruna_ops_data::vfs::{
-    BucketScopeOperation, DrainClosesOperation, InstanceTarget, LookupInstanceOperation,
-    SweepVfsOperation, VfsAccessContext, VfsError, VfsOpenOperation, VfsPublishOperation,
-    VfsRenameOperation, VfsWriteOperation, stage_scope,
+    BucketScopeOperation, DrainClosesOperation, InstanceTarget, LiveStageOperation,
+    LookupInstanceOperation, SweepVfsOperation, VfsAccessContext, VfsError, VfsOpenOperation,
+    VfsPublishOperation, VfsRenameOperation, VfsWriteOperation, stage_scope,
 };
 use aruna_runner::driver::{chunked_body, drive, node_routing};
 use aruna_runner::testing::{read_value, scan_prefix, write_value};
@@ -35,7 +35,8 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use ulid::Ulid;
 
-use super::shared_mounts::{checkpoints, cold_start, kept_stages, nfs_writer, smb_edit};
+use super::shared_mounts::smb_edit;
+use super::shared_mounts::{checkpoints, cold_start, kept_stages, nfs_creator, nfs_writer};
 use super::smb_client::WRITER;
 use super::{BUCKET, HostKey, Mounts, answered, drop_publishing};
 use crate::shared::{TestResult, WAIT_CAP, wait_until};
@@ -154,6 +155,35 @@ impl<'a> SlowCopy<'a> {
         };
         let put = self.put("after.bin", data).await?;
         Ok(VfsRenameOperation::new(input).with_destination_put(put))
+    }
+
+    /// The move of the new file `from`, which holds `data` and is not saved yet, over the file
+    /// `after.bin`.
+    async fn replace(&self, from: &str, data: &'static [u8]) -> TestResult<VfsRenameOperation> {
+        let context = &self.mounts.seed.context;
+        let target = InstanceTarget::Key(from.to_string());
+        let lookup = LookupInstanceOperation::new(self.scope.clone(), target);
+        let found = drive(lookup, context).await?;
+        let found = found.ok_or("nobody holds the file open")?;
+        let handle_id = found.handle_id.ok_or("the file has no handle")?;
+        let stage = LiveStageOperation::new(self.scope.clone(), handle_id);
+        let input = RenameInput {
+            context: self.access()?,
+            from: from.to_string(),
+            to: "after.bin".to_string(),
+            kind: HandleKind::File,
+            identity: found.identity,
+            handle_id: Some(handle_id),
+            instance_id: Some(found.instance_id),
+            replace: true,
+            attempt_id: Ulid::generate(),
+            stage: drive(stage, context).await?,
+            source_version: None,
+        };
+        let put = self.put("after.bin", data).await?;
+        Ok(VfsRenameOperation::new(input)
+            .with_destination_put(put)
+            .with_source_edit(found.edit_generation, found.logical_size))
     }
 
     /// The save of `key` with the edits it holds now, which give the file `data`; the group may
@@ -329,6 +359,53 @@ async fn rename_steps(mounts: &Mounts) -> TestResult<()> {
     worked?;
     assert_eq!(mounts.get("after.bin").await?, data);
     assert!(mounts.missing("before.bin").await, "the old name is gone");
+    assert!(slow.settled().await, "the rename leaves nothing behind");
+    Ok(())
+}
+
+#[tokio::test]
+async fn renamed_writer_saved() -> TestResult<()> {
+    for writes in [true, false] {
+        let mounts = Mounts::start(false, None).await?;
+        let result = renamed_writer_steps(&mounts, writes).await;
+        mounts.shutdown().await;
+        result.map_err(|error| format!("writes {writes}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// A rename copies the new file of an NFS writer over another one. The writer closes the file
+/// meanwhile, or `writes` once more before: it hears no error, and the new name gets it all.
+async fn renamed_writer_steps(mounts: &Mounts, writes: bool) -> TestResult<()> {
+    let slow = SlowCopy::new(mounts).await?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    mounts.put("after.bin", b"replaced file").await?;
+    let draft = ("draft.bin", &b"draft"[..]);
+    let (nfs, caller, object, owner) = nfs_creator(mounts, &mount, draft).await?;
+    let state = IoState::Open {
+        owner: owner.clone(),
+        lock_owner: None,
+    };
+    let change = slow.replace("draft.bin", b"draft").await?;
+    let renaming = slow.begin(change).await?;
+    let writer = async {
+        if writes {
+            let data = b"DRAFT"[..].into();
+            nfs.write(&caller, object, &state, 0, data, StableHow::Unstable)
+                .await?;
+        }
+        nfs.close(&caller, object, &owner).await
+    };
+    let renamed = async {
+        slow.gate.add_permits(1);
+        renaming.await
+    };
+    let (written, renamed) = tokio::join!(writer, renamed);
+    renamed??;
+    assert_eq!(written, Ok(()));
+    let data = if writes { b"DRAFT" } else { b"draft" };
+    assert_eq!(mounts.get("after.bin").await?, data);
+    assert!(mounts.missing("draft.bin").await, "the old name is gone");
     assert!(slow.settled().await, "the rename leaves nothing behind");
     Ok(())
 }
@@ -781,7 +858,7 @@ async fn dropped_open_steps(mounts: &Mounts) -> TestResult<()> {
     .await
 }
 
-async fn set_group_quota(mounts: &Mounts, quota_bytes: Option<u64>) -> TestResult<()> {
+pub(super) async fn set_group_quota(mounts: &Mounts, quota_bytes: Option<u64>) -> TestResult<()> {
     let quota = RealmQuotaConfig {
         default_quota_bytes: None,
         grace_factor_percent: 100,

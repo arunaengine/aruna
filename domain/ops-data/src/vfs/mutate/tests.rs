@@ -359,6 +359,10 @@ fn permit_taken(operation: &mut VfsRenameOperation) -> Result<Next<()>, VfsError
 /// the copy.
 fn copied(input: RenameInput, read: Vec<Option<Value>>, found: IoResult) -> VfsRenameOperation {
     let replaces = read[2].is_some();
+    let guarded = matches!(
+        input.identity,
+        HandleIdentity::File(FileIdentity::Unpublished { .. })
+    ) && input.instance_id.is_some();
     let mut operation = VfsRenameOperation::new(input).with_destination_put(sized("q/b"));
     operation.first().unwrap();
     let turn = permit_taken(&mut operation);
@@ -370,7 +374,29 @@ fn copied(input: RenameInput, read: Vec<Option<Value>>, found: IoResult) -> VfsR
     // Every check passed, so the permit goes before the bytes are copied.
     let turn = operation.next(staged_none());
     assert_eq!(asked(&turn), VfsEffect::ReleasePermit { permit_id: id(9) });
-    let turn = operation.next(vfs(VfsEvent::Done));
+    let mut turn = operation.next(vfs(VfsEvent::Done));
+    if guarded {
+        assert_eq!(
+            asked(&turn),
+            VfsEffect::AcquireGuards {
+                scope: scope(),
+                instances: vec![1],
+            }
+        );
+        let lookup = operation.next(vfs(VfsEvent::GuardAcquired { guard_id: id(10) }));
+        assert_eq!(
+            asked(&lookup),
+            VfsEffect::LookupById {
+                scope: scope(),
+                instance_id: 1,
+            }
+        );
+        let open = InstanceSummary {
+            identity: unpublished(),
+            ..instance()
+        };
+        turn = operation.next(vfs(VfsEvent::Instance(Some(open))));
+    }
     let turn = store_bytes(turn, |result| operation.next(result));
     // The rights are checked again, then everything under the permit.
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
@@ -1030,4 +1056,89 @@ fn unprepared_parent_refused() {
     assert_eq!(run(None), Err(VfsError::Conflict));
     let kept = run(Some(head(1, Some(3))));
     assert!(matches!(kept, Ok(Next::Call(IoCall::Child(_)))));
+}
+
+#[test]
+fn unpublished_copy_guarded() {
+    // An unpublished file replacing a live name takes its file guard before copying so writers
+    // wait; an edit that landed before the guard refuses the move and releases the guard.
+    let run_to_guard = |edit, size| {
+        let mut operation = VfsRenameOperation::new(replacing())
+            .with_destination_put(sized("q/b"))
+            .with_source_edit(edit, size);
+        operation.first().unwrap();
+        let turn = permit_taken(&mut operation);
+        shared(&mut operation, turn);
+        operation
+            .next(IoResult::Values(replaced_rows(token_row())))
+            .unwrap();
+        operation.next(granted()).unwrap();
+        let turn = operation.next(staged_none());
+        assert_eq!(asked(&turn), VfsEffect::ReleasePermit { permit_id: id(9) });
+        let turn = operation.next(vfs(VfsEvent::Done));
+        assert_eq!(
+            asked(&turn),
+            VfsEffect::AcquireGuards {
+                scope: scope(),
+                instances: vec![1],
+            }
+        );
+        let turn = operation.next(vfs(VfsEvent::GuardAcquired { guard_id: id(10) }));
+        assert_eq!(
+            asked(&turn),
+            VfsEffect::LookupById {
+                scope: scope(),
+                instance_id: 1,
+            }
+        );
+        operation
+    };
+
+    let mut changed = run_to_guard(1, 5);
+    let edited = InstanceSummary {
+        identity: unpublished(),
+        edit_generation: 2,
+        logical_size: 5,
+        ..instance()
+    };
+    assert_eq!(
+        changed.next(vfs(VfsEvent::Instance(Some(edited)))),
+        Err(VfsError::Conflict)
+    );
+    assert_eq!(
+        changed.abort(),
+        vec![vfs_call(VfsEffect::ReleaseGuard { guard_id: id(10) })]
+    );
+
+    let mut fixed = run_to_guard(1, 5);
+    let steady = InstanceSummary {
+        identity: unpublished(),
+        edit_generation: 1,
+        logical_size: 5,
+        ..instance()
+    };
+    let turn = fixed.next(vfs(VfsEvent::Instance(Some(steady.clone()))));
+    let turn = store_bytes(turn, |result| fixed.next(result));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    let turn = permit_taken(&mut fixed);
+    assert!(matches!(asked(&turn), VfsEffect::LookupInstance { key, .. } if key == "p/a"));
+    fixed.next(vfs(VfsEvent::Instance(Some(steady)))).unwrap();
+    fixed.next(no_open()).unwrap();
+    fixed
+        .next(IoResult::Values(replaced_rows(token_row())))
+        .unwrap();
+    fixed.next(granted()).unwrap();
+    let turn = fixed.next(staged_none());
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    fixed.next(put_done(Ok(stored()))).unwrap();
+    fixed.next(IoResult::Done).unwrap();
+    let settled = ReceiptOutcome::Applied {
+        life_id: Some(id(31)),
+        version_id: Some(id(20)),
+    };
+    let Ok(Next::Then { calls, .. }) = fixed.next(child(settled)) else {
+        panic!("expected settled rename with releases");
+    };
+    assert!(calls.contains(&vfs_call(VfsEffect::ReleaseGuard { guard_id: id(10) })));
+    assert!(calls.contains(&vfs_call(VfsEffect::ReleasePermit { permit_id: id(9) })));
 }

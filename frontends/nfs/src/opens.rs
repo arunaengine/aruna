@@ -349,22 +349,19 @@ impl<B: NfsBackend> Engine<B> {
         check_range(args.range)?;
         let (caller, object) = object_target(ctx)?;
         let client_id = ctx.client_id()?;
-        let (lock_other, lock_owner, access) = match &args.locker {
+        let (target, lock_owner, access) = match &args.locker {
             Locker::New { open, owner } => {
                 let (open, _, access, _) = self.open_entry(ctx, *open, object)?;
                 let lock_owner = OwnerKey {
                     client_id,
                     owner: owner.clone(),
                 };
-                let other = self.tables.lock().states.lock_state(
-                    open.other,
-                    lock_owner.clone(),
-                    object,
-                    caller.clone(),
-                );
-                (other, lock_owner, access)
+                (Ok(open.other), lock_owner, access)
             }
-            Locker::Existing(stateid) => self.lock_entry(ctx, *stateid, object)?,
+            Locker::Existing(stateid) => {
+                let (other, lock_owner, access) = self.lock_entry(ctx, *stateid, object)?;
+                (Err(other), lock_owner, access)
+            }
         };
         let needed = match args.kind {
             LockKind::Read => share::READ,
@@ -387,7 +384,48 @@ impl<B: NfsBackend> Engine<B> {
             }
             Err(LockError::Status(status)) => return Err(status.into()),
         }
-        let stateid = self.tables.lock().states.mark_lock(&lock_other, true)?;
+        let stateid = {
+            let mut tables = self.tables.lock();
+            match target {
+                Ok(open_other) => {
+                    let open_id = Stateid {
+                        seqid: 0,
+                        other: open_other,
+                    };
+                    let still = tables
+                        .states
+                        .validate(&open_id, client_id)
+                        .and_then(|entry| match entry.kind {
+                            StateKind::Open { access, .. } if access & needed != 0 => Ok(()),
+                            StateKind::Open { .. } => Err(NfsStat4::OpenMode),
+                            StateKind::Lock { .. } => Err(NfsStat4::BadStateid),
+                        });
+                    match still {
+                        Ok(()) => {
+                            let lock_other = tables.states.lock_state(
+                                open_other,
+                                lock_owner.clone(),
+                                object,
+                                caller.clone(),
+                            );
+                            tables.states.add_lock(&lock_other, args.range)
+                        }
+                        Err(status) => Err(status),
+                    }
+                }
+                Err(lock_other) => tables.states.add_lock(&lock_other, args.range),
+            }
+        };
+        let stateid = match stateid {
+            Ok(stateid) => stateid,
+            Err(status) => {
+                let _ = self
+                    .backend
+                    .unlock(&caller, object, &lock_owner, args.range)
+                    .await;
+                return Err(status.into());
+            }
+        };
         ctx.grant.record(object, ReplayAccess::Head);
         ctx.current_stateid = Some(stateid);
         put_stateid(out, &stateid);
@@ -468,7 +506,11 @@ impl<B: NfsBackend> Engine<B> {
         let (caller, object) = object_target(ctx)?;
         let (other, owner, _) = self.lock_entry(ctx, stateid, object)?;
         let remaining = self.backend.unlock(&caller, object, &owner, range).await?;
-        let stateid = self.tables.lock().states.mark_lock(&other, remaining)?;
+        let stateid = self
+            .tables
+            .lock()
+            .states
+            .drop_lock(&other, range, remaining)?;
         ctx.grant.record(object, ReplayAccess::Head);
         ctx.current_stateid = Some(stateid);
         put_stateid(out, &stateid);
