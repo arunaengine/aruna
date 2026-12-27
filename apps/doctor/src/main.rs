@@ -4,6 +4,7 @@
 
 #![recursion_limit = "256"]
 
+use crate::after_restore::set_next_start;
 use crate::backup::{backup, restore};
 use crate::bundle::{BundleSources, bundle};
 use crate::cli::{
@@ -38,6 +39,7 @@ use crate::tokens::{create_bootstrap_token, create_oidc_token, recover_initial_a
 use clap::Parser;
 use std::process::ExitCode;
 
+mod after_restore;
 mod backup;
 mod bundle;
 mod cli;
@@ -206,6 +208,10 @@ async fn run_command() -> Result<(), CliError> {
             target_path,
             database,
         } => restore(backup_path, target_path, database).await?,
+        Commands::AfterRestore {
+            database_path,
+            next_start,
+        } => set_next_start(&database_path, next_start)?,
         Commands::CopyDatabase {
             from,
             to,

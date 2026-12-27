@@ -20,7 +20,7 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::metadata::MetadataActor;
 use aruna_core::node::state::{HEARTBEAT_FLOOR_KEY, decode_floor, encode_floor, restored_row};
-use aruna_core::node::state::{RESTORE_TIME_KEY, author_series_row};
+use aruna_core::node::state::{RESTORE_TIME_KEY, START_HOLD_KEY, author_series_row};
 use aruna_core::structs::storage::broken::StorageCheck;
 use aruna_core::structs::storage::group_backend::{GroupStorage, PLACE_STATE};
 use aruna_core::structs::storage::node_info::{NodeInfoDocument, node_info_key};
@@ -245,20 +245,26 @@ fn restore_into(
         ));
     }
     refuse_newer_backup(&main)?;
-    queue_checks(&main)?;
-    mark_restored(&main)?;
-    start_series(&main)?;
-    raise_floor(&main)?;
-    raise_announcement(&main)?;
-    forget_comparisons(&main)?;
-    forget_places(&main)?;
-    main.sync(Durability::SyncAll)?;
+    settle_restored(&main)?;
     Ok(bundle)
+}
+
+/// Prepares a database with data of an earlier time for its next start among nodes that went on.
+pub(crate) fn settle_restored(main: &Database) -> Result<(), BackupError> {
+    queue_checks(main)?;
+    mark_restored(main)?;
+    start_series(main)?;
+    raise_floor(main)?;
+    raise_announcement(main)?;
+    forget_comparisons(main)?;
+    forget_places(main)?;
+    main.sync(Durability::SyncAll)?;
+    Ok(())
 }
 
 /// Refuses a backup that a newer release wrote, before this release adds its own records to it.
 /// A backup from before layout numbers restores as it is.
-fn refuse_newer_backup(main: &Database) -> Result<(), BackupError> {
+pub(crate) fn refuse_newer_backup(main: &Database) -> Result<(), BackupError> {
     let error = match stored_layout(main).and_then(refuse_newer) {
         Ok(()) => return Ok(()),
         Err(ExplorerError::Database(error)) => return Err(error.into()),
@@ -288,14 +294,15 @@ fn queue_checks(main: &Database) -> Result<(), BackupError> {
     Ok(())
 }
 
-/// Records when this restore ran. A backup holds no executor state, so the node keeps its compute
-/// start fence until an operator undrains compute.
+/// Records when this restore ran and holds the next start. A backup holds no executor state, so the
+/// node keeps its compute start fence until an operator undrains compute.
 fn mark_restored(main: &Database) -> Result<(), BackupError> {
     let (space, key) = restored_row();
     let rows = main.keyspace(space, KeyspaceOptions::default())?;
     let now = aruna_clock::unix_timestamp_millis().to_be_bytes();
     rows.insert(&*key, now)?;
     rows.insert(RESTORE_TIME_KEY, now)?;
+    rows.insert(START_HOLD_KEY, now)?;
     Ok(())
 }
 

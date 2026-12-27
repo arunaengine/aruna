@@ -7,6 +7,7 @@
     reason = "the derive builds all commands in one function, which runs once"
 )]
 
+use crate::after_restore::NextStart;
 use crate::migrate::release::Release;
 use clap::{Parser, Subcommand, ValueEnum};
 use commonstorage::DatabaseKind;
@@ -143,6 +144,14 @@ pub enum Commands {
         /// Database to create: `fjall` or `sqlite`. The node needs the same `ARUNA_DATABASE`.
         #[arg(long, default_value_t)]
         database: DatabaseKind,
+    },
+    /// Set whether a stopped node with data of an earlier time serves at its next start. After
+    /// `restore` it waits by itself until it caught up with the other nodes.
+    AfterRestore {
+        /// Folder of the stopped node (`DATABASE_DIR`).
+        database_path: PathBuf,
+        #[arg(value_enum)]
+        next_start: NextStart,
     },
     /// Copy a stopped node into a new folder on another database: its rows, Git repositories,
     /// open file server writes and full text index. Compares every row and file before the new
