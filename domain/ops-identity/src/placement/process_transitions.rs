@@ -727,12 +727,15 @@ impl BarrierStepOperation {
 }
 
 /// Whether a push accepted here since `since_ms` still waits to change a document of `placement`.
-/// An older one waits for something only a person can change, which must not hold up a move.
+/// An older one waits for something only a person can change, which must not hold up a move, and
+/// the later pushes of its document wait behind it.
 #[derive(Debug, PartialEq)]
 struct WaitingMergesOperation {
     placement: PlacementRef,
     since_ms: u64,
     pages: PrefixPages,
+    /// The document of the last row seen, whose oldest push is known already.
+    seen: Key,
     reading: bool,
 }
 
@@ -761,7 +764,14 @@ impl Operation for WaitingMergesOperation {
                 let accepted = ulid::Ulid::from_bytes(accepted).timestamp_ms();
                 (accepted >= self.since_ms).then(|| Key::from(&key[..16]))
             };
-            let documents: BTreeSet<Key> = rows.iter().filter_map(|(key, _)| young(key)).collect();
+            let mut documents = BTreeSet::new();
+            for (key, _) in &rows {
+                let document = key.get(..16).unwrap_or_default();
+                if *document != *self.seen {
+                    self.seen = Key::from(document);
+                    documents.extend(young(key));
+                }
+            }
             if !documents.is_empty() {
                 self.reading = true;
                 let reads = documents
@@ -783,6 +793,7 @@ impl WaitingMergesOperation {
             placement,
             since_ms,
             pages: PrefixPages::new(PENDING, Vec::new(), OUTBOX_PAGE_SIZE),
+            seen: Key::from(Vec::new()),
             reading: false,
         }
     }

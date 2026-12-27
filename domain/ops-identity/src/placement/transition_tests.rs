@@ -405,14 +405,17 @@ fn merges_hold_barrier() {
     assert!(runs_child(looked(false)));
 }
 
-/// The look for merges since time 50 after a push at `accepted_ms`, and its document's row.
-fn waiting_merges(accepted_ms: u64) -> (Result<Next<bool>, IoError>, WaitingMergesOperation) {
+/// The look for merges since time 50 after the pushes of one document at `accepted_ms`.
+fn waiting_merges(accepted_ms: &[u64]) -> (Result<Next<bool>, IoError>, WaitingMergesOperation) {
     let mut look = WaitingMergesOperation::new(placement(), 50);
     look.first().unwrap();
-    let mut key = Ulid::from_bytes([6; 16]).to_bytes().to_vec();
-    key.extend(Ulid::from_parts(accepted_ms, 1).to_bytes());
+    let row = |accepted: &u64| {
+        let mut key = Ulid::from_bytes([6; 16]).to_bytes().to_vec();
+        key.extend(Ulid::from_parts(*accepted, 1).to_bytes());
+        (Key::from(key), Value::from(Vec::new()))
+    };
     let answer = look.next(IoResult::Page {
-        rows: vec![(Key::from(key), Value::from(Vec::new()))],
+        rows: accepted_ms.iter().map(row).collect(),
         next: None,
     });
     (answer, look)
@@ -422,7 +425,7 @@ fn waiting_merges(accepted_ms: u64) -> (Result<Next<bool>, IoError>, WaitingMerg
 #[test]
 fn waiting_merges_found() {
     let found = |placement: PlacementRef| {
-        let (answer, mut look) = waiting_merges(50);
+        let (answer, mut look) = waiting_merges(&[50, 60]);
         assert!(matches!(called(answer), IoCall::Read(reads) if reads.len() == 1));
         let document_id = Ulid::from_bytes([6; 16]);
         let record = MetadataRegistryRecord {
@@ -445,7 +448,9 @@ fn waiting_merges_found() {
     };
     assert_eq!(found(placement()), Ok(Next::Done(true)));
     assert_eq!(found(PlacementRef::NIL), Ok(Next::Done(false)));
-    assert_eq!(waiting_merges(49).0, Ok(Next::Done(false)));
+    assert_eq!(waiting_merges(&[49]).0, Ok(Next::Done(false)));
+    // New pushes behind one that cannot go on do not hold up the move again and again.
+    assert_eq!(waiting_merges(&[49, 60]).0, Ok(Next::Done(false)));
 }
 
 #[test]
