@@ -654,6 +654,7 @@ enum ReserveStep {
     Connect,
     Guard(Session),
     Reserved(Session),
+    Refused(Session),
 }
 
 /// Reserves the draft's DOI in its own step, after the draft is stored, so a failed reservation
@@ -691,22 +692,26 @@ impl Operation for ReserveDoiOperation {
                 Ok(Next::Call(call))
             }
             ReserveStep::Reserved(session) => match json_reply(result)? {
-                Ok(reserved)
-                    if record_id(&reserved)? == self.record.id
-                        && reserved["parent"]["id"] == self.record.parent_id.as_str() =>
-                {
-                    Ok(Next::Done(record_from(&session, &reserved)?))
-                }
-                Ok(_) => Err(invalid("draft identity changed while reserving its DOI")),
+                Ok(reserved) => self.reserved(&session, &reserved),
                 Err(error @ (InvenioError::Transport | InvenioError::Status(401 | 403 | 429))) => {
                     Err(error.into())
                 }
-                // A repository without a DOI provider still publishes; the next push tries again.
+                // An earlier try whose answer was lost may have reserved it: the draft tells.
                 Err(error) => {
                     tracing::warn!(%error, "Reserving the draft DOI failed");
-                    Ok(Next::Done(self.record.clone()))
+                    let call = session.get(session.url(&["records", &self.record.id, "draft"])?);
+                    self.step = ReserveStep::Refused(session);
+                    Ok(Next::Call(call))
                 }
             },
+            ReserveStep::Refused(session) => {
+                let draft = json_body(result)?;
+                if draft["pids"]["doi"]["identifier"].is_string() {
+                    return self.reserved(&session, &draft);
+                }
+                // A repository without a DOI provider still publishes; the next push tries again.
+                Ok(Next::Done(self.record.clone()))
+            }
         }
     }
 }
@@ -718,6 +723,15 @@ impl ReserveDoiOperation {
             record,
             step: ReserveStep::Connect,
         }
+    }
+
+    fn reserved(&self, session: &Session, draft: &Value) -> Turn<RepositoryRecord> {
+        if record_id(draft)? != self.record.id
+            || draft["parent"]["id"] != self.record.parent_id.as_str()
+        {
+            return Err(invalid("draft identity changed while reserving its DOI"));
+        }
+        Ok(Next::Done(record_from(session, draft)?))
     }
 }
 
