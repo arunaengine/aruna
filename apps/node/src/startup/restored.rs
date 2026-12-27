@@ -10,6 +10,7 @@ use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::node::state::hold_row;
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_ops_work::node::outbox::rotation_run::RotationRunOperation;
 use aruna_ops_work::node::start_hold::{StartGap, StartHoldOperation};
 use aruna_runner::driver::{DriverContext, drive};
 use tokio_util::sync::CancellationToken;
@@ -20,6 +21,23 @@ const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// How often the log repeats what is still missing.
 const REPEAT_AFTER: Duration = Duration::from_secs(180);
 
+/// Lets `readiness` wait if a restore holds the start of this node. A mark that cannot be read
+/// counts as one.
+pub(crate) async fn note_hold(driver_ctx: &DriverContext, readiness: &Readiness) {
+    let (key_space, key) = hold_row();
+    let read = StorageEffect::Read {
+        key_space,
+        key,
+        txn_id: None,
+    };
+    let answer = driver_ctx.storage_handle.send_storage_effect(read).await;
+    let is_free = matches!(
+        answer,
+        Event::Storage(StorageEvent::ReadResult { value: None, .. })
+    );
+    readiness.set_waiting(!is_free);
+}
+
 /// Returns once the node may open its ports, or once `stop` was requested.
 pub(crate) async fn await_start(
     driver_ctx: &DriverContext,
@@ -27,13 +45,12 @@ pub(crate) async fn await_start(
     readiness: &Readiness,
     stop: &CancellationToken,
 ) {
-    if !is_held(driver_ctx).await {
+    if !readiness.is_waiting() {
         return;
     }
-    readiness.set_waiting(true);
     // A try can take minutes while the other nodes do not answer, so the reason is told first.
     warn!(
-        by_hand = "aruna-doctor after-restore <DATABASE_DIR> open",
+        by_hand = "aruna-doctor restore --no-wait <DATABASE_DIR>",
         "This restored node opens no port until it caught up with the other nodes"
     );
     let mut told: Option<(StartGap, Instant)> = None;
@@ -50,6 +67,14 @@ pub(crate) async fn await_start(
                 return;
             }
             Ok(Some(gap)) => {
+                // A change of this node that nobody has yet keeps its shard different, so it goes
+                // out now. Its timer runs only once the ports are open.
+                if matches!(gap, StartGap::Shards(_)) {
+                    let publish = RotationRunOperation::once(Some((node_id, realm_id)));
+                    if let Err(error) = drive(publish, driver_ctx).await {
+                        warn!(error = %error, "Waiting changes of the restored node were not sent");
+                    }
+                }
                 let repeats =
                     told.is_some_and(|(known, at)| known == gap && at.elapsed() < REPEAT_AFTER);
                 if !repeats {
@@ -64,19 +89,4 @@ pub(crate) async fn await_start(
             _ = tokio::time::sleep(RETRY_AFTER) => {}
         }
     }
-}
-
-/// Whether a restore holds the start. A row that cannot be read counts as one.
-async fn is_held(driver_ctx: &DriverContext) -> bool {
-    let (key_space, key) = hold_row();
-    let read = StorageEffect::Read {
-        key_space,
-        key,
-        txn_id: None,
-    };
-    let answer = driver_ctx.storage_handle.send_storage_effect(read).await;
-    !matches!(
-        answer,
-        Event::Storage(StorageEvent::ReadResult { value: None, .. })
-    )
 }

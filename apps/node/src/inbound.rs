@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::apply_queue::{ApplyQueue, NextPass, PassEnd};
 use crate::peer_frames::{PeerLimits, PeerRead, read_peer, write_peer};
+use aruna_api::monitoring::Readiness;
 use aruna_blob::blob::inbound::{InboundError, refuse_stream};
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::alpn::Alpn;
@@ -70,7 +71,35 @@ pub fn initialize_net_holder(
     jobs_runtime: Arc<JobsRuntime>,
     shutdown: &Shutdown,
 ) {
-    install_inbound_handler(context, rocrate_limits, disabled, jobs_runtime, shutdown);
+    let readiness = Readiness::new();
+    initialize_held_holder(
+        context,
+        rocrate_limits,
+        disabled,
+        jobs_runtime,
+        shutdown,
+        readiness,
+    );
+}
+
+/// Installs the same handler, which refuses other requests than the exchange of changes while
+/// `readiness` waits after a restore.
+pub fn initialize_held_holder(
+    context: Arc<DriverContext>,
+    rocrate_limits: RoCrateLimits,
+    disabled: BTreeSet<Feature>,
+    jobs_runtime: Arc<JobsRuntime>,
+    shutdown: &Shutdown,
+    readiness: Readiness,
+) {
+    install_inbound_handler(
+        context,
+        rocrate_limits,
+        disabled,
+        jobs_runtime,
+        shutdown,
+        readiness,
+    );
 }
 
 /// Installs a handler under fixture-owned lifecycle owners; bind the fixture
@@ -87,6 +116,7 @@ pub fn initialize_incoming_fixture(context: Arc<DriverContext>) -> Option<Incomi
         BTreeSet::new(),
         jobs_runtime.clone(),
         &shutdown,
+        Readiness::new(),
     )?;
     Some(IncomingFixture {
         shutdown,
@@ -164,6 +194,7 @@ struct OperationsInboundHandler {
     /// pages it serves at once; one more audit page answers unavailable.
     limits: PeerLimits,
     jobs_runtime: Arc<JobsRuntime>,
+    readiness: Readiness,
 }
 
 impl OperationsInboundHandler {
@@ -285,6 +316,7 @@ impl OperationsInboundHandler {
         disabled: BTreeSet<Feature>,
         jobs_runtime: Arc<JobsRuntime>,
         shutdown: Shutdown,
+        readiness: Readiness,
     ) -> Self {
         let document_sync_reconcile = Arc::new(DocumentReconcileCoalescer::new(shutdown.clone()));
         spawn_queue_gauge(Arc::downgrade(&document_sync_reconcile), &shutdown);
@@ -298,6 +330,7 @@ impl OperationsInboundHandler {
                 audit_slots: Arc::new(Semaphore::new(AUDIT_INBOUND_LIMIT)),
             },
             jobs_runtime,
+            readiness,
         }
     }
 
@@ -340,6 +373,12 @@ impl InboundEventHandler for OperationsInboundHandler {
 
         async move {
             trace!(event = "stream.received", peer = %node_id, alpn = ?alpn, "Received inbound stream");
+            // A restored node that waits answers only what lets it and the others catch up.
+            let exchange = matches!(alpn, Alpn::DocumentSync | Alpn::Shard | Alpn::Heartbeat);
+            if self.readiness.is_waiting() && !exchange {
+                debug!(peer = %node_id, alpn = ?alpn, "Refusing a request until this node caught up");
+                return;
+            }
             // Debug poll frames reserve stack for every branch at once, so each
             // protocol branch is boxed to keep only the active one on the stack.
             let serve: BoxFuture<'_, ()> = match alpn {
@@ -458,6 +497,7 @@ fn install_inbound_handler(
     disabled: BTreeSet<Feature>,
     jobs_runtime: Arc<JobsRuntime>,
     shutdown: &Shutdown,
+    readiness: Readiness,
 ) -> Option<Arc<OperationsInboundHandler>> {
     let Some(net_handle) = context.net_handle.clone() else {
         warn!("Cannot initialize inbound handling without net handle");
@@ -470,6 +510,7 @@ fn install_inbound_handler(
         disabled,
         jobs_runtime,
         shutdown.clone(),
+        readiness,
     ));
 
     net_handle.set_inbound_handler(inbound_handler.clone());
