@@ -46,7 +46,36 @@ fn keeps_empty_list() {
     let empty = postcard::to_allocvec(&Vec::<JobId>::new()).unwrap();
     let written = state_row(jobs_key(transfer()), empty);
     assert_eq!(keep.next(no_open()), Ok(Next::Call(written)));
-    assert_eq!(keep.next(IoResult::Done), Ok(Next::Done(())));
+    assert_eq!(keep.next(IoResult::Done), Ok(Next::Done(true)));
+}
+
+// More open jobs than fit in the transfer cursor wait without writing or fencing.
+#[test]
+fn waits_above_limit() {
+    use aruna_core::structs::placement::record::FIRST_GRANTABLE_HANDLE;
+    use aruna_core::structured_id::{BucketId, PlacementHandle};
+    use aruna_test_harness::staging::test_spec;
+
+    let handle = PlacementHandle::new(FIRST_GRANTABLE_HANDLE).unwrap();
+    let make = |count: u64| {
+        (0..count)
+            .map(|nonce| {
+                let id = JobId::from_parts(1, handle, BucketId::new(0).unwrap(), nonce).unwrap();
+                (id, test_spec())
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let mut over = KeepResumeOperation::new("spire", transfer());
+    over.first().unwrap();
+    assert_eq!(over.next(child(make(152))), Ok(Next::Done(false)));
+
+    let mut fits = KeepResumeOperation::new("spire", transfer());
+    fits.first().unwrap();
+    assert!(matches!(
+        fits.next(child(make(151))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
 }
 
 // The jobs kept before the fence stay listed, finished or not.
@@ -250,4 +279,133 @@ fn continues_handover_pages() {
         page,
         Ok(Next::Call(IoCall::Page { after: Some(after), .. })) if after == marker
     ));
+}
+
+fn test_bucket(
+    created_secs: u64,
+    distribution: Option<aruna_core::structs::storage::distribution::DistributionBinding>,
+) -> BucketInfo {
+    BucketInfo {
+        group_id: Ulid::from_bytes([10; 16]),
+        created_at: std::time::SystemTime::UNIX_EPOCH
+            + std::time::Duration::from_secs(created_secs),
+        created_by: Default::default(),
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution,
+    }
+}
+
+// An open staging job from an earlier bucket of the same name is neither handed over nor served.
+#[test]
+fn skips_other_bucket() {
+    use aruna_test_harness::staging::test_spec;
+
+    let current = test_bucket(2, None);
+    let mut old_spec = test_spec();
+    old_spec.bucket = "spire".to_string();
+    old_spec.bucket_identity = test_bucket(1, None).identity();
+    let mut cur_spec = test_spec();
+    cur_spec.bucket = "spire".to_string();
+    cur_spec.bucket_identity = current.identity();
+    let old_row = JobRecord::new(
+        job(1),
+        JobPayload::Staging(old_spec.clone()),
+        Default::default(),
+        node(1),
+        1,
+        1,
+        None,
+    )
+    .to_bytes()
+    .unwrap();
+    let cur_row = JobRecord::new(
+        job(2),
+        JobPayload::Staging(cur_spec),
+        Default::default(),
+        node(1),
+        2,
+        2,
+        None,
+    )
+    .to_bytes()
+    .unwrap();
+
+    let mut open = OpenImportsOperation::new("spire");
+    assert!(matches!(open.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let info = Ok::<BucketInfo, GetBucketError>(current.clone());
+    assert!(matches!(
+        open.next(IoResult::Child(ChildOutcome::new(info))),
+        Ok(Next::Call(IoCall::Page { space, .. })) if space == JOB_KEYSPACE
+    ));
+    let page = IoResult::Page {
+        rows: vec![
+            (Key::from(b"1".to_vec()), Value::from(old_row)),
+            (Key::from(b"2".to_vec()), Value::from(cur_row)),
+        ],
+        next: None,
+    };
+    let Ok(Next::Done(found)) = open.next(page) else {
+        panic!("expected filtered open imports");
+    };
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, job(2));
+
+    // A kept job from an earlier bucket of the same name is no longer served.
+    let mut spec_op = StagingSpecOperation::new(node(2), (transfer(), job(1)));
+    spec_op.job = Some(FencedJob {
+        spec: old_spec,
+        at: None,
+    });
+    spec_op.step = SpecStep::Bucket;
+    let info = Ok::<BucketInfo, GetBucketError>(current);
+    assert_eq!(
+        spec_op.next(IoResult::Child(ChildOutcome::new(info))),
+        Err(MetadataReadError::NotFound)
+    );
+}
+
+// Handed-over imports start only into the bucket still bound to their set and incarnation.
+#[test]
+fn drops_rebound_bucket() {
+    use crate::distribution::test_record::binding;
+
+    let (snapshot, bytes) = record(true);
+    let set_id = snapshot.set_id();
+    let range = snapshot.config.ranges[0].range_id;
+    let delete = || state_delete(handover_key(set_id, range));
+
+    let matched = binding(&snapshot, 1, 5);
+    let other = aruna_core::structs::storage::distribution::DistributionBinding {
+        incarnation: 6,
+        ..matched.clone()
+    };
+    for candidate in [
+        Ok(test_bucket(1, None)),
+        Ok(test_bucket(1, Some(other))),
+        Err(GetBucketError::NotFound),
+    ] {
+        let mut op = ContinueImportsOperation::new(node(1));
+        op.first().unwrap();
+        op.next(handover_row(set_id, range)).unwrap();
+        op.next(row(bytes.clone())).unwrap();
+        assert_eq!(
+            op.next(IoResult::Child(ChildOutcome::new(candidate))),
+            Ok(Next::Call(delete()))
+        );
+        assert_eq!(op.next(IoResult::Done), Ok(Next::Done(Vec::new())));
+    }
+
+    let mut op = ContinueImportsOperation::new(node(1));
+    op.first().unwrap();
+    op.next(handover_row(set_id, range)).unwrap();
+    op.next(row(bytes)).unwrap();
+    let info = Ok::<BucketInfo, GetBucketError>(test_bucket(1, Some(matched)));
+    let Ok(Next::Done(starts)) = op.next(IoResult::Child(ChildOutcome::new(info))) else {
+        panic!("expected a started handover");
+    };
+    assert_eq!(starts.len(), 1);
 }
