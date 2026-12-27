@@ -130,10 +130,35 @@ async fn header_exchange_answers() {
         let asked = read_manifest_request(&mut holder).await;
         (asked, write_manifest(&mut holder, &header).await)
     };
-    let fetch = exchange_header(&mut asker, &frame);
+    let fetch = exchange(&mut asker, &frame, MAX_RESPONSE_SIZE);
     let (served, fetched) = tokio::join!(serve, fetch);
     assert_eq!(served, (Ok(request()), Ok(())));
-    assert_eq!(fetched, Ok(header));
+    let expected = ShardTransportResponse::Manifest(Box::new(header));
+    assert_eq!(fetched, Ok(expected));
+}
+
+// A migrated node answers with whole pages, or with nothing while it does not have the value.
+#[tokio::test(start_paused = true)]
+async fn migrated_pages_arrive() {
+    let asked = ShardTransportMessage::MigratedPage {
+        realm_id: RealmId::from_bytes([7; 32]),
+        value: MigratedValue::Decision,
+        index: u32::MAX,
+    };
+    let frame = encode_frame(&asked, MAX_REQUEST_SIZE).expect("the request fits");
+    let pages = MigratedValue::Part.pages(&vec![5; 300 * 1024]);
+    let pages = pages.into_iter().map(|(_, page)| Some(page));
+    for page in pages.chain([None]) {
+        let (mut asker, mut holder) = stream_pair();
+        let serve = async {
+            let read = read_manifest_request(&mut holder).await;
+            (read, write_migrated_page(&mut holder, page.clone()).await)
+        };
+        let fetch = exchange(&mut asker, &frame, MAX_PAGE_RESPONSE);
+        let (served, fetched) = tokio::join!(serve, fetch);
+        assert_eq!(served, (Ok(asked.clone()), Ok(())));
+        assert_eq!(fetched, Ok(ShardTransportResponse::MigratedPage(page)));
+    }
 }
 
 // A long refusal is cut at a character boundary, so its frame stays within the bound.
@@ -159,7 +184,7 @@ async fn oversized_answer_refused() {
     let oversized = u32::try_from(MAX_RESPONSE_SIZE + 1).unwrap();
     holder.0.write_all(&oversized.to_be_bytes()).await.unwrap();
     let frame = encode_frame(&request(), MAX_REQUEST_SIZE).expect("encode request");
-    let answer = exchange_header(&mut asker, &frame).await;
+    let answer = exchange(&mut asker, &frame, MAX_RESPONSE_SIZE).await;
     assert_eq!(answer, Err("shard frame exceeds maximum size".to_string()));
 }
 
@@ -168,8 +193,8 @@ async fn oversized_answer_refused() {
 async fn silent_holder_fails() {
     let (mut asker, _holder) = stream_pair();
     let frame = encode_frame(&request(), MAX_REQUEST_SIZE).expect("encode request");
-    let answer = exchange_header(&mut asker, &frame).await;
-    let timed_out = "timed out reading shard manifest header".to_string();
+    let answer = exchange(&mut asker, &frame, MAX_RESPONSE_SIZE).await;
+    let timed_out = "timed out reading the answer of a shard holder".to_string();
     assert_eq!(answer, Err(timed_out));
 }
 

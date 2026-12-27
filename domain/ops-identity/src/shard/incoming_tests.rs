@@ -7,6 +7,7 @@ use aruna_core::calls::ChildOutcome;
 use aruna_core::document::{
     DocumentSyncRevision, DocumentTarget, ShardManifestEntry, manifest_entry_digest,
 };
+use aruna_core::structs::identity::node_layout::MigratedValue;
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use ulid::Ulid;
 
@@ -77,10 +78,36 @@ fn unknown_peer_rejected() {
 #[test]
 fn assembly_failure_rejected() {
     let mut operation = asked(node(2));
-    operation.assembling = true;
+    operation.step = ServeStep::Assemble;
     let failed = Err::<ShardManifest, _>(ManifestError("scan failed".to_string()));
     let turn = operation.next(IoResult::Child(ChildOutcome::new(failed)));
     assert_eq!(rejected(turn), "scan failed");
+}
+
+// The part of a migrated node holds sealed secrets, so only a server of the realm gets a page of it.
+#[test]
+fn servers_get_pages() {
+    let asked = ShardTransportMessage::MigratedPage {
+        realm_id: realm(),
+        value: MigratedValue::Part,
+        index: 3,
+    };
+    let mut config = RealmConfigDocument::new(realm(), Vec::new(), 2);
+    config.ensure_node(node(1), RealmNodeKind::Server);
+    config.ensure_node(node(2), RealmNodeKind::Server);
+    let serve = |peer| {
+        let mut serve = ServeManifestOperation::new((node(1), realm()), peer, asked.clone());
+        serve.first().unwrap();
+        let turn = serve.next(config_answer(config.clone()));
+        (serve, turn)
+    };
+    assert!(rejected(serve(node(3)).1).contains("not a sync-eligible"));
+    let (mut served, turn) = serve(node(2));
+    let row = Key::from(&MigratedValue::Part.row(3)[..]);
+    let read = IoCall::Read(vec![(NODE_STATE_KEYSPACE, row)]);
+    assert_eq!(turn, Ok(Next::Call(read)));
+    let turn = served.next(IoResult::Values(vec![None]));
+    assert_eq!(turn, Ok(Next::Done(ManifestAnswer::MigratedPage(None))));
 }
 
 fn holder_config() -> RealmConfigDocument {
