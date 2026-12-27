@@ -372,6 +372,7 @@ async fn stage_failure_releases() {
             ("DATABASE_DIR".to_string(), path.clone()),
             ("ARUNA_DATABASE".to_string(), named_database()),
             ("SOCKET_ADDRESS".to_string(), "127.0.0.1:0".to_string()),
+            ("OPS_SOCKET_ADDRESS".to_string(), "127.0.0.1:0".to_string()),
             ("P2P_SOCKET_ADDRESS".to_string(), "127.0.0.1:0".to_string()),
             ("S3_HOST".to_string(), "127.0.0.1:0".to_string()),
             ("S3_ADDRESS".to_string(), "127.0.0.1:0".to_string()),
