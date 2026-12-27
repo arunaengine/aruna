@@ -902,6 +902,9 @@ impl Turnovers {
     fn config(&self) -> RealmConfigDocument {
         let mut config = RealmConfigDocument::new(realm_id(), Vec::new(), 3);
         overlay_placement(&mut config, &self.state, self.now_ms);
+        for seed in 1..=6 {
+            config.ensure_node(node(seed), RealmNodeKind::Server);
+        }
         config
     }
 
