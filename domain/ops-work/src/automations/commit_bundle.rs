@@ -469,7 +469,9 @@ pub(crate) fn map_catalog(error: CatalogError) -> AutomationError {
         CatalogError::Invalid(message) | CatalogError::Unsupported(message) => {
             AutomationError::Invalid(message)
         }
-        CatalogError::Conflict(message) => AutomationError::Conflict(message),
+        CatalogError::Conflict(message) | CatalogError::StorageRules(message) => {
+            AutomationError::Conflict(message)
+        }
         CatalogError::Capacity(message) => AutomationError::Capacity(message),
         CatalogError::Unavailable(message) => AutomationError::Unavailable(message),
         CatalogError::Coordinator(WorkflowError::Refused(reason)) => {

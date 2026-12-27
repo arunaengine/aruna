@@ -890,6 +890,91 @@ async fn captures_without_workspace() {
     );
 }
 
+// The files of a workflow task carry the storage rules its run held when it was sent, in a bucket
+// as in the run area of the node that runs it, which knows nothing else of the run.
+#[tokio::test]
+async fn keeps_run_rules() {
+    use aruna_core::keyspaces::{NODE_SUBJECT_KEYSPACE, POLICY_CACHE_KEYSPACE};
+    use aruna_core::structs::execution::job::input::{
+        WORKFLOW_RULES_TAG, WORKFLOW_RUN_TAG, encode_workflow_rules,
+    };
+    use aruna_core::structs::placement::node_subject::{NODE_SUBJECT_KEY, NodeSubjectRecord};
+    use aruna_ops_identity::placement::policy::cache::{PolicyCacheEntry, cache_key};
+    use aruna_ops_identity::tests::policy::{residency, signed_document, subject};
+
+    let harness = setup().await;
+    seed_auth(&harness).await;
+    create_bucket(&harness, RESULTS).await;
+    let policy = residency(41, "giessen");
+    let rule = policy.policy_ref();
+    let known = PolicyCacheEntry::verified(&signed_document(harness.realm_id, &policy, 1), 0);
+    let place = NodeSubjectRecord::seed(subject(harness.node_id, "giessen")).unwrap();
+    for (key_space, key, value) in [
+        (
+            NODE_SUBJECT_KEYSPACE,
+            NODE_SUBJECT_KEY.to_vec().into(),
+            place.to_bytes().unwrap(),
+        ),
+        (
+            POLICY_CACHE_KEYSPACE,
+            cache_key(&rule),
+            known.to_bytes().unwrap(),
+        ),
+    ] {
+        let write = StorageEffect::Write {
+            key_space,
+            key,
+            value: value.into(),
+            txn_id: None,
+        };
+        harness
+            .driver
+            .storage_handle
+            .send_storage_effect(write)
+            .await;
+    }
+    let bucket = OutputDestination::S3 {
+        bucket: RESULTS.to_string(),
+        key: "task.txt".to_string(),
+    };
+    let area = OutputDestination::RunArea {
+        prefix: "run/tasks/one/work".to_string(),
+    };
+    for destination in [bucket, area] {
+        let shared = matches!(destination, OutputDestination::S3 { .. });
+        let mut spec = execution_spec(harness.group_id);
+        let run = Ulid::from_bytes([9; 16]).to_string();
+        spec.tags.insert(WORKFLOW_RUN_TAG.to_string(), run);
+        let rules = encode_workflow_rules(&[rule]).unwrap();
+        spec.tags.insert(WORKFLOW_RULES_TAG.to_string(), rules);
+        spec.file_outputs.push(OutputSelection {
+            container_path: OUTPUT_PATH.to_string(),
+            path_prefix: None,
+            destination_node_id: shared.then_some(harness.node_id),
+            destination,
+            name: None,
+            description: None,
+        });
+        let (record, control) = seed_execution(&harness, spec.clone()).await;
+        let fence = FenceContext {
+            attempt: AttemptRef::new(record.job_id.to_string().to_lowercase(), 1),
+            attempt_epoch: control.attempt_epoch,
+            controller_generation: 1,
+        };
+        let backend: Arc<dyn ExecutorBackend> = Arc::new(StubBackend::default());
+        let place = (harness.node_id, &CancellationToken::new());
+        let outputs = capture_outputs(&harness.driver, &backend, &fence, &spec, &record, place);
+        let output = outputs.await.unwrap().remove(0);
+        let head = HeadObjectOperation::new(HeadObjectInput {
+            bucket: output.bucket,
+            key: output.key,
+            version_id: Some(output.version_id),
+        });
+        let head = drive(head, &harness.driver).await.unwrap();
+        assert_eq!(head.source_policies, vec![rule], "in a bucket: {shared}");
+    }
+}
+
 /// Reports every timer key the scheduler fires.
 struct Fired(tokio::sync::mpsc::UnboundedSender<TaskKey>);
 

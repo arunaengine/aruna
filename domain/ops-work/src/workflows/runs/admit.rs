@@ -31,7 +31,8 @@ use aruna_core::structs::execution::workflow_run::{
 use aruna_core::structs::identity::auth::{AuthContext, Permission, SessionRef};
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
-use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
+use aruna_core::structs::placement::policy::PlacementPolicyRef;
+use aruna_core::structs::storage::blob::{BucketInfo, VersionKey, object_permission_path};
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::table_bucket::TableBucket;
 use aruna_core::types::{GroupId, Key};
@@ -50,7 +51,8 @@ use byteview::ByteView;
 use serde_json::Value;
 use ulid::Ulid;
 
-use super::data::ObjectAccessOperation;
+use super::data::{ObjectAccessOperation, address_on};
+use super::rules::{RESUMED_FILE, StartRulesOperation, bucket_name, rules_answer};
 use super::run::merge_run_inputs;
 use super::{RunChange, change_call, changed, events};
 use crate::jobs::lifecycle::remote_inputs::{RemoteInputsOperation, ResolveCaller};
@@ -157,6 +159,8 @@ pub struct Lineage {
     pub protected: bool,
     /// Resolved `(tool_id, version)` pairs inherited by a resumed composed run.
     pub used_tools: Vec<(String, String)>,
+    /// The storage rules of the resumed run, whose files the new one goes on with.
+    pub storage_rules: Vec<PlacementPolicyRef>,
 }
 
 /// A run the caller started, and whether this request created it.
@@ -192,6 +196,10 @@ pub struct StartRunOperation {
     pub(super) remote: BTreeMap<NodeId, Vec<(PinnedInput, InputSelection)>>,
     asked: Vec<PinnedInput>,
     pub(super) captured: Vec<PrecapturedInput>,
+    /// The storage rules of the output bucket.
+    output_rules: Vec<PlacementPolicyRef>,
+    /// The storage rules of the files the run gets, and of the output bucket.
+    storage_rules: Vec<PlacementPolicyRef>,
     ids: IdMint,
     now_ms: u64,
     step: AdmitStep,
@@ -249,6 +257,8 @@ impl StartRunOperation {
             remote: BTreeMap::new(),
             asked: Vec::new(),
             captured: Vec::new(),
+            output_rules: Vec::new(),
+            storage_rules: Vec::new(),
             ids: IdMint::default(),
             now_ms: 0,
             step: AdmitStep::Group,
@@ -458,7 +468,7 @@ impl Operation for StartRunOperation {
             AdmitStep::DirList { view, scan } => self.queue_listed(view, *scan, result),
             AdmitStep::DirAuth { view, scan } => self.check_entry(view, *scan, result),
             AdmitStep::Owner(view) => {
-                require_owner(result)?;
+                self.output_rules = require_owner(result)?.placement_policies;
                 self.next_input(*view)
             }
             AdmitStep::Output(view) => {
@@ -479,6 +489,14 @@ impl Operation for StartRunOperation {
                 protected,
                 local_only,
             } => self.capture_remote(view, protected, local_only, result),
+            AdmitStep::Rules {
+                view,
+                protected,
+                local_only,
+            } => {
+                self.storage_rules = rules_answer(result)?;
+                self.record(*view, protected, local_only)
+            }
             AdmitStep::Record => {
                 let admitted = result.child::<AdmittedRun, CatalogError>()??;
                 match admitted.created {
@@ -523,6 +541,7 @@ impl Operation for StartRunOperation {
                 | CatalogError::Conflict(_)
                 | CatalogError::Capacity(_)
                 | CatalogError::TableBucket(_)
+                | CatalogError::StorageRules(_)
         )
     }
 }
@@ -1172,6 +1191,7 @@ impl StartRunOperation {
             automation: self.automation.clone(),
             applet: self.applet.clone(),
             session: self.auth.session.as_ref().map(SessionRef::id_and_kind),
+            storage_rules: std::mem::take(&mut self.storage_rules),
         };
         let key = request.idempotency_key.as_ref().map(|key| {
             let row = self.key_row(key);
@@ -1184,7 +1204,7 @@ impl StartRunOperation {
 
     fn next_remote(&mut self, view: VersionView, protected: bool, local_only: bool) -> AdmitNext {
         let Some((node, pairs)) = self.remote.pop_first() else {
-            return self.record(view, protected, local_only);
+            return self.check_rules(view, protected, local_only);
         };
         let (pins, inputs): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
         self.asked = pins;
@@ -1248,6 +1268,74 @@ impl StartRunOperation {
             Err(other) => return Err(CatalogError::Storage(other.to_string())),
         }
         self.next_remote(*view, protected, local_only)
+    }
+
+    /// Checks the storage rules of the files the run gets, the rules of a resumed run and those
+    /// of the output bucket against this node, before anything of the run is stored.
+    fn check_rules(&mut self, view: VersionView, protected: bool, local_only: bool) -> AdmitNext {
+        let local = self.node.0;
+        let earlier = self.lineage.storage_rules.clone();
+        let mut carriers = vec![(RESUMED_FILE.to_owned(), earlier)];
+        let mut files = Vec::new();
+        for (node, file) in self.taken_files()? {
+            let captured = (self.captured.iter()).find(|entry| {
+                entry.pin_node_id == node
+                    && entry.pin_bucket == file.bucket
+                    && entry.pin_key == file.key
+                    && entry.pin_version_id == file.version_id
+            });
+            if let Some(entry) = captured {
+                let name = address_on(&file.bucket, &file.key, None, node);
+                carriers.push((format!("the file {name}"), entry.captured.policies.clone()));
+            } else if node == local {
+                files.push(file);
+            }
+        }
+        let output = self.request.output.as_ref();
+        let name = bucket_name(output.map_or("", |output| &output.bucket));
+        let output = (self.request.group_id, (name, self.output_rules.clone()));
+        let check =
+            StartRulesOperation::new(&self.auth, self.node, output, carriers).with_files(files);
+        if check.is_empty() {
+            return self.record(view, protected, local_only);
+        }
+        self.step = AdmitStep::Rules {
+            view: Box::new(view),
+            protected,
+            local_only,
+        };
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    /// The exact files the run really gets, with the node that holds each: a pin replaces the
+    /// address of its input, and a folder stands for the files captured below it.
+    fn taken_files(&self) -> Result<Vec<(NodeId, VersionKey)>, CatalogError> {
+        let local = self.node.0;
+        let (values, inputs) = (self.resolved_values.to_string(), &self.request.inputs_json);
+        let merged = merge_run_inputs(local, &values, inputs.as_deref())?;
+        let mut refs = Vec::new();
+        value_refs(&merged, &mut refs).map_err(CatalogError::Invalid)?;
+        let mut files = Vec::new();
+        for (bucket, key, version, node) in refs {
+            let node = node.unwrap_or(local);
+            if let Some(version) = version {
+                files.push((node, VersionKey::new(bucket, key, version)));
+                continue;
+            }
+            let folder = match key.is_empty() || key.ends_with('/') {
+                true => key.clone(),
+                false => format!("{key}/"),
+            };
+            let below = self.directory_pins.iter().filter(|pin| {
+                pin.source_node_id.unwrap_or(local) == node
+                    && pin.bucket == bucket
+                    && (pin.key == key || pin.key.starts_with(&folder))
+            });
+            files.extend(
+                below.map(|pin| (node, VersionKey::new(&bucket, &pin.key, pin.version_id))),
+            );
+        }
+        Ok(files)
     }
 
     pub(super) fn queue_remote(
@@ -1494,6 +1582,11 @@ enum AdmitStep {
         protected: bool,
         local_only: bool,
     },
+    Rules {
+        view: Box<VersionView>,
+        protected: bool,
+        local_only: bool,
+    },
     Record,
     Reconcile,
     Replayed,
@@ -1602,9 +1695,9 @@ fn require_bucket(result: IoResult, missing: &str) -> Result<(), CatalogError> {
 }
 
 /// The owner answer of the output bucket; one of another group is refused as a missing one.
-fn require_owner(result: IoResult) -> Result<(), CatalogError> {
+fn require_owner(result: IoResult) -> Result<BucketInfo, CatalogError> {
     match result.child::<BucketInfo, OutputAccessError>()? {
-        Ok(_) => Ok(()),
+        Ok(info) => Ok(info),
         Err(OutputAccessError::NotFound(_)) => Err(CatalogError::Invalid(MISSING_OUTPUT.into())),
         Err(OutputAccessError::Io(error)) => Err(CatalogError::Io(error)),
         Err(error) => Err(CatalogError::Storage(error.to_string())),

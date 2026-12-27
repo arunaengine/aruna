@@ -337,6 +337,7 @@ pub async fn list_runs(
   that version; nothing is fetched from it.
 - `workflow_params` are the run's values. `workflow_engine_parameters` carries `group_id`,
   `output`, `inputs`, `placement` and `provenance` as `POST /compute/workflow-runs` takes them.
+- The files of the run take over the storage rules of all files it reads, as described there.
 - `workflow_type`, `workflow_type_version` and `tags` are accepted and not checked; the
   registered version decides the language.
 
@@ -344,7 +345,8 @@ pub async fn list_runs(
 - 400 for a `workflow_url` that names no version, a `workflow_attachment`, a missing `group_id`,
   or any request `POST /compute/workflow-runs` refuses with 400.
 - 403 and 404 as for `POST /compute/workflow-runs`.
-- 409 when the output is a table bucket of the group.
+- 409 when the output is a table bucket of the group, or when the storage rules of the inputs do
+  not fit, as for `POST /compute/workflow-runs`.
 - 503 when this realm server holds no job family shard, so it cannot admit the run's tasks."#,
     request_body(content = WesRunRequest, description = "The run request, as form fields or as one JSON object", example = json!({
         "workflow_url": "01K8W1B3D5F7H9KMQ1S3V5X7Z2/versions/1",
@@ -366,7 +368,7 @@ pub async fn list_runs(
         (status = 404, description = "The group or version is not visible", body = WesErrorBody, example = json!({
             "msg": "Not found", "status_code": 404
         })),
-        (status = 409, description = "The output is a table bucket", body = WesErrorBody, example = json!({
+        (status = 409, description = "The output is a table bucket, or the storage rules of the inputs do not fit", body = WesErrorBody, example = json!({
             "msg": "results is a table bucket; its tables change through the Iceberg catalog",
             "status_code": 409
         })),

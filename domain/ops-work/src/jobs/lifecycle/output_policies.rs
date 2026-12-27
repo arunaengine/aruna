@@ -8,7 +8,9 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::job_request;
 use aruna_core::operation::Operation;
-use aruna_core::structs::execution::job::input::{ExecutionSpec, OutputDestination};
+use aruna_core::structs::execution::job::input::{
+    ExecutionSpec, OutputDestination, parse_workflow_rules,
+};
 use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::blob::BucketInfo;
@@ -16,9 +18,10 @@ use aruna_core::types::GroupId;
 
 use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
 use aruna_core::job_request::SubmitJobError;
+use aruna_ops_identity::placement::policy::gate::union_refs;
 
-/// The placement refs of every bucket the run writes into; all live on the ingress node and in
-/// the execution's group, and the writer may write each of them.
+/// The placement refs of the workflow run and of every bucket the job writes into; all buckets
+/// live on the ingress node and in the execution's group, and the writer may write each of them.
 #[derive(Debug, PartialEq)]
 pub(super) struct OutputPoliciesOperation {
     group_id: GroupId,
@@ -29,6 +32,8 @@ pub(super) struct OutputPoliciesOperation {
     buckets: Vec<String>,
     policies: Vec<PlacementPolicyRef>,
     misplaced: bool,
+    /// The refs of the workflow run could not be read.
+    malformed: bool,
 }
 
 type OutputsNext = Result<Next<Vec<PlacementPolicyRef>>, SubmitJobError>;
@@ -52,21 +57,21 @@ impl OutputPoliciesOperation {
         {
             buckets.insert(bucket);
         }
+        let rules = parse_workflow_rules(&spec.tags);
         Self {
             group_id: spec.group_id,
             local,
             writer,
             buckets: buckets.into_iter().rev().collect(),
-            policies: Vec::new(),
+            malformed: rules.is_err(),
+            policies: rules.unwrap_or_default(),
             misplaced,
         }
     }
 
     fn ask(&mut self) -> OutputsNext {
         let Some(bucket) = self.buckets.pop() else {
-            let policies = PlacementPolicyRef::canonical_set(&self.policies)
-                .map_err(|error| SubmitJobError::InvalidWorkspace(error.to_string()))?;
-            return Ok(Next::Done(policies));
+            return Ok(Next::Done(std::mem::take(&mut self.policies)));
         };
         let scope = (self.group_id, self.local);
         let check = OutputAccessOperation::new(self.writer.clone(), scope, &bucket);
@@ -84,12 +89,18 @@ impl Operation for OutputPoliciesOperation {
                 "output destination endpoint is invalid".to_string(),
             ));
         }
+        if self.malformed {
+            return Err(SubmitJobError::InvalidWorkspace(
+                "the storage rules of the workflow run are malformed".to_string(),
+            ));
+        }
         self.ask()
     }
 
     fn next(&mut self, result: IoResult) -> OutputsNext {
         let info = result.child::<BucketInfo, OutputAccessError>()??;
-        self.policies.extend(info.placement_policies);
+        self.policies = union_refs(&self.policies, &info.placement_policies)
+            .map_err(|error| SubmitJobError::InvalidWorkspace(error.to_string()))?;
         self.ask()
     }
 }
@@ -172,6 +183,39 @@ mod tests {
         let mut elsewhere = OutputPoliciesOperation::new(&spec, node(2), writer());
         assert!(matches!(
             elsewhere.first(),
+            Err(SubmitJobError::InvalidWorkspace(_))
+        ));
+    }
+
+    // The rules of the workflow run count beside those of each bucket, so no node is planned that
+    // they leave out; a tag that holds no rules refuses the job.
+    #[test]
+    fn starts_with_rules() {
+        use aruna_core::structs::execution::job::input::{
+            WORKFLOW_RULES_TAG, encode_workflow_rules,
+        };
+
+        let rule = |seed: u8| PlacementPolicyRef {
+            policy_id: ulid::Ulid::from_bytes([seed; 16]),
+            digest: [seed; 32],
+        };
+        let mut spec = spec(&["a"], node(1));
+        let run = encode_workflow_rules(&[rule(2)]).unwrap();
+        spec.tags.insert(WORKFLOW_RULES_TAG.to_string(), run);
+        let mut operation = OutputPoliciesOperation::new(&spec, node(1), writer());
+        operation.first().expect("bucket check");
+        let mut info = bucket(spec.group_id).unwrap();
+        info.placement_policies = vec![rule(1)];
+        assert_eq!(
+            operation.next(answer(Ok(info))),
+            Ok(Next::Done(vec![rule(1), rule(2)]))
+        );
+
+        let broken = "no list".to_string();
+        spec.tags.insert(WORKFLOW_RULES_TAG.to_string(), broken);
+        let mut operation = OutputPoliciesOperation::new(&spec, node(1), writer());
+        assert!(matches!(
+            operation.first(),
             Err(SubmitJobError::InvalidWorkspace(_))
         ));
     }

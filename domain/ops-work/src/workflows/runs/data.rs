@@ -53,6 +53,7 @@ use bytes::Bytes;
 use ulid::Ulid;
 
 use super::remote::{self, RemoteReadOperation};
+use super::rules::{AddRulesOperation, rules_answer};
 use super::{RunChange, changed, creator_auth, start_call};
 use crate::jobs::copy::source_length;
 use crate::workflows::CatalogError;
@@ -448,6 +449,7 @@ enum ReadStep {
     List(Target, Box<BucketInfo>),
     Filter(Box<ListState>),
     Get(Target),
+    Rules(Box<GetObjectResult>),
     Collect(Box<GetObjectResult>),
     Remote,
 }
@@ -593,6 +595,10 @@ impl Operation for ReadDataOperation {
             ReadStep::List(target, info) => self.listed(target, *info, false, result),
             ReadStep::Filter(state) => self.filtered(*state, result),
             ReadStep::Get(target) => self.got(target, result),
+            ReadStep::Rules(object) => {
+                rules_answer(result)?;
+                self.collect(object)
+            }
             ReadStep::Collect(object) => self.collected(*object, result),
             ReadStep::Remote => Ok(Next::Done(result.child::<HostRpcResult, CatalogError>()??)),
         }
@@ -944,7 +950,20 @@ impl ReadDataOperation {
             }
             Err(error) => return Err(CatalogError::Storage(error.to_string())),
         };
-        let mut object = Box::new(object);
+        // The run holds the storage rules of the file before it sees any of its content.
+        let name = format!("the file {}", self.call.address());
+        let file = (name, object.source_policies.clone());
+        let object = Box::new(object);
+        match AddRulesOperation::before(&self.run, vec![file]) {
+            Some(add) => {
+                self.step = Some(ReadStep::Rules(object));
+                Ok(Next::Call(add))
+            }
+            None => self.collect(object),
+        }
+    }
+
+    fn collect(&mut self, mut object: Box<GetObjectResult>) -> ReadNext {
         let stream = std::mem::replace(&mut object.blob, BackendStream::empty());
         let collect = JobEffect::CollectUpTo {
             stream,
@@ -1088,7 +1107,7 @@ pub struct WriteObjectOperation {
         BackendStream<Result<Bytes, aruna_core::stream::StreamError>>,
         u64,
     )>,
-    /// The placement policies of the copied source, which the copy keeps.
+    /// The placement policies of the copied source, then all that the run holds with them.
     policies: Vec<PlacementPolicyRef>,
     ids: IdMint,
     now_ms: u64,
@@ -1107,27 +1126,21 @@ enum WriteStep {
     Config(Box<BucketInfo>),
     Routing(Box<BucketInfo>, Option<u64>),
     Gate(Box<(BucketInfo, Option<u64>, RoutingSnapshot)>),
-    Read(
-        Box<(
-            BucketInfo,
-            Option<u64>,
-            RoutingSnapshot,
-            Option<GateContext>,
-        )>,
-    ),
+    Read(Box<PutParts>),
+    /// The storage rules of the run, joined by those of a copied source.
+    Rules(Box<PutParts>),
     Put,
     Record(Box<UploadReceipt>),
     /// A copy whose source another node holds is read through that node.
-    Remote(
-        Box<(
-            BucketInfo,
-            Option<u64>,
-            RoutingSnapshot,
-            Option<GateContext>,
-        )>,
-    ),
+    Remote(Box<PutParts>),
 }
 
+type PutParts = (
+    BucketInfo,
+    Option<u64>,
+    RoutingSnapshot,
+    Option<GateContext>,
+);
 type WriteNext = Result<Next<HostRpcResult>, CatalogError>;
 
 impl Operation for WriteObjectOperation {
@@ -1279,7 +1292,7 @@ impl Operation for WriteObjectOperation {
                 let gate = result.child::<Option<GateContext>, GateContextError>()?;
                 let gate = gate.map_err(|error| CatalogError::Storage(error.to_string()))?;
                 let Some(WriteBody::Copy(source)) = &self.body else {
-                    return self.put((info, ceiling, routing, gate));
+                    return self.read_rules((info, ceiling, routing, gate));
                 };
                 if let Some(node) = source.remote(self.node_id) {
                     let Some(read) = remote::read_call(&self.run, source, node, (false, None))
@@ -1322,9 +1335,16 @@ impl Operation for WriteObjectOperation {
                 };
                 self.stream = Some((object.blob, object.info.size));
                 self.policies = object.source_policies;
-                self.put(*parts)
+                self.read_rules(*parts)
             }
-            WriteStep::Remote(parts) => match remote::read_answer(result)? {
+            WriteStep::Rules(parts) => match rules_answer(result) {
+                Err(CatalogError::StorageRules(reason)) => Self::failed(denied(reason)),
+                rules => {
+                    self.policies = rules?;
+                    self.put(*parts)
+                }
+            },
+            WriteStep::Remote(parts) => match self.copy_answer(result)? {
                 Ok(BaoReadOutput::Stream {
                     blob,
                     size,
@@ -1333,7 +1353,7 @@ impl Operation for WriteObjectOperation {
                 }) => {
                     self.stream = Some((blob, size));
                     self.policies = policies;
-                    self.put(*parts)
+                    self.read_rules(*parts)
                 }
                 Ok(BaoReadOutput::Metadata { .. } | BaoReadOutput::Authorized) => {
                     Err(IoError::Unfinished.into())
@@ -1466,15 +1486,32 @@ impl WriteObjectOperation {
         Ok(Next::Call(IoCall::child(read)))
     }
 
-    fn put(
-        &mut self,
-        (info, ceiling, routing, gate): (
-            BucketInfo,
-            Option<u64>,
-            RoutingSnapshot,
-            Option<GateContext>,
-        ),
-    ) -> WriteNext {
+    /// The address of the object a copy reads; empty for other bytes.
+    fn source_name(&self) -> String {
+        match &self.body {
+            Some(WriteBody::Copy(source)) => address_of(&source.bucket, &source.key, None),
+            _ => String::new(),
+        }
+    }
+
+    fn copy_answer(
+        &self,
+        result: IoResult,
+    ) -> Result<Result<BaoReadOutput, ContractError>, CatalogError> {
+        remote::file_answer(result, &self.run, &self.source_name())
+    }
+
+    /// Adds the rules of a copied source to the run and reads all the run holds, which every
+    /// file it writes takes over.
+    fn read_rules(&mut self, parts: PutParts) -> WriteNext {
+        let name = format!("the file {}", self.source_name());
+        let file = (name, std::mem::take(&mut self.policies));
+        self.step = WriteStep::Rules(Box::new(parts));
+        let read = AddRulesOperation::new(&self.run, vec![file]);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
+    fn put(&mut self, (info, ceiling, routing, gate): PutParts) -> WriteNext {
         let (body, length) = match self.body.take().ok_or(IoError::Unfinished)? {
             WriteBody::Bytes(bytes) => {
                 let length = bytes.len() as u64;

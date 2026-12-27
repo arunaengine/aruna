@@ -1659,6 +1659,7 @@ pub(super) fn sample_run() -> WorkflowRunRecord {
         automation: None,
         applet: None,
         session: None,
+        storage_rules: Vec::new(),
     }
 }
 
@@ -2533,7 +2534,7 @@ pub(super) async fn seed_object(runs: &Runs, bucket: &str, key: &str, version_id
 }
 
 /// One readable object; `link` makes its version a link.
-async fn seed_version(
+pub(super) async fn seed_version(
     runs: &Runs,
     (bucket, key, version_id): (&str, &str, Ulid),
     link: Option<aruna_core::structs::execution::staging::VersionSourceBinding>,
@@ -3913,6 +3914,7 @@ fn keeps_empty_link() {
         automation: None,
         applet: None,
         session: None,
+        storage_rules: Vec::new(),
     };
     let info = || BucketInfo {
         group_id: aruna_core::types::GroupId::from_bytes([1; 16]),

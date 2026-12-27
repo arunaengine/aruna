@@ -885,7 +885,54 @@ fn inherits_effective_refs() {
     });
 
     assert_eq!(uncaptured_input(&spec, &record), None);
-    assert_eq!(input_refs(&spec, &record).unwrap(), vec![policy]);
+    assert_eq!(
+        input_refs(&spec, &record.captured_inputs).unwrap(),
+        vec![policy]
+    );
+}
+
+// The files of a job take over the storage rules of its workflow run beside those of its inputs,
+// of which any number may carry the same rule.
+#[test]
+fn joins_run_rules() {
+    use aruna_core::structs::execution::job::input::{WORKFLOW_RULES_TAG, encode_workflow_rules};
+
+    let rule = |seed: u8| PlacementPolicyRef {
+        policy_id: Ulid::from_bytes([seed; 16]),
+        digest: [seed; 32],
+    };
+    let mut spec = spec(Vec::new());
+    let node = iroh::SecretKey::from_bytes(&[3; 32]).public();
+    let mut captured = Vec::new();
+    for index in 0..17 {
+        let input = InputSelection {
+            source: InputSource::S3 {
+                bucket: "data".to_string(),
+                key: format!("{index}.txt"),
+                version_id: None,
+            },
+            source_node_id: None,
+            dest_key: format!("/in/{index}.txt"),
+            mode: InputMode::Mount,
+            container_path: Some(format!("/in/{index}.txt")),
+            name: None,
+            description: None,
+        };
+        let mut file = crate::tests::records::captured_input(&input, node);
+        file.policies = vec![rule(2)];
+        captured.push(file);
+        spec.inputs.push(input);
+    }
+    assert_eq!(input_refs(&spec, &captured).unwrap(), vec![rule(2)]);
+    let run = encode_workflow_rules(&[rule(1)]).unwrap();
+    spec.tags.insert(WORKFLOW_RULES_TAG.to_string(), run);
+    assert_eq!(
+        input_refs(&spec, &captured).unwrap(),
+        vec![rule(1), rule(2)]
+    );
+    spec.tags
+        .insert(WORKFLOW_RULES_TAG.to_string(), "no list".to_string());
+    assert!(input_refs(&spec, &captured).is_err());
 }
 
 #[test]
@@ -914,7 +961,10 @@ fn skips_inline_inputs() {
     );
 
     assert_eq!(uncaptured_input(&spec, &record), None);
-    assert_eq!(input_refs(&spec, &record).unwrap(), Vec::new());
+    assert_eq!(
+        input_refs(&spec, &record.captured_inputs).unwrap(),
+        Vec::new()
+    );
 }
 
 #[test]

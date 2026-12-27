@@ -16,6 +16,7 @@ use crate::structs::execution::job::identity::JobId;
 use crate::structs::execution::job::input::{CapturedInput, InputSelection};
 use crate::structs::identity::auth::{PathRestriction, SessionRef};
 use crate::structs::identity::realm::RealmId;
+use crate::structs::placement::policy::PlacementPolicyRef;
 use crate::types::{GroupId, Key};
 use crate::user::id::UserId;
 
@@ -102,6 +103,10 @@ pub struct WorkflowRunRecord {
     /// writes and submits its tasks with it, as its creator did at the start.
     #[serde(default)]
     pub session: Option<SessionRef>,
+    /// The storage rules of the output bucket and of every file the run has read, which only grow;
+    /// each file the run writes takes them over.
+    #[serde(default)]
+    pub storage_rules: Vec<PlacementPolicyRef>,
 }
 
 impl WorkflowRunRecord {
@@ -355,6 +360,8 @@ pub struct WorkflowCacheRecord {
     /// No network, every input by content and a pinned image.
     pub deterministic: bool,
     pub has_secrets: bool,
+    /// The storage rules the outputs were written with.
+    pub storage_rules: Vec<PlacementPolicyRef>,
 }
 
 /// One object version a run names as its origin.
