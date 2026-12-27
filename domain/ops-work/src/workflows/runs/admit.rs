@@ -52,7 +52,7 @@ use serde_json::Value;
 use ulid::Ulid;
 
 use super::data::{ObjectAccessOperation, address_on};
-use super::rules::{StartRulesOperation, bucket_name, rules_answer};
+use super::rules::{RESUMED_FILE, StartRulesOperation, bucket_name, rules_answer};
 use super::run::merge_run_inputs;
 use super::{RunChange, change_call, changed, events};
 use crate::jobs::lifecycle::remote_inputs::{RemoteInputsOperation, ResolveCaller};
@@ -1274,8 +1274,8 @@ impl StartRunOperation {
     /// of the output bucket against this node, before anything of the run is stored.
     fn check_rules(&mut self, view: VersionView, protected: bool, local_only: bool) -> AdmitNext {
         let local = self.node.0;
-        let earlier = "a file that the resumed run read".to_owned();
-        let mut carriers = vec![(earlier, self.lineage.storage_rules.clone())];
+        let earlier = self.lineage.storage_rules.clone();
+        let mut carriers = vec![(RESUMED_FILE.to_owned(), earlier)];
         let mut files = Vec::new();
         for (node, file) in self.taken_files()? {
             let captured = (self.captured.iter()).find(|entry| {
