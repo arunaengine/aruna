@@ -30,8 +30,51 @@ pub struct CoordinatorRunStore {
     sequence: Mutex<u64>,
     /// Where a file came from, by the path that a task sees or, without a task, of a delivery.
     places: Mutex<HashMap<(Option<u64>, String), String>>,
-    /// The targets of deliveries that replace no file that is there already.
-    kept: Mutex<HashSet<String>>,
+    replaced: Mutex<Replaced>,
+}
+
+/// Which files the deliveries of a run may replace at their targets.
+#[derive(Default)]
+struct Replaced {
+    /// Whether the delivery that counts at a target may replace a file there.
+    targets: HashMap<String, bool>,
+    /// The files of tasks taken from an earlier run. The engine lets these replace nothing, whatever
+    /// the workflow says, so they go like any other file.
+    reused: HashSet<String>,
+}
+
+impl Replaced {
+    /// Notes a change. `false` is for a delivery that the engine names and then leaves out, as a
+    /// file of this run lies at its target, which `there` tells.
+    fn note(&mut self, change: &Change<'_>, there: impl Fn(&Path) -> bool) -> bool {
+        match change {
+            Change::Finished { outcome, .. } if outcome.cached => {
+                let files = outcome.files.iter().map(|file| file.location.clone());
+                self.reused.extend(files);
+            }
+            Change::Delivered {
+                target,
+                location,
+                overwrite,
+            } => {
+                let target = target.trim_end_matches('/');
+                if !overwrite && there(Path::new(target)) {
+                    return false;
+                }
+                let reused = (Path::new(location).ancestors())
+                    .any(|at| at.to_str().is_some_and(|at| self.reused.contains(at)));
+                self.targets.insert(target.to_owned(), *overwrite || reused);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Whether the nearest delivery at or above a path replaces no file.
+    fn keeps(&self, path: &str) -> bool {
+        let mut folders = Path::new(path).ancestors();
+        folders.find_map(|folder| self.targets.get(folder.to_str()?)) == Some(&false)
+    }
 }
 
 impl CoordinatorRunStore {
@@ -41,15 +84,14 @@ impl CoordinatorRunStore {
             rpc,
             sequence: Mutex::new(0),
             places: Mutex::default(),
-            kept: Mutex::default(),
+            replaced: Mutex::default(),
         })
     }
 
     /// Whether the file or folder at a path came from a delivery that replaces no file.
     pub fn keeps(&self, path: &str) -> bool {
-        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        (Path::new(path).ancestors())
-            .any(|folder| folder.to_str().is_some_and(|at| kept.contains(at)))
+        let replaced = self.replaced.lock();
+        replaced.unwrap_or_else(PoisonError::into_inner).keeps(path)
     }
 
     /// The name of the attempt that made the file at a path; `None` when no task made it. uwe
@@ -160,6 +202,11 @@ impl RunStore for CoordinatorRunStore {
 
     fn apply(&self, run: &str, change: Change<'_>) -> Result<(), DatabaseError> {
         let mut sequence = self.sequence.lock().unwrap_or_else(PoisonError::into_inner);
+        let replaced = self.replaced.lock();
+        let there = |target: &Path| target.symlink_metadata().is_ok();
+        if !(replaced.unwrap_or_else(PoisonError::into_inner)).note(&change, there) {
+            return Ok(());
+        }
         let logged = LoggedChange::of(&change);
         let time = now();
         let change_json = timed(serde_json::to_value(&logged)?, time);
@@ -178,17 +225,9 @@ impl RunStore for CoordinatorRunStore {
                 ((Some(task.id.0), path), input.source.clone())
             })),
             Change::Delivered {
-                target,
-                location,
-                overwrite,
+                target, location, ..
             } => {
                 places.insert((None, (*target).to_owned()), (*location).to_owned());
-                let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-                let target = target.trim_end_matches('/').to_owned();
-                match overwrite {
-                    true => kept.remove(&target),
-                    false => kept.insert(target),
-                };
             }
             _ => {}
         }
@@ -383,3 +422,63 @@ reader!(ReportReader, this => this.store, |read: LogRead| {
         })
     })
 });
+
+#[cfg(test)]
+mod tests {
+    use workflow_graph::{Outcome, OutputFile};
+
+    use super::*;
+
+    /// Notes a delivery to a place where a file of the run lies already or not.
+    fn deliver(rules: &mut Replaced, (target, there): (&str, bool), overwrite: bool) -> bool {
+        let location = &format!("/runs/1{target}");
+        let change = Change::Delivered {
+            target,
+            location,
+            overwrite,
+        };
+        rules.note(&change, |_| there)
+    }
+
+    // The delivery that the engine really makes decides, and for a file inside a folder the nearest.
+    #[test]
+    fn nearest_delivery_decides() {
+        let mut rules = Replaced::default();
+        assert!(deliver(&mut rules, ("/out/new", false), true));
+        // The file of the first delivery stays, so the second one is none.
+        assert!(!deliver(&mut rules, ("/out/new/a.txt", true), false));
+        assert!(!rules.keeps("/out/new/a.txt"));
+
+        assert!(deliver(&mut rules, ("/out/kept/", false), false));
+        assert!(rules.keeps("/out/kept/b.txt"));
+        assert!(deliver(&mut rules, ("/out/kept/b.txt", true), true));
+        assert!(!rules.keeps("/out/kept/b.txt"));
+        assert!(rules.keeps("/out/kept/c.txt"));
+        assert!(!rules.keeps("/elsewhere"));
+    }
+
+    // For a result of an earlier run the engine says `false` by itself. It must not keep the older
+    // file of another run in the bucket.
+    #[test]
+    fn reused_results_replace() {
+        let mut rules = Replaced::default();
+        let outcome = Outcome {
+            cached: true,
+            files: vec![OutputFile {
+                location: "/runs/1/old".into(),
+                ..OutputFile::default()
+            }],
+            ..Outcome::default()
+        };
+        let finished = Change::Finished {
+            outcome: &outcome,
+            attempt: 1,
+            retried: false,
+        };
+        rules.note(&finished, |_| false);
+        assert!(deliver(&mut rules, ("/old/a.txt", false), false));
+        assert!(!rules.keeps("/old/a.txt"));
+        assert!(deliver(&mut rules, ("/new/b.txt", false), false));
+        assert!(rules.keeps("/new/b.txt"));
+    }
+}
