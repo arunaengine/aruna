@@ -375,7 +375,7 @@ impl UnifyJobOperation {
                 cursor: job.cursor.clone(),
                 ..JobStep::default()
             },
-            walk: KeyWalk::new(bucket, job.cursor.as_deref()),
+            walk: KeyWalk::new(bucket, job.cursor.as_deref()).capped(JOB_SCAN),
             found: VecDeque::new(),
             unified: 0,
         }
@@ -401,6 +401,11 @@ impl UnifyJobOperation {
                 }
                 WalkStep::Key(key, versions) => {
                     if !key.starts_with(&self.prefix) {
+                        self.progress.cursor = Some(key);
+                        continue;
+                    }
+                    if self.walk.cut {
+                        self.progress.skipped += 1;
                         self.progress.cursor = Some(key);
                         continue;
                     }

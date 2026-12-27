@@ -10,6 +10,7 @@ use thiserror::Error;
 use ulid::Ulid;
 
 use crate::federation::{FederationError, Signable, Signed};
+use crate::handoff::HANDOFF_SKEW_SECS;
 use crate::structs::identity::auth::{AuthContext, SessionKind};
 use crate::structs::identity::realm::RealmId;
 use crate::user::id::UserId;
@@ -95,7 +96,7 @@ pub fn check_confirmation(
     let lifetime = payload.expires_at.checked_sub(payload.issued_at);
     if !lifetime.is_some_and(|secs| secs > 0 && secs <= MAX_LINK_SECS)
         || now >= payload.expires_at
-        || payload.issued_at > now
+        || payload.issued_at > now.saturating_add(HANDOFF_SKEW_SECS)
     {
         return Err(LinkError::BadLifetime);
     }
@@ -172,5 +173,33 @@ mod tests {
         assert_eq!(alias_owner(&BTreeSet::new()), None);
         assert_eq!(alias_owner(&BTreeSet::from([first])), Some(first));
         assert_eq!(alias_owner(&BTreeSet::from([first, second])), None);
+    }
+
+    #[test]
+    fn accepts_small_skew() {
+        let (realm, capabilities) = signer(9);
+        let local = UserId::new(Ulid::from_bytes([2; 16]), realm);
+        let foreign = UserId::new(Ulid::from_bytes([3; 16]), RealmId::from_bytes([4; 32]));
+        let signed = Signed::sign(
+            LinkConfirmation {
+                realm_id: realm,
+                action: LinkAction::Link,
+                local_user: local,
+                foreign_user: foreign,
+                foreign_issued_at: 90,
+                issued_at: 100,
+                expires_at: 100 + MAX_LINK_SECS,
+                confirmation_id: Ulid::from_bytes([5; 16]),
+            },
+            &capabilities,
+        )
+        .unwrap();
+        assert_eq!(check_confirmation(&signed, &realm, &local, 99), Ok(()));
+        let edge = 100 - HANDOFF_SKEW_SECS;
+        assert_eq!(check_confirmation(&signed, &realm, &local, edge), Ok(()));
+        assert_eq!(
+            check_confirmation(&signed, &realm, &local, edge - 1),
+            Err(LinkError::BadLifetime)
+        );
     }
 }

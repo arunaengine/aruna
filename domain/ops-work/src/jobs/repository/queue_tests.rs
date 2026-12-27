@@ -422,6 +422,11 @@ fn missing_job_fails() {
 fn settled_review_kept() {
     let mut operation = RefreshReviewOperation::new(local_scope(), link());
     assert_eq!(operation.first(), Ok(Next::Done(link())));
+    // A push that runs during a review is answered as it is, without asking the repository.
+    let mut pushing = in_review();
+    pushing.active_job = Some(job_id(1));
+    let mut operation = RefreshReviewOperation::new(local_scope(), pushing.clone());
+    assert_eq!(operation.first(), Ok(Next::Done(pushing)));
 }
 
 fn in_review() -> RepositoryLink {

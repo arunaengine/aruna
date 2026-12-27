@@ -24,6 +24,8 @@ impl KeyOperation {
             return self.fail(AbeError::Scope);
         };
         self.listed.clear();
+        self.pending.clear();
+        self.head_next = None;
         self.scan_heads(start.into(), None)
     }
 
@@ -39,7 +41,7 @@ impl KeyOperation {
         Ok(Next::Call(StagedCall::Outside(scan).into_call()))
     }
 
-    /// Keeps the objects the recipient may read; more than one grant may name is refused.
+    /// Keeps readable heads on this page and looks up their envelopes before counting them.
     pub(super) fn heads_read(&mut self, (values, next): PageRows) -> KeyTurn {
         let mut heads = Vec::new();
         for (row, value) in values {
@@ -54,36 +56,40 @@ impl KeyOperation {
             Ok(readable) => readable,
             Err(error) => return self.fail(error),
         };
-        let readable = heads.into_iter().zip(readable);
-        self.listed
-            .extend(readable.filter_map(|(head, ok)| ok.then_some(head)));
-        if self.listed.len() > MAX_WRITES {
-            return self.fail(KeyError::Bound(self.listed.len() - MAX_WRITES));
+        self.head_next = next;
+        self.pending = (heads.into_iter().zip(readable))
+            .filter_map(|(head, ok)| ok.then_some(head))
+            .collect();
+        if self.pending.is_empty() {
+            return self.next_heads();
         }
-        // Files that the recipient may not read can fill a whole page.
-        if next.is_some() {
-            return self.scan_heads(self.heads.clone(), next);
-        }
-        let heads = std::mem::take(&mut self.listed);
         let mut reads = Vec::new();
-        for (key, version) in &heads {
+        for (key, version) in &self.pending {
             match VersionKey::new(&self.bucket, key, *version).to_bytes() {
                 Ok(row) => reads.push((ABE_VERSION_KEYSPACE, row.into())),
                 Err(_) => return self.fail(KeyError::Storage),
             }
         }
-        self.listed = heads;
         self.state = State::Writes;
         self.batch(reads)
     }
 
-    /// Replaces each version id with its envelope id; versions without an envelope drop out.
+    /// Keeps only versions with an envelope, then checks the bound before the next head page.
     pub(super) fn writes_read(&mut self, values: Vec<Option<Value>>) -> KeyTurn {
-        let listed = std::mem::take(&mut self.listed);
-        for ((key, _), id) in listed.into_iter().zip(values) {
+        for ((key, _), id) in std::mem::take(&mut self.pending).into_iter().zip(values) {
             if let Some(id) = id.and_then(|id| <[u8; 16]>::try_from(id.as_ref()).ok()) {
                 self.listed.push((key, Ulid::from_bytes(id)));
             }
+        }
+        if self.listed.len() > MAX_WRITES {
+            return self.fail(KeyError::Bound(self.listed.len() - MAX_WRITES));
+        }
+        self.next_heads()
+    }
+
+    fn next_heads(&mut self) -> KeyTurn {
+        if let Some(after) = self.head_next.take() {
+            return self.scan_heads(self.heads.clone(), Some(after));
         }
         let reads = (self.listed.iter())
             .map(|(_, id)| (ABE_ENVELOPE_KEYSPACE, id.to_bytes().to_vec().into()))
@@ -314,7 +320,54 @@ mod tests {
             rows: values,
             next: None,
         });
-        assert_eq!(turn, Err(KeyError::Bound(1)));
+        assert_eq!(read_keys(turn), MAX_WRITES + 1);
+        let ids = (0..=MAX_WRITES)
+            .map(|index| {
+                Some(
+                    Ulid::from_bytes([index as u8 + 1; 16])
+                        .to_bytes()
+                        .to_vec()
+                        .into(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            operation.next(IoResult::Values(ids)),
+            Err(KeyError::Bound(1))
+        );
+    }
+
+    #[test]
+    fn unencrypted_heads_uncounted() {
+        // Deleted and plain files have no ABE version row, so they never fill MAX_WRITES.
+        let mut operation = listing();
+        operation.heads = Key::from(b"bucket".to_vec());
+        let values = (0..=MAX_WRITES)
+            .map(|index| head(&format!("foo/{index}"), index as u8 + 1))
+            .collect();
+        let turn = operation.next(IoResult::Page {
+            rows: values,
+            next: Some(Key::from(b"after".to_vec())),
+        });
+        assert_eq!(read_keys(turn), MAX_WRITES + 1);
+        let first = Ulid::from_bytes([11; 16]);
+        let mut ids = vec![None; MAX_WRITES + 1];
+        ids[0] = Some(first.to_bytes().to_vec().into());
+        let next_page = operation.next(IoResult::Values(ids));
+        assert!(matches!(next_page, Ok(Next::Call(IoCall::Child(_)))));
+        assert_eq!(operation.state, State::Heads);
+
+        let turn = operation.next(IoResult::Page {
+            rows: vec![head("foo/z", 2)],
+            next: None,
+        });
+        assert_eq!(read_keys(turn), 1);
+        let second = Ulid::from_bytes([12; 16]);
+        let envelopes = operation.next(IoResult::Values(vec![Some(
+            second.to_bytes().to_vec().into(),
+        )]));
+        assert_eq!(read_keys(envelopes), 2);
+        assert_eq!(operation.state, State::Envelopes);
     }
 
     #[test]

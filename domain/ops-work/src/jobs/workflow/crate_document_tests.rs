@@ -708,6 +708,61 @@ fn same_bytes_versioned() {
 }
 
 #[test]
+fn repeated_reference_kept() {
+    // The same linked file used as two inputs keeps two distinct file entities in the crate.
+    use aruna_core::structs::storage::origin::SourcePin;
+    let (mut record, mut spec) = execution_record();
+    let mut second = spec.inputs[0].clone();
+    second.dest_key = "inputs/in2.txt".to_string();
+    second.name = Some("Second use".to_string());
+    spec.inputs.push(second);
+    let version_id = Ulid::from_bytes([13; 16]);
+    for destination in ["inputs/in.txt", "inputs/in2.txt"] {
+        record.captured_inputs.push(CapturedInput {
+            destination_key: destination.to_string(),
+            source_node_id: record.owner_node_id,
+            version_id,
+            content: InputContent::Reference {
+                etag: Some("\"v1\"".to_string()),
+                range_bound: true,
+            },
+            bytes: 3,
+            policies: Vec::new(),
+            source_group_id: Ulid::from_bytes([21; 16]),
+            public: false,
+            link: None,
+            source_pin: Some(SourcePin {
+                url: Some("https://example.org/in.txt".to_string()),
+                path: "in.txt".to_string(),
+                source_version: Some("v1".to_string()),
+            }),
+            database: None,
+            releases: Vec::new(),
+            releases_complete: true,
+            grant: None,
+            served_by: None,
+        });
+    }
+    let value = parse(&record, &spec);
+    let graph = value["@graph"].as_array().unwrap();
+    let find = |name: &str| {
+        graph
+            .iter()
+            .find(|entity| entity["name"] == name)
+            .expect("input entity")
+    };
+    let first = find("Input sample");
+    let second = find("Second use");
+    assert_ne!(first["@id"], second["@id"]);
+    assert_eq!(first["contentUrl"], second["contentUrl"]);
+    let action = graph.iter().find(|e| e["@type"] == "CreateAction").unwrap();
+    assert_eq!(action["object"].as_array().unwrap().len(), 2);
+    assert_ne!(action["object"][0]["@id"], action["object"][1]["@id"]);
+    let checked = craqle::validate_rocrate_jsonld(&value.to_string());
+    assert!(checked.is_ok(), "{checked:?}");
+}
+
+#[test]
 fn uncaptured_keeps_location() {
     // An input without a captured version keeps its location as its only `contentUrl`.
     let (record, spec) = execution_record();

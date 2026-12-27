@@ -109,6 +109,57 @@ fn stranger_holds_nothing() {
     );
 }
 
+#[test]
+fn empty_target_leads() {
+    let mut empty = config(&[]);
+    empty
+        .placement_transitions
+        .push(PlacementTransition::new(TransitionPlan {
+            transition_id: Ulid::from_bytes([4; 16]),
+            strategy_id: strategy_id(),
+            buckets: vec![BucketPlan {
+                bucket: 0,
+                old_holders: Vec::new(),
+                target_holders: vec![node(1), node(2)],
+                predecessor_epoch: 1,
+            }],
+            target_map_epoch: 2,
+            limits: Default::default(),
+            created_by: node(1),
+            created_at_ms: 1,
+        }));
+    let first = held_topics(&empty, realm(), node(1), 0);
+    assert_eq!(first.reopen, vec![own_topic()]);
+    assert_eq!(first.leading.len(), 1);
+    assert!(first.joining.is_empty());
+
+    let second = held_topics(&empty, realm(), node(2), 0);
+    assert_eq!(second.reopen, vec![own_topic()]);
+    assert!(second.leading.is_empty());
+    assert_eq!(second.joining.len(), 1);
+
+    let mut moved = config(&[node(3)]);
+    moved
+        .placement_transitions
+        .push(PlacementTransition::new(TransitionPlan {
+            transition_id: Ulid::from_bytes([5; 16]),
+            strategy_id: strategy_id(),
+            buckets: vec![BucketPlan {
+                bucket: 0,
+                old_holders: vec![node(3)],
+                target_holders: vec![node(1)],
+                predecessor_epoch: 1,
+            }],
+            target_map_epoch: 2,
+            limits: Default::default(),
+            created_by: node(3),
+            created_at_ms: 1,
+        }));
+    let target = held_topics(&moved, realm(), node(1), 0);
+    assert!(target.leading.is_empty());
+    assert_eq!(target.joining.len(), 1);
+}
+
 fn holding() -> HeldTopicsOperation {
     let config = Arc::new(config(&[node(1)]));
     let mut operation = HeldTopicsOperation::new(realm(), node(1), config, Arc::default());

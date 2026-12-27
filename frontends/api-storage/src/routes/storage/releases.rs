@@ -415,6 +415,7 @@ pub async fn list_release_files(
     let read = RestRead {
         info: &info,
         key: &params.key,
+        version: Some(version),
         headers: &headers,
         path: &path,
         bearer: bearer.as_ref(),

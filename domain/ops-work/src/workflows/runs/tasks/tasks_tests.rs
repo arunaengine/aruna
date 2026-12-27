@@ -550,6 +550,68 @@ fn lost_control_retries() {
     }
 }
 
+// A storage that does not answer for a while costs no work: the task asks for the files of its
+// ended job again, each time after a longer pause. A file that is lost for good still fails it.
+#[test]
+fn waits_for_files() {
+    use aruna_core::bucket_read::GetBucketError;
+    use aruna_core::errors::StorageError;
+    use aruna_ops_data::s3::object::get::{GetObjectError, GetObjectResult};
+
+    let run = sample_run();
+    for (error, passing) in [
+        (GetObjectError::GetObjectFailed, true),
+        (GetObjectError::StorageError(StorageError::Timeout), true),
+        (GetObjectError::FileChanged, false),
+    ] {
+        let mut read = ControlFilesOperation::new(&run, "results".into(), "control/".into());
+        read.first().unwrap();
+        let bucket = BucketInfo {
+            group_id: run.group_id,
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+            created_by: run.created_by,
+            cors_configuration: None,
+            storage_routing: Vec::new(),
+            placement_policies: Vec::new(),
+            placement_policy_generation: 0,
+            compression: Default::default(),
+            distribution: None,
+        };
+        read.next(child(Ok::<_, GetBucketError>(bucket))).unwrap();
+        let name = format!("{error:?}");
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start_task()));
+        let failed = read.next(child(Err::<GetObjectResult, _>(error)));
+        let failed = failed.expect_err("the exit file is not read");
+        let ran = projection(&Family::new([1; 32]), node(2), Vec::new());
+        for seconds in [4, 8, 16, 32, 60, 60] {
+            let summary = ChildSummary::from_projection(&ran);
+            let job_id = summary.job_id;
+            task.step = TaskStep::Control(Box::new(summary));
+            let failed = CatalogError::clone(&failed);
+            let next = task.next(child(Err::<BTreeMap<String, Vec<u8>>, _>(failed)));
+            if !passing {
+                assert!(next.is_err(), "{name}: {next:?}");
+                break;
+            }
+            let pause = IoCall::Delay(Duration::from_secs(seconds));
+            assert_eq!(next, Ok(Next::Call(pause)), "{name}");
+            task.next(IoResult::Woke).expect("asks for the job again");
+            assert_eq!(task.step, TaskStep::Poll(job_id), "{name}");
+        }
+        // A failed job has no result, so its task ends at once.
+        let mut summary = ChildSummary::from_projection(&ran);
+        summary.failed = true;
+        task.step = TaskStep::Control(Box::new(summary));
+        let away = CatalogError::Unavailable("away".into());
+        let next = task.next(child(Err::<BTreeMap<String, Vec<u8>>, _>(away)));
+        assert!(
+            !matches!(next, Ok(Next::Call(IoCall::Delay(_)))),
+            "{next:?}"
+        );
+        assert!(!matches!(task.step, TaskStep::Wait(_)), "{:?}", task.step);
+    }
+}
+
 // A task with secrets gives back its usage file, and nothing fails where the wrapper wrote none:
 // only a pattern may match no file. The output streams stay out.
 #[test]

@@ -426,9 +426,38 @@ fn reserved_doi_stored() {
     assert_eq!(answer.identifier.as_deref(), Some("10.1/7"));
 }
 
+/// The draft read that follows a refused reservation.
+fn refused() -> ReserveDoiOperation {
+    let mut operation = reserve();
+    let url = session().url(&["records", "7", "draft"]).unwrap();
+    assert_eq!(
+        operation.next(status(400)),
+        Ok(Next::Call(session().get(url)))
+    );
+    operation
+}
+
 #[test]
 fn missing_provider_tolerated() {
-    assert_eq!(reserve().next(status(400)), Ok(Next::Done(record())));
+    assert_eq!(refused().next(body(draft())), Ok(Next::Done(record())));
+}
+
+#[test]
+fn lost_reservation_found() {
+    let mut reserved = draft();
+    reserved["pids"] = json!({"doi": {"identifier": "10.1/7"}});
+    reserved["revision_id"] = json!(2);
+    let Ok(Next::Done(answer)) = refused().next(body(reserved)) else {
+        panic!("the draft holds the DOI of the lost answer");
+    };
+    assert_eq!(answer.identifier.as_deref(), Some("10.1/7"));
+    assert_eq!(answer.revision_id, 2);
+
+    // A draft that somebody edited since keeps the known revision, so nothing is written over it.
+    let mut edited = draft();
+    edited["pids"] = json!({"doi": {"identifier": "10.1/7"}});
+    edited["revision_id"] = json!(3);
+    assert_eq!(refused().next(body(edited)), Ok(Next::Done(record())));
 }
 
 #[test]

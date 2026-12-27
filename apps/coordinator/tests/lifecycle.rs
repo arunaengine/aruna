@@ -396,6 +396,8 @@ async fn equal_files_run(content: &'static str) {
     let staged: BTreeMap<&str, &str> = staged.collect();
     let sent = (node.delivered.iter()).map(|(from, to)| (to.as_str(), from.as_str()));
     let sent: BTreeMap<&str, &str> = sent.collect();
+    // Only the results that the workflow must not overwrite keep a file that lies there.
+    assert_eq!(node.kept, ["late/done.txt"]);
     let made = |maker: &str| format!("aruna://object/run-equal-{maker}-1-");
     for (files, path, from) in [
         (&staged, "early.txt", made("EARLY-1")),

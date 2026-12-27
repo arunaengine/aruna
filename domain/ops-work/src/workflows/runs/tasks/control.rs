@@ -7,6 +7,7 @@ use crate::workflows::CatalogError;
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::Effect;
+use aruna_core::errors::ConversionError;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::jobs::{JobEffect, JobEvent};
@@ -14,6 +15,7 @@ use aruna_core::operation::Operation;
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::execution::workflow_run::WorkflowRunRecord;
 use aruna_core::structs::storage::blob::BucketInfo;
+use aruna_core::structs::storage::encryption::BucketKeyError;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
 use aruna_ops_data::s3::object::get::{
     GetObjectError, GetObjectInput, GetObjectOperation, GetObjectResult,
@@ -48,6 +50,8 @@ pub struct ControlFilesOperation {
     folder: String,
     pending: Vec<&'static str>,
     group: Option<BucketInfo>,
+    /// Whether the next task reads what this one printed.
+    printed: bool,
     files: BTreeMap<String, Vec<u8>>,
     step: ControlStep,
 }
@@ -63,20 +67,39 @@ impl ControlFilesOperation {
             folder,
             pending: CONTROL_FILES.iter().rev().copied().collect(),
             group: None,
+            printed: false,
             files: BTreeMap::new(),
             step: ControlStep::Bucket,
         }
     }
 
+    /// Needs also what the task printed when `printed`.
+    pub fn printed(mut self, printed: bool) -> Self {
+        self.printed = printed;
+        self
+    }
+
     /// Goes on without a file that was not read, except where it tells how the task ended or what
-    /// it made.
-    fn skip(&mut self, name: &str) -> Result<Next<BTreeMap<String, Vec<u8>>>, CatalogError> {
-        match name {
-            "exit" | "manifest" | "usage" => Err(CatalogError::Storage(format!(
-                "the {name} file was not read"
-            ))),
-            _ => self.get_next(),
+    /// it made. A file that may be read later answers `Unavailable`.
+    fn skip(
+        &mut self,
+        name: &str,
+        passing: bool,
+    ) -> Result<Next<BTreeMap<String, Vec<u8>>>, CatalogError> {
+        let needed = match name {
+            "exit" | "manifest" | "usage" => true,
+            // A lost one fails the task later with its own message.
+            "stdout" => self.printed && passing,
+            _ => false,
+        };
+        if !needed {
+            return self.get_next();
         }
+        let message = format!("the {name} file was not read");
+        Err(match passing {
+            true => CatalogError::Unavailable(message),
+            false => CatalogError::Storage(message),
+        })
     }
 
     fn get_next(&mut self) -> Result<Next<BTreeMap<String, Vec<u8>>>, CatalogError> {
@@ -117,6 +140,9 @@ impl Operation for ControlFilesOperation {
                 let info = match result.child::<BucketInfo, GetBucketError>()? {
                     Ok(info) => info,
                     Err(GetBucketError::NotFound) => return Ok(Next::Done(BTreeMap::new())),
+                    Err(GetBucketError::StorageError(error)) if error.is_transient() => {
+                        return Err(CatalogError::Unavailable(error.to_string()));
+                    }
                     Err(error) => return Err(CatalogError::Storage(error.to_string())),
                 };
                 self.group = Some(info);
@@ -141,7 +167,7 @@ impl Operation for ControlFilesOperation {
                 Err(GetObjectError::NoSuchKey | GetObjectError::NoSuchVersion) => self.get_next(),
                 Err(error) => {
                     warn!(%error, run = %self.run_id, file = name, "a control file was not read");
-                    self.skip(name)
+                    self.skip(name, passes(&error))
                 }
             },
             ControlStep::Collect(name, _) => {
@@ -151,11 +177,24 @@ impl Operation for ControlFilesOperation {
                     }
                     // The size of a list above the limit fails the task with its own message.
                     Event::Job(JobEvent::CollectedUpTo(Ok(None))) => {}
-                    Event::Job(JobEvent::CollectedUpTo(Err(_))) => return self.skip(name),
+                    Event::Job(JobEvent::CollectedUpTo(Err(_))) => {
+                        return self.skip(name, true);
+                    }
                     _ => return Err(crate::workflows::unexpected("JobEvent::CollectedUpTo")),
                 }
                 self.get_next()
             }
         }
+    }
+}
+
+/// Whether a later read may find the file. A storage backend that is away, for one, fails the read
+/// without a reason.
+fn passes(error: &GetObjectError) -> bool {
+    match error {
+        GetObjectError::StorageError(error) => error.is_transient(),
+        GetObjectError::ConversionError(ConversionError::BucketKey(BucketKeyError::Locked(_)))
+        | GetObjectError::GetObjectFailed => true,
+        _ => false,
     }
 }

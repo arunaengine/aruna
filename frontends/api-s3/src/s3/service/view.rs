@@ -65,6 +65,16 @@ fn matches(condition: Option<&ETagCondition>, entry: &ViewEntry) -> bool {
     }
 }
 
+fn check_version(entry: &ViewEntry, version_id: Option<&str>) -> S3Result<()> {
+    match version_id {
+        Some(version) if version != entry.captured.version_id.to_string() => Err(s3_error!(
+            NoSuchVersion,
+            "The specified version does not exist."
+        )),
+        _ => Ok(()),
+    }
+}
+
 impl ArunaS3Service {
     async fn view_record(&self, view: InputView) -> S3Result<LoadedView> {
         let serving_realm = self.state.node_and_realm().map(|(_, realm)| realm);
@@ -79,22 +89,11 @@ impl ArunaS3Service {
         })
     }
 
-    fn view_entry<'a>(
-        entries: &'a [ViewEntry],
-        key: &str,
-        version_id: Option<&str>,
-    ) -> S3Result<&'a ViewEntry> {
-        let entry = entries
+    fn view_entry<'a>(entries: &'a [ViewEntry], key: &str) -> S3Result<&'a ViewEntry> {
+        entries
             .iter()
             .find(|entry| entry.key == key)
-            .ok_or_else(|| s3_error!(NoSuchKey, "The specified key does not exist."))?;
-        match version_id {
-            Some(version) if version != entry.captured.version_id.to_string() => Err(s3_error!(
-                NoSuchVersion,
-                "The specified version does not exist."
-            )),
-            _ => Ok(entry),
-        }
+            .ok_or_else(|| s3_error!(NoSuchKey, "The specified key does not exist."))
     }
 
     /// Checks the creator may still read one entry, at its source.
@@ -243,14 +242,15 @@ impl ArunaS3Service {
                 ..Default::default()
             }));
         }
-        let entry = Self::view_entry(&loaded.entries, &input.key, input.version_id.as_deref())?;
+        let entry = Self::view_entry(&loaded.entries, &input.key)?;
+        self.head_entry(&loaded, entry).await.map_err(view_error)?;
+        check_version(entry, input.version_id.as_deref())?;
         let held = |_: &ObjectIfMatch| matches(input.if_match.as_ref(), entry);
         let (etag, modified) = (
             ETag::Strong(entry.etag()),
             Self::view_modified(&loaded.record),
         );
         ReadConditions::from(&input).check(held, Some(&etag), Some(&modified))?;
-        self.head_entry(&loaded, entry).await.map_err(view_error)?;
         let slice = (input.range.map(object_range_request))
             .map(|range| range.resolve(entry.captured.bytes))
             .transpose()
@@ -289,19 +289,27 @@ impl ArunaS3Service {
                 ..Default::default()
             }));
         }
-        let entry = Self::view_entry(&loaded.entries, &input.key, input.version_id.as_deref())?;
+        let entry = Self::view_entry(&loaded.entries, &input.key)?;
+        let version = check_version(entry, input.version_id.as_deref());
         let held = |_: &ObjectIfMatch| matches(input.if_match.as_ref(), entry);
         let (etag, modified) = (
             ETag::Strong(entry.etag()),
             Self::view_modified(&loaded.record),
         );
-        ReadConditions::from(&input).check(held, Some(&etag), Some(&modified))?;
+        let conditions = ReadConditions::from(&input).check(held, Some(&etag), Some(&modified));
         let resolved = input
             .range
             .map(object_range_request)
             .map(|range| range.resolve(entry.captured.bytes))
             .transpose()
-            .map_err(|_| s3_error!(InvalidRange, "The requested range is not satisfiable"))?;
+            .map_err(|_| s3_error!(InvalidRange, "The requested range is not satisfiable"));
+        // Check rights before answering 304, 412, 416 or NoSuchVersion without reading bytes.
+        if version.is_err() || conditions.is_err() || resolved.is_err() {
+            self.head_entry(&loaded, entry).await.map_err(view_error)?;
+        }
+        version?;
+        conditions?;
+        let resolved = resolved?;
         let range = resolved.as_ref().map(|resolved| resolved.range.clone());
         let read =
             ViewEntryOperation::read(loaded.creator.clone(), entry.clone(), self.node_id, range);

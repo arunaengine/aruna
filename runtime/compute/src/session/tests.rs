@@ -409,7 +409,14 @@ async fn records_touched_objects() {
     };
     session.record_touched(object.clone());
     session.record_touched(object.clone());
-    assert_eq!(session.touched(), vec![object]);
+    assert_eq!(session.touched(), vec![object.clone()]);
+    for file in 0..2_000 {
+        session.record_touched(TouchedObject {
+            key: format!("data/{file}.fastq"),
+            ..object.clone()
+        });
+    }
+    assert_eq!(session.touched().len(), 2_001);
 }
 
 #[tokio::test(start_paused = true)]

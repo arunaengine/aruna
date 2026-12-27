@@ -6,7 +6,8 @@
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::{MANAGED_COPY_KEYSPACE, NODE_SUBJECT_KEYSPACE};
 use aruna_core::operation::Operation;
-use aruna_core::rows::{HeldChange, PrefixPages, SettleRowsOperation, SettledRow, values};
+use aruna_core::row_plan::{PlanOperation, PlanRows, PlanStop, Planned, RowPlan};
+use aruna_core::rows::{HeldChange, PrefixPages, values};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::node_subject::{NODE_SUBJECT_KEY, NodeSubjectRecord};
 use aruna_core::structs::placement::policy::PlacementSubject;
@@ -86,7 +87,7 @@ enum ScanState {
     WriteRecord,
     Scan,
     Gate,
-    Transition,
+    Transition(ManagedCopyState),
     Clear,
 }
 
@@ -114,8 +115,10 @@ impl Operation for SubjectScanOperation {
             },
             ScanState::Scan => self.handle_page(result),
             ScanState::Gate => self.finish_gate(result),
-            ScanState::Transition => {
-                result.child::<(), IoError>()??;
+            ScanState::Transition(state) => {
+                if result.child::<bool, IoError>()?? {
+                    self.count(state);
+                }
                 self.next_copy()
             }
             // A subject that advanced meanwhile stays blocked until its own scan ends.
@@ -224,11 +227,15 @@ impl SubjectScanOperation {
             Ok(()) => ManagedCopyState::Registered,
             Err(_) => ManagedCopyState::Quarantined(quarantine),
         };
+        self.transition(copy, state)
+    }
+
+    fn count(&mut self, state: ManagedCopyState) {
         match state {
             ManagedCopyState::Registered => self.result.restored += 1,
-            _ => self.result.quarantined += 1,
+            ManagedCopyState::Quarantined(_) => self.result.quarantined += 1,
+            ManagedCopyState::UnresolvedDeparted => {}
         }
-        self.transition(copy, state)
     }
 
     /// A restored copy is rewritten under the subject that just admitted it, so
@@ -240,19 +247,19 @@ impl SubjectScanOperation {
             _ => record.subject_generation,
         };
         if record.state == state && record.subject_generation == generation {
+            self.count(state);
             return self.next_copy();
         }
         let mut record = record.stored_under(generation);
         record.state = state;
-        self.state = ScanState::Transition;
-        let row = copy_row(&record)?;
-        let settle = SettleRowsOperation::new(vec![SettledRow {
-            space: row.0,
-            key: row.1.clone(),
-            seen,
-            write: Some(row),
-        }]);
-        Ok(Next::Call(settle.into_call()))
+        let (_, key, value) = copy_row(&record)?;
+        self.state = ScanState::Transition(state);
+        let plan = WriteCopyPlan { key, seen, value };
+        let seed = plan.key.clone();
+        Ok(Next::Call(IoCall::retry_with(
+            move || PlanOperation::new(plan.clone()),
+            seed.as_ref(),
+        )))
     }
 
     /// Serving resumes only once no non-compliant registration remains, and a
@@ -334,6 +341,33 @@ impl SubjectScanOperation {
     }
 }
 
+/// Rewrites one copy row only while it is as it was read, so a released file is not put back.
+/// Answers whether the copy still exists: one that changed stays, and its decision counts.
+#[derive(Clone, Debug, PartialEq)]
+struct WriteCopyPlan {
+    key: Key,
+    seen: Value,
+    value: Value,
+}
+
+impl RowPlan for WriteCopyPlan {
+    type Output = bool;
+    type Error = IoError;
+
+    fn plan(&self, rows: &mut PlanRows) -> Result<Planned<bool>, PlanStop<IoError>> {
+        let (space, key) = (MANAGED_COPY_KEYSPACE, self.key.clone());
+        let stored = rows.read(space, key.clone())?;
+        if stored.as_ref() != Some(&self.seen) {
+            return Ok(Planned::output(stored.is_some()));
+        }
+        Ok(Planned::changes(
+            true,
+            Vec::new(),
+            vec![(space, key, self.value.clone())],
+        ))
+    }
+}
+
 /// The stored row of one managed copy.
 fn copy_row(record: &ManagedCopyRecord) -> Result<(KeySpace, Key, Value), ManagedCopyError> {
     Ok((
@@ -345,7 +379,9 @@ fn copy_row(record: &ManagedCopyRecord) -> Result<(KeySpace, Key, Value), Manage
 
 #[cfg(test)]
 mod pure_tests {
-    use super::{ScanTurn, SubjectScanConfig, SubjectScanMode, SubjectScanOperation, copy_row};
+    use super::{
+        ScanTurn, SubjectScanConfig, SubjectScanMode, SubjectScanOperation, WriteCopyPlan, copy_row,
+    };
     use aruna_core::calls::{ChildOutcome, IoError};
     use aruna_core::calls::{IoCall, IoResult, Next};
     use aruna_core::id::NodeId;
@@ -363,7 +399,9 @@ mod pure_tests {
     use aruna_core::structs::storage::format::StoredFormat;
     use aruna_core::types::{Key, KeySpace, Value};
     use aruna_runner::driver::{DriverContext, drive};
-    use aruna_runner::testing::{assert_serial, child_changes};
+    use aruna_runner::testing::{
+        assert_serial, child_changes, memory_context, read_value, write_entries,
+    };
     use std::collections::{BTreeMap, HashMap};
     use std::time::UNIX_EPOCH;
     use ulid::Ulid;
@@ -469,7 +507,7 @@ mod pure_tests {
     }
 
     fn settled_copy() -> IoResult {
-        IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(())))
+        IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(true)))
     }
 
     // A copy that is dropped or stored anew while a scan decides it never comes back.
@@ -640,6 +678,68 @@ mod pure_tests {
         let restored = copy_write(operation.next(page(vec![stale.clone()])), &stale);
         assert_eq!(restored.state, ManagedCopyState::Registered);
         assert_eq!(restored.subject_generation, 4);
+    }
+
+    #[test]
+    fn released_stays_gone() {
+        // A row deleted after the page scan must not be rewritten as registered.
+        let mut operation = operation(
+            SubjectScanMode::Revalidate(ManagedCopyQuarantine::Rejoin),
+            "eu-west",
+        );
+        operation.first().unwrap();
+        let mut record = NodeSubjectRecord::seed(subject("eu-west")).expect("subject is valid");
+        record.serving_blocked = true;
+        operation.next(stored(&record)).unwrap();
+
+        let quarantined = copy(
+            ManagedCopyState::Quarantined(ManagedCopyQuarantine::Rejoin),
+            Vec::new(),
+        );
+        let turn = operation.next(page(vec![quarantined]));
+        let Ok(Next::Call(call)) = turn else {
+            panic!("expected one copy transition");
+        };
+        assert!(child_changes(call, |_| None).writes.is_empty());
+
+        let gone = IoResult::Child(ChildOutcome::new(Ok::<_, IoError>(false)));
+        let turn = operation.next(gone);
+        assert!(!written(turn, &record).serving_blocked);
+        let Ok(Next::Done(summary)) = operation.next(stored_subject()) else {
+            panic!("expected scan completion");
+        };
+        assert_eq!(summary.restored, 0);
+        assert_eq!(summary.quarantined, 0);
+    }
+
+    // A copy that changed since the scan read it stays, and it still counts for the block.
+    #[tokio::test]
+    async fn changed_copy_counts() {
+        let row = |byte: u8| Value::from(vec![byte]);
+        for (stored, exists, left) in [
+            (None, false, None),
+            (Some(row(1)), true, Some(row(2))),
+            (Some(row(3)), true, Some(row(3))),
+        ] {
+            let context = memory_context();
+            let key = Key::from(b"copy".to_vec());
+            if let Some(stored) = stored {
+                write_entries(
+                    &context.storage_handle,
+                    vec![(MANAGED_COPY_KEYSPACE, key.clone(), stored)],
+                )
+                .await;
+            }
+            let plan = WriteCopyPlan {
+                key: key.clone(),
+                seen: row(1),
+                value: row(2),
+            };
+            let answer = drive(PlanOperation::new(plan), &context).await;
+            assert_eq!(answer, Ok(exists));
+            let found = read_value(&context.storage_handle, MANAGED_COPY_KEYSPACE, key.to_vec());
+            assert_eq!(found.await, left);
+        }
     }
 
     #[test]

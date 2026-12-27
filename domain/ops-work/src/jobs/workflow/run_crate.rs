@@ -24,7 +24,7 @@ use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::key_content_type;
 use aruna_core::structs::storage::data::identity::{
-    CONTENT_URL, DataEntity, ObjectLocation, content_id, normalized_id, parse_hash,
+    CONTENT_URL, DataEntity, ObjectLocation, content_id, parse_hash,
 };
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
@@ -793,7 +793,8 @@ fn capture_entities(
         value => vec![value],
     };
     let mut property = |term: &str, name: &str, value: String| {
-        let property_id = format!("{id}#{term}");
+        let separator = if id.contains('#') { '-' } else { '#' };
+        let property_id = format!("{id}{separator}{term}");
         properties.push(json!({ "@id": property_id.clone() }));
         json!({ "@id": property_id, "@type": "PropertyValue", "name": name, "value": value })
     };
@@ -958,6 +959,7 @@ fn build_crate_jsonld(
 
     // Inputs are the action `object` and outputs its `result`, named by content where known.
     let mut used = BTreeSet::new();
+    let mut extra = 0usize;
     // The exact version id joins the location as a second `contentUrl`, so readers can follow it.
     let exact = |node_id, location: &ObjectLocation, version_id| {
         VersionedObjectArn::new(
@@ -975,18 +977,28 @@ fn build_crate_jsonld(
                       (version, by_version): (Option<String>, bool),
                       file: serde_json::Value| {
         // Without a hash, or when another input has the same bytes, a captured input's exact
-        // version names it, so two inputs never share an id or fall back to a bucket path.
-        let id = match (hash, &version) {
-            (Some(hash), Some(version))
-                if by_version
-                    && used.contains(&content_id(hash))
-                    && used.insert(version.clone()) =>
-            {
+        // version names it; another use of the same id gets its own local fragment.
+        let candidate = match (hash, &version) {
+            (Some(hash), Some(version)) if by_version && used.contains(&content_id(hash)) => {
                 version.clone()
             }
-            (Some(hash), _) => normalized_id(hash, &location, &mut used),
+            (Some(hash), _) => {
+                let content = content_id(hash);
+                match used.contains(&content) {
+                    false => content,
+                    true => location.to_url(),
+                }
+            }
             (None, Some(version)) if by_version => version.clone(),
             _ => location.to_url(),
+        };
+        let id = if used.insert(candidate.clone()) {
+            candidate
+        } else {
+            extra += 1;
+            let fallback = format!("#file-{extra}");
+            used.insert(fallback.clone());
+            fallback
         };
         let mut file = file.as_object().cloned().unwrap_or_default();
         DataEntity {

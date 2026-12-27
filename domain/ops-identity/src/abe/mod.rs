@@ -125,8 +125,10 @@ pub struct KeyOperation {
     groups: Vec<u64>,
     group_epoch: Option<u64>,
     listed: Vec<(String, Ulid)>,
-    /// The prefix whose current objects are scanned.
+    pending: Vec<(String, Ulid)>,
+    /// The prefix whose current objects are scanned, and its next page cursor.
     heads: Key,
+    head_next: Option<Key>,
     opened: Vec<Ulid>,
     reused: bool,
     more: bool,
@@ -290,7 +292,9 @@ impl KeyOperation {
             groups: Vec::new(),
             group_epoch: None,
             listed: Vec::new(),
+            pending: Vec::new(),
             heads: Key::from(Vec::new()),
+            head_next: None,
             opened: Vec::new(),
             reused: false,
             more: false,

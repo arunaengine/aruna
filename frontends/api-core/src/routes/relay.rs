@@ -12,7 +12,7 @@ use aruna_core::id::NodeId;
 use aruna_core::member_read::MemberBody;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_ops_data::s3::object::member::read::{
-    MemberFailure, MemberRead, MemberReadOperation, MemberRefusal, MemberTextOperation,
+    MemberFailure, MemberKey, MemberRead, MemberReadOperation, MemberRefusal, MemberTextOperation,
 };
 use aruna_ops_data::s3::object::member::rest::RELAY_NODE_HEADER;
 use aruna_ops_data::s3::object::member::rest::{
@@ -47,6 +47,8 @@ pub struct RestForward {
 pub struct RestRead<'a> {
     pub info: &'a BucketInfo,
     pub key: &'a str,
+    /// The version the caller names, which a member that catches up may answer itself.
+    pub version: Option<Ulid>,
     pub headers: &'a HeaderMap,
     pub path: &'a str,
     pub bearer: Option<&'a ValidatedBearer>,
@@ -308,7 +310,8 @@ fn rest_read(
         headers: sent_pairs(sent),
         stream,
     };
-    Some(MemberReadOperation::rest(binding, read.key, ask))
+    let object = MemberKey::get("", read.key, read.version);
+    Some(MemberReadOperation::rest(binding, object, ask))
 }
 
 fn bearer_secret(bearer: Option<&ValidatedBearer>) -> Option<SharedSecret> {

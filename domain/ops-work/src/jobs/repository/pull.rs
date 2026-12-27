@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::keyspaces::CONNECTOR_INDEX_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::repository::link::{
     LinkDirection, LinkFailure, LinkPull, LinkRemote, LinkStatus, PULL_CHECK_MS, PullCheck,
@@ -30,6 +31,7 @@ use super::push::creator_auth;
 use super::submit::{LinkJob, LinkJobOperation};
 use crate::jobs::store::job_rows::ReadJobOperation;
 use aruna_core::job_request::{SubmitJobError, SubmitJobResult};
+use aruna_ops_data::connectors::harvest_rows::connector_key;
 use aruna_ops_data::metadata::repository::{parse_registry_read, read_document_registry};
 
 /// How often a check waits for a running pull before it looks again.
@@ -426,6 +428,7 @@ pub(crate) struct SettleImportOperation {
 
 #[derive(Debug, PartialEq)]
 enum SettleStep {
+    Connector(Box<RepositoryLink>),
     Create,
     Read,
     Revision(Box<RepositoryLink>, Ulid),
@@ -455,16 +458,12 @@ impl Operation for SettleImportOperation {
                 let Some(link) = self.kept_link(auto_update, &owner_node_url) else {
                     return Ok(Next::Done(()));
                 };
-                let change = LinkChange::Create {
-                    link: Box::new(link.clone()),
-                    secret: None,
-                };
-                self.step = SettleStep::Create;
-                Ok(Next::Call(IoCall::child(ApplyChangeOperation::new(
-                    self.scope.clone(),
-                    link,
-                    change,
-                ))))
+                let key = connector_key(link.group_id, link.connector_id);
+                self.step = SettleStep::Connector(Box::new(link));
+                Ok(Next::Call(IoCall::Read(vec![(
+                    CONNECTOR_INDEX_KEYSPACE,
+                    key,
+                )])))
             }
             RepositoryPull::Update { link_id } | RepositoryPull::AutoUpdate { link_id, .. } => {
                 self.step = SettleStep::Read;
@@ -478,6 +477,23 @@ impl Operation for SettleImportOperation {
 
     fn next(&mut self, result: IoResult) -> Turn<()> {
         match std::mem::replace(&mut self.step, SettleStep::Update) {
+            SettleStep::Connector(mut link) => {
+                // A connector deleted while the import ran leaves nothing to check the link with.
+                if result.value()?.is_none() {
+                    let reason = LinkFailure::Other("repository connector unavailable".into());
+                    link.status = LinkStatus::Failed { reason };
+                }
+                let change = LinkChange::Create {
+                    link: link.clone(),
+                    secret: None,
+                };
+                self.step = SettleStep::Create;
+                Ok(Next::Call(IoCall::child(ApplyChangeOperation::new(
+                    self.scope.clone(),
+                    *link,
+                    change,
+                ))))
+            }
             SettleStep::Create => match result.child::<Option<RepositoryLink>, LinkError>()? {
                 Ok(_) | Err(LinkError::Exists) => Ok(Next::Done(())),
                 Err(error) => Err(error),

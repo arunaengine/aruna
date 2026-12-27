@@ -18,8 +18,10 @@ use tracing::warn;
 
 use crate::member_read::MemberClients;
 
-/// How long a member may take to start its answer.
+/// How long a member may take to start its answer or produce the next chunk.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long reading a member's listing body may take in total.
+const BODY_TIMEOUT: Duration = Duration::from_secs(600);
 /// Bytes of a member's answer read at most; a longer answer fails instead of filling memory.
 const MAX_ANSWER_BYTES: usize = 16 * 1024 * 1024;
 const API_PREFIX: &str = "/api/v1";
@@ -83,7 +85,7 @@ pub async fn list_range(
             }
         };
         let status = response.status();
-        let body = capped_body(response).await;
+        let body = read_body(response, BODY_TIMEOUT).await;
         match listing.access {
             RangeAccess::Bearer(_) => rest_answer(&listing, status, body),
             RangeAccess::Delegated(_) => s3_answer(&listing, status, body),
@@ -198,6 +200,13 @@ fn signed_header(
         ..delegation.clone()
     };
     signer.sign(bound)?.encode().ok()
+}
+
+/// The whole body within `limit`, so a trickling member cannot hold a listing open forever.
+async fn read_body(response: Response, limit: Duration) -> Result<Vec<u8>, String> {
+    tokio::time::timeout(limit, capped_body(response))
+        .await
+        .unwrap_or_else(|_| Err("the answer took too long".to_string()))
 }
 
 /// The body of an answer, at most [`MAX_ANSWER_BYTES`]; a broken body is an error.

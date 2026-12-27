@@ -23,9 +23,9 @@ pub const MAX_SCRATCH_BYTES: u64 = 8 * 1024 * 1024;
 /// Cells one session reports in its state.
 pub const MAX_TRACKED_CELLS: usize = 512;
 /// Staged inputs one session records for its report.
-pub const MAX_TRACKED_INPUTS: usize = 1024;
+pub const MAX_TRACKED_INPUTS: usize = 10_000;
 /// Objects one session's touched set records for its report.
-pub const MAX_TOUCHED_OBJECTS: usize = 1024;
+pub const MAX_TOUCHED_OBJECTS: usize = 10_000;
 /// Events one session keeps for a reconnecting client.
 pub const MAX_RING_EVENTS: usize = 4096;
 /// Bytes one session keeps for a reconnecting client.

@@ -1515,7 +1515,9 @@ impl CompleteUploadOperation {
         // Mark the intent before a refused completion can be recovered as an import.
         if matches!(
             error,
-            CompleteUploadError::ObjectExists | CompleteUploadError::PreconditionFailed
+            CompleteUploadError::ObjectExists
+                | CompleteUploadError::PreconditionFailed
+                | CompleteUploadError::QuotaExceeded { .. }
         ) && let Some(turn) = self.mark_refused_intent()
         {
             self.refusal = Some(error);

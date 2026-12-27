@@ -1076,6 +1076,73 @@ fn clear_disposition_disarms() {
 }
 
 #[test]
+fn cancel_beats_retry() {
+    // A retry read a deletion that is cancelled before the retry saves its row. The row never got
+    // the mark, yet the cancel must change it, or the retry would bring the deletion back.
+    use crate::vfs::io::{DispositionInput, VfsDispositionOperation};
+    let rows = |record: &PendingCloseRecord| {
+        IoResult::Values(vec![Some(Value::from(record.to_bytes().expect("encodes")))])
+    };
+    let mut leased = sample_record(None);
+    (leased.generation, leased.lease_until_ms) = (3, 900);
+    let cleared = |record: &PendingCloseRecord| {
+        let (scope, open_id) = (record.scope.clone(), record.open_id);
+        let mut clear = SyncDeleteOperation::new(scope, open_id, 4, false, None);
+        clear.first().unwrap();
+        clear.next(rows(record)).unwrap()
+    };
+    let Next::Call(IoCall::Write(written)) = cleared(&leased) else {
+        panic!("expected the row of the running retry to change");
+    };
+    let cancelled = PendingCloseRecord::from_bytes(written[0].2.as_ref()).expect("decodes");
+    assert_eq!(cancelled.generation, 4);
+    assert_eq!(cleared(&sample_record(None)), Next::Done(false));
+
+    let mut retried = leased.clone();
+    retried.delete_pending = true;
+    let mut save = SaveCloseOperation::new(retried, leased.generation);
+    save.first().unwrap();
+    assert_eq!(save.next(rows(&cancelled)), Err(VfsError::Conflict));
+
+    let scanned = |record: &PendingCloseRecord| {
+        let mut cancel = VfsDispositionOperation::new(DispositionInput {
+            context: smb_context(serving(), record, 600),
+            key: record.key.clone(),
+            kind: HandleKind::File,
+            instance_id: record.instance_id,
+            open_id: Ulid::from_parts(99, 99),
+            pending: false,
+            owner: None,
+        });
+        cancel.first().unwrap();
+        cancel.next(granted()).unwrap();
+        let permit_id = Ulid::from_parts(21, 21);
+        let permit = VfsEvent::PermitAcquired { permit_id };
+        cancel.next(vfs_result(permit)).unwrap();
+        let kept = VfsEvent::Instance(Some(sample_summary(false)));
+        cancel.next(vfs_result(kept)).unwrap();
+        cancel.next(IoResult::Values(vec![boot_value(4)])).unwrap();
+        let row = Value::from(record.to_bytes().expect("encodes"));
+        cancel.next(IoResult::Page {
+            rows: vec![(Key::from(vec![1u8]), row)],
+            next: None,
+        })
+    };
+    assert!(matches!(scanned(&leased), Ok(Next::Call(IoCall::Child(_)))));
+
+    // A retry that publishes has saved the marks it read, so it keeps its row and can retire it.
+    let mut publishing = leased.clone();
+    publishing.prior_publish = Some(PublishAttempt {
+        attempt_id: Ulid::from_parts(6, 6),
+        key: leased.key.clone(),
+        logical_size: 4,
+        expected_edit: None,
+    });
+    assert_eq!(cleared(&publishing), Next::Done(false));
+    assert_eq!(scanned(&publishing), Ok(Next::Call(IoCall::Sync)));
+}
+
+#[test]
 fn dirty_delete_seals() {
     // Dirty last writer handed off under cancellable delete_pending still seals a checkpoint, so
     // clearing disposition before restart recovers the dirty bytes instead of losing them.
@@ -2209,4 +2276,46 @@ fn refused_retry_retains() {
         turn,
         Ok(Next::Done(RetryCloseOutcome::Pending { .. }))
     ));
+}
+
+#[test]
+fn saved_delete_waits() {
+    // A new file is marked for deletion and then saved, as an NFS program goes on reading it. The
+    // queued delete waits for that program, and after a restart it deletes the saved file.
+    let mut record = sample_record(None);
+    (record.write, record.delete_on_close) = (false, true);
+    let retried = |boot| {
+        let mut op =
+            RetryCloseOperation::new(serving(), NodeRouting::default(), record.clone(), 900);
+        op.first().unwrap();
+        op.next(answered(Some(record.clone()))).unwrap();
+        op.next(IoResult::Values(vec![boot_value(boot)])).unwrap();
+        op
+    };
+    let mut op = retried(4);
+    let life_id = Ulid::from_parts(5, 5);
+    let held = InstanceSummary {
+        identity: HandleIdentity::File(FileIdentity::Committed { life_id }),
+        delete_pending: true,
+        open_count: 1,
+        ..sample_summary(false)
+    };
+    op.next(answered(Some(held))).unwrap();
+    let marker = Ok::<_, PreparePutError>(sample_prepared(&record, "", 0));
+    op.next(IoResult::Child(ChildOutcome::new(marker))).unwrap();
+    op.next(answered(CloseOutcome::DeleteDeferred)).unwrap();
+    let turn = op.next(answered(3_u64));
+    assert!(matches!(
+        turn,
+        Ok(Next::Done(RetryCloseOutcome::Pending { .. }))
+    ));
+
+    // The row still names the file as it was before the save.
+    let mut op = retried(5);
+    let stale = Err::<(), _>(VfsError::StaleHandle);
+    op.next(IoResult::Child(ChildOutcome::new(stale))).unwrap();
+    let turn = op.next(answered(()));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    let turn = op.next(answered(()));
+    assert_eq!(turn, Ok(Next::Done(RetryCloseOutcome::Ended)));
 }

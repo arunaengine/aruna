@@ -8,6 +8,22 @@ use aruna_core::structs::execution::job::family::EffectiveResources;
 use tempfile::tempdir;
 
 #[tokio::test]
+async fn hanging_inspect_ends() {
+    // An inspection that never answers must not keep the lock of its image.
+    let hanging = || {
+        let mut command = TokioCommand::new("sleep");
+        command.arg("3600");
+        command
+    };
+    let cancel = CancellationToken::new();
+    let late = bounded_output(hanging(), Duration::ZERO, &cancel).await;
+    assert!(matches!(late, Err(BackendError::Timeout(_))));
+    cancel.cancel();
+    let stopped = bounded_output(hanging(), Duration::from_secs(3600), &cancel).await;
+    assert!(matches!(stopped, Err(BackendError::Cancelled)));
+}
+
+#[tokio::test]
 async fn absent_cleanup_passes() {
     let root = tempdir().unwrap();
     let backend = ApptainerBackend::with_config(ApptainerConfig {

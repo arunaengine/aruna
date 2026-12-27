@@ -220,11 +220,11 @@ pub(crate) async fn move_aside(root: &str, relative: &str, guard: &WriteGuard) -
     let source = resolved;
     for attempt in 1..=MAX_COPY_ATTEMPTS {
         let candidate = suffixed_name(relative, attempt);
-        match place_new(&source, &parent.join(&candidate)) {
+        let destination = parent.join(&candidate);
+        match place_new(&source, &destination) {
             Ok(()) => {
-                return LocalFileEvent::Moved {
-                    to: sibling_path(&trashed, &candidate),
-                };
+                let to = sibling_path(&trashed, &candidate);
+                return finish_move(&source, &destination, to, guard).await;
             }
             Err(PlaceError::Refused(LocalFileRefusal::Exists)) => continue,
             Err(PlaceError::Refused(reason)) => return LocalFileEvent::Refused { reason },
@@ -241,6 +241,34 @@ pub(crate) async fn move_aside(root: &str, relative: &str, guard: &WriteGuard) -
     }
     LocalFileEvent::Refused {
         reason: LocalFileRefusal::Exists,
+    }
+}
+
+/// Checks a trashed file against `guard`; a newer edit that raced the move goes back.
+async fn finish_move(
+    source: &Path,
+    moved: &Path,
+    to: String,
+    guard: &WriteGuard,
+) -> LocalFileEvent {
+    let WriteGuard::MatchesBase { blake3, .. } = guard else {
+        return LocalFileEvent::Moved { to };
+    };
+    let regular = tokio::fs::symlink_metadata(moved)
+        .await
+        .is_ok_and(|entry| entry.is_file());
+    if regular && holds_hash(moved, blake3).await {
+        return LocalFileEvent::Moved { to };
+    }
+    match put_back(moved, source).await {
+        PlaceError::Refused(reason) => LocalFileEvent::Refused { reason },
+        PlaceError::Kept(path) => LocalFileEvent::Error {
+            message: format!("the file was kept at {}", path.display()),
+        },
+        PlaceError::Failed(message) => LocalFileEvent::Error { message },
+        PlaceError::TooLong => LocalFileEvent::Error {
+            message: TOO_LONG.to_string(),
+        },
     }
 }
 
@@ -657,7 +685,6 @@ async fn swap_back(kept: &Path, target: &Path) -> PlaceError {
 
 /// Puts the owner's file back at the vacant target. A save that took the name
 /// in the meantime is newer and stays; this file then goes beside it.
-#[cfg(any(windows, test))]
 async fn put_back(file: &Path, target: &Path) -> PlaceError {
     match place_new(file, target) {
         Ok(()) => PlaceError::Refused(LocalFileRefusal::Drifted),
@@ -667,7 +694,6 @@ async fn put_back(file: &Path, target: &Path) -> PlaceError {
 
 /// Puts the owner's bytes at `kept` beside the target, or names the path they
 /// stay at when that fails.
-#[cfg(any(windows, test))]
 async fn keep_displaced(kept: &Path, target: &Path) -> PlaceError {
     match rescue_displaced(kept, target).await {
         Ok(_) => PlaceError::Refused(LocalFileRefusal::Drifted),

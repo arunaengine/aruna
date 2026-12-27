@@ -156,9 +156,14 @@ impl VfsWriteOperation {
             VfsEvent::Instance(None) => return Err(VfsError::StaleHandle),
             other => return Err(unexpected(&other)),
         };
-        if summary.instance_id != self.input.instance_id || summary.delete_pending {
+        if summary.detached.is_some() {
+            return Err(VfsError::StaleHandle);
+        }
+        if summary.delete_pending {
             return Err(VfsError::DeletePending);
         }
+        // A rename may have ended while this write waited for the guard.
+        self.input.key = summary.key.clone();
         if let StageChange::Append { offset, .. } = &self.input.change
             && *offset < summary.logical_size
         {
@@ -217,10 +222,10 @@ impl VfsWriteOperation {
                 vfs_call(VfsEffect::WaitAttempt { attempt_id }),
             );
         }
-        let (scope, key) = (self.scope()?, self.input.key.clone());
+        let (scope, instance_id) = (self.scope()?, self.input.instance_id);
         self.call(
             WriteStep::Instance,
-            vfs_call(VfsEffect::LookupInstance { scope, key }),
+            vfs_call(VfsEffect::LookupById { scope, instance_id }),
         )
     }
 

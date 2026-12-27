@@ -77,6 +77,8 @@ pub enum OwnerSecretError {
     },
     #[error("this secret cannot be read back")]
     NotReadable,
+    #[error("this node is not an eligible secret writer")]
+    NotMember,
     #[error("operation did not finish")]
     NotFinished,
 }
@@ -320,6 +322,9 @@ impl OwnerSecretOperation {
 
     /// A group secret reads its group's roles, which name the managers a widening notice goes to.
     fn read_managers(&mut self) -> Result<Next<Option<SecretEntry>>, OwnerSecretError> {
+        if !self.reader.view.allows(self.input.node_id) {
+            return Err(OwnerSecretError::NotMember);
+        }
         let SecretOwner::Group(group_id) = self.input.owner else {
             return self.write(None);
         };
@@ -644,6 +649,11 @@ impl WriterView {
 
     pub fn counts(&self, document: &SecretDocument) -> bool {
         writer_eligibility(document, &self.intervals, &self.clock) == Eligibility::Counts
+    }
+
+    pub fn allows(&self, node_id: NodeId) -> bool {
+        (self.intervals.iter())
+            .any(|interval| interval.node_id == node_id && interval.open_at(&self.clock))
     }
 }
 

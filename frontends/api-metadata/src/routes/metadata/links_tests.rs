@@ -54,7 +54,9 @@ async fn bucket(
         State(test.state.clone()),
         RealmAuth(auth.clone()),
         Extension(None),
+        HeaderMap::new(),
         Path(name.to_string()),
+        RawQuery(None),
         Query(params),
     )
     .await
@@ -173,6 +175,76 @@ async fn links_by_folder() {
         .map(|d| d.document_id.clone())
         .collect();
     assert_eq!(ids, vec![root.to_string()]);
+}
+
+#[tokio::test]
+async fn coordinator_names_links() {
+    // A copy may be behind, so the coordinator of the key's range answers for a file. While it
+    // cannot, this member answers from its own rows and says that links may be missing.
+    use crate::tests::distributed::{
+        BUCKET, CLOSED_API, PEER, mock_peer, node_id, node_state, publish_api, replicate, write,
+    };
+    use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmNode, RealmNodeKind};
+    use aruna_ops_identity::realm::announce_presence::{
+        AnnouncePresenceConfig, AnnouncePresenceOperation,
+    };
+    use axum::http::StatusCode;
+    let node = node_state().await;
+    // The peer keeps no datasets, so its absence leaves the list complete.
+    let (realm_id, local) = (node.state.get_realm_id(), node.state.get_node_id());
+    let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+    config.nodes = vec![RealmNode {
+        node_id: local.to_string(),
+        kind: RealmNodeKind::Server,
+    }];
+    let actor = Actor {
+        node_id: local,
+        user_id: node.owner.user_id,
+        realm_id,
+    };
+    let (key, row) = (
+        realm_id.as_bytes().to_vec(),
+        config.to_bytes(&actor).unwrap(),
+    );
+    write(&node.state, REALM_CONFIG_KEYSPACE, key, row).await;
+    let announce = AnnouncePresenceOperation::new(AnnouncePresenceConfig {
+        realm_id,
+        node_id: local,
+        schedule_refresh: false,
+    });
+    drive(announce, node.state.get_ctx().as_ref())
+        .await
+        .unwrap();
+    let ask = |parts_only| {
+        bucket_links(
+            State(node.state.clone()),
+            RealmAuth(node.owner.clone()),
+            Extension(Some(ValidatedBearer::new_for_test("caller-token"))),
+            HeaderMap::new(),
+            Path(BUCKET.to_string()),
+            RawQuery(Some("key=raw%2Fa".to_string())),
+            Query(bucket_params(Some("raw/a"), None, parts_only)),
+        )
+    };
+    let ordinary = ask(false).await.unwrap();
+    assert!(ordinary.complete);
+    replicate(&node.state, node.group_id, BUCKET).await;
+    let peer = mock_peer(StatusCode::OK, &example().to_string()).await;
+    publish_api(&node.state, node_id(PEER), &peer.url).await;
+    let answer = ask(false).await.unwrap();
+    assert_eq!(answer.documents.len(), 1);
+    assert_eq!(
+        *peer.paths.lock().unwrap(),
+        vec![format!(
+            "/api/v1/data/buckets/{BUCKET}/datasets?key=raw%2Fa"
+        )]
+    );
+    publish_api(&node.state, node_id(PEER), CLOSED_API).await;
+    let alone = ask(false).await.unwrap();
+    assert!(alone.documents.is_empty() && !alone.complete);
+    assert!(ask(true).await.unwrap().complete);
 }
 
 #[tokio::test]

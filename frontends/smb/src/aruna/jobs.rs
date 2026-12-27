@@ -5,7 +5,7 @@
 
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::vfs_effects::VfsProtocol;
-use aruna_ops_data::vfs::path::{JOB_ROOT, Resolved, marker_key, representable, resolve_name};
+use aruna_ops_data::vfs::path::{JOB_ROOT, fold_case, marker_key, representable};
 use aruna_ops_data::vfs::{JobEntry, JobNodeKind, JobTree, JobTreeItem};
 use aruna_ops_work::jobs::workflow::input_view::{
     LoadViewOperation, LoadedView, MAX_VIEW_KEYS, ShowNodeOperation, ViewEntry, ViewEntryOperation,
@@ -106,12 +106,9 @@ impl ArunaSmbBackend {
             kind: None,
             rights: Rights::default(),
         };
-        let Some(node) = view.node(path) else {
+        let Some(node) = self.resolve_node(&view, path).await? else {
             return Ok(hidden);
         };
-        if !self.node_shows(&view, node).await? {
-            return Ok(hidden);
-        }
         Ok(Lookup {
             kind: Some(job_kind(node.kind)),
             rights: Rights {
@@ -133,15 +130,10 @@ impl ArunaSmbBackend {
             return Err(BackendError::ReadOnly);
         }
         let view = self.view(&scope.credential, job).await?;
-        let found = view.node(&request.path);
-        let shown = match found {
-            Some(node) => self.node_shows(&view, node).await?,
-            None => false,
-        };
-        let node = match found {
-            Some(node) if shown => node,
-            _ if request.disposition.creates() => return Err(BackendError::ReadOnly),
-            _ => return Err(BackendError::NotFound),
+        let node = match self.resolve_node(&view, &request.path).await? {
+            Some(node) => node,
+            None if request.disposition.creates() => return Err(BackendError::ReadOnly),
+            None => return Err(BackendError::NotFound),
         };
         if request.disposition == crate::backend::Disposition::Create {
             return Err(BackendError::ReadOnly);
@@ -159,6 +151,46 @@ impl ArunaSmbBackend {
             action: CreateAction::Opened,
             info,
         })
+    }
+
+    /// Resolves a share-relative path over visible entries: exact spelling first, then one fold.
+    async fn resolve_node(
+        &self,
+        view: &View,
+        path: &str,
+    ) -> Result<Option<JobTreeItem>, BackendError> {
+        let Some(mut node) = view.tree.item(JOB_ROOT) else {
+            return Ok(None);
+        };
+        if path.is_empty() {
+            return Ok(self.node_shows(view, node).await?.then(|| node.clone()));
+        }
+        for part in path.split('/') {
+            let at_root = node.node_id == JOB_ROOT;
+            if representable(part, VfsProtocol::Smb, at_root)
+                && let Some(found) = view.tree.lookup(node.node_id, part)
+                && self.node_shows(view, found).await?
+            {
+                node = found;
+                continue;
+            }
+            let (folded, mut matched) = (fold_case(part), None);
+            for child in view.tree.children(node.node_id, |_: &JobEntry| true) {
+                if child.name != part
+                    && representable(&child.name, VfsProtocol::Smb, at_root)
+                    && fold_case(&child.name) == folded
+                    && self.node_shows(view, child).await?
+                    && matched.replace(child).is_some()
+                {
+                    return Ok(None);
+                }
+            }
+            let Some(found) = matched else {
+                return Ok(None);
+            };
+            node = found;
+        }
+        Ok(Some(node.clone()))
     }
 
     fn entry_info(&self, view: &View, open: &ViewOpen) -> Result<FileInfo, BackendError> {
@@ -179,7 +211,7 @@ impl ArunaSmbBackend {
         open: &ViewOpen,
     ) -> Result<FileInfo, BackendError> {
         let view = self.view(&scope.credential, open.job).await?;
-        let node = view.node(&open.path).ok_or(BackendError::NotFound)?;
+        let node = view.exact(&open.path).ok_or(BackendError::NotFound)?;
         if !self.node_shows(&view, node).await? {
             return Err(BackendError::NotFound);
         }
@@ -328,27 +360,11 @@ impl View {
         self.loaded.entry(path)
     }
 
-    /// The tree node of a share-relative path: the exact spelling first, then one fold.
-    fn node(&self, path: &str) -> Option<&JobTreeItem> {
+    /// The tree node of an already-opened exact canonical path.
+    fn exact(&self, path: &str) -> Option<&JobTreeItem> {
         let mut node = self.tree.item(JOB_ROOT)?;
-        if path.is_empty() {
-            return Some(node);
-        }
-        for part in path.split('/') {
-            node = match self.tree.lookup(node.node_id, part) {
-                Some(found) => found,
-                None => {
-                    let children: Vec<&JobTreeItem> = self
-                        .tree
-                        .children(node.node_id, |_: &JobEntry| true)
-                        .collect();
-                    let names = children.iter().map(|child| child.name.as_str());
-                    let Resolved::Folded(name) = resolve_name(part, names, VfsProtocol::Smb) else {
-                        return None;
-                    };
-                    children.into_iter().find(|child| child.name == name)?
-                }
-            };
+        for part in path.split('/').filter(|part| !part.is_empty()) {
+            node = self.tree.lookup(node.node_id, part)?;
         }
         Some(node)
     }

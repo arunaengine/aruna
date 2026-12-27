@@ -125,6 +125,8 @@ pub struct RunTaskOperation {
     /// The storage rules that the files of the ended child were written with.
     written: Vec<PlacementPolicyRef>,
     waits: u32,
+    /// How often the files of the ended child could not be read.
+    rereads: u32,
     pulls: usize,
     started: bool,
     /// The child comes from an earlier start of the run, and a stop of it does too.
@@ -360,9 +362,15 @@ impl Operation for RunTaskOperation {
                 Err(CatalogError::StorageRules(reason)) => self.refuse(reason, false),
                 Err(error) => Err(error),
             },
-            TaskStep::Control(projection) => {
-                let files = result.child::<BTreeMap<String, Vec<u8>>, CatalogError>()??;
-                self.collected(*projection, files)
+            TaskStep::Control(summary) => {
+                match result.child::<BTreeMap<String, Vec<u8>>, CatalogError>()? {
+                    // A failed job has no result to wait for.
+                    Err(CatalogError::Unavailable(_)) if summary.failed => {
+                        self.collected(*summary, BTreeMap::new())
+                    }
+                    Err(CatalogError::Unavailable(error)) => self.reread(summary.job_id, &error),
+                    files => self.collected(*summary, files?),
+                }
             }
             TaskStep::Manifest(parts) => {
                 result.done()?;
@@ -401,6 +409,7 @@ impl RunTaskOperation {
             prior_times: None,
             written: Vec::new(),
             waits: 0,
+            rereads: 0,
             pulls: 0,
             started: false,
             taken: false,
@@ -1208,9 +1217,20 @@ impl RunTaskOperation {
     fn read_control(&mut self, summary: ChildSummary) -> TaskNext {
         let (bucket, folder) = attempt_folder(&self.run, &self.request.name)
             .ok_or_else(|| CatalogError::Invalid("the run names no output bucket".into()))?;
-        let read = ControlFilesOperation::new(&self.run, bucket, format!("{folder}control/"));
+        let read = ControlFilesOperation::new(&self.run, bucket, format!("{folder}control/"))
+            .printed(self.prints());
         self.step = TaskStep::Control(Box::new(summary));
         Ok(Next::Call(IoCall::child(read)))
+    }
+
+    /// Waits longer each time while the files of the ended child cannot be read, as they are not
+    /// lost and the work is not done twice.
+    fn reread(&mut self, job_id: JobId, error: &str) -> TaskNext {
+        warn!(%error, run = %self.run.run_id, task = %self.request.name, "waiting for the files of an ended job");
+        self.rereads += 1;
+        let delay = POLL_DELAY.saturating_mul(1 << self.rereads.min(5));
+        self.step = TaskStep::Wait(job_id);
+        Ok(Next::Call(IoCall::Delay(delay.min(QUOTA_DELAY_CAP))))
     }
 
     fn wait(&mut self, job_id: JobId) -> TaskNext {

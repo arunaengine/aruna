@@ -13,6 +13,7 @@ use aruna_core::placement::fence::WriteFence;
 use aruna_core::rows::read_row;
 use aruna_core::types::{Key, KeySpace, Value};
 use serde::{Serialize, de::DeserializeOwned};
+use tracing::warn;
 use ulid::Ulid;
 
 use super::GitError;
@@ -319,7 +320,18 @@ impl<T: Row> Operation for PrefixRowsOperation<T> {
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, GitError> {
         let (rows, next) = result.page()?;
         for (key, row) in rows {
-            self.rows.push((key.to_vec(), decode(&row)?));
+            match decode(&row) {
+                Ok(value) => self.rows.push((key.to_vec(), value)),
+                // The rows of one document build on each other, so none may be missing.
+                Err(error) if !self.prefix.is_empty() => return Err(error),
+                Err(_) => {
+                    warn!(
+                        space = self.space,
+                        key_len = key.len(),
+                        "Skipping unreadable Git row"
+                    );
+                }
+            }
         }
         match next {
             Some(_) => Ok(Next::Call(page(self.space, &self.prefix, next, 1024))),
@@ -481,5 +493,25 @@ mod tests {
             next: None,
         });
         assert_eq!(answer, Ok(Next::Done(vec![(vec![1, 2], 5)])));
+    }
+
+    // A scan of all documents skips a damaged row; that of one document fails, as later rows
+    // build on it.
+    #[test]
+    fn prefixed_skips_damaged() {
+        let scanned = |prefix| {
+            let mut rows = prefixed::<String>("space", prefix);
+            rows.first().unwrap();
+            let good = postcard::to_allocvec("ok").unwrap().into();
+            let bad = Value::from(vec![0xff]);
+            let page = vec![(Key::from(vec![1, 1]), bad), (Key::from(vec![1, 2]), good)];
+            rows.next(IoResult::Page {
+                rows: page,
+                next: None,
+            })
+        };
+        let healthy = vec![(vec![1, 2], "ok".to_string())];
+        assert_eq!(scanned(Vec::new()), Ok(Next::Done(healthy)));
+        assert!(scanned(vec![1]).is_err());
     }
 }

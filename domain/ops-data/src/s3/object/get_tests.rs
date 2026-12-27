@@ -349,17 +349,26 @@ fn missing_backend_named() {
         hashes: HashMap::new(),
     });
     operation.read_blob().unwrap();
-    let unencrypted = Event::Storage(StorageEvent::ReadResult {
-        key: b"s3test".to_vec().into(),
-        value: None,
-    });
-    step(&mut operation, unencrypted).unwrap();
+    let unencrypted = || {
+        Event::Storage(StorageEvent::ReadResult {
+            key: b"s3test".to_vec().into(),
+            value: None,
+        })
+    };
+    step(&mut operation, unencrypted()).unwrap();
     let unknown = BlobError::UnknownBackend("node:default".to_string());
     let turn = step(&mut operation, Event::blob(BlobEvent::Error(unknown)));
     let error = turn.unwrap_err();
     let missing = GetObjectError::BackendMissing(BackendRef::node_default());
     assert_eq!(error, missing);
     assert!(error.to_string().contains("node:default"));
+
+    // A storage that does not open the file may do so later, unlike an event out of order.
+    operation.read_blob().unwrap();
+    step(&mut operation, unencrypted()).unwrap();
+    let closed = BlobError::ReadError("timed out".to_string());
+    let turn = step(&mut operation, Event::blob(BlobEvent::Error(closed)));
+    assert_eq!(turn.unwrap_err(), GetObjectError::GetObjectFailed);
 }
 
 #[test]
@@ -1351,7 +1360,7 @@ fn reference_source() -> VersionSourceBinding {
             namespace: None,
             root: None,
         },
-        connector_id: Some(Ulid::generate()),
+        connector_id: Some(Ulid::from_parts(3, 3)),
         mirrors: Vec::new(),
     }
 }
@@ -1421,20 +1430,25 @@ fn current_version(created_at: SystemTime, advance_count: u16) -> Event {
     })
 }
 
+fn bucket_read(
+    bucket: Option<aruna_core::types::Value>,
+    fence: Option<aruna_core::types::Value>,
+) -> Event {
+    Event::Storage(StorageEvent::BatchReadResult {
+        values: vec![
+            (b"s3test".to_vec().into(), bucket),
+            (b"fence".to_vec().into(), fence),
+        ],
+    })
+}
+
 /// Drives the advance of a drifted read through the bucket and the head CAS up to the version
 /// reread.
 fn advance_to_reread(operation: &mut GetObjectOperation, headed: Ulid) -> AdvanceReference {
     operation.resolved_version_id = Some(headed);
     let mut advance = operation.advance().unwrap();
     assert_eq!(read_space(&advance.first()), S3_BUCKET_KEYSPACE);
-    step(
-        &mut advance,
-        Event::Storage(StorageEvent::ReadResult {
-            key: b"s3test".to_vec().into(),
-            value: None,
-        }),
-    )
-    .unwrap();
+    step(&mut advance, bucket_read(None, None)).unwrap();
     let turn = step(&mut advance, head_read(headed));
     assert_eq!(read_space(&turn), BLOB_VERSIONS_KEYSPACE);
     assert_eq!(advance.step, AdvanceStep::ReadVersion);
@@ -1484,10 +1498,7 @@ fn bound_never_advances() {
     };
     let turn = step(
         &mut advance,
-        Event::Storage(StorageEvent::ReadResult {
-            key: b"bucket".to_vec().into(),
-            value: Some(bucket.to_bytes().unwrap().into()),
-        }),
+        bucket_read(Some(bucket.to_bytes().unwrap().into()), None),
     );
     assert!(matches!(turn, Ok(Next::Done(AdvanceEnd::Distributed))));
 
@@ -1505,6 +1516,105 @@ fn bound_never_advances() {
     assert_eq!(turn.err(), Some(GetObjectError::ReferenceSourceChanged));
 }
 
+// A permanent purge holding writes on the key blocks a read from minting a successor.
+#[test]
+fn purge_blocks_advance() {
+    use aruna_core::keyspaces::PURGE_FENCE_KEYSPACE;
+    use aruna_core::structs::execution::job::identity::JobId;
+    use aruna_core::structs::storage::storage_purge::{StoragePurgeFence, StoragePurgeScope};
+
+    let fence = |scope| {
+        StoragePurgeFence {
+            job_id: JobId::from_bytes([1; 16]),
+            scope,
+        }
+        .to_bytes()
+        .unwrap()
+        .into()
+    };
+    let operation = drifted_operation();
+    let mut advance = operation.advance().unwrap();
+    let Ok(Next::Call(IoCall::Read(reads))) = advance.first() else {
+        panic!("expected bucket and purge fence reads");
+    };
+    assert_eq!(reads[0].0, S3_BUCKET_KEYSPACE);
+    assert_eq!(reads[1].0, PURGE_FENCE_KEYSPACE);
+    let held = fence(StoragePurgeScope::File {
+        bucket: "s3test".to_string(),
+        key: "range.txt".to_string(),
+    });
+    assert_eq!(
+        step(&mut advance, bucket_read(None, Some(held))).err(),
+        Some(GetObjectError::ReferenceSourceChanged)
+    );
+
+    // A purge fence on another key still lets this key advance.
+    let mut advance = operation.advance().unwrap();
+    advance.first().unwrap();
+    let other = fence(StoragePurgeScope::File {
+        bucket: "s3test".to_string(),
+        key: "other.txt".to_string(),
+    });
+    let turn = step(&mut advance, bucket_read(None, Some(other)));
+    assert_eq!(read_space(&turn), BLOB_HEAD_KEYSPACE);
+}
+
+// An in-place source edit finished before a slow read advances conflicts so the edit survives;
+// a promoted mirror without a source edit still advances cleanly.
+#[test]
+fn source_edit_conflicts() {
+    let mut operation = drifted_operation();
+    operation.stamp(millis(SystemTime::UNIX_EPOCH + MIN_ADVANCE_INTERVAL));
+    let mut advance = advance_to_reread(&mut operation, Ulid::generate());
+    let mut edited = reference_source();
+    let mut mirror = edited.descriptor.clone();
+    mirror.source_path = "mirror/file.txt".to_string();
+    edited.mirrors.push(SourceMirror {
+        descriptor: mirror,
+        connector_id: Some(Ulid::from_parts(9, 9)),
+    });
+    let version = BlobVersion::reference(
+        edited,
+        observation(4),
+        SystemTime::UNIX_EPOCH,
+        UserId::local(Ulid::from_parts(1, 1), RealmId([0u8; 32])),
+        SystemTime::UNIX_EPOCH,
+    );
+    let event = Event::Storage(StorageEvent::ReadResult {
+        key: b"version".to_vec().into(),
+        value: Some(version.to_bytes().unwrap().into()),
+    });
+    assert!(matches!(
+        step(&mut advance, event),
+        Ok(Next::Done(AdvanceEnd::Conflict))
+    ));
+
+    // A mirror that drifted without an edit still writes its promoted binding.
+    let mut operation = mirrored_operation(observation(4));
+    let stored = operation.source_binding.clone().unwrap();
+    operation.source_binding = stored.promoted(1);
+    operation.advance_observation = Some(observation(12));
+    operation.stamp(millis(SystemTime::UNIX_EPOCH + MIN_ADVANCE_INTERVAL));
+    let mut advance = advance_to_reread(&mut operation, Ulid::generate());
+    let version = BlobVersion::reference(
+        stored,
+        observation(4),
+        SystemTime::UNIX_EPOCH,
+        UserId::local(Ulid::from_parts(1, 1), RealmId([0u8; 32])),
+        SystemTime::UNIX_EPOCH,
+    );
+    let event = Event::Storage(StorageEvent::ReadResult {
+        key: b"version".to_vec().into(),
+        value: Some(version.to_bytes().unwrap().into()),
+    });
+    let turn = step(&mut advance, event);
+    let successor = written_successor(&turn);
+    assert_eq!(
+        successor.source_binding().unwrap().descriptor.source_path,
+        "mirror/file.txt"
+    );
+}
+
 // CAS: only the reader whose head still matches may write the successor;
 // a concurrent winner makes this read restart.
 #[test]
@@ -1513,14 +1623,7 @@ fn advance_conflict_restarts() {
     operation.resolved_version_id = Some(Ulid::generate());
     let mut advance = operation.advance().unwrap();
     advance.first().unwrap();
-    step(
-        &mut advance,
-        Event::Storage(StorageEvent::ReadResult {
-            key: b"bucket".to_vec().into(),
-            value: None,
-        }),
-    )
-    .unwrap();
+    step(&mut advance, bucket_read(None, None)).unwrap();
 
     // The head already names a different (winning) successor.
     let turn = step(&mut advance, head_read(Ulid::generate()));
@@ -3537,4 +3640,23 @@ impl Operation for Ahead {
     fn stamp(&mut self, now_ms: u64) {
         self.0.stamp(now_ms + self.1);
     }
+}
+
+// A distributed reference at MAX_AUTO_ADVANCES reports exhausted instead of looping 503.
+#[test]
+fn distributed_exhausted_refused() {
+    let mut operation = mirrored_operation(observation(9));
+    operation.reference_advances = MAX_AUTO_ADVANCES;
+    operation.resolved_version_id = Some(Ulid::from_bytes([8; 16]));
+    operation.state = GetObjectState::AdvanceReference;
+    let distributed = IoResult::Child(aruna_core::calls::ChildOutcome::new(Ok::<
+        AdvanceEnd,
+        GetObjectError,
+    >(
+        AdvanceEnd::Distributed,
+    )));
+    assert_eq!(
+        operation.next(distributed).err(),
+        Some(GetObjectError::ReferenceAdvanceExhausted)
+    );
 }

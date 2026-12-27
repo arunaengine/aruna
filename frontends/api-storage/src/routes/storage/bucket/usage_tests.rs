@@ -6,9 +6,10 @@
 use super::*;
 use crate::routes::relay::RELAY_SET_HEADER;
 use crate::tests::distributed::{
-    BUCKET, CLOSED_API, Node, PEER, distribute, mock_peer, node_id, node_state, publish_api,
-    replicate,
+    BUCKET, CLOSED_API, Node, PEER, bucket_info as bucket_row, distribute, mock_peer, node_id,
+    node_state, publish_api, replicate, write,
 };
+use aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
 use axum::http::StatusCode;
 
 async fn usage(
@@ -123,6 +124,107 @@ async fn silent_coordinator_unknown() {
     let bearer = ValidatedBearer::new_for_test("caller-token");
     let sizes = range_sizes(&node.state, Some(&bearer), snapshot.set_id()).await;
     assert!(sizes.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn fenced_range_unsized() {
+    // Neither a range this node fenced nor a node the record does not name as its coordinator
+    // gives current numbers, so capacity does not size the range from them.
+    use aruna_core::keyspaces::DISTRIBUTION_FENCE_KEYSPACE;
+    use aruna_core::structs::storage::distribution::fence::{LocalFence, RangeFence};
+    let node = node_state().await;
+    let snapshot = distributed(&node).await;
+    let mut fence = LocalFence::default();
+    fence.fence_range(RangeFence {
+        range_id: snapshot.config.ranges[0].range_id,
+        transfer_id: Ulid::from_bytes([8; 16]),
+        epoch: snapshot.config.ranges[0].epoch,
+        since_ms: 1,
+        uploads_open: false,
+    });
+    let key = LocalFence::key(snapshot.set_id());
+    let row = fence.to_bytes().unwrap();
+    write(&node.state, DISTRIBUTION_FENCE_KEYSPACE, key, row).await;
+    let peer = mock_peer(StatusCode::OK, &coordinator_answer(&snapshot, 5)).await;
+    publish_api(&node.state, node_id(PEER), &peer.url).await;
+    let answer = usage(&node, &node.owner, HeaderMap::new(), false)
+        .await
+        .unwrap();
+    assert_eq!(answer.current, None);
+    let sources = answer.range_sources.unwrap();
+    assert_eq!(sources[0].source, Some(CounterSource::Copy));
+    let bearer = ValidatedBearer::new_for_test("caller-token");
+    let sizes = range_sizes(&node.state, Some(&bearer), snapshot.set_id()).await;
+    assert!(sizes.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn later_copy_counted() {
+    // A silent coordinator and a silent copy leave the count to the next copy.
+    let node = node_state().await;
+    let mut snapshot = distributed(&node).await;
+    for seed in [3, 4] {
+        let mut copy = snapshot.config.members[1].clone();
+        copy.member_id = Ulid::from_bytes([seed; 16]);
+        copy.node_id = node_id([seed; 32]);
+        snapshot.config.ranges[1].replicas.push(copy.member_id);
+        snapshot.config.members.push(copy);
+    }
+    let healthy = mock_peer(StatusCode::OK, &peer_answer(&snapshot)).await;
+    publish_api(&node.state, node_id(PEER), CLOSED_API).await;
+    publish_api(&node.state, node_id([3; 32]), CLOSED_API).await;
+    publish_api(&node.state, node_id([4; 32]), &healthy.url).await;
+    let member = Some(snapshot.config.members[0].member_id);
+    let ranges = holder_ranges(&node.state, (BUCKET, None), (member, &snapshot), Vec::new())
+        .await
+        .unwrap();
+    let counted = &ranges[&snapshot.config.ranges[1].range_id];
+    assert_eq!(counted.node, node_id([4; 32]));
+    assert!(!counted.range.coordinated);
+}
+
+#[tokio::test]
+async fn failing_coordinator_copied() {
+    // A coordinator that cannot answer now leaves the count to this node's copy.
+    let node = node_state().await;
+    replicate(&node.state, node.group_id, BUCKET).await;
+    let busy = r#"{"error":"busy"}"#;
+    let peer = mock_peer(StatusCode::SERVICE_UNAVAILABLE, busy).await;
+    publish_api(&node.state, node_id(PEER), &peer.url).await;
+    let answer = usage(&node, &node.owner, HeaderMap::new(), false).await;
+    let answer = answer.unwrap();
+    assert_eq!((answer.ranges_counted, answer.current), (Some(1), None));
+}
+
+#[tokio::test]
+async fn refused_usage_ends() {
+    let node = node_state().await;
+    replicate(&node.state, node.group_id, BUCKET).await;
+    let peer = mock_peer(StatusCode::FORBIDDEN, r#"{"error":"forbidden"}"#).await;
+    publish_api(&node.state, node_id(PEER), &peer.url).await;
+    assert!(matches!(
+        usage(&node, &node.owner, HeaderMap::new(), false).await,
+        Err(ServerError::Forbidden)
+    ));
+}
+
+#[tokio::test]
+async fn missing_record_incomplete() {
+    // A bucket bound to a set whose record has not arrived counts this node's part only.
+    let node = node_state().await;
+    let ordinary = usage(&node, &node.owner, HeaderMap::new(), false).await;
+    assert!(ordinary.unwrap().complete);
+    let snapshot = distributed(&node).await;
+    let binding = DistributionBinding {
+        set_id: Ulid::from_bytes([9; 16]),
+        member_id: snapshot.config.members[0].member_id,
+        incarnation: 5,
+        revision: snapshot.revision(),
+    };
+    let info = bucket_row(node.group_id, Some(binding)).to_bytes().unwrap();
+    write(&node.state, S3_BUCKET_KEYSPACE, BUCKET.into(), info).await;
+    let answer = usage(&node, &node.owner, HeaderMap::new(), false).await;
+    assert!(!answer.unwrap().complete);
 }
 
 #[tokio::test]

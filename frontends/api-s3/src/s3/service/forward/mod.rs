@@ -218,6 +218,19 @@ fn catching_up_error(set_id: Ulid) -> S3Error {
     error
 }
 
+/// Refuses the current version of a member that is catching up, as it may be an older one there.
+/// A named version never changes.
+pub(super) fn refuse_behind(
+    catching_up: bool,
+    named: bool,
+    bucket: Option<&BucketInfo>,
+) -> S3Result<()> {
+    match bucket.and_then(|bucket| bucket.distribution.as_ref()) {
+        Some(binding) if catching_up && !named => Err(catching_up_error(binding.set_id)),
+        _ => Ok(()),
+    }
+}
+
 /// A miss of a catching-up member becomes the catch-up hint instead of a missing key.
 pub(super) fn catch_up_miss(
     error: S3Error,

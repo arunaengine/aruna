@@ -570,10 +570,12 @@ pub async fn run_origin(
 **Behavior**
 - The run's job and every child job that has not ended are cancelled; a run that never started
   ends at once.
+- A node that cannot be reached may go on with a job of a run that ended `cancelled`. Another
+  cancel of that run sends the stop again and leaves the run as it is.
 
 **Errors**
 - 404 for an unknown run or one the caller cannot read.
-- 409 when the run already ended.
+- 409 when the run already ended in another way.
 - 503 when a child job could not be stopped; the run stays `cancelling`, and a repeated cancel
   stops the children again."#,
     params(("run_id" = String, Path, description = "Run id, as a 26-character ULID")),
@@ -589,7 +591,7 @@ pub async fn run_origin(
         })),
         (status = 403, description = "No WRITE on the group's workflows", body = ErrorResponse),
         (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse),
-        (status = 409, description = "The run already ended", body = ErrorResponse),
+        (status = 409, description = "The run already ended in another way", body = ErrorResponse),
         (status = 503, description = "A child job was not stopped", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))

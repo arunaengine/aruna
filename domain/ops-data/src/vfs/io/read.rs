@@ -34,6 +34,8 @@ pub struct ReadInput {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadResult {
+    /// The name the bytes were served under, which a rename may have changed meanwhile.
+    pub key: String,
     pub data: Vec<u8>,
     pub eof: bool,
     /// The committed version the base bytes come from; `None` for an unpublished name.
@@ -55,6 +57,8 @@ pub struct VfsReadOperation {
     size: u64,
     /// The exact committed version that served the read.
     version_id: Option<Ulid>,
+    /// True once staged slices are captured and only re-authorized for a newer name or version.
+    staged: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +110,7 @@ impl VfsReadOperation {
             parts: Vec::new(),
             pending: Vec::new(),
             size: u64::MAX,
+            staged: false,
         }
     }
 
@@ -146,6 +151,10 @@ impl VfsReadOperation {
     }
 
     fn read_stage(&mut self) -> ReadTurn {
+        if self.staged {
+            let slices = std::mem::take(&mut self.slices);
+            return self.plan(slices);
+        }
         let (offset, length) = (self.input.offset, self.input.length);
         let Some(instance_id) = self.input.instance_id else {
             let base = StageSlice::Base {
@@ -172,11 +181,24 @@ impl VfsReadOperation {
     fn stage_read(&mut self, result: IoResult) -> ReadTurn {
         match vfs_event(result)? {
             VfsEvent::StageRead {
+                key,
                 slices,
                 logical_size,
+                base_version,
                 ..
             } => {
                 self.size = logical_size;
+                let needs_base = slices
+                    .iter()
+                    .any(|slice| matches!(slice, StageSlice::Base { .. }));
+                if key != self.input.key || (needs_base && base_version != self.input.version_id) {
+                    self.input.key = key;
+                    self.input.version_id = base_version;
+                    self.version_id = base_version;
+                    self.slices = slices;
+                    self.staged = true;
+                    return self.first();
+                }
                 self.plan(slices)
             }
             other => Err(unexpected(&other)),
@@ -278,6 +300,7 @@ impl VfsReadOperation {
         let eof = end >= self.size || data.len() < self.input.length as usize;
         let version_id = self.version_id;
         Ok(Next::Done(ReadResult {
+            key: self.input.key.clone(),
             data,
             eof,
             version_id,

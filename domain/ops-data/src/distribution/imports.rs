@@ -17,7 +17,8 @@ use aruna_core::structs::execution::job::input::{
 };
 use aruna_core::structs::execution::job::local::JobRecord;
 use aruna_core::structs::execution::source_connector::SourceConnector;
-use aruna_core::structs::storage::blob::BucketInfo;
+use aruna_core::structs::storage::blob::{BucketIdentity, BucketInfo};
+use aruna_core::structs::storage::distribution::lifecycle::MAX_CURSOR_BYTES;
 use aruna_core::structs::storage::distribution::snapshot::{
     DistributionSnapshot, DistributionView,
 };
@@ -106,7 +107,7 @@ enum KeepStep {
 }
 
 impl Operation for KeepResumeOperation {
-    type Output = ();
+    type Output = bool;
     type Error = ImportError;
 
     /// No import starts in an open transfer, and an older checkpoint only repeats a part.
@@ -114,15 +115,19 @@ impl Operation for KeepResumeOperation {
         TransactionMode::Separate
     }
 
-    fn first(&mut self) -> Result<Next<()>, ImportError> {
+    fn first(&mut self) -> Result<Next<bool>, ImportError> {
         let open = OpenImportsOperation::new(&self.bucket);
         Ok(Next::Call(IoCall::child(open)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, ImportError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, ImportError> {
         match self.step {
             KeepStep::Open => {
                 let open = result.child::<Vec<(JobId, StagingJobSpec)>, ImportError>()??;
+                let ids: Vec<JobId> = open.iter().map(|(job_id, _)| *job_id).collect();
+                if postcard::to_allocvec(&ids)?.len() > MAX_CURSOR_BYTES {
+                    return Ok(Next::Done(false));
+                }
                 self.open = open.into();
                 self.next_job()
             }
@@ -141,7 +146,7 @@ impl Operation for KeepResumeOperation {
             }
             KeepStep::Listed => {
                 result.done()?;
-                Ok(Next::Done(()))
+                Ok(Next::Done(true))
             }
         }
     }
@@ -159,7 +164,7 @@ impl KeepResumeOperation {
         }
     }
 
-    fn next_job(&mut self) -> Result<Next<()>, ImportError> {
+    fn next_job(&mut self) -> Result<Next<bool>, ImportError> {
         let Some((job_id, spec)) = self.open.pop_front() else {
             self.step = KeepStep::Listed;
             let row = encoded_row(jobs_key(self.transfer_id), &self.jobs)?;
@@ -301,6 +306,9 @@ impl Operation for StagingSpecOperation {
                     // Only a sure answer ends the handover of the job.
                     _ => MetadataReadError::Unavailable,
                 })?;
+                if bucket.identity() != self.job()?.spec.bucket_identity {
+                    return Err(MetadataReadError::NotFound);
+                }
                 let binding = bucket.distribution.ok_or(MetadataReadError::Forbidden)?;
                 self.step = SpecStep::Record;
                 Ok(Next::Call(record_read(binding.set_id)))
@@ -604,6 +612,7 @@ pub struct ContinueImportsOperation {
     current: Option<(Vec<u8>, Value, Ulid)>,
     /// The set record the current row is decided from, as it was read.
     record: Option<Value>,
+    expected: Option<(Ulid, Ulid, Option<u128>)>,
     kept: Option<Kept>,
     starts: Vec<KeptStart>,
     /// Where the next page of handover rows starts.
@@ -643,8 +652,11 @@ impl Operation for ContinueImportsOperation {
                 self.recorded(view.snapshot())
             }
             ContinueStep::Bucket => {
-                let info = result.child::<BucketInfo, GetBucketError>()?;
-                let bucket = info?;
+                let bucket = match result.child::<BucketInfo, GetBucketError>()? {
+                    Ok(bucket) if self.matches_bucket(&bucket) => bucket,
+                    Ok(_) | Err(GetBucketError::NotFound) => return self.drop_row(),
+                    Err(error) => return Err(error.into()),
+                };
                 let (key, ..) = self.current.take().ok_or(IoError::Unfinished)?;
                 let kept = self.kept.take().ok_or(IoError::Unfinished)?;
                 self.starts.push(KeptStart { key, kept, bucket });
@@ -666,6 +678,7 @@ impl ContinueImportsOperation {
             rows: VecDeque::new(),
             current: None,
             record: None,
+            expected: None,
             kept: None,
             starts: Vec::new(),
             more: None,
@@ -710,8 +723,20 @@ impl ContinueImportsOperation {
             deletes: vec![(NODE_STATE_KEYSPACE, key)],
             ..HeldChange::default()
         };
+        (self.expected, self.kept) = (None, None);
         self.step = ContinueStep::Delete;
         Ok(Next::Call(change.into_call()))
+    }
+
+    fn matches_bucket(&mut self, bucket: &BucketInfo) -> bool {
+        let Some((set_id, member_id, incarnation)) = self.expected.take() else {
+            return false;
+        };
+        bucket.distribution.as_ref().is_some_and(|bound| {
+            bound.set_id == set_id
+                && bound.member_id == member_id
+                && incarnation.is_none_or(|admitted| admitted == bound.incarnation)
+        })
     }
 
     /// Decides the row from the record: run its jobs, keep waiting for the transfer, or drop it.
@@ -728,9 +753,10 @@ impl ContinueImportsOperation {
         let arriving = (snapshot.lifecycle.transfers.iter()).any(|open| {
             open.range_id == range_id && member.is_some_and(|m| open.to == m.member_id)
         });
-        match here {
-            true => {
+        match (here, member) {
+            (true, Some(member)) => {
                 self.kept = Some(postcard::from_bytes(value)?);
+                self.expected = Some((snapshot.set_id(), member.member_id, member.incarnation));
                 let bucket = GetBucketOperation::new(snapshot.config.bucket.clone());
                 self.step = ContinueStep::Bucket;
                 Ok(Next::Call(IoCall::child(bucket)))
@@ -746,6 +772,7 @@ impl ContinueImportsOperation {
 #[derive(Debug, PartialEq)]
 struct OpenImportsOperation {
     bucket: String,
+    identity: Option<BucketIdentity>,
     pages: PrefixPages,
     jobs: Vec<(JobId, StagingJobSpec)>,
 }
@@ -755,16 +782,29 @@ impl Operation for OpenImportsOperation {
     type Error = ImportError;
 
     fn first(&mut self) -> Result<Next<Self::Output>, ImportError> {
-        Ok(Next::Call(self.pages.call()))
+        Ok(Next::Call(IoCall::child(GetBucketOperation::new(
+            self.bucket.clone(),
+        ))))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ImportError> {
+        if self.identity.is_none() {
+            return match result.child::<BucketInfo, GetBucketError>()? {
+                Ok(bucket) => {
+                    self.identity = Some(bucket.identity());
+                    Ok(Next::Call(self.pages.call()))
+                }
+                Err(GetBucketError::NotFound) => Ok(Next::Done(Vec::new())),
+                Err(error) => Err(error.into()),
+            };
+        }
         for (_, value) in self.pages.take(result)? {
             let Ok(record) = JobRecord::from_bytes(&value) else {
                 continue;
             };
             if let JobPayload::Staging(spec) = record.payload
                 && spec.bucket == self.bucket
+                && Some(spec.bucket_identity) == self.identity
                 && !record.state.is_terminal()
             {
                 self.jobs.push((record.job_id, spec));
@@ -781,6 +821,7 @@ impl OpenImportsOperation {
     fn new(bucket: &str) -> Self {
         Self {
             bucket: bucket.to_string(),
+            identity: None,
             pages: PrefixPages::new(JOB_KEYSPACE, RECORD_KEY_PREFIX.to_vec(), JOB_PAGE),
             jobs: Vec::new(),
         }
