@@ -172,7 +172,7 @@ commonstorage = { git = "https://github.com/arunaengine/commonstorage", rev = "5
     "sqlite",
 ] }
 # Pinned to an unreleased commit that stores graphs in a shared database; resolves the irokle below.
-craqle = { git = "https://github.com/arunaengine/craqle", rev = "fb4c83af1c84d02521ce89afa3a627beb87ef261", features = [
+craqle = { git = "https://github.com/arunaengine/craqle", rev = "3652d4d25b5a05ebca64367eb4d9129e4c7d0fd9", features = [
     "iroh",
     "shacl-core",
     "sqlite",

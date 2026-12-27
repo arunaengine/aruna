@@ -2118,7 +2118,7 @@ dependencies = [
 [[package]]
 name = "craqle"
 version = "0.3.2"
-source = "git+https://github.com/arunaengine/craqle?rev=fb4c83af1c84d02521ce89afa3a627beb87ef261#fb4c83af1c84d02521ce89afa3a627beb87ef261"
+source = "git+https://github.com/arunaengine/craqle?rev=3652d4d25b5a05ebca64367eb4d9129e4c7d0fd9#3652d4d25b5a05ebca64367eb4d9129e4c7d0fd9"
 dependencies = [
  "blake3",
  "chrono",
