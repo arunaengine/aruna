@@ -45,8 +45,7 @@ pub enum ReplicaState {
     LocalOnly,
     /// The replica agrees with what the realm last served.
     Synced,
-    /// The merged state fails profile validation; the last valid render is
-    /// still what this device displays.
+    /// The merged state, which this device displays, fails profile validation.
     Invalid,
     /// The last refresh did not complete. The replica keeps serving.
     Failed,
@@ -74,8 +73,8 @@ pub struct ReplicaRecord {
     /// The registry record the last refresh carried, so a local read answers
     /// the same shape a holder would.
     pub record: Option<Box<MetadataRegistryRecord>>,
-    /// The last valid render of the merged graph, which is what this device
-    /// displays and exports.
+    /// The render of the merged graph, which is what this device displays and exports. A row from
+    /// before with `findings` may hold an older one.
     pub displayed_jsonld: String,
     pub dataset_digest: Option<[u8; 32]>,
     /// Profile findings the last refresh reported for the merged state.

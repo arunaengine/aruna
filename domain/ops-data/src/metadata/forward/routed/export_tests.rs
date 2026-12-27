@@ -273,6 +273,61 @@ fn device_matches_holder() {
     assert_eq!(rendered, shown);
 }
 
+// An offline copy that does not fit its Profile shows the joined text of its graph and the note,
+// also when it was made while holders still sent the older text.
+#[test]
+fn misfit_copy_joined() {
+    let ExportMetadataResult::Full { record, .. } = export() else {
+        unreachable!();
+    };
+    let text = |name: &str| {
+        format!(r#"{{"@context":"https://w3id.org/ro/crate/1.2/context","@graph":["{name}"]}}"#)
+    };
+    for (view, held) in [
+        (RoCrateExportView::Raw, "older"),
+        (RoCrateExportView::Raw, "joined"),
+        (RoCrateExportView::Full, "older"),
+    ] {
+        let mut replica = ReplicaRecord::new(
+            record.document_id,
+            record.group_id,
+            record.document_path.clone(),
+            ReplicaOrigin::Realm,
+        );
+        replica.record = Some(Box::new(record.clone()));
+        replica.displayed_jsonld = text(held);
+        replica.findings = 2;
+        let request = ExportMetadataRequest {
+            view,
+            ..export_request(record.document_id)
+        };
+        let mut device = DeviceExportOperation::new(replica.clone(), request);
+        device.first().unwrap();
+        let rendered = MetadataEvent::RoCrateExportResult {
+            graph_iri: record.graph_iri.clone(),
+            jsonld: text("joined"),
+        };
+        for answer in [
+            IoResult::Child(ChildOutcome::new(Ok::<_, MetadataApiError>(()))),
+            IoResult::Event(Box::new(Event::Metadata(rendered))),
+        ] {
+            assert!(matches!(device.next(answer), Ok(Next::Call(_))));
+        }
+        let same = ChildOutcome::new(Ok::<_, IoError>(Some(replica)));
+        match device.next(IoResult::Child(same)) {
+            Ok(Next::Done(ExportMetadataResult::Raw { raw, .. })) => {
+                assert_eq!(raw.revision.jsonld, text("joined"));
+                let note = raw.revision.merged.expect("the note is there");
+                assert_eq!((note.jsonld, note.findings), (text("joined"), 2));
+            }
+            Ok(Next::Done(ExportMetadataResult::Full { jsonld, .. })) => {
+                assert_eq!(jsonld, text("joined"));
+            }
+            other => panic!("expected the copy, got {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn sole_local_skips() {
     let mut config = RealmConfigDocument::default_for_realm(realm(), Vec::new());

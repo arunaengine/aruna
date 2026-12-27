@@ -521,12 +521,11 @@ impl DeviceExportOperation {
             MetadataEvent::RoCrateExportResult { jsonld, .. } => {
                 Ok(Next::Done(match self.request.view {
                     RoCrateExportView::Full => ExportMetadataResult::Full { jsonld, record },
-                    _ if self.replica.findings > 0 => self.raw(record, Some(jsonld)),
                     _ => {
                         let canonical = craqle::canonicalize_jsonld(&jsonld).ok();
                         self.replica.dataset_digest = canonical.map(|canonical| canonical.digest);
                         self.replica.displayed_jsonld = jsonld;
-                        self.raw(record, None)
+                        self.raw(record)
                     }
                 }))
             }
@@ -555,7 +554,10 @@ impl DeviceExportOperation {
     fn graph_view(&mut self) -> ExportTurn {
         let record = self.record()?;
         let graph_iri = record.graph_iri.clone();
-        let current = self.replica.pending_edits == 0 && !self.replica.render_behind;
+        // A copy from before may hold an older text beside its findings, so its graph is read.
+        let current = self.replica.pending_edits == 0
+            && !self.replica.render_behind
+            && self.replica.findings == 0;
         let effect = match self.request.view {
             RoCrateExportView::Full if current => {
                 return Ok(Next::Done(ExportMetadataResult::Full {
@@ -563,9 +565,7 @@ impl DeviceExportOperation {
                     record,
                 }));
             }
-            RoCrateExportView::Raw if current && self.replica.findings == 0 => {
-                return Ok(Next::Done(self.raw(record, None)));
-            }
+            RoCrateExportView::Raw if current => return Ok(Next::Done(self.raw(record))),
             RoCrateExportView::Full | RoCrateExportView::Raw => {
                 MetadataEffect::ExportRoCrate { graph_iri }
             }
@@ -584,7 +584,6 @@ impl DeviceExportOperation {
     fn raw(
         &self,
         record: aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord,
-        merged: Option<String>,
     ) -> ExportMetadataResult {
         ExportMetadataResult::Raw {
             raw: MetadataRawView {
@@ -593,7 +592,6 @@ impl DeviceExportOperation {
                     self.replica.dataset_digest,
                     self.replica.findings,
                     record.last_event_id,
-                    merged,
                 ),
                 projection_state: MaterializationState::Materialized,
                 projected_event_id: Some(record.last_event_id),

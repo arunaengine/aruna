@@ -59,14 +59,16 @@ pub fn device_raw_revision(
     dataset_digest: Option<[u8; 32]>,
     findings: u32,
     winning_event_id: Ulid,
-    merged_jsonld: Option<String>,
 ) -> MetadataRawRevision {
     MetadataRawRevision {
         context_digest: raw_context_digest(displayed_jsonld).unwrap_or_default(),
         jsonld: displayed_jsonld.to_string(),
         winning_event_id,
         dataset_digest,
-        merged: merged_jsonld.map(|jsonld| MetadataMergedRevision { jsonld, findings }),
+        merged: (findings > 0).then(|| MetadataMergedRevision {
+            jsonld: displayed_jsonld.to_string(),
+            findings,
+        }),
     }
 }
 
