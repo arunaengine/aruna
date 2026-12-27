@@ -244,12 +244,6 @@ pub enum Commands {
         #[arg(long)]
         confirm: Option<String>,
     },
-    /// Decide over the rights, users and settings of a realm whose nodes were all migrated. No
-    /// node starts before that: `export` on every node, `decide` on one, `take` on every node.
-    Realm {
-        #[command(subcommand)]
-        command: RealmCommands,
-    },
     Iroh {
         #[command(subcommand)]
         command: IrohCommands,
@@ -312,46 +306,6 @@ pub enum SqlFormat {
     Table,
     Json,
     Csv,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum RealmCommands {
-    /// Write what a migrated node holds of the rights, users, groups and settings into a file for
-    /// `decide`. The file holds personal data and sealed secrets.
-    Export {
-        /// Folder of the stopped node after `migrate`.
-        #[arg(long)]
-        database_path: PathBuf,
-        /// New file for the result.
-        #[arg(long)]
-        output: PathBuf,
-    },
-    /// Join the files of all nodes and sign the result with the key of the realm. Prints every
-    /// difference between the nodes first, and writes nothing until the list is confirmed.
-    Decide {
-        /// Folder of the stopped management node that decides.
-        #[arg(long)]
-        database_path: PathBuf,
-        /// The files that `export` wrote, one of each node.
-        #[arg(required = true)]
-        files: Vec<PathBuf>,
-        /// New file for the result.
-        #[arg(long)]
-        output: PathBuf,
-        /// The code that this command printed below the list of differences.
-        #[arg(long)]
-        confirm: Option<String>,
-    },
-    /// Write the decided documents into a node. It can start once every node of the realm has taken
-    /// them. A run that is stopped changes nothing.
-    Take {
-        /// Folder of the stopped node after `export`.
-        #[arg(long)]
-        database_path: PathBuf,
-        /// The file that `decide` wrote.
-        #[arg(long)]
-        cut: PathBuf,
-    },
 }
 
 #[derive(Subcommand, Debug)]

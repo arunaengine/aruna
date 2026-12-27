@@ -7,11 +7,9 @@ use super::compare::{
     AUTHOR, Entry, FLOOR, Finding, Form, GRAPH_STATE, KindSum, Line, NEWEST, NodeLine, Place,
     REPLACED, RUNS, SETTLE_PLACEMENT, ShardSum, Weight, short,
 };
-use super::decide::{KEPT_RUNS, hides_compute};
 use super::earlier_rows::{NARROW_LINKS, read_facts, read_link};
 use super::kinds::{Kind, kind_in};
 use super::later_rows::{Told, tell_row};
-use super::registers::{REGISTER_SPACES, RegisterWrite, counting_writes, writer_view};
 use super::release::{Release, TAKEN};
 use super::rows::{OldFolders, OldNode, RowError, decode};
 use super::sync_store::is_left;
@@ -45,7 +43,7 @@ use aruna_core::structs::execution::notification_watch::parse_watch_key;
 use aruna_core::structs::identity::auth::Role;
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
-use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, SOURCE_ROW};
+use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, MigratedValue, SOURCE_ROW};
 use aruna_core::structs::identity::node_state::PersistedNodeState;
 use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmConfigDocument};
 use aruna_core::structs::identity::user::User;
@@ -63,6 +61,10 @@ use aruna_core::structs::storage::share::{ShareLink, ShareTarget};
 use aruna_core::structs::storage::usage::DIRTY_PREFIX;
 use aruna_core::types::RoleId;
 use aruna_core::user::id::UserId;
+use aruna_ops_identity::migrated::decide::{KEPT_RUNS, hides_compute};
+use aruna_ops_identity::migrated::registers::{
+    REGISTER_SPACES, RegisterWrite, counting_writes, writer_view,
+};
 use aruna_storage::storage::sealing::row_aad;
 use blake3::Hasher;
 use byteview::ByteView;
@@ -511,7 +513,7 @@ impl Check {
                 self.find(Weight::Left, NOT_READY, "this node", &step);
             }
             // Only the migrated node has it.
-            names::NODE_STATE_KEYSPACE if key == SOURCE_ROW => {}
+            names::NODE_STATE_KEYSPACE if key == SOURCE_ROW || MigratedValue::is_page(key) => {}
             // Those of others stay behind.
             names::NODE_INFO_KEYSPACE if key == self.node.id() => {
                 let facts = match self.node.form() {
@@ -561,7 +563,7 @@ impl Check {
                 let (node, realm_id) = (self.node.clone(), self.config.realm_id);
                 let write = RegisterWrite::read(realm_id, (name, value), |key| {
                     let row = node.get(names::SYNC_REVISION_KEYSPACE, key)?;
-                    Ok(row.map(|row| row.to_vec()))
+                    Ok::<_, RowError>(row.map(|row| row.to_vec()))
                 });
                 self.registers.push(write?);
                 self.add_other(name, kind, key, value);
@@ -1078,7 +1080,11 @@ impl Check {
                 _ => ("notification setting", write.name.clone()),
             };
             let held = self.entry(kind, &id, Place::Everywhere);
-            held.count("content", &write.target.storage_key(), &write.hash);
+            held.count(
+                "content",
+                &write.target.storage_key(),
+                blake3::hash(&write.value).as_bytes(),
+            );
             match &write.change {
                 Some(change) => held.write_author(&change.current),
                 None => drop(self.find(Weight::Lost, NO_REVISION, kind, &id)),
@@ -1281,9 +1287,9 @@ impl Check {
 
 /// The finding that names each case, and that no migrated node may have.
 pub(super) const NO_DEFINITION: &str = "administrator roles without a recorded definition";
-/// The state of every node between `migrate` and the decision of its realm.
-pub(super) const NOT_READY: &str = "not ready to start, since the realm has not decided yet \
-                                    (`realm export`, `realm decide` and `realm take`)";
+/// The state of every node between `migrate` and the first meeting with its realm.
+pub(super) const NOT_READY: &str =
+    "waits for its first start, when all nodes of the realm decide together";
 /// The first step deletes the facts of a node that name executors or open jobs.
 pub(super) const NO_FACTS: &str = "no facts about the node itself (addresses, executors, labels), \
                                    which its next start makes anew";

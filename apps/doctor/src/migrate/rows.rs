@@ -3,7 +3,6 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::admin_events::OpenChange;
 use super::compare::OpenShards;
 use super::kinds::{Kind, kind_in};
 use super::later_rows::{self, Told};
@@ -20,6 +19,8 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, REALM_CONFIG_KEYSPACE, SYNC_SPACE_PREFIX};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::types::{Key, KeySpace, Value};
+use aruna_ops_identity::migrated::DecisionError;
+use aruna_ops_identity::migrated::part::OpenChange;
 use aruna_storage::storage::sealing::row_aad;
 use blake3::Hasher;
 use byteview::ByteView;
@@ -496,6 +497,12 @@ impl RowError {
 
 impl From<ConversionError> for RowError {
     fn from(error: ConversionError) -> Self {
+        Self::unreadable(error)
+    }
+}
+
+impl From<DecisionError> for RowError {
+    fn from(error: DecisionError) -> Self {
         Self::unreadable(error)
     }
 }

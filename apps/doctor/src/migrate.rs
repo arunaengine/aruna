@@ -8,9 +8,9 @@ use crate::bundle::check_target_path;
 use crate::error::CliError;
 use crate::repair::node_layout::{open_stopped, refuse_newer, stored_layout};
 use crate::storage::{STAGING_PREFIX, ensure_target_path};
-use admin_events::OpenChange;
 use aruna_core::keyspaces::{GRAPH_SPACE_PREFIX, IMPORT_INTENT_KEYSPACE, NODE_STATE_KEYSPACE};
-use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, SOURCE_ROW};
+use aruna_core::structs::identity::node_layout::SOURCE_ROW;
+use aruna_ops_identity::migrated::part::OpenChange;
 use commonstorage::backup::BackupError;
 use commonstorage::staging::Staging;
 use commonstorage::{Database, DatabaseKind, Durability, KeyspaceOptions, OpenOptions};
@@ -18,6 +18,7 @@ use compare::{OpenShards, read_shards};
 use irokle::DatabaseStorage;
 use irokle::storage::StoragePressure;
 use kinds::{Entry, Kind, graph_entry, node_entry};
+use node_part::store_part;
 use release::{Release, TAKEN};
 use rows::{Fate, NewRows, OldFolders, OldNode, RowCount, Run, Written, count_written};
 use serde::Serialize;
@@ -27,30 +28,26 @@ mod admin_events;
 mod announce;
 pub mod check;
 pub mod compare;
-pub mod decide;
 mod documents;
 mod earlier_rows;
 mod events;
-pub mod export;
 mod first;
 mod forms;
 mod graphs;
 #[cfg(test)]
 mod holder_tests;
-mod join;
 mod kinds;
 mod later_rows;
+mod node_part;
 mod old_copy;
 #[cfg(test)]
 mod peer_tests;
 mod postings;
 #[cfg(test)]
 mod realm_tests;
-mod registers;
 pub mod release;
 mod rows;
 mod sync_store;
-pub mod take;
 
 /// The storage layout that the first steps leave.
 const PREPARED_LAYOUT: u32 = 3;
@@ -115,21 +112,24 @@ pub async fn migrate_node(request: MigrateRequest, named: Option<Release>) -> Re
         println!("Every row was read and can be migrated. Nothing was written.");
         return Ok(());
     };
-    println!(
-        "The new folder holds every row, which was compared. The node does not start on it before \
-         its realm has decided over rights, users and settings. Next steps:"
-    );
+    println!("The new folder holds every row, which was compared. Next steps:");
     println!(
         "1. Keep the node stopped. Move {from} aside and move {to} to {from}, since stored paths \
          of local files begin with that folder.",
         from = output.from
     );
+    let mut step = 2;
     if !output.content.is_empty() {
         println!(
-            "2. Move these folders with local files from the old folder into the new one: {}.",
+            "{step}. Move these folders with local files from the old folder into the new one: {}.",
             output.content.join(", ")
         );
+        step += 1;
     }
+    println!(
+        "{step}. Start the node with the new release. The nodes of a realm agree by themselves over \
+         their rights, users and settings once all of them run, and serve nobody before."
+    );
     Ok(())
 }
 
@@ -222,6 +222,11 @@ fn migrate_from(
     }
     output.notes.push(graphs::compare_graphs(&old, &new)?);
     drop(new);
+    let new = open_stopped(folder, OpenOptions::new().transactions(false))?;
+    let is_first = old.release == Release::Alpha159;
+    store_part(&new, output.open_changes.clone(), is_first)?;
+    new.sync(Durability::SyncAll)?;
+    drop(new);
     staging.publish()?;
     output.to = Some(to.display().to_string());
     Ok(output)
@@ -238,9 +243,6 @@ impl MigrateOutput {
         let mut run = Run::new(old, new);
         run.open_shards = open_shards;
         move_rows(&mut run)?;
-        // The node does not start with this row, which goes once the realm has decided.
-        let open = serde_json::to_vec(&run.open_changes).map_err(std::io::Error::from)?;
-        run.new.write(NODE_STATE_KEYSPACE, MIGRATION_ROW, &open)?;
         if old.release == Release::Alpha232 {
             let release = old.release.to_string();
             let row = release.as_bytes();
@@ -255,10 +257,8 @@ impl MigrateOutput {
         self.open_changes = std::mem::take(&mut run.open_changes);
         self.problems.append(&mut run.problems);
         if run.unseen > 0 {
-            self.problems.push(format!(
-                "{} datasets are deleted here, which ends them on all nodes, and nobody looked \
-                 whether another node still has one. Compare the files of all nodes first and name \
-                 the list of shards",
+            run.notes.push(format!(
+                "{} datasets are deleted here, which ends them on all nodes",
                 run.unseen
             ));
         }

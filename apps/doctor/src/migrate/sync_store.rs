@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::admin_events::{OldAdminEvent, OldDocumentEvent, OpenCause};
+use super::admin_events::{OldAdminEvent, OldDocumentEvent};
 use super::release::Release;
 use super::rows::{Fate, OldNode, RowError, Run, decode};
 use crate::explorer::ExplorerError;
@@ -15,6 +15,7 @@ use aruna_core::keyspaces::{
     APPLIED_OPS_KEYSPACE, CRAQLE_GRAPHS_KEYSPACE, SYNC_QUARANTINE_KEYSPACE, SYNC_SPACE_PREFIX,
 };
 use aruna_core::structs::sync_quarantine::{SyncQuarantineEvidence, SyncQuarantineFamily};
+use aruna_ops_identity::migrated::part::OpenCause;
 use chrono::{DateTime, SecondsFormat, Utc};
 use commonstorage::backup::BackupError;
 use commonstorage::{Database, Readable};
