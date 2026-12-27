@@ -274,8 +274,8 @@ fn device_matches_holder() {
 }
 
 // An offline copy that does not fit its Profile shows the joined text of its graph and the note,
-// also when it was made while holders still sent the older text. A text with changes that are still
-// to be sent has no note.
+// also when it was made while holders still sent the older text. A text with own changes that the
+// last holder did not have yet has no note.
 #[test]
 fn misfit_copy_joined() {
     let ExportMetadataResult::Full { record, .. } = export() else {
@@ -284,11 +284,12 @@ fn misfit_copy_joined() {
     let text = |name: &str| {
         format!(r#"{{"@context":"https://w3id.org/ro/crate/1.2/context","@graph":["{name}"]}}"#)
     };
-    for (view, held, pending) in [
-        (RoCrateExportView::Raw, "older", 0),
-        (RoCrateExportView::Raw, "joined", 0),
-        (RoCrateExportView::Raw, "joined", 1),
-        (RoCrateExportView::Full, "older", 0),
+    for (view, held, pending, sent) in [
+        (RoCrateExportView::Raw, "older", 0, 0),
+        (RoCrateExportView::Raw, "joined", 0, 0),
+        (RoCrateExportView::Raw, "joined", 1, 0),
+        (RoCrateExportView::Raw, "joined", 0, 1),
+        (RoCrateExportView::Full, "older", 0, 0),
     ] {
         let mut replica = ReplicaRecord::new(
             record.document_id,
@@ -300,6 +301,10 @@ fn misfit_copy_joined() {
         replica.displayed_jsonld = text(held);
         replica.findings = 2;
         replica.pending_edits = pending;
+        if sent > 0 {
+            let actor = craqle::ActorId::from_bytes([1; 32]);
+            replica.local_clock.advance(actor, sent);
+        }
         let request = ExportMetadataRequest {
             view,
             ..export_request(record.document_id)
@@ -321,7 +326,10 @@ fn misfit_copy_joined() {
             Ok(Next::Done(ExportMetadataResult::Raw { raw, .. })) => {
                 assert_eq!(raw.revision.jsonld, text("joined"));
                 let note = raw.revision.merged.map(|note| (note.jsonld, note.findings));
-                assert_eq!(note, (pending == 0).then(|| (text("joined"), 2)));
+                assert_eq!(
+                    note,
+                    ((pending, sent) == (0, 0)).then(|| (text("joined"), 2))
+                );
             }
             Ok(Next::Done(ExportMetadataResult::Full { jsonld, .. })) => {
                 assert_eq!(jsonld, text("joined"));

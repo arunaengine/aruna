@@ -585,11 +585,10 @@ impl DeviceExportOperation {
         &self,
         record: aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord,
     ) -> ExportMetadataResult {
-        // No holder has checked a text with changes that are still to be sent.
-        let findings = match self.replica.pending_edits {
-            0 => self.replica.findings,
-            _ => 0,
-        };
+        // The findings are those of the holder's text, which own changes are not in yet.
+        let checked =
+            self.replica.pending_edits == 0 && self.replica.local_clock == self.replica.realm_clock;
+        let findings = if checked { self.replica.findings } else { 0 };
         ExportMetadataResult::Raw {
             raw: MetadataRawView {
                 revision: device_raw_revision(
