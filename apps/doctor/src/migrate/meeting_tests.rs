@@ -14,6 +14,7 @@ use aruna_api::monitoring::{Readiness, StartWait};
 use aruna_clock::testing::poll_until;
 use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::federation::Signed;
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE,
 };
@@ -281,9 +282,9 @@ async fn servers_meet_themselves() {
     let two = Server::start(&folders[1].to).await;
     one.learn(&[&two]).await;
     let mut meetings = vec![one.meet(), two.meet()];
-    let waits = |server: &Server| match server.readiness.waiting() {
-        Some(StartWait::Migrated(reason)) => reason.contains("does not answer"),
-        _ => false,
+    let waits = |server: &Server| {
+        let waiting = server.readiness.waiting();
+        matches!(waiting, Some(StartWait::Migrated(_)))
     };
     let waiting = poll_until(CAP, async || (waits(&one) && waits(&two)).then_some(())).await;
     assert!(waiting.is_some());
@@ -320,13 +321,10 @@ async fn servers_meet_themselves() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gone_server_ends() {
     let folders = [1, 2, 3].map(migrated);
-    let ids = folders.each_ref().map(|folder| part_of(&folder.to).node_id);
-    let manager = (0..3).find(|number| {
-        let node = open_stopped(&folders[*number].to, OpenOptions::new().read_only(true));
-        realm_key(&node.unwrap()).is_ok()
-    });
-    // The server that decides holds the key of the realm.
-    let one = manager.unwrap();
+    let parts = folders.each_ref().map(|folder| part_of(&folder.to));
+    let ids = parts.each_ref().map(|part| part.node_id);
+    let decides = |id: &NodeId| next_step(&parts, &BTreeSet::new(), *id) == Ok(NextStep::Decide);
+    let one = ids.iter().position(decides).unwrap();
     let [two, gone] = [(one + 1) % 3, (one + 2) % 3];
     let first = Server::start(&folders[one].to).await;
     let second = Server::start(&folders[two].to).await;

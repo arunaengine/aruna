@@ -306,7 +306,7 @@ fn checks_the_decision() {
         node_id: node(3),
         ..parts[0].clone()
     };
-    assert!(refusal(&signed, &stranger).contains("no part"));
+    assert!(refusal(&signed, &stranger).contains("decided without this node"));
     let mut changed = signed.clone();
     changed.payload.report.push("changed".to_string());
     assert!(refusal(&changed, &parts[0]).contains("did not sign"));
@@ -457,7 +457,7 @@ fn keeps_an_administrator() {
     assert_eq!(roles.roles[&role_id].assigned_users, [user(1)].into());
     let list = decision.differences.to_string();
     assert!(
-        list.contains("removed or switched off different administrators"),
+        list.contains("its owner or the one appointed last has the role"),
         "{list}"
     );
     let nodes = [removing(1, 1), removing(2, 1)];
