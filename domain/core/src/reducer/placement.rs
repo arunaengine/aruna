@@ -614,22 +614,10 @@ impl AdminDocumentState {
     /// events behind.
     pub fn drop_holders(&mut self, gone: &BTreeSet<NodeId>) {
         for (path, version) in &mut self.user_subject_ids {
-            let Some(value) = version.value.as_deref() else {
-                continue;
-            };
-            if candidate_map_epoch(path).is_some()
-                && let Some(mut map) = decode_candidate_map(value)
-            {
+            let map = version.value.as_deref().and_then(decode_candidate_map);
+            if let Some(mut map) = map.filter(|_| candidate_map_epoch(path).is_some()) {
                 map.nodes.retain(|node| !gone.contains(&node.node_id));
                 version.value = Some(candidate_map_value(&map));
-            } else if matches!(transition_part(path), Some((_, TransitionPart::Plan)))
-                && let Some(mut plan) = decode_transition_plan(value)
-            {
-                // A former holder stays a member until it reports, which these never do.
-                for bucket in &mut plan.buckets {
-                    bucket.old_holders.retain(|node| !gone.contains(node));
-                }
-                version.value = Some(transition_plan_value(&plan));
             }
         }
     }
