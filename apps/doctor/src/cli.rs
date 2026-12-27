@@ -7,7 +7,6 @@
     reason = "the derive builds all commands in one function, which runs once"
 )]
 
-use crate::after_restore::NextStart;
 use crate::migrate::release::Release;
 use clap::{Parser, Subcommand, ValueEnum};
 use commonstorage::DatabaseKind;
@@ -136,23 +135,23 @@ pub enum Commands {
         after_help = "The restored node numbers its changes in a new random series, so its peers \
                       take them and return the changes that the backup lacks. It serves nobody \
                       until it caught up with them. A storage folder copied back by hand has \
-                      neither, so run `after-restore <folder> wait` on it first. Never run two \
-                      copies of one node at the same time."
+                      neither: write a `bundle` of it and restore that. Never run two copies of \
+                      one node at the same time."
     )]
     Restore {
+        /// Backup or bundle file. With `--no-wait` alone: the folder of a stopped node that was
+        /// restored before.
         backup_path: String,
-        target_path: String,
+        /// New folder for the node; it must not exist.
+        #[arg(required_unless_present = "no_wait")]
+        target_path: Option<String>,
         /// Database to create: `fjall` or `sqlite`. The node needs the same `ARUNA_DATABASE`.
         #[arg(long, default_value_t)]
         database: DatabaseKind,
-    },
-    /// Set whether a stopped node with data of an earlier time serves at its next start. After
-    /// `restore` it waits by itself until it caught up with the other nodes.
-    AfterRestore {
-        /// Folder of the stopped node (`DATABASE_DIR`).
-        database_path: PathBuf,
-        #[arg(value_enum)]
-        next_start: NextStart,
+        /// Serve at the next start without catching up first, when all other nodes are gone for
+        /// good.
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Copy a stopped node into a new folder on another database: its rows, Git repositories,
     /// open file server writes and full text index. Compares every row and file before the new
