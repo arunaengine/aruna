@@ -20,7 +20,7 @@ use aruna_core::structs::storage::distribution::on_use::{
     Attachment, CACHE_TOTALS_KEY, CacheEntry, CacheTotals, FillClaim, KeptKind, attachment_key,
 };
 use aruna_core::structs::storage::distribution::snapshot::DistributionView;
-use aruna_core::types::{Key, Value};
+use aruna_core::types::{Key, KeySpace, Value};
 use thiserror::Error;
 use ulid::Ulid;
 
@@ -111,6 +111,60 @@ impl ClaimFillOperation {
     }
 }
 
+/// The claim one fill took. A fill that outlives it may find the claim of the next one there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldClaim {
+    pub key: Vec<u8>,
+    pub claim_id: Ulid,
+}
+
+impl HeldClaim {
+    /// The row to delete, or none when `stored` is no longer this claim.
+    fn own_row(&self, stored: Option<Value>) -> Result<Vec<(KeySpace, Key)>, ConversionError> {
+        let stored = stored.as_deref().map(FillClaim::from_bytes).transpose()?;
+        let own = stored.is_some_and(|stored| stored.claim_id == self.claim_id);
+        let row = own.then(|| (FILL_CLAIM_KEYSPACE, self.key.clone().into()));
+        Ok(row.into_iter().collect())
+    }
+}
+
+/// Frees a claim in one transaction, unless another fill took it over.
+#[derive(Debug, PartialEq)]
+pub struct FreeClaimOperation {
+    claim: HeldClaim,
+    read: bool,
+}
+
+impl Operation for FreeClaimOperation {
+    type Output = ();
+    type Error = KeepError;
+
+    fn first(&mut self) -> Result<Next<()>, KeepError> {
+        let key = self.claim.key.clone();
+        Ok(Next::Call(read_row(FILL_CLAIM_KEYSPACE, key)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, KeepError> {
+        if self.read {
+            result.done()?;
+            return Ok(Next::Done(()));
+        }
+        self.read = true;
+        let [stored] = values::<1>(result)?;
+        Ok(Next::Call(IoCall::Delete(self.claim.own_row(stored)?)))
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+}
+
+impl FreeClaimOperation {
+    pub fn new(claim: HeldClaim) -> Self {
+        Self { claim, read: false }
+    }
+}
+
 /// One verified copy to publish.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeptCopy {
@@ -122,8 +176,8 @@ pub struct KeptCopy {
     pub blake3: [u8; 32],
     pub size: u64,
     pub location: BackendLocation,
-    /// The claim the fill holds; publishing releases it.
-    pub claim_key: Vec<u8>,
+    /// The claim the fill took; publishing releases it.
+    pub claim: HeldClaim,
     /// Cache capacity in bytes; attachments ignore it.
     pub capacity: u64,
     /// Admission order of a new cache entry.
@@ -145,6 +199,8 @@ pub enum Published {
 #[derive(Debug, PartialEq)]
 pub struct PublishKeptOperation {
     copy: KeptCopy,
+    /// The claim row to delete; none when another fill took the claim over.
+    claim: Vec<(KeySpace, Key)>,
     step: PublishStep,
     totals: CacheTotals,
     /// Bytes the cache still has to free, and what this admission frees.
@@ -160,7 +216,7 @@ pub struct PublishKeptOperation {
 #[derive(Clone, Debug, PartialEq)]
 enum PublishStep {
     /// Reads the set's fence row and record: a deleted, departing or departed member keeps
-    /// nothing new.
+    /// nothing new. Reads the claim too.
     ReadFence,
     ReadCache,
     Evict,
@@ -180,13 +236,15 @@ impl Operation for PublishKeptOperation {
         Ok(Next::Call(IoCall::Read(vec![
             (DISTRIBUTION_FENCE_KEYSPACE, set_key.clone().into()),
             (DISTRIBUTION_KEYSPACE, set_key.into()),
+            (FILL_CLAIM_KEYSPACE, self.copy.claim.key.clone().into()),
         ])))
     }
 
     fn next(&mut self, result: IoResult) -> PublishNext {
         match std::mem::replace(&mut self.step, PublishStep::Write) {
             PublishStep::ReadFence => {
-                let [fence, record] = values::<2>(result)?;
+                let [fence, record, claim] = values::<3>(result)?;
+                self.claim = self.copy.claim.own_row(claim)?;
                 self.handle_fence(fence, record)
             }
             PublishStep::ReadCache => {
@@ -218,6 +276,7 @@ impl PublishKeptOperation {
     pub fn new(copy: KeptCopy) -> Self {
         Self {
             copy,
+            claim: Vec::new(),
             step: PublishStep::ReadFence,
             totals: CacheTotals::default(),
             needed: 0,
@@ -232,8 +291,7 @@ impl PublishKeptOperation {
     fn unkept(&mut self) -> PublishNext {
         self.output = Some(Published::Unkept);
         self.step = PublishStep::Write;
-        let claim = (FILL_CLAIM_KEYSPACE, self.copy.claim_key.clone().into());
-        Ok(Next::Call(IoCall::Delete(vec![claim])))
+        Ok(Next::Call(IoCall::Delete(std::mem::take(&mut self.claim))))
     }
 
     fn read_order(&mut self) -> PublishNext {
@@ -317,9 +375,9 @@ impl PublishKeptOperation {
     }
 
     fn write_kept(&mut self) -> PublishNext {
+        let mut deletes = std::mem::take(&mut self.claim);
         let copy = &self.copy;
         let mut writes = Vec::new();
-        let mut deletes = vec![(FILL_CLAIM_KEYSPACE, copy.claim_key.clone().into())];
         match copy.kind {
             KeptKind::Attachment => {
                 let value = Attachment {

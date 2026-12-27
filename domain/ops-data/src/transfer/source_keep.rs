@@ -13,9 +13,10 @@ use aruna_core::structs::storage::distribution::on_use::{
     CACHE_CAPACITY_BYTES, FillClaim, PullPlan, claim_key,
 };
 use tracing::warn;
+use ulid::Ulid;
 
 use super::pull::{KeepCopyOperation, ReleaseClaimOperation};
-use crate::distribution::keep::{ClaimFillOperation, Claimed, KeepError, KeptCopy};
+use crate::distribution::keep::{ClaimFillOperation, Claimed, HeldClaim, KeepError, KeptCopy};
 use crate::distribution::source_plan::{
     KeepPlanOperation, Plan, PlanError, SourceKeep, SpoolError, SpoolSourceOperation, SpooledCopy,
 };
@@ -93,7 +94,7 @@ enum SourceStep {
 pub struct KeepSourceOperation {
     keep: SourceKeep,
     plan: Plan,
-    claim: Vec<u8>,
+    claim: HeldClaim,
     step: SourceStep,
     now_ms: u64,
     mint: IdMint,
@@ -101,7 +102,10 @@ pub struct KeepSourceOperation {
 
 impl KeepSourceOperation {
     fn new(keep: SourceKeep, plan: Plan) -> Self {
-        let claim = claim_key(plan.kind, plan.set_id, keep.version_id, plan.identity);
+        let claim = HeldClaim {
+            key: claim_key(plan.kind, plan.set_id, keep.version_id, plan.identity),
+            claim_id: Ulid::nil(),
+        };
         Self {
             now_ms: 0,
             mint: IdMint::default(),
@@ -126,7 +130,7 @@ impl KeepSourceOperation {
             blake3,
             size,
             location,
-            claim_key: self.claim.clone(),
+            claim: self.claim.clone(),
             capacity: CACHE_CAPACITY_BYTES,
             order: self.mint.mint(self.now_ms),
             member_id: self.plan.member_id,
@@ -149,11 +153,12 @@ impl Operation for KeepSourceOperation {
     }
 
     fn first(&mut self) -> Result<Next<bool>, IoError> {
+        self.claim.claim_id = self.mint.mint(self.now_ms);
         let claimed = FillClaim {
-            claim_id: self.mint.mint(self.now_ms),
+            claim_id: self.claim.claim_id,
             claimed_at_ms: self.now_ms,
         };
-        let claim = ClaimFillOperation::new(self.claim.clone(), claimed);
+        let claim = ClaimFillOperation::new(self.claim.key.clone(), claimed);
         Ok(Next::Call(IoCall::child(claim)))
     }
 
@@ -200,7 +205,6 @@ mod tests {
     use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::user::id::UserId;
-    use ulid::Ulid;
 
     use super::*;
 
