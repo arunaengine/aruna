@@ -139,6 +139,8 @@ pub async fn content(
             drive(operation, &state.get_ctx()).await
         }
     };
+    // A member may hold the record of a version and not its bytes.
+    let elsewhere = matches!(result, Err(GetObjectError::HeldElsewhere(_)));
     let result = match result {
         Err(GetObjectError::ConversionError(aruna_core::errors::ConversionError::BucketKey(
             aruna_core::structs::storage::encryption::BucketKeyError::Locked(_),
@@ -149,7 +151,7 @@ pub async fn content(
         }
         result => result.map_err(read_error),
     };
-    if matches!(result, Err(ServerError::NotFound))
+    if (elsewhere || matches!(result, Err(ServerError::NotFound)))
         && let Some(answer) = missed_stream(&state, &relayed, &sent).await?
     {
         return Ok(answer);
