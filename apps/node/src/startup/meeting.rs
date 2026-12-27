@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,8 @@ use ulid::Ulid;
 
 /// The wait between two tries to meet.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
+/// How long a node that somebody named as gone for good has to be silent before it counts as that.
+const SILENT_FOR: Duration = Duration::from_secs(60);
 /// How often the log repeats what is still missing.
 const REPEAT_AFTER: Duration = Duration::from_secs(60);
 
@@ -50,8 +52,47 @@ enum Meeting {
 struct Missing {
     node_id: NodeId,
     reason: String,
-    /// Whether it gave no answer at all.
+    /// Whether it gave no answer at all, and nobody named it as gone for good.
     is_silent: bool,
+}
+
+/// The nodes that somebody named as gone for good. Nothing else tells a dead node from a slow one, so
+/// it counts only after a long silence and never once it has answered: a node that its realm left out
+/// would open a second realm otherwise.
+struct Lost {
+    named: BTreeSet<NodeId>,
+    silent_since: BTreeMap<NodeId, Instant>,
+    heard: BTreeSet<NodeId>,
+}
+
+impl Lost {
+    /// Takes in what `node` answered. Says whether it is gone.
+    fn is_gone<T>(&mut self, node: NodeId, answer: &Result<T, PageError>) -> bool {
+        if !matches!(answer, Err(PageError::Silent(_))) {
+            self.heard.insert(node);
+            return false;
+        }
+        let since = self.silent_since.entry(node).or_insert_with(Instant::now);
+        self.named.contains(&node) && !self.heard.contains(&node) && since.elapsed() >= SILENT_FOR
+    }
+
+    fn missing(&self, node_id: NodeId, error: PageError) -> Missing {
+        let is_silent = matches!(error, PageError::Silent(_));
+        let reason = match (is_silent, self.heard.contains(&node_id)) {
+            (false, _) => format!("is there, but: {error}"),
+            (true, true) => format!("answered before and does not now ({error})"),
+            (true, false) => format!("does not answer ({error})"),
+        };
+        let is_named = self.named.contains(&node_id);
+        Missing {
+            node_id,
+            reason: match is_silent && is_named {
+                true => format!("{reason}, though it is named as gone"),
+                false => reason,
+            },
+            is_silent: is_silent && !is_named,
+        }
+    }
 }
 
 /// Returns once this node holds what its realm decided, or once `stop` was requested. A node that
@@ -62,8 +103,13 @@ pub async fn meet_realm(
     readiness: &Readiness,
     stop: &CancellationToken,
 ) -> Result<(), DecisionError> {
-    let Some(without) = open_meeting(driver_ctx).await? else {
+    let Some(named) = open_meeting(driver_ctx).await? else {
         return Ok(());
+    };
+    let mut lost = Lost {
+        named,
+        silent_since: BTreeMap::new(),
+        heard: BTreeSet::new(),
     };
     let own = match read_value(driver_ctx, None, MigratedValue::Part).await {
         Ok(Some(part)) => NodePart::from_bytes(&part.bytes)?,
@@ -87,7 +133,7 @@ pub async fn meet_realm(
     let (decision, age_ms) = loop {
         let tried = tokio::select! {
             _ = stop.cancelled() => return Ok(()),
-            tried = try_meeting(driver_ctx, &own, &without, capabilities) => tried,
+            tried = try_meeting(driver_ctx, &own, &mut lost, capabilities) => tried,
         };
         // The network words the same silence in different ways, which is no news.
         let (line, news, is_fault) = match tried {
@@ -148,11 +194,11 @@ fn missing_line(missing: &[Missing]) -> String {
 }
 
 /// Asks the other nodes for what is missing, and decides if that is up to this node. It goes on
-/// without a node of `without` that does not answer.
+/// without a `lost` one.
 async fn try_meeting(
     driver_ctx: &Arc<DriverContext>,
     own: &NodePart,
-    without: &BTreeSet<NodeId>,
+    lost: &mut Lost,
     capabilities: &NodeCapabilities,
 ) -> Result<Meeting, DecisionError> {
     let mut parts = vec![own.clone()];
@@ -161,14 +207,6 @@ async fn try_meeting(
         node_id,
         reason: reason.to_string(),
         is_silent: false,
-    };
-    let failed = |node_id, error: PageError| match error {
-        PageError::Silent(reason) => Missing {
-            node_id,
-            reason: format!("does not answer ({reason})"),
-            is_silent: true,
-        },
-        error => answers(node_id, &format!("is there, but: {error}")),
     };
     loop {
         if !gone.is_empty() {
@@ -183,17 +221,17 @@ async fn try_meeting(
         let missing = match next_step(&parts, &gone, own.node_id)? {
             NextStep::Ask(first) => {
                 let answer = read_value(driver_ctx, Some(first), MigratedValue::Decision).await;
+                if lost.is_gone(first, &answer) {
+                    gone.insert(first);
+                    continue;
+                }
                 return Ok(match answer {
                     Ok(Some(made)) => decided(&made)?,
                     Ok(None) => {
                         let reason = "has not decided for the realm yet, see its log";
                         Meeting::Waits(vec![answers(first, reason)])
                     }
-                    Err(PageError::Silent(_)) if without.contains(&first) => {
-                        gone.insert(first);
-                        continue;
-                    }
-                    Err(error) => Meeting::Waits(vec![failed(first, error)]),
+                    Err(error) => Meeting::Waits(vec![lost.missing(first, error)]),
                 });
             }
             NextStep::Gather(missing) => missing,
@@ -210,6 +248,10 @@ async fn try_meeting(
         });
         let mut waits = Vec::new();
         for (peer, answer) in join_all(asked).await {
+            if lost.is_gone(peer, &answer) {
+                gone.insert(peer);
+                continue;
+            }
             match answer {
                 Ok(Some(part)) => {
                     let part = NodePart::from_bytes(&part.bytes)?;
@@ -228,10 +270,7 @@ async fn try_meeting(
                     }
                     waits.push(answers(peer, "is not migrated yet"));
                 }
-                Err(PageError::Silent(_)) if without.contains(&peer) => {
-                    gone.insert(peer);
-                }
-                Err(error) => waits.push(failed(peer, error)),
+                Err(error) => waits.push(lost.missing(peer, error)),
             }
         }
         if !waits.is_empty() {
