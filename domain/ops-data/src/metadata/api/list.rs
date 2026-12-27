@@ -95,7 +95,8 @@ impl Operation for ListVisibleOperation {
                     if self.selected.is_empty() {
                         return Err(MetadataApiError::ServiceUnavailable);
                     }
-                    self.next = self.after;
+                    // The end of a round may name a document that the caller does not see.
+                    self.next = self.selected.last().map(|(_, record)| position_of(record));
                     return self.summaries();
                 }
                 let parts = parts.into_iter().map(|(node, page)| (Some(node), page));
@@ -643,7 +644,10 @@ mod call_tests {
         assert!(matches!(refused, Err(MetadataApiError::ServiceUnavailable)));
 
         let mut list = distributed(request(None));
-        let first = list.next(parts(vec![node_page(&[1, 2], true)], Default::default()));
+        // The node looked as far as a document that the caller does not see.
+        let mut answered = node_page(&[1, 2], true);
+        answered.end = Some(position_of(&record(group(), 3)));
+        let first = list.next(parts(vec![answered], Default::default()));
         assert!(matches!(first, Ok(Next::Call(_))));
         let page = listed(list.next(parts(Vec::new(), failed())));
         assert_eq!((times(&page), page.complete), (vec![1, 2], false));
