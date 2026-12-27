@@ -518,8 +518,8 @@ async fn holder_ranges(
     Ok(ranges)
 }
 
-/// The counter rows `node_id` holds; `None` when it is silent or cannot answer now, so another
-/// holder is asked. A refusal of the caller ends the request.
+/// The counter rows `node_id` holds; `None` when it is silent, cannot answer now or has not made
+/// its bucket yet, so another holder is asked. A refusal of the caller ends the request.
 async fn ask_holder(
     state: &ServerState,
     (snapshot, range, node_id): (&DistributionSnapshot, &KeyRange, NodeId),
@@ -532,6 +532,7 @@ async fn ask_holder(
         node_id,
     };
     match relay_get(state, &forward, path, bearer, HeaderMap::new()).await {
+        Err(ServerError::NotFound) => Ok(None),
         Err(error) if error.status_code().is_server_error() => Ok(None),
         answer => answer,
     }
