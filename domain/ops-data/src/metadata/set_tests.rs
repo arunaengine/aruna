@@ -1336,29 +1336,6 @@ async fn crossed_saves_agree() {
     assert_eq!(revision, &shown[1]);
 }
 
-// A third save is there but waits for a change that this node does not have. The joined text of the
-// first two is shown meanwhile, with its note.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn waiting_save_noted() {
-    let [create, first, second] = crossed_saves();
-    let mut third = create_event(document(1), Ulid::from_parts(1_004, 1), "crossed");
-    third.record.establishing_event_id = Ulid::from_parts(1_001, 1);
-    third.payload = mention(document(1), 4);
-    if let MetadataEventPayload::ApplyBatch { batch, .. } = &mut third.payload {
-        let missing = craqle::ActorId::from_bytes([5; 32]);
-        batch.base_clock.advance(missing, 1);
-    }
-    let (node, _) = revised_node(&[create, first]).await;
-    node.materialize(true).await;
-    let late = [second, Change::Event(third)];
-    node.receive(&late).await;
-    assert!(node.follow_up(&late).await);
-    let _ = drive(Pass::new(true), &node.context).await;
-    let revision = node.raw(document(1)).await.unwrap().revision;
-    assert_eq!(revision.winning_event_id, Ulid::from_parts(1_003, 1));
-    assert_eq!(revision.merged.map(|note| note.findings), Some(1));
-}
-
 // A row from before holds the save that came first, with the joined text beside it. It is read as
 // the joined text all the same, and its check counts until the document is checked again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

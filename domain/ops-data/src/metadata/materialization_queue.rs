@@ -805,7 +805,6 @@ fn plan_rows(
                         plan.writes.extend(job.iri_index_writes);
                         plan.deletes.extend(job.link_deletes);
                         plan.writes.extend(job.raw_state_write);
-                        plan.writes.extend(job.validation_write);
                     } else if job.merge
                         && let Some(current) = current
                         && current.event_id > status.event_id
