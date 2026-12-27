@@ -20,7 +20,7 @@ use aruna_p2p::notification::{
     close_stream, drain_request, read_frame, write_frame, write_message,
 };
 use aruna_p2p::shard_manifest::{
-    close_shard_stream, read_manifest_request, write_manifest, write_rejection,
+    close_shard_stream, read_manifest_request, write_manifest, write_migrated_page, write_rejection,
 };
 use aruna_p2p::streams::BiStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -177,6 +177,9 @@ pub(crate) async fn write_peer(
             let written = match answer {
                 Ok(PeerAnswer::Manifest(ManifestAnswer::Manifest(manifest))) => {
                     write_manifest(&mut stream, &manifest).await
+                }
+                Ok(PeerAnswer::Manifest(ManifestAnswer::MigratedPage(page))) => {
+                    write_migrated_page(&mut stream, page).await
                 }
                 Ok(PeerAnswer::Manifest(ManifestAnswer::Reject(reason))) => {
                     write_rejection(&mut stream, reason).await

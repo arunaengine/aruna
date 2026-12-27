@@ -8,6 +8,7 @@ use std::time::Duration;
 use aruna_core::alpn::Alpn;
 use aruna_core::document::{ManifestHeader, ShardTransportMessage};
 use aruna_core::id::NodeId;
+use aruna_core::structs::identity::node_layout::MigratedValue;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::placement::transition::DrainLimit;
@@ -37,15 +38,44 @@ pub const MAX_REASON_BYTES: usize = 256;
 /// text. A header answer takes at most 149 bytes.
 pub const MAX_RESPONSE_SIZE: usize = 1 + 2 + MAX_REASON_BYTES;
 
+/// The largest answer with a page of a migrated node, which only the asking side reads.
+const MAX_PAGE_RESPONSE: usize = 512 * 1024;
+
 /// Co-holder reply: a refusal (foreign realm, untrusted peer, or a shard the
 /// responder does not hold), or the header of its manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum ShardTransportResponse {
     Reject(String),
     Manifest(Box<ManifestHeader>),
+    /// A page of a migrated node, or nothing if it does not have the value yet.
+    MigratedPage(Option<Vec<u8>>),
 }
 
 impl NetHandle {
+    /// Fetches the page `index` of `value` from another migrated node of this realm.
+    pub async fn fetch_migrated_page(
+        &self,
+        node_id: NodeId,
+        value: MigratedValue,
+        index: u32,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let request = ShardTransportMessage::MigratedPage {
+            realm_id: *self.realm_id(),
+            value,
+            index,
+        };
+        let frame = encode_frame(&request, MAX_REQUEST_SIZE)?;
+        let mut stream =
+            (self.open_stream(node_id, Alpn::Shard).await).map_err(|error| error.to_string())?;
+        let answer = exchange(&mut stream, &frame, MAX_PAGE_RESPONSE).await;
+        close_shard_stream(&mut stream).await;
+        match answer? {
+            ShardTransportResponse::MigratedPage(page) => Ok(page),
+            ShardTransportResponse::Reject(reason) => Err(reason),
+            ShardTransportResponse::Manifest(_) => Err("the node answered something else".into()),
+        }
+    }
+
     /// Fetches the header of a co-holder's manifest for one shard over the shard ALPN. The request
     /// and the answer share [`SHARD_IO_TIMEOUT`]; opening the stream has its own limit. A `Reject`
     /// from the co-holder (foreign realm, untrusted peer, or a shard it does not hold) is an error.
@@ -64,9 +94,15 @@ impl NetHandle {
             .open_stream(node_id, Alpn::Shard)
             .await
             .map_err(|error| error.to_string())?;
-        let answer = exchange_header(&mut stream, &frame).await;
+        let answer = exchange(&mut stream, &frame, MAX_RESPONSE_SIZE).await;
         close_shard_stream(&mut stream).await;
-        answer
+        match answer? {
+            ShardTransportResponse::Manifest(header) => Ok(*header),
+            ShardTransportResponse::Reject(reason) => Err(reason),
+            ShardTransportResponse::MigratedPage(_) => {
+                Err("the node answered something else".into())
+            }
+        }
     }
 
     /// The shard topic's fingerprint and encoded clock. Irokle returns empty facts for a
@@ -130,6 +166,19 @@ pub async fn write_manifest(stream: &mut BiStream, header: &ManifestHeader) -> R
         entries = header.entry_count,
         "Served shard manifest header"
     );
+    with_deadline(SHARD_IO_TIMEOUT, writing, write_frame(stream, &frame)).await
+}
+
+/// Answers a request with a page of this migrated node.
+pub async fn write_migrated_page(
+    stream: &mut BiStream,
+    page: Option<Vec<u8>>,
+) -> Result<(), String> {
+    let frame = encode_frame(
+        &ShardTransportResponse::MigratedPage(page),
+        MAX_PAGE_RESPONSE,
+    )?;
+    let writing = "writing a page of a migrated node";
     with_deadline(SHARD_IO_TIMEOUT, writing, write_frame(stream, &frame)).await
 }
 
@@ -202,16 +251,22 @@ fn root_hasher(genesis: &irokle::OpId, positions: u64) -> blake3::Hasher {
 }
 
 /// Sends the request and reads the one frame that answers it, both within [`SHARD_IO_TIMEOUT`].
-async fn exchange_header(stream: &mut BiStream, request: &[u8]) -> Result<ManifestHeader, String> {
+async fn exchange(
+    stream: &mut BiStream,
+    request: &[u8],
+    max_size: usize,
+) -> Result<ShardTransportResponse, String> {
     let exchange = async {
         write_frame(stream, request).await?;
         stream.0.finish().map_err(|error| error.to_string())?;
-        match read_frame::<ShardTransportResponse>(stream, MAX_RESPONSE_SIZE).await? {
-            ShardTransportResponse::Manifest(header) => Ok(*header),
-            ShardTransportResponse::Reject(reason) => Err(reason),
-        }
+        read_frame::<ShardTransportResponse>(stream, max_size).await
     };
-    with_deadline(SHARD_IO_TIMEOUT, "reading shard manifest header", exchange).await
+    with_deadline(
+        SHARD_IO_TIMEOUT,
+        "reading the answer of a shard holder",
+        exchange,
+    )
+    .await
 }
 
 async fn write_reject(stream: &mut BiStream, reason: String) -> Result<(), String> {

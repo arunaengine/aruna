@@ -10,8 +10,54 @@ pub const LAYOUT_NUMBER: u32 = 3;
 pub const LAYOUT_ROW: &[u8] = b"layout_number";
 
 /// The row of the node state keyspace that `aruna-doctor migrate` leaves until the realm has decided
-/// over its rights, users and settings. Its value names what is open.
+/// over its rights, users and settings, which it does when all its nodes meet.
 pub const MIGRATION_ROW: &[u8] = b"open_migration";
+
+/// The most bytes of a page of a [`MigratedValue`], without its mark.
+const PAGE_BYTES: usize = 256 * 1024;
+
+/// A long value of a migrated node in the node state keyspace, which others read page by page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MigratedValue {
+    /// What this node brings to the decision over its realm.
+    Part,
+    /// The decision of the realm, which a node that comes later still needs.
+    Decision,
+}
+
+impl MigratedValue {
+    fn name(self) -> &'static [u8] {
+        match self {
+            Self::Part => b"migrated_part/",
+            Self::Decision => b"realm_decision/",
+        }
+    }
+
+    /// The row of the page `index`.
+    pub fn row(self, index: u32) -> Vec<u8> {
+        [self.name(), &index.to_be_bytes()].concat()
+    }
+
+    /// Whether the row `key` holds a page of any value.
+    pub fn is_page(key: &[u8]) -> bool {
+        let values = [Self::Part, Self::Decision];
+        values.iter().any(|value| key.starts_with(value.name()))
+    }
+
+    /// The rows and values of all pages of `value`. Each value begins with a mark, 1 on the last.
+    pub fn pages(self, value: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut pages: Vec<_> = value.chunks(PAGE_BYTES).collect();
+        if pages.is_empty() {
+            pages.push(&[]);
+        }
+        let last = pages.len() - 1;
+        let page = |(index, bytes): (usize, &[u8])| {
+            let mark = u8::from(index == last);
+            (self.row(index as u32), [&[mark], bytes].concat())
+        };
+        pages.into_iter().enumerate().map(page).collect()
+    }
+}
 
 /// The row of the node state keyspace that names the release `aruna-doctor migrate` took the data
 /// from. A node of the first release that it takes has none.
@@ -46,6 +92,21 @@ pub struct UnreadableLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pages_hold_value() {
+        for (length, count) in [(0, 1), (1, 1), (PAGE_BYTES, 1), (PAGE_BYTES + 1, 2)] {
+            let value = vec![7; length];
+            let pages = MigratedValue::Part.pages(&value);
+            assert_eq!(pages.len(), count);
+            let marks: Vec<_> = pages.iter().map(|(_, page)| page[0]).collect();
+            assert_eq!(marks.iter().position(|mark| *mark == 1), Some(count - 1));
+            let joined: Vec<_> = pages.iter().flat_map(|(_, page)| &page[1..]).collect();
+            assert!(joined.len() == length && joined.iter().all(|byte| **byte == 7));
+            assert!(pages.is_sorted_by_key(|(row, _)| row));
+        }
+        assert_ne!(MigratedValue::Part.row(0), MigratedValue::Decision.row(0));
+    }
 
     #[test]
     fn layout_round_trips() {

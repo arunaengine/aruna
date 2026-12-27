@@ -200,6 +200,7 @@ impl Event {
                     TopicPeers,
                     MissingTopicPeers,
                     ConfigCatchUp,
+                    MigratedPage,
                     DeletePlanSigned,
                     CountRelaySigned,
                     Notification,
@@ -879,6 +880,8 @@ pub enum NetEvent {
     /// unreadable.
     MissingTopicPeers(Result<Option<Vec<crate::id::NodeId>>, String>),
     ConfigCatchUp(CatchUpEvent),
+    /// The page, or nothing if the other node does not have the value yet.
+    MigratedPage(Result<Option<Vec<u8>>, String>),
     /// This node's signature over a group deletion plan.
     DeletePlanSigned(Result<crate::structs::identity::group_delete::GroupDeleteProof, String>),
     /// This node's signature over a count relay.

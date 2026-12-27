@@ -5,10 +5,12 @@
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{ManifestHeader, ShardManifest, ShardTransportMessage};
 use aruna_core::id::NodeId;
+use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::placement::{bucket_membership, resolve_shard_holders};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::PlacementRef;
+use aruna_core::types::Key;
 
 use super::{AssembleManifestOperation, ManifestError};
 use crate::document_repository::{GetConfigError, GetConfigOperation};
@@ -18,41 +20,65 @@ use crate::document_repository::{GetConfigError, GetConfigOperation};
 pub enum ManifestAnswer {
     Reject(String),
     Manifest(Box<ManifestHeader>),
+    /// A page of this migrated node, or nothing if it does not have the value yet.
+    MigratedPage(Option<Vec<u8>>),
 }
 
 fn reject(reason: String) -> Result<Next<ManifestAnswer>, IoError> {
     Ok(Next::Done(ManifestAnswer::Reject(reason)))
 }
 
-/// Serves one manifest request after checking the realm, the peer and this node's holdership.
+/// Serves one manifest request after checking the realm, the peer and this node's holdership. A
+/// page of a migrated node needs no shard.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServeManifestOperation {
     local: (NodeId, RealmId),
     peer: NodeId,
     realm_id: RealmId,
-    placement: PlacementRef,
+    asked: Asked,
     now_ms: u64,
-    assembling: bool,
+    step: ServeStep,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Asked {
+    Manifest(PlacementRef),
+    /// The row of the page.
+    Page(Vec<u8>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum ServeStep {
+    Config,
+    Assemble,
+    Page,
 }
 
 impl ServeManifestOperation {
     pub fn new(local: (NodeId, RealmId), peer: NodeId, message: ShardTransportMessage) -> Self {
-        let ShardTransportMessage::ManifestRequest {
-            realm_id,
-            placement,
-        } = message;
+        let (realm_id, asked) = match message {
+            ShardTransportMessage::ManifestRequest {
+                realm_id,
+                placement,
+            } => (realm_id, Asked::Manifest(placement)),
+            ShardTransportMessage::MigratedPage {
+                realm_id,
+                value,
+                index,
+            } => (realm_id, Asked::Page(value.row(index))),
+        };
         Self {
             local,
             peer,
             realm_id,
-            placement,
+            asked,
             now_ms: 0,
-            assembling: false,
+            step: ServeStep::Config,
         }
     }
 
     fn check(&mut self, config: &RealmConfigDocument) -> Result<Next<ManifestAnswer>, IoError> {
-        let (peer, realm_id, placement) = (self.peer, self.realm_id, self.placement);
+        let (peer, realm_id) = (self.peer, self.realm_id);
         // Trust gate: only sync-eligible (server-class) realm nodes may fetch a
         // manifest, mirroring the notification/metadata peer checks.
         match config.sync_eligible_nodes() {
@@ -64,6 +90,14 @@ impl ServeManifestOperation {
             }
             Err(error) => return reject(error.to_string()),
         }
+        let placement = match &self.asked {
+            Asked::Manifest(placement) => *placement,
+            Asked::Page(row) => {
+                self.step = ServeStep::Page;
+                let row = (NODE_STATE_KEYSPACE, Key::from(&row[..]));
+                return Ok(Next::Call(IoCall::Read(vec![row])));
+            }
+        };
         // Only a current holder can answer authoritatively for a shard.
         if !resolve_shard_holders(config, &placement).contains(&self.local.0) {
             return reject(format!(
@@ -80,7 +114,7 @@ impl ServeManifestOperation {
                 placement.strategy_id, placement.shard
             ));
         }
-        self.assembling = true;
+        self.step = ServeStep::Assemble;
         let assemble = AssembleManifestOperation::new(realm_id, placement);
         Ok(Next::Call(IoCall::child(assemble)))
     }
@@ -105,15 +139,22 @@ impl Operation for ServeManifestOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<ManifestAnswer>, IoError> {
-        if self.assembling {
-            return Ok(Next::Done(
-                match result.child::<ShardManifest, ManifestError>()? {
-                    Ok(manifest) => {
-                        ManifestAnswer::Manifest(Box::new(ManifestHeader::new(&manifest)))
-                    }
-                    Err(ManifestError(error)) => ManifestAnswer::Reject(error),
-                },
-            ));
+        match self.step {
+            ServeStep::Config => {}
+            ServeStep::Assemble => {
+                return Ok(Next::Done(
+                    match result.child::<ShardManifest, ManifestError>()? {
+                        Ok(manifest) => {
+                            ManifestAnswer::Manifest(Box::new(ManifestHeader::new(&manifest)))
+                        }
+                        Err(ManifestError(error)) => ManifestAnswer::Reject(error),
+                    },
+                ));
+            }
+            ServeStep::Page => {
+                let page = result.value()?.map(|page| page.to_vec());
+                return Ok(Next::Done(ManifestAnswer::MigratedPage(page)));
+            }
         }
         match result.child::<RealmConfigDocument, GetConfigError>()? {
             Ok(config) => self.check(&config),

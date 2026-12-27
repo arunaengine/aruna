@@ -57,6 +57,13 @@ pub(super) async fn dispatch_net(effect: NetEffect, context: &DriverContext) -> 
         Ok(answered) => return answered,
         Err(effect) => effect,
     };
+    if let NetEffect::MigratedPage { peer, value, index } = effect {
+        let page = match context.net_handle.as_ref() {
+            Some(net) => net.fetch_migrated_page(peer, value, index).await,
+            None => Err("no network".to_string()),
+        };
+        return Event::Net(NetEvent::MigratedPage(page));
+    }
     if let NetEffect::ConfigCatchUp(step) = effect {
         return Event::Net(NetEvent::ConfigCatchUp(catch_up(*step, context).await));
     }
