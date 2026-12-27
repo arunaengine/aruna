@@ -1,9 +1,21 @@
-//! Tests that the REST router keeps its full route inventory.
+//! Tests that the REST router keeps its full route inventory and names the reason of a refused write.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::rest_openapi;
+use super::{json_rejections, rest_openapi};
+use aruna_core::effects::StorageEffect;
+use aruna_core::keyspaces::NODE_STATE_KEYSPACE;
+use aruna_core::structs::identity::auth::NodeCapabilities;
+use aruna_core::structs::identity::realm::RealmId;
+use aruna_storage::storage::{faults::Fault, memory::MemoryStorage};
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use axum::middleware::from_fn_with_state;
+use axum::routing::get;
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use tower::ServiceExt;
 
 /// Runtime method/path pairs registered before REST/OpenAPI co-registration.
 /// A route added or removed without this fixture changing is a regression.
@@ -915,5 +927,62 @@ fn preserves_route_inventory() {
         documented_routes(),
         expected,
         "co-registered routes must match the runtime inventory exactly"
+    );
+}
+
+// A write that the storage let fail says why; a failed read does not.
+#[tokio::test]
+async fn refused_write_named() {
+    let storage = MemoryStorage::open();
+    let context = Arc::new(aruna_runner::testing::test_context(storage.clone()));
+    let key = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+    let realm_id = RealmId::from_bytes(key.verifying_key().to_bytes());
+    let node_id = iroh::SecretKey::from_bytes(&[7; 32]).public();
+    let capabilities = NodeCapabilities::user_node(realm_id).unwrap();
+    let state = crate::tests::routes::test_state(context, realm_id, node_id, capabilities).await;
+    let written = storage.clone();
+    let failing = move || {
+        let written = written.clone();
+        async move {
+            let write = StorageEffect::Write {
+                key_space: NODE_STATE_KEYSPACE,
+                key: b"change".to_vec().into(),
+                value: Vec::new().into(),
+                txn_id: None,
+            };
+            written.send_storage_effect(write).await;
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    };
+    let router = Router::new()
+        .route("/failing", get(failing.clone()).post(failing))
+        .layer(from_fn_with_state(Arc::new(state), json_rejections));
+    let answer = async |method: Method| {
+        let request = Request::builder().method(method).uri("/failing");
+        let request = request.body(Body::empty()).unwrap();
+        let answer = router.clone().oneshot(request).await.unwrap();
+        assert!(!answer.headers().contains_key("retry-after"));
+        let status = answer.status();
+        let body = axum::body::to_bytes(answer.into_body(), 4096).await;
+        (status, String::from_utf8(body.unwrap().to_vec()).unwrap())
+    };
+    assert_eq!(
+        answer(Method::POST).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    // The storage was too slow with the write of this request, which may be stored all the same.
+    let late = Some((0, Fault::Lost { applied: true }));
+    MemoryStorage::watch(&storage, late);
+    let (status, body) = answer(Method::POST).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("may have been stored"), "{body}");
+
+    storage.poison();
+    let (status, body) = answer(Method::POST).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("storage refuses writes"), "{body}");
+    assert_eq!(
+        answer(Method::GET).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
     );
 }

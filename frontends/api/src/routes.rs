@@ -6,9 +6,9 @@ use crate::auth::auth_middleware;
 use crate::error::{ServerError, shape_rejection};
 use crate::server::state::ServerState;
 use crate::telemetry::request_tracing_middleware;
-use axum::extract::Request;
-use axum::http::StatusCode;
-use axum::middleware::{Next, from_fn, from_fn_with_state};
+use axum::extract::{Request, State};
+use axum::http::{Method, StatusCode};
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde_json::json;
@@ -25,7 +25,7 @@ pub use aruna_api_work::routes::*;
 pub fn rest_router(state: Arc<ServerState>) -> Router {
     let (router, _) = rest_api().split_for_parts();
     router
-        .layer(from_fn(json_rejections))
+        .layer(from_fn_with_state(state.clone(), json_rejections))
         .layer(from_fn_with_state(
             state.clone(),
             management_relay::relay_middleware,
@@ -170,8 +170,14 @@ fn rest_api() -> OpenApiRouter<Arc<ServerState>> {
         .merge(access::users::router())
 }
 
-/// Answers a refused query, path or body with the documented error object of the route.
-async fn json_rejections(request: Request, next: Next) -> Response {
+/// Answers a refused query, path or body with the documented error object of the route, and so a
+/// write that the storage let fail.
+async fn json_rejections(
+    State(state): State<Arc<ServerState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let reads = matches!(*request.method(), Method::GET | Method::HEAD);
     let called = request.uri().path();
     let ga4gh = ["/ga4gh/", "/resolve/"]
         .iter()
@@ -182,9 +188,22 @@ async fn json_rejections(request: Request, next: Next) -> Response {
             (status, Json(body)).into_response()
         }
         StatusCode::BAD_REQUEST => ServerError::BadRequestReason(text).into_response(),
+        // Without a time to retry after, as the change may be stored.
+        StatusCode::SERVICE_UNAVAILABLE => {
+            ServerError::Refused(status, "storage_unavailable", text).into_response()
+        }
         _ => ServerError::Refused(status, "unsupported_media_type", text).into_response(),
     };
-    shape_rejection(next.run(request).await, shape).await
+    let context = state.get_ctx();
+    let work = next.run(request);
+    let (response, fault) = context.storage_handle.watch_request(work).await;
+    if !reads
+        && response.status() == StatusCode::INTERNAL_SERVER_ERROR
+        && let Some(fault) = fault
+    {
+        return shape(StatusCode::SERVICE_UNAVAILABLE, fault.to_string());
+    }
+    shape_rejection(response, shape).await
 }
 
 #[cfg(test)]
