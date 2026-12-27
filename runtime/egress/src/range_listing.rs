@@ -21,7 +21,7 @@ use crate::member_read::MemberClients;
 /// How long a member may take to start its answer or produce the next chunk.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long reading a member's listing body may take in total.
-const BODY_TIMEOUT: Duration = Duration::from_secs(120);
+const BODY_TIMEOUT: Duration = Duration::from_secs(600);
 /// Bytes of a member's answer read at most; a longer answer fails instead of filling memory.
 const MAX_ANSWER_BYTES: usize = 16 * 1024 * 1024;
 const API_PREFIX: &str = "/api/v1";
