@@ -1050,6 +1050,9 @@ async fn unknown_set_waits() {
         fresh.reconcile_known_topics(vec![topic]).await.unwrap();
         assert_eq!(row_of(&rows, &logged(&create)).await.is_some(), known);
     }
+    // The set goes with the shard, so its limits are not used when the shard comes back.
+    fresh.close_topic(topic).unwrap();
+    assert!(!fresh.shard_publishers.read().contains_key(&topic));
     for service in [holder, fresh] {
         service.shutdown().await;
     }
