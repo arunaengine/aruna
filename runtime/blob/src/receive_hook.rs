@@ -408,9 +408,12 @@ async fn mergeable(
         return Ok(Some(merged));
     }
     // The node stores and names the files only after the push, so it judges their planned names.
-    let files = crate::repo::diff(directory, None, new).await?;
-    let files = files.into_iter().map(|change| change.path).collect();
+    let paths = async |from| -> std::io::Result<BTreeSet<String>> {
+        let changes = crate::repo::diff(directory, from, new).await?;
+        Ok(changes.into_iter().map(|change| change.path).collect())
+    };
+    let (files, changed) = (paths(None).await?, paths(old).await?);
     let mut value = serde_json::from_str(&merged)?;
-    name_planned(&mut value, &files, &location);
+    name_planned(&mut value, (&files, &changed), &location);
     Ok(Some(value.to_string()))
 }

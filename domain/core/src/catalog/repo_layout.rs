@@ -251,11 +251,15 @@ pub fn name_stored(document: &mut Value, stored: &BTreeMap<String, StoredFile>) 
     changed
 }
 
-/// Names the `files` of a commit that no entity stores yet as [`name_stored`] would in `location`,
-/// so that metadata can be judged before. Content hash and size are placeholders, and a file that
-/// is stored already keeps its entity, so no valid metadata looks refused.
-pub fn name_planned(document: &mut Value, files: &BTreeSet<String>, location: &DatasetLocation) {
-    let planned = unstored_paths(document, &BTreeSet::new()).into_iter();
+/// Names those `files` of a commit that are new or `changed` as [`name_stored`] would in
+/// `location`, so that metadata can be judged before. Content hash and size are placeholders, and
+/// any other stored file keeps its entity, so no valid metadata looks refused.
+pub fn name_planned(
+    document: &mut Value,
+    (files, changed): (&BTreeSet<String>, &BTreeSet<String>),
+    location: &DatasetLocation,
+) {
+    let planned = unstored_paths(document, changed).into_iter();
     let planned = planned.filter(|path| files.contains(path)).map(|path| {
         let file = StoredFile {
             hash: *blake3::hash(path.as_bytes()).as_bytes(),
@@ -623,27 +627,36 @@ mod tests {
         validate(Some(text.as_bytes())).expect("normalized crate stays valid");
     }
 
-    // New files of the commit are named where they will lie; a missing one and a stored one stay.
+    // New and changed files of the commit are named where they will lie; the others stay.
     #[test]
     fn names_planned_files() {
-        let kept = json!({"@id": content_id([1; 32]), "@type": "File", "contentSize": "7",
-            "contentUrl": "s3://older/data/kept.csv", "localPath": "data/kept.csv"});
+        let stored = |name: &str, hash| {
+            json!({"@id": content_id([hash; 32]), "@type": "File",
+                "contentUrl": format!("s3://older/{name}"), "localPath": name})
+        };
+        let kept = stored("data/kept.csv", 1);
         let files = vec![
             json!({"@id": "data/a.csv", "@type": "File"}),
             json!({"@id": "data/gone.csv", "@type": "File"}),
             kept.clone(),
+            stored("data/new.csv", 2),
         ];
         let parts = json!([{"@id": "data/a.csv"}, {"@id": "data/gone.csv"}]);
         let mut crate_value = document(parts, files);
         let location = DatasetLocation::new("datasets-g", "doc").unwrap();
-        let commit = ["data/a.csv", "data/kept.csv"].map(String::from).into();
-        name_planned(&mut crate_value, &commit, &location);
+        let commit = ["data/a.csv", "data/kept.csv", "data/new.csv"];
+        let changed = ["data/a.csv", "data/new.csv"].map(String::from).into();
+        let commit = commit.map(String::from).into();
+        name_planned(&mut crate_value, (&commit, &changed), &location);
         let graph = &crate_value["@graph"];
         assert_eq!(graph[2]["contentUrl"], "s3://datasets-g/doc/data/a.csv");
         assert_eq!(graph[2]["localPath"], "data/a.csv");
         assert_eq!(graph[2]["contentSize"], "1");
         assert_eq!(graph[3]["@id"], "data/gone.csv");
         assert_eq!(graph[4], kept);
+        // A changed file gets the size and the place that storing it brings.
+        assert_eq!(graph[5]["contentSize"], "1");
+        assert_eq!(graph[5]["contentUrl"], "s3://datasets-g/doc/data/new.csv");
     }
 
     #[test]
