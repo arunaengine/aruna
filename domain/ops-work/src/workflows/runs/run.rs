@@ -1378,7 +1378,7 @@ impl FinalizeRunOperation {
     /// The engine stops the tasks beside a failed one itself, and is not told when that did not
     /// reach their node.
     fn stops_all(&self, run: &WorkflowRunRecord) -> bool {
-        self.stops == Stops::All || run.state == RunState::Failed
+        self.stops == Stops::All || matches!(run.state, RunState::Failed | RunState::Unknown)
     }
 
     fn restore(&mut self) -> Result<Next<()>, CatalogError> {

@@ -4924,6 +4924,7 @@ async fn end_stops_jobs() {
     let kinds = [
         (Stops::Running, Cancelled, [true, false, true]),
         (Stops::Running, Failed, [true, true, true]),
+        (Stops::Running, Unknown, [true, true, true]),
         (Stops::All, Cancelled, [true, true, true]),
         (Stops::All, Unknown, [true, true, true]),
     ];
@@ -4988,6 +4989,76 @@ async fn end_stops_jobs() {
         // A run without a verdict leaves the states of its tasks as they are.
         let ended = |task: &WorkflowTaskRecord| end == Unknown || task.state == Cancelled;
         assert!(tasks.len() == 3 && (attempts == 1 || tasks.iter().all(ended)));
+    }
+}
+
+// The run of a creator whose account was switched off ends with its steps, also when that person
+// lost every right in the run's group. The run of an active person goes on.
+#[tokio::test]
+async fn switched_off_ends() {
+    use crate::jobs::store::row_calls::{insert_job, read_job_record};
+    use crate::node::stop_work::StopWorkOperation;
+    use crate::tests::records::account_row;
+    use aruna_core::keyspaces::{JOB_KEYSPACE, USER_KEYSPACE};
+    use aruna_core::structs::execution::job::identity::JobState;
+    use aruna_core::structs::execution::job::input::JobPayload;
+    use aruna_core::structs::execution::job::local::{JobRecord, job_record_key};
+    use aruna_core::user::validation::DEACTIVATED_ATTRIBUTE;
+
+    let off: &[(&str, &str)] = &[(DEACTIVATED_ATTRIBUTE, "true")];
+    let ends = [
+        (off, RunState::Cancelled, [JobState::Cancelled; 2]),
+        (
+            &[],
+            RunState::Queued,
+            [JobState::Queued, JobState::AwaitingKey],
+        ),
+    ];
+    for (marks, run_state, job_states) in ends {
+        let runs = runs().await;
+        let (context, (node, realm_id)) = (&runs.fixture.context, runs.serving());
+        let alice = runs.fixture.alice.user_id;
+        let mut record = runs.started().await;
+        (record.group_id, record.local_only) = (runs.fixture.group_b, true);
+        let (key, row) = (run_key(record.run_id).to_vec(), record.to_bytes().unwrap());
+        write(context, WORKFLOW_RUN_KEYSPACE, key, row).await;
+        let child = JobId::from_bytes([7; 16]);
+        let probe = JobPayload::Probe {
+            steps: 1,
+            step_sleep_ms: 0,
+            fail_at: None,
+            panic_at: None,
+            cleanup_marker: None,
+        };
+        // A job that waits for a key stands in no index, so only the cancel of its run finds it.
+        let mut job = JobRecord::new(child, probe, alice, node, 1, 1, None);
+        job.state = JobState::AwaitingKey;
+        drive(insert_job(&job), context).await.unwrap();
+        let mut task = changed_task(&record, RunState::Running);
+        task.child_job_id = Some(child);
+        let change = ChangeRunOperation::new(record.run_id, vec![RunChange::Task(Box::new(task))]);
+        drive(change, context).await.unwrap();
+        let account = account_row(alice, marks);
+        write(context, USER_KEYSPACE, alice.to_bytes().to_vec(), account).await;
+
+        // The pass leaves alone what began a moment ago.
+        let parent = record.parent_job_id.unwrap();
+        let mut job = drive(read_job_record(parent), context)
+            .await
+            .unwrap()
+            .unwrap();
+        job.created_at_ms = 1;
+        let (key, row) = (job_record_key(parent).to_vec(), job.to_bytes().unwrap());
+        write(context, JOB_KEYSPACE, key, row).await;
+
+        let stop = StopWorkOperation::new(node, realm_id);
+        drive(stop, context).await.unwrap();
+        assert_eq!(stored_run(&runs, record.run_id).await.state, run_state);
+        let jobs = [parent, child];
+        for (job_id, state) in jobs.into_iter().zip(job_states) {
+            let job = drive(read_job_record(job_id), context).await.unwrap();
+            assert_eq!(job.unwrap().state, state, "{marks:?} {job_id}");
+        }
     }
 }
 

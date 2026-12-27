@@ -439,6 +439,25 @@ async fn driver_deadline_cleans() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn patience_leaves_time() {
+    // A silent node ends before its lookup. A write without a deadline waits as before, and so
+    // does a question about presence, which nobody else answers.
+    let mut deadlines = OpDeadlines::default();
+    let start = TokioInstant::now();
+    deadlines.insert(1, start + Duration::from_secs(10));
+    deadlines.insert(3, start + Duration::from_secs(4));
+    deadlines.shared.insert(1);
+    assert_eq!(deadlines.patience(3, start), None);
+    assert_eq!(deadlines.patience(1, start), Some(Duration::from_secs(5)));
+    let later = start + Duration::from_secs(5);
+    assert_eq!(
+        deadlines.patience(1, later),
+        Some(Duration::from_millis(2500))
+    );
+    assert_eq!(deadlines.patience(2, start), None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn driver_drop_cleans() {
     let (mut driver, pool, _directory) = make_driver(203).await;
     let peer = make_node(204);

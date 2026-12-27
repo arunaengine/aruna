@@ -12,6 +12,8 @@ use ulid::Ulid;
 
 /// Prefix of the per-job wait list.
 const JOB_WAIT_PREFIX: u8 = b'j';
+/// Where the wait lists of all jobs begin.
+pub const JOB_WAITS: &[u8] = &[JOB_WAIT_PREFIX];
 /// Prefix of the wake index: key reference, then job id.
 const KEY_WAIT_PREFIX: u8 = b'k';
 
@@ -44,6 +46,12 @@ pub fn job_wait_key(job_id: JobId) -> Key {
     bytes.push(JOB_WAIT_PREFIX);
     bytes.extend_from_slice(&job_id.to_bytes());
     ByteView::from(bytes)
+}
+
+/// The job whose wait list `key` names.
+pub fn waiting_job(key: &[u8]) -> Option<JobId> {
+    let id = key.strip_prefix(JOB_WAITS)?;
+    JobId::try_from_bytes(id.try_into().ok()?).ok()
 }
 
 /// Prefix of every wake row of one bucket; generations follow in order.

@@ -102,7 +102,7 @@ fn no_policies_finish() {
 
 #[test]
 fn store_uses_transaction() {
-    let store = StorePoliciesOperation::new(("dest", "b"), Ulid::from_bytes([3; 16]), &[]);
+    let store = StorePoliciesOperation::new(("dest", "b"), Ulid::from_bytes([3; 16]), (&[], 0));
     assert_eq!(store.transaction(), TransactionMode::Write);
 }
 
@@ -188,8 +188,8 @@ async fn seed_upload_policies(
         status: MultipartUploadStatus::Open,
         checksum_hint: None,
         metadata: HashMap::new(),
+        subject_generation: u64::from(!policies.is_empty()),
         placement_policies: policies,
-        subject_generation: 1,
         completing_since_ms: None,
         backend_upload: None,
         encryption: None,
@@ -360,6 +360,8 @@ async fn copy_stores_policies() {
     let record =
         MultipartUpload::from_bytes(value.expect("missing upload record").as_ref()).unwrap();
     assert_eq!(record.placement_policies, vec![policy]);
+    // Later parts are checked against the generation that admitted the first rules.
+    assert_eq!(record.subject_generation, 1);
 }
 
 #[tokio::test]
@@ -538,7 +540,7 @@ async fn merge_checks_target() {
     let kept = keep_part_policies(&context, (realm_id, upload_id), other, &[policy]).await;
     assert_eq!(kept, mismatch);
     let other = ("other", "dest.txt");
-    let store = StorePoliciesOperation::new(other, upload_id, &[policy]);
+    let store = StorePoliciesOperation::new(other, upload_id, (&[policy], 1));
     let stored = drive(store, &context).await;
     assert_eq!(stored, mismatch);
     let record = stored_upload(&context, upload_id).await;
