@@ -49,6 +49,8 @@ belong to that group. Basic authentication takes the group from the credential a
   but a role DENY or a request policy on that bucket still refuses it.
 - A bucket of another group answers as a missing one; a bucket record this node cannot read
   answers 503.
+- A task cannot write into a distributed bucket: an output url that names one answers 400 before
+  anything runs. Name an ordinary bucket, or use a workflow run, which delivers there.
 - 200 means the task was durably accepted and queued, never that it started or finished.
 - State runs `QUEUED`, `INITIALIZING`, `RUNNING`, then `COMPLETE`, `EXECUTOR_ERROR`,
   `SYSTEM_ERROR` or `CANCELED`; `PAUSED` shows while waiting for a locked bucket key, `CANCELING`
@@ -171,7 +173,7 @@ belong to that group. Basic authentication takes the group from the credential a
                 "id": "01JABCDEF0123456789ABCDEFG"
             })
         ),
-        (status = 400, description = "Malformed task, an unsupported TES feature, an input that is not a readable object, an output bucket that does not exist or belongs to another group, more outputs than a task may declare, a reserved tag, an unknown target tag value, or the local target on a node that serves no device plane", body = TesErrorPayload, example = json!({
+        (status = 400, description = "Malformed task, an unsupported TES feature, an input that is not a readable object, an output bucket that does not exist, belongs to another group or is a distributed bucket, more outputs than a task may declare, a reserved tag, an unknown target tag value, or the local target on a node that serves no device plane", body = TesErrorPayload, example = json!({
             "status_code": 400, "msg": "s3://results: output bucket not found"
         })),
         (status = 401, description = "Missing or invalid bearer token or basic credential", body = TesErrorPayload),

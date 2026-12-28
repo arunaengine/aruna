@@ -27,7 +27,8 @@ use tracing::warn;
 
 use super::super::resolve_inputs::{ResolveInputsOperation, ResolvedInputs};
 use super::super::submission_rules::{
-    forwarded_request_fits, is_device, peer_refusal, pin_outputs, refusal_of, written_buckets,
+    forwarded_request_fits, is_device, peer_refusal, pin_outputs, refusal_of, refuse_distributed,
+    written_buckets,
 };
 use super::super::submit_external::IngressNode;
 use super::here::{AcceptedSubmission, placement_failure};
@@ -135,7 +136,9 @@ impl Operation for AdmitForwardedOperation {
             }
             ForwardedStep::Owner(state, buckets, bucket) => {
                 match result.child::<BucketInfo, OutputAccessError>()? {
-                    Ok(_) => {
+                    Ok(info) => {
+                        refuse_distributed(&self.request.spec, &bucket, &info)
+                            .map_err(refusal_of)?;
                         self.step = ForwardedStep::Guard(state, buckets);
                         Ok(Next::Call(IoCall::child(BucketGuardOperation::new(bucket))))
                     }
@@ -1128,6 +1131,21 @@ mod tests {
             table_refusal(),
             Err(SubmissionRefusal::TableBucket { bucket })
         );
+    }
+
+    // A device's job that writes a distributed bucket is refused with the text of a local refusal.
+    #[test]
+    fn distributed_output_refused() {
+        use aruna_ops_data::distribution::test_record::{binding, record};
+
+        let mut distributed = bucket_of(payload().group_id);
+        distributed.distribution = Some(binding(&record(true).0, 1, 5));
+        let answer = owner_waiting().next(child(Ok::<_, OutputAccessError>(distributed)));
+        let refusal = answer.expect_err("the holder refuses");
+        let SubmitJobError::InvalidWorkspace(reason) = asked_answer(refusal) else {
+            panic!("the device reads the reason");
+        };
+        assert!(reason.contains("s3://lake is a distributed bucket"));
     }
 
     // Restoring paged object inputs beside an inline input keeps the sender's request digest.

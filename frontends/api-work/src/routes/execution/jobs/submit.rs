@@ -89,7 +89,7 @@ pub struct ExecutionOutputRequest {
     pub dest_key: String,
     /// Destination bucket of this output, for example `project-data`. Required
     /// when `workspace.mode` is `none`, and defaults to the workspace bucket
-    /// under `existing`.
+    /// under `existing`. A distributed bucket other than the workspace is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket: Option<String>,
 }
@@ -403,6 +403,10 @@ each object it writes, and a role DENY or a request policy on the bucket still r
 - Every bucket a run writes into, the workspace and each output destination alike, must exist,
   belong to the execution group, and take the caller's write as above. A bucket of another group
   answers as a missing one; a bucket record this node cannot read answers 503.
+- A single job cannot write its outputs into a distributed bucket: such an output answers 400 before
+  anything runs. Name an ordinary bucket, or use a workflow run, which delivers there. A distributed
+  workspace bucket is accepted, but an output declared there is saved only under a key that this
+  node coordinates; what the run writes over S3 lands under any key.
 - On a user device a `realm` request is always forwarded under the caller's own bearer token: the
   inputs stay referenced, the outputs land on the admitting realm holder, and the device itself
   never executes, admits or stores any part of the job.
@@ -544,7 +548,7 @@ each object it writes, and a role DENY or a request policy on the bucket still r
                 "status_url": "https://node.example.test/api/v1/compute/jobs/01JJRSTVWXYZ0123456789ABCD"
             })
         ),
-        (status = 400, description = "Malformed body, malformed group id, empty image, out-of-range resources, an invalid or duplicated input, output or container path, an output without a `bucket` while `workspace.mode` is `none`, a workspace or output bucket that does not exist or belongs to another group, `target` `local` on a node that serves no device plane, or a local run naming an input this device cannot read", body = ErrorResponse),
+        (status = 400, description = "Malformed body, malformed group id, empty image, out-of-range resources, an invalid or duplicated input, output or container path, an output without a `bucket` while `workspace.mode` is `none`, a workspace or output bucket that does not exist or belongs to another group, an output in a distributed bucket other than the workspace, `target` `local` on a node that serves no device plane, or a local run naming an input this device cannot read", body = ErrorResponse),
         (status = 409, description = "The idempotency key is bound to a different plan, the composition conflicts on a staged key under `collision_policy` `reject`, the active RO-Crate job limit is reached, the group is being deleted, or this device's compute plane is paused, absent or already at its run ceiling, which is counted in the admitting transaction so two submissions cannot both pass it. A quota refusal carries the exact scope, dimension and numbers in `quota`; a demand view that understates the group is refused like an exceeded cap, with `observed` at the limit", body = ErrorResponse),
         (status = 403, description = "A path-restricted token outside its scope (no exact group marker, a workspace, or an input or output outside its restrictions or on another node), the caller lacks WRITE on the group, on the named existing workspace bucket or on a bucket an output writes into, a role DENY or a request policy refuses such a bucket write, also for a path-restricted token, or a local run was requested by someone other than this device's owner", body = ErrorResponse),
         (status = 503, description = "Retryable, and the caller may submit again with the same idempotency key: no family holder could admit the request, a workspace or output bucket record could not be read or its write check decided nothing, the demand view could not be read or kept moving under three reads, three admission transactions in a row lost to a concurrent submission of the same group, or the id clock is unhealthy. A device submission whose referenced inputs sit on no holder of its family answers the same 503 and retrying does not clear it; submit from a node that holds the inputs, or replicate them first", body = ErrorResponse)
