@@ -2,8 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::auth::ValidatedBearer;
 use crate::auth::{RealmAuth, UnrestrictedAuth};
-use crate::auth::{ValidatedBearer, ensure_permission_with};
 use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::job_service::submit_export_job;
 use crate::jobs::job_urls;
@@ -31,6 +31,7 @@ use aruna_ops_data::metadata::forward::routed::export::{
     RoutedExportOperation, ensure_export_limit,
 };
 use aruna_ops_data::metadata::forward::routed::update::{DocumentUpdate, RouteUpdateOperation};
+use aruna_ops_identity::auth::request_authorization::AuthorizeDocumentOperation;
 use aruna_ops_work::jobs::repository::{Action, TransferError, seal_token};
 use aruna_runner::driver::drive;
 use axum::extract::{Path, Query, State};
@@ -323,7 +324,8 @@ pub async fn export_metadata_rocrate(
     description = r#"Submits an asynchronous job that assembles the document's RO-Crate.
 
 **Authentication**: realm bearer token with READ on the document, resolved from this node's
-registry view. A path-restricted delegated token is refused even when it would pass that check.
+registry view; a public document needs no role. A path-restricted delegated token is refused even
+when it would pass that check.
 
 **Behavior**
 - The job is durably accepted and owned by this node; the crate is assembled asynchronously, so
@@ -379,14 +381,15 @@ pub async fn submit_rocrate_export(
 ) -> ServerResult<(StatusCode, Json<SubmitExportResponse>)> {
     let document_id = parse_document_id(&document_id)?;
     let record = load_document_record(&state, document_id).await?;
-    ensure_permission_with(
-        &state,
+    let access = AuthorizeDocumentOperation::new(
+        state.get_realm_id(),
         &auth,
-        record.permission_path.clone(),
-        Permission::READ,
+        (&record.permission_path, record.public),
         PolicyRequestExtras::operation("metadata.read"),
-    )
-    .await?;
+    );
+    drive(access, &state.get_ctx())
+        .await
+        .map_err(ServerError::from)?;
     // Publishing the dataset as a repository record needs WRITE on it.
     if request.destination.is_some() {
         Box::pin(crate::auth::ensure_permission(

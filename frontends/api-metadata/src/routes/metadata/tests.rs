@@ -7,7 +7,7 @@ use super::query::*;
 use super::references::*;
 use super::rocrate::*;
 use super::validation::*;
-use crate::auth::RealmAuth;
+use crate::auth::{RealmAuth, UnrestrictedAuth};
 use crate::error::{JsonBody, ServerError, ServerResult};
 use crate::metadata::model::*;
 use crate::metadata::*;
@@ -1525,6 +1525,57 @@ async fn private_metadata_hidden() {
     )
     .await;
     assert!(matches!(result, Err(ServerError::NotFound)));
+}
+
+#[tokio::test]
+async fn strangers_export_public() {
+    // Any account of the realm may export a public document, only a reader a private one.
+    let test = setup_state().await;
+    let address = "127.0.0.1:0".parse().unwrap();
+    let public_url = Some("https://node.example.test");
+    test.state.register_rest_public(address, public_url).await;
+    let realm_id = test.auth.realm_id;
+    for public in [true, false] {
+        let (_, Json(created)) = create_metadata_document(
+            State(test.state.clone()),
+            RealmAuth(test.auth.clone()),
+            Extension(None),
+            JsonBody(CreateMetadataRequest::Scaffold(CreateScaffoldRequest {
+                group_id: test.group_id.to_string(),
+                path: format!("datasets/export-{public}"),
+                name: "Exported".to_string(),
+                description: "Exported metadata".to_string(),
+                date_published: "2026-01-01".to_string(),
+                license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
+                public,
+                message: None,
+                storage_location: None,
+            })),
+        )
+        .await
+        .unwrap();
+        drain_metadata_background(test.state.as_ref()).await;
+        let stranger = AuthContext {
+            user_id: aruna_core::user::id::UserId::local(Ulid::generate(), realm_id),
+            realm_id,
+            path_restrictions: None,
+            session: None,
+        };
+        let exported = submit_rocrate_export(
+            State(test.state.clone()),
+            UnrestrictedAuth(stranger),
+            Path(created.summary.document_id.clone()),
+            JsonBody(SubmitExportRequest {
+                destination: None,
+                idempotency_key: None,
+            }),
+        )
+        .await;
+        match public {
+            true => assert_eq!(exported.unwrap().0, StatusCode::ACCEPTED),
+            false => assert!(matches!(exported, Err(ServerError::Forbidden))),
+        }
+    }
 }
 
 #[tokio::test]
