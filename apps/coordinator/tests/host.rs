@@ -456,8 +456,14 @@ impl MockNode {
                 target_path,
                 create_only,
             } => {
-                if let Some(error) = &self.fail_delivery {
-                    return Some(HostRpcResult::Failed(error.clone()));
+                // An outage passes, a refusal stays.
+                let outage = matches!(self.fail_delivery, Some(ContractError::Internal { .. }));
+                let failed = match outage {
+                    true => self.fail_delivery.take(),
+                    false => self.fail_delivery.clone(),
+                };
+                if let Some(error) = failed {
+                    return Some(HostRpcResult::Failed(error));
                 }
                 if create_only {
                     self.kept.push(target_path.clone());

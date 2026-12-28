@@ -105,6 +105,11 @@ impl RpcClient {
         self.shared.cancel.clone()
     }
 
+    /// Whether the host is gone, so that no call is answered any more.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.pending().closed.is_some()
+    }
+
     /// Queues a message; it fails only when the message does not fit into one frame. A closed
     /// writer means the host is gone, and the session loop ends on its own then.
     pub(crate) fn send(&self, message: &CoordinatorToHost) -> Result<(), FrameError> {

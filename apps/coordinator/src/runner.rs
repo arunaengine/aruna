@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use aruna_workflow_contract::host::SecretPlaceholder;
 use aruna_workflow_contract::message::{
@@ -19,6 +20,7 @@ use executor::MemoryJournal;
 use run_database::RunReader;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
+use tokio::time::Instant;
 use uwe::application::Policy;
 use uwe::run::{
     Event, HostExecutor, HostStorage, Listener, NetworkRule, PrintSink, RunRequest, SecretValues,
@@ -31,6 +33,11 @@ use crate::protocol::RpcClient;
 use crate::run_store::CoordinatorRunStore;
 use crate::source::Workspace;
 use crate::storage::{self, CoordinatorStorage, served};
+
+/// How long a run tries to deliver a result that the host cannot take.
+const PATIENCE: Duration = Duration::from_secs(15 * 60);
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
 /// Runs the workflow of `payload` as run `run_id` and says how it ended. A run that cannot
 /// start ends as failed with the reason, retryable when the host or the coordinator failed.
@@ -721,13 +728,8 @@ async fn deliver_outputs(
             target_path: item.target_path.clone(),
             create_only: item.raw_targets.iter().any(|key| store.keeps(&key.path)),
         };
-        let location = match rpc.call(call).await? {
-            HostRpcResult::Delivered { location } => location,
-            other => {
-                return Err(ContractError::invalid(format!(
-                    "unexpected delivery answer {other:?}"
-                )));
-            }
+        let Some(location) = deliver(rpc, call, &item.target_path).await? else {
+            return Ok(());
         };
         if any_sample.is_none() {
             any_sample = Some((item.target_path.clone(), location.clone()));
@@ -755,22 +757,16 @@ async fn deliver_outputs(
                 target_path: format!("{}/", dir.target_path.trim_end_matches('/')),
                 create_only: dir.raw_targets.iter().any(|path| store.keeps(path)),
             };
-            match rpc.call(call).await? {
-                HostRpcResult::Delivered { location } => {
-                    let clean = dir.target_path.trim_end_matches('/');
-                    if any_sample.is_none() {
-                        any_sample = Some((clean.to_owned(), location.clone()));
-                    }
-                    let parent = clean.rsplit_once('/').map(|(head, _)| head);
-                    record_sample(&mut dir_sample, parent, clean, &location);
-                    location
-                }
-                other => {
-                    return Err(ContractError::invalid(format!(
-                        "unexpected delivery answer {other:?}"
-                    )));
-                }
+            let clean = dir.target_path.trim_end_matches('/');
+            let Some(location) = deliver(rpc, call, clean).await? else {
+                return Ok(());
+            };
+            if any_sample.is_none() {
+                any_sample = Some((clean.to_owned(), location.clone()));
             }
+            let parent = clean.rsplit_once('/').map(|(head, _)| head);
+            record_sample(&mut dir_sample, parent, clean, &location);
+            location
         } else {
             dir_sample
                 .get(&dir.target_path)
@@ -790,6 +786,45 @@ async fn deliver_outputs(
         rewrite_locations(value, &receipts, None);
     }
     Ok(())
+}
+
+/// Delivers one result and asks again for a while when the host cannot take it, as the node that
+/// keeps it may be away. `None` when the run is cancelled meanwhile.
+async fn deliver(
+    rpc: &RpcClient,
+    call: HostRpcRequest,
+    path: &str,
+) -> Result<Option<String>, ContractError> {
+    let cancel = rpc.cancel_token();
+    let (mut pause, mut end) = (FIRST_PAUSE, None);
+    loop {
+        let message = match rpc.call(call.clone()).await {
+            Ok(HostRpcResult::Delivered { location }) => return Ok(Some(location)),
+            Ok(other) => {
+                return Err(ContractError::invalid(format!(
+                    "unexpected delivery answer {other:?}"
+                )));
+            }
+            Err(ContractError::Internal { message }) if !rpc.is_closed() => message,
+            Err(error) => return Err(error),
+        };
+        let now = Instant::now();
+        if end.is_none() {
+            let text = format!("Waiting to write the result {path}: {message}");
+            rpc.emit(LiveWorkflowEvent::Printed { text });
+        }
+        let left = end.get_or_insert(now + PATIENCE).duration_since(now);
+        if left.is_zero() {
+            return Err(ContractError::internal(format!(
+                "The result {path} could not be written. Resume the run later. {message}"
+            )));
+        }
+        tokio::select! {
+            () = cancel.cancelled() => return Ok(None),
+            () = tokio::time::sleep(pause.min(left)) => {}
+        }
+        pause = (pause * 2).min(LONGEST_PAUSE);
+    }
 }
 
 fn is_empty_dir(path: &Path) -> bool {
