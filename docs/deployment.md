@@ -928,6 +928,15 @@ host and start the new release on that copy, so a failure shows first there.
 Data of the releases 3.0.0-alpha.159, 3.0.0-alpha.231 and 3.0.0-alpha.232 can be brought to this
 release. All nodes of a realm migrate together, and the settings stay as they are.
 
+- **The migration can start by itself.** Where something runs `aruna-doctor migrate` before each
+  start, such as an init container in Kubernetes, it begins with the first start of the new release.
+  Then change all nodes at the same time. Everywhere else the node refuses to start and names the
+  command.
+- **Plan a break.** The realm serves nobody from the stop until all nodes have migrated and met. A
+  small realm needs about a minute, and a node with 22 million file versions needed 20 minutes.
+- **Probes in Kubernetes:** a node that waits for the others answers `/healthz`, but not `/readyz`. So
+  only the readiness probe may ask `/readyz`.
+
 1. Stop all nodes.
 2. On each node, run `aruna-doctor migrate` of the new release with the settings and as the user of
    the node:
@@ -962,7 +971,8 @@ Then go back to the old release on all others, and migrate them again without it
 
 The old node stays in the folder `before-migration` below `DATABASE_DIR`, with a report. Delete it
 when you are satisfied. The file `way-back.txt` in it says how to go back to the old release, which
-all nodes have to do together and which loses what was written since.
+all nodes have to do together and which loses what was written since. Setting back only the image is
+not enough: the old release then stops with an error.
 
 #### Storage layout number
 
