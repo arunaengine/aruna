@@ -192,6 +192,7 @@ pub(super) fn stub_run(run: &WorkflowRunRecord) -> WorkflowRunRecord {
         applet: run.applet.clone(),
         session: None,
         storage_rules: run.storage_rules.clone(),
+        task_bucket: None,
     }
 }
 

@@ -871,18 +871,24 @@ async fn delivers_declared_outputs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn storage_outage_retryable() {
-    // A storage outage of the host while outputs are delivered proves no workflow failure.
+async fn storage_outage_passes() {
+    // A short storage outage of the host while outputs are delivered is waited for.
     let (mut host, _) = FakeHost::greeted(CoordinatorMode::Run, "run-deliver-outage").await;
     let mut failing = input_node();
     failing.fail_delivery = Some(ContractError::internal("object storage unavailable"));
     host.send(&HostToCoordinator::RunStart(composed_start(COMPOSED)))
         .await;
     let finished = drive_run(&mut host, &mut failing, None).await;
-    assert!(!finished.success && !finished.stopped);
-    assert!(finished.retryable, "the outage leaves the run retryable");
-    let error = finished.error.unwrap_or_default();
-    assert!(error.contains("object storage unavailable"), "{error}");
+    assert!(finished.success, "{:?}", finished.error);
+    assert!(
+        !failing.delivered.is_empty(),
+        "the result arrives after all"
+    );
+    let told = failing.events.iter().any(|event| {
+        matches!(event, LiveWorkflowEvent::Printed { text }
+            if text.contains("Waiting to write the result") && text.contains("unavailable"))
+    });
+    assert!(told, "the run says what it waits for");
     assert!(host.receive().await.is_none());
     host.finished().await.expect("a clean end");
 }

@@ -727,6 +727,7 @@ mod tests {
             }),
             session: None,
             storage_rules: Vec::new(),
+            task_bucket: None,
         };
         let r1 = Ulid::from_parts(10, 1);
         let r2 = Ulid::from_parts(20, 2);

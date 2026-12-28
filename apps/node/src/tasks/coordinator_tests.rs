@@ -188,6 +188,7 @@ impl LongRun {
             applet: None,
             session: None,
             storage_rules: Vec::new(),
+            task_bucket: None,
         };
         let version_row = version_key(WORKFLOW, 1).to_vec();
         for (space, key, value) in [
@@ -489,6 +490,7 @@ async fn claimed_run(storage: StorageHandle, quota: Option<u64>) -> ClaimedRun {
         applet: None,
         session: None,
         storage_rules: Vec::new(),
+        task_bucket: None,
     };
     let version_row = version_key(WORKFLOW, 1).to_vec();
     for (space, key, value) in [

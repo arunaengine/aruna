@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, VecDeque};
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::Effect;
+use aruna_core::errors::BlobError;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
@@ -42,6 +43,8 @@ use aruna_ops_data::s3::object::get::{
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
+use aruna_ops_data::s3::object::member::read::{MemberRefusal, MemberTarget};
+use aruna_ops_data::s3::object::member::write::WriteTargetOperation;
 use aruna_ops_data::s3::object::pages::{ListRequest, ObjectPage};
 use aruna_ops_data::s3::object::put::{
     PutObjectConfig, PutObjectError, PutObjectInput, PutObjectOperation, PutObjectResult,
@@ -50,13 +53,16 @@ use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::groups::routing::{BucketRules, RoutingInputsError, SnapshotOperation};
-use aruna_ops_identity::placement::policy::gate::{GateContext, GateContextError, GateOperation};
+use aruna_ops_identity::placement::policy::gate::{
+    GateContext, GateContextError, GateOperation, PolicyGateError,
+};
 use aruna_workflow_contract::host::{ListEntry, StorageEntry, UploadReceipt};
 use aruna_workflow_contract::preflight::check_path;
 use aruna_workflow_contract::{ContractError, DATA_CHUNK_BYTES, HostRpcResult};
 use bytes::Bytes;
 use ulid::Ulid;
 
+use super::forward::{self, FileBody, ForwardFileOperation};
 use super::remote::{
     self, FindPartOperation, ListFolderOperation, PartAnswer, RemoteReadOperation,
 };
@@ -89,18 +95,19 @@ impl Target {
     }
 }
 
-/// The bucket and key prefix of a run's area, ending in `/`; `None` without an output bucket.
+/// The bucket and key prefix of a run's area, ending in `/`; `None` without an output bucket. A run
+/// with a bucket of its own for its task files has the area there.
 pub fn area_of(record: &WorkflowRunRecord) -> Option<(String, String)> {
     let output = record.output.as_ref()?;
-    let base = output.prefix.trim_end_matches('/');
+    let (bucket, base) = match &record.task_bucket {
+        Some(bucket) => (bucket, ""),
+        None => (&output.bucket, output.prefix.trim_end_matches('/')),
+    };
     let folder = match base.is_empty() {
         true => AREA_FOLDER.to_owned(),
         false => format!("{base}/{AREA_FOLDER}"),
     };
-    Some((
-        output.bucket.clone(),
-        format!("{folder}/{}/", record.run_id),
-    ))
+    Some((bucket.clone(), format!("{folder}/{}/", record.run_id)))
 }
 
 /// The address the node gives the coordinator for a stored object version.
@@ -1375,6 +1382,10 @@ enum WriteStep {
     Read(Box<PutParts>),
     /// The storage rules of the run, joined by those of a copied source.
     Rules(Box<PutParts>),
+    /// Which node takes the name in a split bucket.
+    Part(Box<PutParts>),
+    /// The file goes to the node that coordinates its name.
+    Forward,
     Put,
     Record(Box<UploadReceipt>),
     /// A copy whose source another node holds is read through that node.
@@ -1614,9 +1625,24 @@ impl Operation for WriteObjectOperation {
                 Err(CatalogError::StorageRules(reason)) => Self::failed(denied(reason)),
                 rules => {
                     self.policies = rules?;
-                    self.put(*parts)
+                    self.find_part(*parts)
                 }
             },
+            WriteStep::Part(parts) => match result.child::<Option<MemberTarget>, GuardError>()? {
+                Ok(None) => self.put(*parts),
+                Ok(Some(there)) => self.forward(&parts.0, there),
+                Err(error) => {
+                    let address = address_of(&self.target.bucket, &self.target.key, None);
+                    Self::failed(forward::refused(MemberRefusal::Route(error), &address))
+                }
+            },
+            WriteStep::Forward => {
+                type Answer = Result<StoredFile, ContractError>;
+                match result.child::<Answer, CatalogError>()?? {
+                    Ok(file) => self.record(file),
+                    Err(error) => Self::failed(error),
+                }
+            }
             WriteStep::Remote(parts) => match self.copy_answer(result)? {
                 Ok(BaoReadOutput::Stream {
                     blob,
@@ -1638,13 +1664,7 @@ impl Operation for WriteObjectOperation {
                 match put {
                     Ok(put) => self.written(put),
                     Err(PutObjectError::ObjectExists) if self.create_only => self.head_target(None),
-                    Err(error @ PutObjectError::QuotaExceeded { .. }) => {
-                        Self::failed(ContractError::unsupported(error.to_string()))
-                    }
-                    Err(PutObjectError::IncompleteBody) => Self::failed(ContractError::invalid(
-                        "upload size did not match declared length",
-                    )),
-                    Err(error) => Self::failed(ContractError::internal(error.to_string())),
+                    Err(error) => Self::failed(put_failure(error)),
                 }
             }
             WriteStep::Record(receipt) => {
@@ -1816,8 +1836,31 @@ impl WriteObjectOperation {
         Ok(Next::Call(IoCall::child(read)))
     }
 
-    fn put(&mut self, (info, ceiling, routing, gate): PutParts) -> WriteNext {
-        let (body, length) = match self.body.take().ok_or(IoError::Unfinished)? {
+    /// Asks who takes the name in a split bucket. The own area of a run lies here, and a run that
+    /// asks no other node writes only here.
+    fn find_part(&mut self, parts: PutParts) -> WriteNext {
+        let split = parts.0.distribution.as_ref();
+        let split = split.filter(|_| !self.target.owned && remote::reads_parts(&self.run));
+        let Some(split) = split else {
+            return self.put(parts);
+        };
+        let ask = WriteTargetOperation::new(split, &self.target.key, false, false);
+        self.step = WriteStep::Part(Box::new(parts));
+        Ok(Next::Call(IoCall::child(ask)))
+    }
+
+    fn forward(&mut self, info: &BucketInfo, there: MemberTarget) -> WriteNext {
+        let (policies, body) = (std::mem::take(&mut self.policies), self.file_body()?);
+        let place = (info.group_id, &self.target);
+        let send = ForwardFileOperation::new(&self.run, place, there, policies, body);
+        self.step = WriteStep::Forward;
+        Ok(Next::Call(IoCall::child(
+            send.create_only(self.create_only),
+        )))
+    }
+
+    fn file_body(&mut self) -> Result<FileBody, CatalogError> {
+        Ok(match self.body.take().ok_or(IoError::Unfinished)? {
             WriteBody::Bytes(bytes) => {
                 let length = bytes.len() as u64;
                 (BackendStream::once(Bytes::from(bytes)), Some(length))
@@ -1827,7 +1870,11 @@ impl WriteObjectOperation {
                 let (stream, length) = self.stream.take().ok_or(IoError::Unfinished)?;
                 (stream, Some(length))
             }
-        };
+        })
+    }
+
+    fn put(&mut self, (info, ceiling, routing, gate): PutParts) -> WriteNext {
+        let (body, length) = self.file_body()?;
         // A version in a distributed bucket carries the mark of its set.
         let hint = info.distribution.as_ref().map(DistributionBinding::hint);
         let version = mint_version(self.ids.mint(self.now_ms), hint);
@@ -1852,10 +1899,7 @@ impl WriteObjectOperation {
         })
         .with_restrictions(self.run.path_restrictions.clone())
         .with_inherited_policies(std::mem::take(&mut self.policies))
-        .with_version_origin(Some(VersionOrigin::Job {
-            run_id: self.run.run_id,
-            started_by: Some(self.run.created_by),
-        }));
+        .with_version_origin(Some(run_origin(&self.run)));
         if self.target.owned || is_run_area(&self.target.key) {
             put = put.without_journal();
         }
@@ -1870,13 +1914,8 @@ impl WriteObjectOperation {
     }
 
     fn written(&mut self, put: PutObjectResult) -> WriteNext {
-        let origin = RunOrigin {
-            bucket: self.target.bucket.clone(),
-            key: self.target.key.clone(),
-            version_id: put.version_id.to_string(),
-        };
-        let file = (put.version_id, put.location.blob_size);
-        self.record(file, Some(&put.location), Some(origin))
+        let size = put.location.blob_size;
+        self.record(self.stored(put.version_id, size, Some(&put.location), true))
     }
 
     /// The file that lay at the target is delivered, but the run did not make it.
@@ -1884,22 +1923,36 @@ impl WriteObjectOperation {
         let version = head.resolved_version_id.or(head.version_id);
         let version =
             version.ok_or_else(|| CatalogError::Storage("a file has no version".into()))?;
-        let file = (version, source_length(head).unwrap_or_default());
-        self.record(file, head.location.as_ref(), None)
+        let size = source_length(head).unwrap_or_default();
+        self.record(self.stored(version, size, head.location.as_ref(), false))
     }
 
-    fn record(
-        &mut self,
-        (version_id, size): (Ulid, u64),
+    /// A file of this node.
+    fn stored(
+        &self,
+        version: Ulid,
+        size: u64,
         location: Option<&BackendLocation>,
-        origin: Option<RunOrigin>,
-    ) -> WriteNext {
-        let version = (!self.target.key.ends_with('/')).then_some(version_id);
+        made: bool,
+    ) -> StoredFile {
+        let blake3 = location.and_then(BackendLocation::get_blake3);
+        StoredFile {
+            node: self.node_id,
+            version,
+            size,
+            sha256: location.and_then(sha256_of),
+            blake3: blake3.map(hex::encode),
+            made,
+        }
+    }
+
+    fn record(&mut self, stored: StoredFile) -> WriteNext {
+        let version = (!self.target.key.ends_with('/')).then_some(stored.version);
         let receipt = UploadReceipt {
             address: address_of(&self.target.bucket, &self.target.key, version),
-            size,
+            size: stored.size,
             version: version.map(|v| v.to_string()),
-            sha256: location.and_then(sha256_of),
+            sha256: stored.sha256,
         };
         let Some(path) = self.delivered.clone() else {
             return Ok(Next::Done(HostRpcResult::UploadAck {
@@ -1907,16 +1960,19 @@ impl WriteObjectOperation {
                 receipt: Some(receipt),
             }));
         };
+        let origin = stored.made.then(|| RunOrigin {
+            bucket: self.target.bucket.clone(),
+            key: self.target.key.clone(),
+            version_id: stored.version.to_string(),
+        });
         let file = RunFile {
             name: path,
             bucket: Some(self.target.bucket.clone()),
             key: Some(self.target.key.clone()),
-            version_id: Some(version_id.to_string()),
-            node_id: Some(self.node_id),
-            size: Some(size),
-            digest: location
-                .and_then(BackendLocation::get_blake3)
-                .map(hex::encode),
+            version_id: Some(stored.version.to_string()),
+            node_id: Some(stored.node),
+            size: Some(stored.size),
+            digest: stored.blake3,
         };
         let change = RunChange::Delivered { file, origin };
         self.step = WriteStep::Record(Box::new(receipt));
@@ -1925,6 +1981,45 @@ impl WriteObjectOperation {
             Some(self.run.attempts),
             vec![change],
         )))
+    }
+}
+
+/// Why this node did not store a file. Only what waiting may change is a fault of the host.
+fn put_failure(error: PutObjectError) -> ContractError {
+    match error {
+        PutObjectError::IncompleteBody => {
+            ContractError::invalid("upload size did not match declared length")
+        }
+        PutObjectError::QuotaExceeded { .. }
+        | PutObjectError::RoutingFailed(_)
+        | PutObjectError::Unmapped
+        | PutObjectError::BlobWriteFailed(BlobError::KeyTooLong)
+        | PutObjectError::PolicyGate(
+            PolicyGateError::Denied { .. }
+            | PolicyGateError::ForeignPolicy { .. }
+            | PolicyGateError::NoSubject,
+        ) => ContractError::unsupported(error.to_string()),
+        error => ContractError::internal(error.to_string()),
+    }
+}
+
+/// The file at the target of a write, as the node that keeps it tells it.
+#[derive(Debug, PartialEq)]
+pub(super) struct StoredFile {
+    pub node: NodeId,
+    pub version: Ulid,
+    pub size: u64,
+    pub sha256: Option<String>,
+    pub blake3: Option<String>,
+    /// The write made it; else it lay there before and stayed.
+    pub made: bool,
+}
+
+/// What each file that a run writes names as its origin.
+pub(super) fn run_origin(run: &WorkflowRunRecord) -> VersionOrigin {
+    VersionOrigin::Job {
+        run_id: run.run_id,
+        started_by: Some(run.created_by),
     }
 }
 
@@ -1971,4 +2066,30 @@ fn folder(key: &str) -> String {
 
 fn sha256_of(location: &BackendLocation) -> Option<String> {
     location.hashes.get(HASH_SHA256).map(hex::encode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aruna_core::errors::StorageError;
+    use aruna_core::structs::storage::blob::BackendRef;
+    use aruna_core::structs::storage::routing::RoutingError;
+
+    // A run waits only for what may pass by itself, never for a storage that is full.
+    #[test]
+    fn names_local_failure() {
+        let full = RoutingError::BackendFull(BackendRef::Group(Ulid(1)));
+        for (error, waits) in [
+            (PutObjectError::RoutingFailed(full), false),
+            (PutObjectError::QuotaExceeded { limit: 1, usage: 2 }, false),
+            (PolicyGateError::NoSubject.into(), false),
+            (PolicyGateError::Drift.into(), true),
+            (PutObjectError::UsageRebuilding, true),
+            (StorageError::TransactionConflict.into(), true),
+        ] {
+            let text = error.to_string();
+            let is_fault = matches!(put_failure(error), ContractError::Internal { .. });
+            assert_eq!(is_fault, waits, "{text}");
+        }
+    }
 }

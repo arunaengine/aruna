@@ -815,3 +815,88 @@ fn filters_result_values() {
     assert!(result_values(&only_files, &delivered).is_none());
     assert!(result_values(&json!({}), &delivered).is_none());
 }
+
+/// How a delivery ends, and after how long, when the host answers it with `answers` in turn and then
+/// always with the last one. The run is cancelled once `cancelled` ends.
+async fn delivered(
+    answers: &[HostRpcResult],
+    cancelled: impl Future<Output = ()>,
+) -> (Result<Option<String>, ContractError>, Duration) {
+    use aruna_workflow_contract::CoordinatorToHost;
+    use tokio::io::AsyncReadExt as _;
+
+    let (near, mut far) = tokio::io::duplex(1 << 16);
+    let (reader, writer) = tokio::io::split(near);
+    let (rpc, _writer, _inbound) = crate::protocol::start(reader, writer);
+    let host = async {
+        let mut answers = answers.iter().peekable();
+        loop {
+            let mut prefix = [0; 4];
+            far.read_exact(&mut prefix).await.expect("a frame");
+            let length = aruna_workflow_contract::decode_frame_len(prefix).expect("a length");
+            let mut frame = vec![0; length];
+            far.read_exact(&mut frame).await.expect("a whole frame");
+            let message = aruna_workflow_contract::decode_message(&frame).expect("a message");
+            if let CoordinatorToHost::RpcRequest { call_id, .. } = message {
+                let last = (*answers.peek().expect("an answer")).clone();
+                if answers.len() > 1 {
+                    answers.next();
+                }
+                rpc.answer(call_id, last);
+            }
+        }
+    };
+    let cancel = async {
+        cancelled.await;
+        rpc.cancel_token().cancel();
+        std::future::pending().await
+    };
+    let call = HostRpcRequest::DeliverOutput {
+        source_ref: "aruna://results/a.txt".into(),
+        target_path: "a.txt".into(),
+        create_only: false,
+    };
+    let start = Instant::now();
+    tokio::select! {
+        ended = deliver(&rpc, call, "a.txt") => (ended, start.elapsed()),
+        () = host => unreachable!("the host never ends"),
+        () = cancel => unreachable!("a cancel only ends the delivery"),
+    }
+}
+
+// A node that is away for a while gets its result later. One that stays away leaves the run without
+// a verdict after a quarter of an hour, and a refusal or a cancel ends the waiting at once.
+#[tokio::test(start_paused = true)]
+async fn waits_for_node() {
+    use std::future::pending;
+
+    let away = HostRpcResult::Failed(ContractError::internal("node b does not answer"));
+    let location = "aruna://results/a.txt".to_owned();
+    let stored = HostRpcResult::Delivered {
+        location: location.clone(),
+    };
+    let secs = Duration::from_secs;
+
+    let back = [away.clone(), away.clone(), away.clone(), stored];
+    let (ended, took) = delivered(&back, pending()).await;
+    assert_eq!((ended, took), (Ok(Some(location)), secs(1 + 2 + 4)));
+
+    let (ended, took) = delivered(std::slice::from_ref(&away), pending()).await;
+    let Err(ContractError::Internal { message }) = ended else {
+        panic!("{ended:?}");
+    };
+    for part in ["The result a.txt", "Resume the run later", "node b"] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert_eq!(took, PATIENCE);
+
+    let (ended, took) = delivered(&[away], tokio::time::sleep(secs(100))).await;
+    assert_eq!((ended, took), (Ok(None), secs(100)));
+
+    let denied = ContractError::Denied {
+        message: "the quota is full".into(),
+    };
+    let refused = [HostRpcResult::Failed(denied.clone())];
+    let (ended, took) = delivered(&refused, pending()).await;
+    assert_eq!((ended, took), (Err(denied), Duration::ZERO));
+}

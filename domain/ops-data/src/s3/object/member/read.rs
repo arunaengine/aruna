@@ -258,6 +258,7 @@ pub struct MemberCallOperation {
     target: MemberTarget,
     request: MemberRequest,
     read: bool,
+    answer_limit: Option<Duration>,
     now_ms: u64,
     step: CallStep,
     mint: IdMint,
@@ -346,6 +347,7 @@ impl MemberCallOperation {
             target,
             request,
             read,
+            answer_limit: read.then_some(ANSWER_LIMIT),
             now_ms: 0,
             step: CallStep::Urls,
         }
@@ -359,6 +361,12 @@ impl MemberCallOperation {
         request: MemberRequest,
     ) -> Self {
         Self::new(ids, caller, target, request, false)
+    }
+
+    /// Gives up once the member took no byte and gave no answer for `limit`.
+    pub fn answer_within(mut self, limit: Duration) -> Self {
+        self.answer_limit = Some(limit);
+        self
     }
 
     /// A read at a chosen member.
@@ -491,7 +499,7 @@ impl MemberCallOperation {
             headers,
             raw_headers: Vec::new(),
             body,
-            answer_limit: self.read.then_some(ANSWER_LIMIT),
+            answer_limit: self.answer_limit,
             whole_limit: None,
             any_status: false,
             no_redirect: false,

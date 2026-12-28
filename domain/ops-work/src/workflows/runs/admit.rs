@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::compute::valid_vault_env;
 use aruna_core::effects::{Effect, EffectGroup, GroupForm};
+use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, GroupEvent};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
@@ -23,7 +24,7 @@ use aruna_core::outbound::RangeEntry;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::execution::job::identity::RETENTION_MS;
 use aruna_core::structs::execution::job::input::{
-    CapturedInput, InputMode, InputSelection, InputSource, JobPayload,
+    CapturedInput, InputMode, InputSelection, InputSource, JobPayload, run_area_bucket,
 };
 use aruna_core::structs::execution::job::local::{WorkspaceMode, user_dedup_key};
 use aruna_core::structs::execution::workflow::workflow_key;
@@ -37,6 +38,7 @@ use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::blob::{BucketInfo, VersionKey, object_permission_path};
+use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::route::ReadRoute;
 use aruna_core::structs::storage::distribution::snapshot::DistributionView;
 use aruna_core::structs::storage::encryption::BucketEncryption;
@@ -44,6 +46,7 @@ use aruna_core::structs::storage::table_bucket::TableBucket;
 use aruna_core::types::{GroupId, Key};
 use aruna_ops_data::distribution::guard::GuardError;
 use aruna_ops_data::distribution::routing::{bound_view, lists_interval};
+use aruna_ops_data::s3::bucket::create::CreateBucketError;
 use aruna_ops_data::s3::bucket::table::{ReadTableError, ReadTableOperation};
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
@@ -67,9 +70,10 @@ use super::run::merge_run_inputs;
 use super::{RunChange, change_call, changed, events};
 use crate::jobs::lifecycle::remote_inputs::{RemoteInputsOperation, ResolveCaller};
 use crate::jobs::lifecycle::submit_external::{NO_FAMILY_SHARD, lacks_family_shard};
-use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation};
+use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
 use crate::jobs::submit::SubmitJobSpec;
 use crate::jobs::submit::local::{DedupJobOperation, SubmitLocalOperation};
+use crate::jobs::workflow::outputs::create_area;
 use crate::workflows::versions::{GetVersionOperation, VersionView};
 use crate::workflows::{
     CatalogError, GroupAccessOperation, access_answer, feature_answer, feature_call,
@@ -214,6 +218,12 @@ pub struct StartRunOperation {
     pub(super) captured: Vec<PrecapturedInput>,
     /// The storage rules of the output bucket.
     output_rules: Vec<PlacementPolicyRef>,
+    /// The split of the output bucket, and the other nodes that keep a part of the output folder.
+    split: Option<DistributionBinding>,
+    holders: BTreeSet<NodeId>,
+    /// Another node keeps a part of the output folder.
+    far: bool,
+    task_bucket: Option<String>,
     /// The storage rules of the files the run gets, and of the output bucket.
     storage_rules: Vec<PlacementPolicyRef>,
     ids: IdMint,
@@ -290,6 +300,10 @@ impl StartRunOperation {
             asked: Vec::new(),
             captured: Vec::new(),
             output_rules: Vec::new(),
+            split: None,
+            holders: BTreeSet::new(),
+            far: false,
+            task_bucket: None,
             storage_rules: Vec::new(),
             ids: IdMint::default(),
             now_ms: 0,
@@ -532,15 +546,20 @@ impl Operation for StartRunOperation {
                 self.next_input(*view)
             }
             AdmitStep::Output(view) => {
-                let info = require_bucket(result, MISSING_OUTPUT)?;
-                self.check_ranges(*view, &info)
+                self.split = require_bucket(result, MISSING_OUTPUT)?.distribution;
+                self.check_table(*view)
             }
             AdmitStep::OutputWhole(view) => {
                 let whole = result.child::<bool, GuardError>()?;
                 if !whole.map_err(|error| CatalogError::Unavailable(error.to_string()))? {
                     return Err(CatalogError::Invalid(FAR_OUTPUT.into()));
                 }
-                self.check_table(*view)
+                self.next_part(*view)
+            }
+            AdmitStep::OutputParts(view) => self.find_holders(*view, result),
+            AdmitStep::OutputRight(view) => {
+                require_bucket(result, MISSING_OUTPUT)?;
+                self.next_holder(*view)
             }
             AdmitStep::Table { view, bucket } => {
                 refuse_table(result, bucket)?;
@@ -548,7 +567,7 @@ impl Operation for StartRunOperation {
             }
             AdmitStep::Encryption(view) => {
                 self.protected = self.protection(result)?;
-                self.next_part(*view)
+                self.check_ranges(*view)
             }
             AdmitStep::Config { view, protected } => self.check_node(view, protected, result),
             AdmitStep::Remote {
@@ -562,7 +581,27 @@ impl Operation for StartRunOperation {
                 local_only,
             } => {
                 self.storage_rules = rules_answer(result)?;
-                self.record(*view, protected, local_only)
+                self.make_area(*view, protected, local_only)
+            }
+            AdmitStep::Area(view, bucket) => {
+                if !area_created(result)? {
+                    return self.ask_area(view, bucket);
+                }
+                let scope = (self.request.group_id, self.node.0);
+                let writer = Some(OutputWriter::submitter(self.auth.clone()));
+                let access = OutputAccessOperation::new(writer, scope, &bucket);
+                self.step = AdmitStep::AreaRight(view, bucket);
+                Ok(Next::Call(IoCall::child(access)))
+            }
+            AdmitStep::AreaRight(view, bucket) => {
+                match area_allowed(result, &bucket) {
+                    Ok(()) => self.task_bucket = Some(bucket),
+                    // An own folder can keep the task files too, and the tasks then stay here.
+                    Err(CatalogError::Refused(_)) if !self.far => {}
+                    Err(error) => return Err(error),
+                }
+                // Neither a protected run nor one on a device asks for this bucket.
+                self.record(*view, false, false)
             }
             AdmitStep::Record => {
                 let admitted = result.child::<AdmittedRun, CatalogError>()??;
@@ -1021,13 +1060,18 @@ impl StartRunOperation {
         Ok(Next::Call(IoCall::child(access)))
     }
 
-    /// Asks whether this node takes every write below the output of a distributed bucket, as a run
-    /// writes its results and its own files there itself.
-    fn check_ranges(&mut self, view: VersionView, info: &BucketInfo) -> AdmitNext {
+    /// Finds the nodes that take the writes below the output of a distributed bucket. A run that asks
+    /// no other node needs this one for all of them.
+    fn check_ranges(&mut self, view: VersionView) -> AdmitNext {
         let output = self.request.output.as_ref();
-        let Some((binding, output)) = info.distribution.as_ref().zip(output) else {
-            return self.check_table(view);
+        let Some((binding, output)) = self.split.as_ref().zip(output) else {
+            return self.next_part(view);
         };
+        if self.reads_parts() {
+            let ask = IoCall::child(bound_view(binding));
+            self.step = AdmitStep::OutputParts(Box::new(view));
+            return Ok(Next::Call(ask));
+        }
         let ask = match output.prefix.trim_end_matches('/') {
             "" => lists_interval(binding, "", None),
             // `0` is the character after `/`, so the bounds hold every key of the folder.
@@ -1035,6 +1079,58 @@ impl StartRunOperation {
         };
         self.step = AdmitStep::OutputWhole(Box::new(view));
         Ok(Next::Call(IoCall::child(ask)))
+    }
+
+    /// Keeps the other nodes with a part of the output folder, once the split bucket takes writes.
+    fn find_holders(&mut self, view: VersionView, result: IoResult) -> AdmitNext {
+        let split = result.child::<DistributionView, GuardError>()?;
+        let split = split.map_err(|error| CatalogError::Unavailable(error.to_string()))?;
+        let output = self.request.output.as_ref();
+        let (binding, output) = (self.split.as_ref().zip(output)).ok_or(IoError::Unfinished)?;
+        let folder = match output.prefix.trim_end_matches('/') {
+            "" => String::new(),
+            base => format!("{base}/"),
+        };
+        let snapshot = split.snapshot();
+        let route = snapshot.write_route(binding.member_id, &folder);
+        route.map_err(|error| CatalogError::Unavailable(error.to_string()))?;
+        let ranges = snapshot.listed_ranges(&folder).into_iter();
+        let nodes = ranges.filter_map(|range| snapshot.member(range.coordinator));
+        self.holders = nodes.map(|member| member.node_id).collect();
+        self.holders.remove(&self.node.0);
+        self.far = !self.holders.is_empty();
+        self.next_holder(view)
+    }
+
+    /// Checks WRITE on the output folder at the next of these nodes, by the rights known here.
+    fn next_holder(&mut self, view: VersionView) -> AdmitNext {
+        let next = self.holders.pop_first().zip(self.request.output.as_ref());
+        let Some((node, output)) = next else {
+            return self.next_part(view);
+        };
+        let folder = (&*output.bucket, output.prefix.trim_end_matches('/'));
+        let access = ObjectAccessOperation::new(&self.auth, node, folder, Permission::WRITE)
+            .for_tool(self.tool.clone());
+        self.step = AdmitStep::OutputRight(Box::new(view));
+        Ok(Next::Call(IoCall::child(access)))
+    }
+
+    /// Makes sure of the bucket for the task files of a run with a split output bucket, into which a
+    /// task on another node cannot write. Limited and protected runs keep their files in the output.
+    fn make_area(&mut self, view: VersionView, protected: bool, local_only: bool) -> AdmitNext {
+        let limited = self.auth.path_restrictions.is_some();
+        if self.split.is_none() || limited || protected || local_only {
+            return self.record(view, protected, local_only);
+        }
+        let bucket = run_area_bucket(self.request.group_id, self.node.0);
+        self.ask_area(Box::new(view), bucket)
+    }
+
+    fn ask_area(&mut self, view: Box<VersionView>, bucket: String) -> AdmitNext {
+        let (group_id, user_id) = (self.request.group_id, self.auth.user_id);
+        let create = create_area(&bucket, group_id, user_id, self.now_ms);
+        self.step = AdmitStep::Area(view, bucket);
+        Ok(Next::Call(create))
     }
 
     /// Reads whether the output bucket is a table bucket, only once the caller may write the
@@ -1416,6 +1512,7 @@ impl StartRunOperation {
             applet: self.applet.clone(),
             session: self.auth.session.as_ref().map(SessionRef::id_and_kind),
             storage_rules: std::mem::take(&mut self.storage_rules),
+            task_bucket: self.task_bucket.take(),
         };
         let key = request.idempotency_key.as_ref().map(|key| {
             let row = self.key_row(key);
@@ -1522,7 +1619,7 @@ impl StartRunOperation {
         let check =
             StartRulesOperation::new(&self.auth, self.node, output, carriers).with_files(files);
         if check.is_empty() {
-            return self.record(view, protected, local_only);
+            return self.make_area(view, protected, local_only);
         }
         self.step = AdmitStep::Rules {
             view: Box::new(view),
@@ -1737,8 +1834,9 @@ const DIR_LIST_PAGE: usize = 256;
 const ASKED_AT_ONCE: usize = 16;
 /// The refusal of an output bucket that is missing or of another group.
 const MISSING_OUTPUT: &str = "the output bucket does not exist";
-const FAR_OUTPUT: &str = "This node cannot write the whole output folder. Choose another folder, or \
-                          start the run on the node that holds it.";
+const FAR_OUTPUT: &str = "This node cannot write the whole output folder. Runs with encrypted data or \
+                          a limited access key, and runs that start automatically, need a folder \
+                          in the part of their own node.";
 
 #[derive(Debug, PartialEq)]
 struct DirScan {
@@ -1806,6 +1904,9 @@ enum AdmitStep {
     Owner(Box<VersionView>),
     Output(Box<VersionView>),
     OutputWhole(Box<VersionView>),
+    /// The parts of a split output bucket, then the right at each node that keeps one.
+    OutputParts(Box<VersionView>),
+    OutputRight(Box<VersionView>),
     Table {
         view: Box<VersionView>,
         bucket: String,
@@ -1825,6 +1926,9 @@ enum AdmitStep {
         protected: bool,
         local_only: bool,
     },
+    /// The bucket for the task files is there, then the right to write into it.
+    Area(Box<VersionView>, String),
+    AreaRight(Box<VersionView>, String),
     Record,
     Reconcile,
     Replayed,
@@ -1936,6 +2040,33 @@ fn require_owner(result: IoResult) -> Result<BucketInfo, CatalogError> {
     match result.child::<BucketInfo, OutputAccessError>()? {
         Ok(info) => Ok(info),
         Err(OutputAccessError::NotFound(_)) => Err(CatalogError::Invalid(MISSING_OUTPUT.into())),
+        Err(OutputAccessError::Io(error)) => Err(CatalogError::Io(error)),
+        Err(error) => Err(CatalogError::Storage(error.to_string())),
+    }
+}
+
+/// Whether the bucket for the task files is there. When another start of the group made it at the
+/// same moment, this one lost the conflict, and asking again finds the bucket.
+fn area_created(result: IoResult) -> Result<bool, CatalogError> {
+    match result.child::<BucketInfo, CreateBucketError>()? {
+        Ok(_) | Err(CreateBucketError::BucketAlreadyExists) => Ok(true),
+        Err(CreateBucketError::StorageError(StorageError::TransactionConflict)) => Ok(false),
+        Err(error) => Err(CatalogError::Storage(format!(
+            "the bucket for the task files was not created: {error}"
+        ))),
+    }
+}
+
+/// Without this right each step would be refused later.
+fn area_allowed(result: IoResult, bucket: &str) -> Result<(), CatalogError> {
+    match result.child::<BucketInfo, OutputAccessError>()? {
+        Ok(_) => Ok(()),
+        Err(OutputAccessError::Denied { .. } | OutputAccessError::NotFound(_)) => {
+            Err(CatalogError::Refused(format!(
+                "The run keeps its task files in the bucket {bucket}, where you may not write. Ask \
+                 an admin of the group for that right."
+            )))
+        }
         Err(OutputAccessError::Io(error)) => Err(CatalogError::Io(error)),
         Err(error) => Err(CatalogError::Storage(error.to_string())),
     }

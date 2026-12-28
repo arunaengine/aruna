@@ -608,6 +608,7 @@ async fn publishes_local_workflow() -> TestResult<()> {
         applet: None,
         session: None,
         storage_rules: Vec::new(),
+        task_bucket: None,
     };
     device
         .context

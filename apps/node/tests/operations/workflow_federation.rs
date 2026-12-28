@@ -582,7 +582,7 @@ async fn replicates_workflow_run() -> TestResult<()> {
 /// Plans a multi-step workflow across a 3-node topology over real P2P input resolution:
 /// compute-to-data for bulk CPU, data-to-compute for GPU, and fan-in minimizing staged bytes.
 /// The first attempt of an alignment task, without inputs.
-fn align_task(task_id: u64) -> StartTask {
+pub(crate) fn align_task(task_id: u64) -> StartTask {
     StartTask {
         task_id: Some(task_id),
         step_id: "align".into(),

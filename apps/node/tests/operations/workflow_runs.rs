@@ -16,10 +16,12 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, DISTRIBUTION_KEYSPACE, NODE_INFO_KEYSPACE,
-    S3_BUCKET_KEYSPACE, USER_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
+    REALM_CONFIG_KEYSPACE, S3_BUCKET_KEYSPACE, USER_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
+    WORKFLOW_TASK_KEYSPACE,
 };
 use aruna_core::metrics::NodeMetrics;
 use aruna_core::node::vault::NodeVaultKey;
+use aruna_core::request_policy::{PolicyKind, RequestPolicy};
 use aruna_core::secrets::{
     Delivery, ResponseExposure, SecretConsumer, SecretFields, SecretKind, SecretName, UseRule,
 };
@@ -27,7 +29,7 @@ use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::execution::job::family::LogicalJobSpec;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::{
-    JobPayload, RoCrateLimits, parse_workflow_secrets,
+    JobPayload, OutputDestination, RoCrateLimits, parse_workflow_secrets, run_area_bucket,
 };
 use aruna_core::structs::execution::job::local::{JobError, JobErrorKind, JobRecord};
 use aruna_core::structs::execution::workflow::{StoredWorkflowLanguage, WorkflowVisibility};
@@ -35,10 +37,11 @@ use aruna_core::structs::execution::workflow_run::{
     RunOutput, RunState, WorkflowRunRecord, WorkflowSecretBinding, WorkflowSecretScope,
     WorkflowTaskRecord, run_key, task_key,
 };
-use aruna_core::structs::identity::auth::{Permission, Role};
+use aruna_core::structs::identity::auth::{Permission, Role, SessionKind, SessionRef};
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
-use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::identity::user::User;
+use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::distribution::snapshot::{DistributionView, SignedSnapshot};
 use aruna_core::structs::storage::distribution::{DistributionMember, KeyRange};
@@ -46,16 +49,20 @@ use aruna_core::structs::storage::encryption::{BucketEncryption, EncryptionMode}
 use aruna_core::structs::storage::node_info::{
     AdvertisementEpoch, NodeInfoDocument, NodeUrls, NodeUtilization, node_info_key,
 };
+use aruna_core::structs::storage::origin::VersionOrigin;
 use aruna_core::structs::storage::routing::{NodeRouting, RoutingSnapshot};
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
 use aruna_core::user::validation::DEACTIVATED_ATTRIBUTE;
 use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowHost};
+use aruna_ops_data::distribution::inventory::open_ranges;
 use aruna_ops_data::distribution::test_record::{
     binding, member, realm as test_realm, record, secret,
 };
 use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
+use aruna_ops_data::s3::object::head::{HeadObjectInput, HeadObjectOperation};
 use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectInput, PutObjectOperation};
+use aruna_ops_data::transfer::origin::ReadOriginOperation;
 use aruna_ops_identity::secrets::SecretChange;
 use aruna_ops_identity::secrets::node::{NodeChange, NodeSecretOperation};
 use aruna_ops_work::jobs::lifecycle::family_reads::FamilyProjectionOperation;
@@ -67,6 +74,9 @@ use aruna_ops_work::workflows::CatalogError;
 use aruna_ops_work::workflows::import::{CreateWorkflowOperation, NewWorkflow, SourceInput};
 use aruna_ops_work::workflows::runs::admit::{PinnedInput, RunRequest, StartRunOperation};
 use aruna_ops_work::workflows::runs::control::{Follow, FollowRunOperation};
+use aruna_ops_work::workflows::runs::data::{
+    WriteBody, WriteObjectOperation, address_of, upload_target,
+};
 use aruna_ops_work::workflows::runs::events::ReadEventsOperation;
 use aruna_ops_work::workflows::runs::provenance::{
     RunCrateOperation, WriteProvenanceOperation, status,
@@ -80,7 +90,7 @@ use aruna_ops_work::workflows::runs::tasks::{task_key_of, task_spec};
 use aruna_ops_work::workflows::versions::GetVersionOperation;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::jobs::runtime::JobsRuntime;
-use aruna_runner::testing::{read_value, seed_bucket, write_value};
+use aruna_runner::testing::{read_value, seed_bucket, write_entries, write_value};
 use aruna_scheduler::shutdown::Shutdown;
 use aruna_workflow_contract::host::{
     DirectInput, SecretPlaceholder, StartTask, TaskFinished, TaskFolders, TaskResources,
@@ -95,7 +105,8 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
-use crate::federation_regime::workflow_federation::{seed_blob, seed_policy};
+use super::output_versioning::capture_on;
+use crate::federation_regime::workflow_federation::{align_task, seed_blob, seed_policy};
 use crate::topology::{TestNode, TestResult, Topology, stop_node, wait_until};
 
 const CWL: &str = "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\n";
@@ -1384,6 +1395,8 @@ impl SpreadRun {
             let (storage, name) = (&node.context.storage_handle, b"spread".to_vec());
             let set_id = snapshot.set_id().to_bytes().to_vec();
             write_value(storage, DISTRIBUTION_KEYSPACE, set_id, view.clone()).await;
+            let ranges = open_ranges(snapshot.set_id(), &snapshot.config.ranges)?;
+            write_entries(storage, ranges).await;
             let row = read_value(storage, S3_BUCKET_KEYSPACE, name.clone()).await;
             let mut info = BucketInfo::from_bytes(&row.ok_or("the bucket exists")?)?;
             info.distribution = cut.then(|| binding(&snapshot, seed, 5));
@@ -1777,5 +1790,521 @@ async fn folder_keeps_rules() -> TestResult<()> {
         matches!(&starts[1], Err(CatalogError::StorageRules(text)) if text.contains("reads/k.txt")),
         "{starts:?}"
     );
+    Ok(())
+}
+
+/// The bucket for the task files of a run on the first node.
+fn task_bucket(spread: &SpreadRun) -> String {
+    run_area_bucket(spread.split.group_id, spread.nodes()[0].node_id())
+}
+
+impl SpreadRun {
+    /// Starts a run whose results go into `prefix` of the split bucket, up to its first call.
+    async fn begin_into(&mut self, prefix: &str) -> Result<(), CatalogError> {
+        let split = &self.split;
+        let workflow = (split.run.workflow_id, split.run.version);
+        let mut request = run_request(split.group_id, workflow, json!({}));
+        let output = request.output.as_mut().expect("the request has an output");
+        (output.bucket, output.prefix) = ("spread".to_owned(), prefix.to_owned());
+        let creator = split.realm.auth_for(split.person);
+        let start = StartRunOperation::new(&creator, split.serving(), request);
+        let run = drive(start, &split.ctx).await?.record;
+        self.split.run = self.prepare(&run).await;
+        Ok(())
+    }
+
+    async fn prepare(&self, run: &WorkflowRunRecord) -> WorkflowRunRecord {
+        let spec = aruna_core::structs::execution::workflow_run::WorkflowRunSpec {
+            run_id: run.run_id,
+            group_id: run.group_id,
+            created_by: run.created_by,
+            realm_id: run.realm_id,
+        };
+        let (node, ctx) = (self.nodes()[0].node_id(), &self.split.ctx);
+        let prepare = PrepareRunOperation::new(&spec, node, "blake3:claim".into());
+        let Prepared::Ready(run) = drive(prepare, ctx).await.unwrap() else {
+            panic!("the run starts");
+        };
+        *run
+    }
+
+    /// Uploads bytes to an address of the run, as the coordinator does.
+    async fn upload(&self, address: &str, data: &'static [u8]) -> HostRpcResult {
+        let (run, node) = (self.split.run.clone(), self.nodes()[0].node_id());
+        let target = upload_target(&run, node, address).unwrap();
+        let body = BackendStream::new(tokio_util::io::ReaderStream::new(data));
+        let size = Some(data.len() as u64);
+        let body = WriteBody::Stream { body, size };
+        let write = WriteObjectOperation::new((run, node), NodeRouting::default(), target, body);
+        drive(write, &self.split.ctx).await.unwrap()
+    }
+
+    /// Delivers a file of the run's own area as `name`, or makes the folder `name`.
+    async fn deliver(&self, name: &str, create_only: bool) -> Result<String, ContractError> {
+        let source_ref = match name.ends_with('/') {
+            true => String::new(),
+            false => {
+                let place = "aruna-staging://deliveries/0";
+                match self.upload(place, b"result").await {
+                    HostRpcResult::UploadAck { receipt, .. } => receipt.unwrap().address,
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+        let call = HostRpcRequest::DeliverOutput {
+            source_ref,
+            target_path: name.to_owned(),
+            create_only,
+        };
+        match self.split.ask(call).await {
+            HostRpcResult::Delivered { location } => Ok(location),
+            HostRpcResult::Failed(error) => Err(error),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Delivers a file until its node decides. A connection may break off before the reason of a refusal
+    /// arrives, and then the run tries again as well.
+    async fn decided(&self, name: &str) -> Result<String, ContractError> {
+        let mut answer = self.deliver(name, false).await;
+        for _ in 0..20 {
+            if !matches!(answer, Err(ContractError::Internal { .. })) {
+                break;
+            }
+            answer = self.deliver(name, false).await;
+        }
+        answer
+    }
+
+    /// The record of the run as it is stored now.
+    async fn stored(&self) -> WorkflowRunRecord {
+        let key = run_key(self.split.run.run_id).to_vec();
+        let row = read_value(&self.split.ctx.storage_handle, WORKFLOW_RUN_KEYSPACE, key).await;
+        WorkflowRunRecord::from_bytes(&row.unwrap()).unwrap()
+    }
+
+    /// The newest version of a name on a node, with its size and storage rules; `None` without one.
+    async fn newest(
+        &self,
+        index: usize,
+        key: &str,
+    ) -> Option<(Ulid, u64, Vec<PlacementPolicyRef>)> {
+        let head = HeadObjectOperation::new(HeadObjectInput {
+            bucket: "spread".to_owned(),
+            key: key.to_owned(),
+            version_id: None,
+        });
+        let head = drive(head, self.nodes()[index].context.as_ref())
+            .await
+            .ok()?;
+        let version = head.resolved_version_id.or(head.version_id)?;
+        Some((version, head.location?.blob_size, head.source_policies))
+    }
+}
+
+/// A run writes each result to the node that keeps its name, whether its output folder is an own one,
+/// one of another node or cut between three. The record, the address and the version there agree.
+#[tokio::test]
+async fn delivers_across_parts() -> TestResult<()> {
+    let mut spread = SpreadRun::start().await?;
+    spread.cut(true, None).await?;
+    let person = spread.split.person;
+    for (prefix, results) in [
+        ("a/", &[(0, "one.txt"), (0, "made/")][..]),
+        (
+            "rest/",
+            &[(2, "one.txt"), (2, "deep/two.txt"), (2, "made/")],
+        ),
+        (
+            "reads/",
+            &[(0, "a.txt"), (1, "k.txt"), (2, "q.txt"), (1, "mid/")],
+        ),
+    ] {
+        spread.begin_into(prefix).await?;
+        let run = &spread.split.run;
+        assert_eq!(run.task_bucket, Some(task_bucket(&spread)));
+        for (index, name) in results {
+            let key = format!("{prefix}{name}");
+            let location = spread.deliver(name, false).await.unwrap();
+            let mut found = Vec::new();
+            for node in 0..3 {
+                found.extend(spread.newest(node, &key).await.map(|file| (node, file)));
+            }
+            let [(holder, (version, size, _))] = &found[..] else {
+                return Err(format!("{key} lies on one node: {found:?}").into());
+            };
+            assert_eq!(holder, index, "{key}");
+            let stored = spread.stored().await;
+            let file = stored.outputs.iter().find(|file| file.name == *name);
+            let file = file.ok_or("the run records the file")?;
+            let node = spread.nodes()[*index];
+            assert_eq!(file.node_id, Some(node.node_id()), "{key}");
+            let place = (file.key.clone(), file.version_id.clone(), file.size);
+            assert_eq!(
+                place,
+                (Some(key.clone()), Some(version.to_string()), Some(*size))
+            );
+            let local = (stored.realm_id, node.node_id());
+            let origin = ReadOriginOperation::new(local.0, "spread", &key, None);
+            let origin = drive(origin, node.context.as_ref()).await?.origin;
+            let (run_id, started_by) = (stored.run_id, Some(person));
+            assert_eq!(
+                origin,
+                Some(VersionOrigin::Job { run_id, started_by }),
+                "{key}"
+            );
+            if name.ends_with('/') {
+                assert_eq!(location, format!("aruna://spread/{key}"));
+                continue;
+            }
+            assert_eq!(location, format!("aruna://spread/{key}?version={version}"));
+            let content = spread.split.content(&location).await;
+            assert_eq!(content, (b"result".to_vec(), Some(version.to_string())));
+        }
+        assert_eq!(spread.stored().await.outputs.len(), results.len());
+    }
+    // A workflow may also name a place in the bucket itself, here in the part of the third node.
+    let direct = spread.upload("s3://spread/zoo.txt", b"direct").await;
+    let HostRpcResult::UploadAck { receipt, .. } = direct else {
+        return Err(format!("the upload arrives: {direct:?}").into());
+    };
+    let receipt = receipt.ok_or("an upload has a receipt")?;
+    let (version, size, _) = spread
+        .newest(2, "zoo.txt")
+        .await
+        .ok_or("the file arrives")?;
+    assert_eq!(
+        (receipt.version, receipt.size),
+        (Some(version.to_string()), size)
+    );
+    assert!(receipt.sha256.is_some());
+    Ok(())
+}
+
+/// A task may run on another node, which cannot write into this node's part of a split bucket. So its
+/// files come into the bucket for them, and the result goes from there into the output folder.
+#[tokio::test]
+async fn takes_far_task() -> TestResult<()> {
+    let mut spread = SpreadRun::start().await?;
+    spread.cut(true, None).await?;
+    spread.begin_into("a/").await?;
+    let (here, there) = (spread.nodes()[0].node_id(), spread.nodes()[1]);
+    let mut spec = task_spec(&spread.split.run, &align_task(1), "key")?;
+    // The first output is the control folder, of which one file stands for all.
+    spec.file_outputs.truncate(1);
+    spec.inputs.clear();
+    let output = &mut spec.file_outputs[0];
+    (output.container_path, output.path_prefix) = ("/control/exit".to_owned(), None);
+    output.destination_node_id = Some(here);
+    let saved = capture_on(there.context.as_ref(), spread.split.person, spec).await;
+    let saved = saved.map_err(|error| error.message)?;
+    let [file] = &saved[..] else {
+        return Err(format!("one file is saved: {saved:?}").into());
+    };
+    assert_eq!((file.node_id, &file.bucket), (here, &task_bucket(&spread)));
+    let source_ref = address_of(&file.bucket, &file.key, Some(file.version_id));
+    assert_eq!(
+        spread.split.content(&source_ref).await.0.len() as u64,
+        file.size
+    );
+    let call = HostRpcRequest::DeliverOutput {
+        source_ref,
+        target_path: "one.txt".to_owned(),
+        create_only: false,
+    };
+    let answer = spread.split.ask(call).await;
+    assert!(
+        matches!(answer, HostRpcResult::Delivered { .. }),
+        "{answer:?}"
+    );
+    let result = spread
+        .newest(0, "a/one.txt")
+        .await
+        .ok_or("the result arrives")?;
+    assert_eq!(result.1, file.size);
+    Ok(())
+}
+
+/// A file that must not be replaced stays the newest one on its node and is the result. Without a file
+/// there, or without that wish, the result becomes the newest one.
+#[tokio::test]
+async fn keeps_far_result() -> TestResult<()> {
+    let mut spread = SpreadRun::start().await?;
+    spread.cut(true, None).await?;
+    spread.begin_into("reads/").await?;
+    for (index, name) in [(0, "a.txt"), (1, "k.txt")] {
+        let key = format!("reads/{name}");
+        let first = spread.deliver(name, true).await.unwrap();
+        let version = spread
+            .newest(index, &key)
+            .await
+            .ok_or("the file arrives")?
+            .0;
+        assert_eq!(first, format!("aruna://spread/{key}?version={version}"));
+        assert_eq!(spread.deliver(name, true).await.unwrap(), first);
+        assert_eq!(
+            spread.newest(index, &key).await.map(|file| file.0),
+            Some(version)
+        );
+        assert_ne!(spread.deliver(name, false).await.unwrap(), first);
+    }
+    // The run did not make a file that was there before.
+    let earlier = spread
+        .newest(1, "reads/k.txt")
+        .await
+        .ok_or("the file is there")?
+        .0;
+    spread.begin_into("reads/").await?;
+    spread.deliver("k.txt", true).await.unwrap();
+    let stored = spread.stored().await;
+    assert_eq!(stored.outputs[0].version_id, Some(earlier.to_string()));
+    assert_eq!(stored.outputs[0].node_id, Some(spread.nodes()[1].node_id()));
+    assert_eq!(stored.origin, None);
+    Ok(())
+}
+
+/// The storage rules of a run go with each result. The node of the name refuses a file that such a rule
+/// keeps from it, and also one over its quota. Waiting changes neither.
+#[tokio::test]
+async fn far_node_decides() -> TestResult<()> {
+    let mut spread = SpreadRun::start().await?;
+    spread.cut(true, None).await?;
+    spread.begin_into("reads/").await?;
+    let (realm, group) = (&spread.split.realm, spread.split.group_id);
+    let [here, there, third] = spread.nodes();
+    let all = [here, there, third];
+    let open = seed_policy(realm, group, &all, &all).await?;
+    let closed = seed_policy(realm, group, &[here, third], &all).await?;
+    let rule_run = async |rules: Vec<PlacementPolicyRef>| {
+        let mut run = spread.stored().await;
+        run.storage_rules = rules;
+        let (storage, key) = (&spread.split.ctx.storage_handle, run_key(run.run_id));
+        let row = run.to_bytes().unwrap();
+        write_value(storage, WORKFLOW_RUN_KEYSPACE, key.to_vec(), row).await;
+    };
+    for (rule, name, allowed) in [
+        (open, "k.txt", true),
+        (closed, "n.txt", false),
+        (closed, "q.txt", true),
+    ] {
+        rule_run(vec![rule]).await;
+        let answer = spread.decided(name).await;
+        if allowed {
+            answer.unwrap();
+            let index = if name == "k.txt" { 1 } else { 2 };
+            let file = spread.newest(index, &format!("reads/{name}")).await;
+            assert_eq!(file.map(|file| file.2), Some(vec![rule]), "{name}");
+            continue;
+        }
+        let error = answer.unwrap_err();
+        assert!(matches!(error, ContractError::Denied { .. }), "{error:?}");
+        assert!(error.to_string().contains("not permitted"), "{error}");
+        assert_eq!(spread.newest(1, "reads/n.txt").await, None);
+    }
+
+    rule_run(Vec::new()).await;
+    let storage = &there.context.storage_handle;
+    let id = realm.realm_id.as_bytes().to_vec();
+    let row = read_value(storage, REALM_CONFIG_KEYSPACE, id.clone()).await;
+    let mut config = RealmConfigDocument::from_bytes(&row.ok_or("a realm config")?)?;
+    config.quota.default_quota_bytes = Some(1);
+    let row = config.to_bytes(&realm.actor(there))?;
+    write_value(storage, REALM_CONFIG_KEYSPACE, id, row).await;
+    let error = spread.decided("n.txt").await.unwrap_err();
+    assert!(matches!(error, ContractError::Denied { .. }), "{error:?}");
+    assert!(error.to_string().contains("quota exceeded"), "{error}");
+    assert_eq!(spread.stored().await.outputs.len(), 2);
+    Ok(())
+}
+
+/// The person needs WRITE at each node that keeps a part of the folder, at the start by what the own
+/// node knows, and at each delivery by what the other node knows. A node outside the folder is not asked.
+#[tokio::test]
+async fn needs_far_right() -> TestResult<()> {
+    let mut spread = SpreadRun::start().await?;
+    spread.cut(true, None).await?;
+    spread.begin_into("reads/").await?;
+    let there = spread.nodes()[1];
+    let denied = async |reason: &str| {
+        let error = spread.decided("k.txt").await.unwrap_err();
+        assert!(matches!(error, ContractError::Denied { .. }), "{error:?}");
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(spread.newest(1, "reads/k.txt").await, None);
+        assert!(spread.stored().await.outputs.is_empty());
+    };
+    spread.split.switch_off(true).await?;
+    denied("Account is deactivated").await;
+    spread.split.switch_off(false).await?;
+    let ids = spread.nodes().map(TestNode::node_id);
+    let narrow = |role: &mut Role, data: &str| {
+        role.permissions.remove(&format!("{data}/**"));
+        for (node, right) in
+            ids.iter()
+                .zip([Permission::WRITE, Permission::READ, Permission::WRITE])
+        {
+            role.permissions.insert(format!("{data}/{node}/**"), right);
+        }
+    };
+    spread.change_role(&[there], narrow).await?;
+    denied("Permission denied").await;
+    spread.deliver("q.txt", false).await.unwrap();
+
+    // Now the own node knows it too.
+    spread.change_role(&[spread.nodes()[0]], narrow).await?;
+    for (prefix, allowed) in [
+        ("reads/", false),
+        ("reads/h", false),
+        ("a/", true),
+        ("rest/", true),
+    ] {
+        let start = spread.begin_into(prefix).await;
+        match allowed {
+            true => start?,
+            false => assert!(
+                matches!(start, Err(CatalogError::Forbidden)),
+                "{prefix}: {start:?}"
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// A rule of the other node about sessions sees the session that the run was started in.
+#[tokio::test]
+async fn rules_see_session() -> TestResult<()> {
+    let mut spread = SpreadRun::start().await?;
+    spread.cut(true, None).await?;
+    spread.begin_into("reads/").await?;
+    let there = spread.nodes()[1];
+    let (storage, group) = (&there.context.storage_handle, spread.split.group_id);
+    let key = group.to_bytes().to_vec();
+    let row = read_value(storage, AUTH_KEYSPACE, key.clone()).await;
+    let mut rights = GroupAuthorizationDocument::from_bytes(&row.ok_or("the group exists")?)?;
+    rights.policies.push(RequestPolicy {
+        policy_id: Ulid::generate(),
+        name: "no-assistants".to_owned(),
+        kind: PolicyKind::Deny,
+        when: None,
+        expression: "request.session.kind == 'assistant'".to_owned(),
+        enabled: true,
+    });
+    let row = rights.to_bytes(&spread.split.realm.actor(there))?;
+    write_value(storage, AUTH_KEYSPACE, key, row).await;
+    for (kind, allowed) in [(SessionKind::Assistant, false), (SessionKind::Portal, true)] {
+        spread.split.run.session = Some(SessionRef {
+            sid: "one".to_owned(),
+            kind,
+            name: None,
+            via: None,
+        });
+        let answer = spread.decided("k.txt").await;
+        assert_eq!(answer.is_ok(), allowed, "{kind:?}: {answer:?}");
+        if let Err(error) = answer {
+            assert!(matches!(error, ContractError::Denied { .. }), "{error:?}");
+            // The rule refuses the upload itself, not only the look at what arrived.
+            assert_eq!(spread.newest(1, "reads/k.txt").await, None);
+        }
+    }
+    Ok(())
+}
+
+/// A person who may write only the output bucket cannot use the bucket for task files. With results for
+/// another node the start says so. An own folder keeps the task files itself, and the tasks stay here.
+#[tokio::test]
+async fn needs_task_bucket() -> TestResult<()> {
+    let mut spread = SpreadRun::start().await?;
+    spread.put([(0, "a/in.txt".to_owned())], b"first").await?;
+    let (bucket, here) = (task_bucket(&spread), spread.nodes()[0].node_id());
+    let narrow = |role: &mut Role, data: &str| {
+        role.permissions.remove(&format!("{data}/**"));
+        for path in ["spread", "spread/**"] {
+            role.permissions
+                .insert(format!("{data}/*/{path}"), Permission::WRITE);
+        }
+    };
+    spread.change_role(&spread.nodes(), narrow).await?;
+    let start = spread.begin_into("reads/").await;
+    assert!(
+        matches!(&start, Err(CatalogError::Refused(text)) if text.contains(&bucket)),
+        "{start:?}"
+    );
+    spread.begin_into("a/").await?;
+    let run = &spread.split.run;
+    assert_eq!(run.task_bucket, None);
+    let job = spread
+        .split
+        .submit(1, "s3://spread/a/in.txt")
+        .await
+        .unwrap();
+    assert_eq!(job.payload.target_node_id, Some(here));
+
+    // The bucket stays closed for the person: work files of a step are refused there, as before.
+    let mut spec = task_spec(run, &align_task(2), "key")?;
+    spec.inputs.clear();
+    let mut work = spec.file_outputs.pop().ok_or("a step has a work folder")?;
+    assert!(matches!(
+        work.destination,
+        OutputDestination::RunArea { .. }
+    ));
+    (work.container_path, work.path_prefix) = ("/work/out.txt".to_owned(), None);
+    spec.file_outputs = vec![work];
+    let saved = capture_on(&spread.split.ctx, spread.split.person, spec).await;
+    let refused = saved.unwrap_err();
+    assert_eq!(refused.kind, JobErrorKind::Permanent, "{refused:?}");
+    assert!(refused.message.contains("access denied"), "{refused:?}");
+    Ok(())
+}
+
+/// While the node of a result is away, the delivery is a fault that a later try may pass, and nothing
+/// counts as delivered. A resumed run delivers the same files again.
+#[tokio::test]
+async fn waits_for_node() -> TestResult<()> {
+    let mut spread = SpreadRun::start().await?;
+    spread.cut(true, None).await?;
+    spread.begin_into("reads/").await?;
+    spread.servers[0].abort();
+    let address = "aruna-staging://tasks/one.txt";
+    let HostRpcResult::UploadAck { receipt, .. } = spread.upload(address, b"kept").await else {
+        return Err("the own area takes files".into());
+    };
+    let kept = receipt.ok_or("an upload has a receipt")?.address;
+    for create_only in [false, true] {
+        let error = spread.deliver("k.txt", create_only).await.unwrap_err();
+        assert!(matches!(error, ContractError::Internal { .. }), "{error:?}");
+        assert!(error.to_string().contains("does not answer"), "{error}");
+    }
+    spread.deliver("q.txt", false).await.unwrap();
+    let names = |run: &WorkflowRunRecord| {
+        let files = run.outputs.iter().map(|file| file.name.clone());
+        files.collect::<Vec<_>>()
+    };
+    assert_eq!(names(&spread.stored().await), ["q.txt"]);
+
+    let server = spread.serve(1).await?;
+    spread.servers.push(server);
+    spread.deliver("k.txt", false).await.unwrap();
+    assert_eq!(names(&spread.stored().await), ["q.txt", "k.txt"]);
+
+    let mut ended = spread.stored().await;
+    ended.state = RunState::Failed;
+    let key = run_key(ended.run_id).to_vec();
+    let storage = &spread.split.ctx.storage_handle;
+    write_value(storage, WORKFLOW_RUN_KEYSPACE, key, ended.to_bytes()?).await;
+    let creator = spread.split.realm.auth_for(spread.split.person);
+    let serving = spread.split.serving();
+    let resume = FollowRunOperation::new(&creator, serving, ended.run_id, Follow::Resume);
+    let next = drive(resume, &spread.split.ctx).await?;
+    assert_eq!(next.task_bucket, ended.task_bucket);
+    spread.split.run = spread.prepare(&next).await;
+    let call = HostRpcRequest::DeliverOutput {
+        source_ref: kept,
+        target_path: "k.txt".to_owned(),
+        create_only: false,
+    };
+    let answer = spread.split.ask(call).await;
+    let HostRpcResult::Delivered { location } = answer else {
+        return Err(format!("the file of the first run arrives: {answer:?}").into());
+    };
+    assert_eq!(spread.split.content(&location).await.0, b"kept");
     Ok(())
 }

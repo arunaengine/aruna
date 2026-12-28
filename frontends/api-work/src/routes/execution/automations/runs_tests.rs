@@ -256,6 +256,7 @@ async fn runs_and_visitors() {
         applet: None,
         session: None,
         storage_rules: Vec::new(),
+        task_bucket: None,
     };
     write_doc(
         &h.state.get_ctx(),

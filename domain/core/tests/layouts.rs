@@ -819,6 +819,7 @@ fn job_rows() -> Vec<Sample> {
             policy_id: POLICY,
             digest: [0x5a; 32],
         }],
+        task_bucket: Some("runs-sample".to_string()),
     };
     let created_at = 1_790_005_100_000;
     let mut record = JobRecord::new(

@@ -226,6 +226,11 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
   `<prefix>/.uwe/runs/<run_id>/`, so a run needs an output bucket. The files of each task
   stay on the node that runs it, in the group's run area bucket there, which is named
   `runs-<group id>-<node prefix>` and created once when it is missing.
+- With an output bucket that is split over several nodes, the control files are kept in the run
+  area bucket of this node, which the caller must be able to write too, and each result goes to
+  the node that keeps its part of the bucket, where the caller needs WRITE as well. A run that is
+  protected, limited to some paths or started automatically needs an output folder in the part of
+  this node, and a protected or limited one keeps its control files there.
 - A task that succeeds keeps only its declared results, none of its temporary files. A task
   that fails keeps its logs and its work folder. A task keeps at most 10000 files, control
   files included, and its list of results holds at most 4 MiB, which only long names exceed: with
@@ -251,7 +256,8 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
 - 400 for malformed ids, a version that is no number, values that are no object, no output, a
   missing bucket, an output bucket of another group, an encrypting input with a plain output
   bucket, or a placement on another node.
-- 403 without WRITE on the group's workflows or on the output, or without READ on an input.
+- 403 without WRITE on the group's workflows, on the output or on a bucket that keeps the
+  control files, or without READ on an input.
 - 404 when the group or the version is not visible to the caller.
 - 409 with `table_bucket` when the output is a table bucket of the group.
 - 409 with `storage_rules` when the storage rules of the inputs contradict each other or this

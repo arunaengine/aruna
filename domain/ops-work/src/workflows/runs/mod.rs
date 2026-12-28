@@ -12,6 +12,7 @@ mod device_crates;
 pub mod events;
 #[cfg(test)]
 mod fault_tests;
+mod forward;
 pub mod log;
 pub mod plan;
 pub mod provenance;

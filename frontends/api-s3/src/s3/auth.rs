@@ -779,8 +779,12 @@ impl AuthProvider {
             }
             Err(error) => return Err(denied(&error.to_string())),
         };
+        // The issuer signs the credential id: it names the session of the caller's key, and a
+        // share link's visit stays a share session.
+        let (access_key, key_session) =
+            (delegation.credential()).map_err(|error| denied(&error.to_string()))?;
         // No key was checked for a person without one, so the account is judged here.
-        if delegation.credential_id.is_empty() {
+        if access_key.is_empty() {
             let status = AccountDeactivatedOperation::new(&delegation.user_id);
             let status = drive(status, self.driver_ctx.as_ref()).await;
             if status.map_err(|_| s3_error!(ServiceUnavailable, "Account state is unavailable"))? {
@@ -839,10 +843,6 @@ impl AuthProvider {
             };
             routed.map_err(|error| crate::s3::error::guard_error(&error))?;
         }
-        // The issuer signs the credential id: it names the session of the caller's key, and a
-        // share link's visit stays a share session.
-        let (access_key, key_session) =
-            (delegation.credential()).map_err(|error| denied(&error.to_string()))?;
         let share = (delegation.credential_id)
             .strip_prefix(SHARE_CREDENTIAL_PREFIX)
             .map(|sid| SessionRef {
@@ -869,7 +869,9 @@ impl AuthProvider {
                 &key,
             ),
         };
-        let extras = request_extras(cx, operation, key_session.is_some());
+        // The session of a person without a key is their own, so rules see it as on the issuer.
+        let session_narrows = key_session.is_some() && !access_key.is_empty();
+        let extras = request_extras(cx, operation, session_narrows);
         // A forwarded listing needs READ, every forwarded write WRITE, on this node's path.
         let required = match action {
             Action::Read => Permission::READ,

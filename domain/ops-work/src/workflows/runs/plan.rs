@@ -343,6 +343,7 @@ impl PlanRunOperation {
             applet: None,
             session: self.auth.session.as_ref().map(SessionRef::id_and_kind),
             storage_rules: Vec::new(),
+            task_bucket: None,
         }
     }
 

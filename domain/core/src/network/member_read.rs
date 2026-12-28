@@ -95,7 +95,7 @@ pub struct MemberFetch {
     /// Headers a relay passes on byte for byte, as it received them.
     pub raw_headers: Vec<(String, Vec<u8>)>,
     pub body: MemberSend,
-    /// How long the member may take to start its answer.
+    /// How long the member may take to start its answer, from the last byte of a stream it took.
     pub answer_limit: Option<Duration>,
     /// How long the whole exchange may take, the answer's body included.
     pub whole_limit: Option<Duration>,

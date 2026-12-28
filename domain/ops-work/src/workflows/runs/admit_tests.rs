@@ -121,6 +121,24 @@ async fn refuses_without_shard() {
     assert!(matches!(admitted, Ok(Next::Call(_))), "{admitted:?}");
 }
 
+// The first starts of a group may make the bucket for its task files at the same moment. The one that
+// loses asks again and finds the bucket.
+#[tokio::test]
+async fn shares_new_area() {
+    let runs = runs().await;
+    let read = GetVersionOperation::new(&runs.fixture.alice, runs.workflow_id, 1);
+    let view = drive(read, &runs.fixture.context).await.unwrap();
+    let request = runs.request(None, json!({}));
+    let mut start = StartRunOperation::new(&runs.fixture.alice, runs.serving(), request);
+    start.ask_area(Box::new(view), "area".into()).unwrap();
+    let made = |error: CreateBucketError| child(Err::<BucketInfo, _>(error));
+    let lost = CreateBucketError::StorageError(StorageError::TransactionConflict);
+    let again = format!("{:?}", start.next(made(lost)).unwrap());
+    assert!(again.contains("CreateBucketOperation"), "{again}");
+    let found = start.next(made(CreateBucketError::BucketAlreadyExists));
+    assert!(matches!(start.step, AdmitStep::AreaRight(..)), "{found:?}");
+}
+
 /// Two holders in node order; the inherited grant names the first.
 fn holders() -> (NodeId, NodeId) {
     let one = aruna_ops_identity::testing::node(8);

@@ -1673,6 +1673,7 @@ pub(super) fn sample_run() -> WorkflowRunRecord {
         applet: None,
         session: None,
         storage_rules: Vec::new(),
+        task_bucket: None,
     }
 }
 
@@ -3875,7 +3876,7 @@ pub(super) fn runs_left_out(run: &WorkflowRunRecord) -> [WorkflowRunRecord; 4] {
 
 // A member of a split bucket knows only the files of its own part. While the other one cannot be
 // asked, no run sees a part of a folder or takes a file as missing. A run that may not ask is refused
-// at once, and none starts whose results belong to another node.
+// at once, also for results that belong to another node.
 #[tokio::test]
 async fn refuses_split_folders() {
     use super::data::{DataCall, ReadDataOperation};
@@ -4039,11 +4040,13 @@ async fn refuses_split_folders() {
             "{answer:?}"
         );
     }
-    let started = start(json!({ "reads": "s3://results/" }), "hello").await;
-    assert!(
-        matches!(&started, Err(CatalogError::Unavailable(text)) if text.contains("still being admitted")),
-        "{started:?}"
-    );
+    for values in [json!({ "reads": "s3://results/" }), json!({})] {
+        let started = start(values, "hello").await;
+        assert!(
+            matches!(&started, Err(CatalogError::Unavailable(text)) if text.contains("still being admitted")),
+            "{started:?}"
+        );
+    }
     // The own area of the run is listed here, whoever has its part by now.
     join(2, 0, "m").await;
     let (_, area) = super::data::area_of(&run).unwrap();
@@ -4052,14 +4055,6 @@ async fn refuses_split_folders() {
         matches!(area, HostRpcResult::StorageList { .. }),
         "{area:?}"
     );
-    join(1, 0, "m").await;
-    for prefix in ["", "z", "zebra/out/"] {
-        let started = start(json!({}), prefix).await;
-        assert!(
-            matches!(&started, Err(CatalogError::Invalid(text)) if text.contains("whole output folder")),
-            "{prefix}: {started:?}"
-        );
-    }
 
     join(2, 1, "m").await;
     for folder in ["s3://results/", "s3://results/a/", "s3://results/z/"] {
@@ -4072,10 +4067,6 @@ async fn refuses_split_folders() {
     start(json!({ "reads": "s3://results/" }), "z")
         .await
         .unwrap();
-    // A copy takes no writes.
-    let started = start(json!({}), "hello").await;
-    assert!(matches!(started, Err(CatalogError::Invalid(_))));
-
     join(1, 0, "m").await;
     let [limited, applet, automation, _] = left_out;
     let mut narrow = runs.fixture.alice.clone();
@@ -4083,25 +4074,45 @@ async fn refuses_split_folders() {
         paths[0].permission = Permission::WRITE;
         paths
     });
-    let begin =
-        |auth| StartRunOperation::new(auth, runs.serving(), runs.request(None, far.clone()));
     let alice = &runs.fixture.alice;
-    let mut starts = vec![
-        begin(&narrow),
-        begin(alice).with_applet(applet.applet.unwrap()),
-        begin(alice).with_automation(automation.automation.unwrap()),
-    ];
-    // The last one is protected by its output bucket.
-    starts.push(begin(alice));
-    for (index, start) in starts.into_iter().enumerate() {
+    let begin = |index: usize, values: &Value, prefix: &str| {
+        let mut request = runs.request(None, values.clone());
+        request.output.as_mut().unwrap().prefix = prefix.into();
+        let begin = |auth| StartRunOperation::new(auth, runs.serving(), request);
+        match index {
+            0 => begin(&narrow),
+            1 => begin(alice).with_applet(applet.applet.clone().unwrap()),
+            2 => begin(alice).with_automation(automation.automation.clone().unwrap()),
+            _ => begin(alice),
+        }
+    };
+    let own = "need a folder in the part of their own node";
+    let none = json!({});
+    for index in 0..4 {
         if index == 3 {
+            // The last one is protected by its output bucket.
             encrypt(&runs, "results").await;
         }
-        let refused = drive(start, context).await;
-        assert!(
-            matches!(&refused, Err(CatalogError::Unsupported(text)) if text.contains("on other nodes")),
-            "{index}: {refused:?}"
-        );
+        for (values, prefix, reason) in [
+            (&none, "", Some(own)),
+            (&none, "z", Some(own)),
+            (&none, "zebra/out/", Some(own)),
+            (&far, "hello", Some("on other nodes")),
+            (&none, "hello", None),
+        ] {
+            match (drive(begin(index, values, prefix), context).await, reason) {
+                // Path limits and encryption keep the task files below the output.
+                (Ok(started), None) => {
+                    let has_bucket = started.record.task_bucket.is_some();
+                    assert_eq!(has_bucket, index == 1 || index == 2, "{index}");
+                }
+                (
+                    Err(CatalogError::Invalid(text) | CatalogError::Unsupported(text)),
+                    Some(reason),
+                ) if text.contains(reason) => {}
+                (answer, _) => panic!("{index}, {prefix}: {answer:?}"),
+            }
+        }
     }
 }
 
@@ -4413,6 +4424,7 @@ fn keeps_empty_link() {
         applet: None,
         session: None,
         storage_rules: Vec::new(),
+        task_bucket: None,
     };
     let info = || BucketInfo {
         group_id: aruna_core::types::GroupId::from_bytes([1; 16]),

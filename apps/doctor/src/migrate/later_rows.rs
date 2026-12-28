@@ -250,12 +250,12 @@ pub(super) fn report_told(run: &mut Run<'_>) {
     }
 }
 
-/// Gives each workflow run the storage rules it holds, which the old release did not note. So the
-/// list is empty, and nothing of the run counts for another one: with a cache of its own, a resumed
-/// run starts all its steps again, and it asks again for the files behind links.
+/// Gives each workflow run its storage rules and the bucket of its task files, which the old release
+/// did not note. Both are empty, and nothing of the run counts for another one: with a cache of its
+/// own, a resumed run starts all its steps again, and it asks again for the files behind links.
 pub(super) fn renew_runs(run: &mut Run<'_>, name: &str) -> Result<(), BackupError> {
     run.each_row(name, |new, key, value| {
-        let mut record: WorkflowRunRecord = decode(&[value, &[0]].concat())?;
+        let mut record: WorkflowRunRecord = decode(&[value, &[0, 0]].concat())?;
         record.cache_scope = CacheScope::Run;
         (record.captured_remote).retain(|input| input.captured.link.is_none());
         let value = record.to_bytes().map_err(RowError::unreadable)?;
