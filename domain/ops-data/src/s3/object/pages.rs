@@ -114,6 +114,23 @@ pub trait PageObject:
     fn key(&self) -> &str;
 }
 
+/// A range entry is an object by its name alone; its version is empty when another node lists it.
+impl PageObject for RangeEntry {
+    fn key(&self) -> &str {
+        &self.key
+    }
+}
+
+impl From<&ListedObject> for RangeEntry {
+    fn from(object: &ListedObject) -> Self {
+        Self {
+            key: object.head.key.clone(),
+            version_id: object.version_id.to_string(),
+            ..Self::default()
+        }
+    }
+}
+
 /// This node as a listing needs it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageNode {
@@ -187,6 +204,8 @@ pub struct ObjectPageOperation<O> {
     caller: Option<OwnedCaller>,
     bucket_access: Option<Arc<BucketAccess>>,
     request: ListRequest,
+    hides: bool,
+    copied: bool,
     kind: PageKind,
     object: PhantomData<O>,
 }
@@ -219,7 +238,7 @@ impl<O: PageObject> Operation for ObjectPageOperation<O> {
             ) => self.local(start_after, Some(bounds))?,
             (PageKind::Whole, None) => self.local(None, None)?,
             (PageKind::Whole, Some(binding)) => {
-                let merged = MergedPageOperation::<O>::new(
+                let mut merged = MergedPageOperation::<O>::new(
                     self.node,
                     self.access.clone(),
                     (self.info.clone(), binding),
@@ -227,6 +246,7 @@ impl<O: PageObject> Operation for ObjectPageOperation<O> {
                     self.request.clone(),
                 )
                 .with_access(self.bucket_access.take());
+                (merged.hides, merged.copied) = (self.hides, self.copied);
                 IoCall::child(merged)
             }
         };
@@ -253,9 +273,19 @@ impl<O: PageObject> ObjectPageOperation<O> {
             caller: caller.map(|(auth, expiry)| (auth.clone(), expiry)),
             bucket_access: None,
             request,
+            hides: false,
+            copied: false,
             kind: PageKind::Whole,
             object: PhantomData,
         }
+    }
+
+    /// Leaves out a range whose holder refuses the caller, when this node too knows of no READ
+    /// for the caller there; any other refusal still fails the page. With `copied`, this node keeps
+    /// all that is listed, and its copy of the range is listed instead.
+    pub fn hiding_unreadable(mut self, copied: bool) -> Self {
+        (self.hides, self.copied) = (true, copied);
+        self
     }
 
     /// Reuses an already-loaded caller bucket access instead of reading auth and policy rows again.
@@ -364,6 +394,8 @@ struct MergedPageOperation<O> {
     caller: Option<OwnedCaller>,
     bucket_access: Option<Arc<BucketAccess>>,
     request: ListRequest,
+    hides: bool,
+    copied: bool,
     checks: Option<Checks>,
     view: Option<DistributionView>,
     fence: Option<LocalFence>,
@@ -400,6 +432,8 @@ enum MergeStep {
     /// The coordinator; on its fault this member's copy or another lists instead.
     Primary(Option<String>),
     Copy(bool),
+    /// The caller's rights at the member that refused the range.
+    Rights(PageError),
 }
 
 impl<O: PageObject> Operation for MergedPageOperation<O> {
@@ -454,6 +488,20 @@ impl<O: PageObject> Operation for MergedPageOperation<O> {
                 Ok((part, lister)) => self.apply(part, lister, copy),
                 Err(error) => self.range_failed(error),
             },
+            MergeStep::Rights(error) => {
+                let access = result.child::<BucketAccess, AuthorizeError>()?;
+                let access = access.map_err(PageError::internal)?;
+                if access.reads_some(self.request.prefix.as_deref().unwrap_or_default()) {
+                    return Err(error);
+                }
+                if self.copied {
+                    let range_id = self.current()?.range.range_id.to_string();
+                    self.page.stale_ranges.push(range_id);
+                    return self.list_here();
+                }
+                self.skipped = true;
+                self.next_range()
+            }
         }
     }
 }
@@ -474,6 +522,8 @@ impl<O: PageObject> MergedPageOperation<O> {
             caller,
             bucket_access: None,
             request,
+            hides: false,
+            copied: false,
             checks: None,
             view: None,
             fence: None,
@@ -680,6 +730,15 @@ impl<O: PageObject> MergedPageOperation<O> {
 
     /// A partial listing keeps what it collected and goes on past a range no holder served.
     fn range_failed(&mut self, error: PageError) -> PageTurn<O> {
+        if let (PageError::Relay(refusal), Some((auth, _))) = (&error, &self.caller)
+            && self.hides
+            && refusal.status == 403
+        {
+            let ids = (self.node.realm_id, self.info.group_id, refusal.node_id);
+            let access = BucketAccessOperation::new(auth, ids, &self.request.bucket);
+            self.step = MergeStep::Rights(error);
+            return Ok(Next::Call(IoCall::child(access)));
+        }
         if !self.request.partial
             || !matches!(error, PageError::Unanswered { .. } | PageError::Relay(_))
         {

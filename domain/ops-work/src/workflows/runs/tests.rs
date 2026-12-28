@@ -3873,8 +3873,9 @@ pub(super) fn runs_left_out(run: &WorkflowRunRecord) -> [WorkflowRunRecord; 4] {
     runs
 }
 
-// A member of a split bucket knows only the files of its own part. So no run sees a part of a
-// folder or takes a file as missing, and none starts whose results belong to another node.
+// A member of a split bucket knows only the files of its own part. While the other one cannot be
+// asked, no run sees a part of a folder or takes a file as missing. A run that may not ask is refused
+// at once, and none starts whose results belong to another node.
 #[tokio::test]
 async fn refuses_split_folders() {
     use super::data::{DataCall, ReadDataOperation};
@@ -3882,12 +3883,13 @@ async fn refuses_split_folders() {
     use aruna_core::structs::identity::auth::Permission;
     use aruna_core::structs::storage::blob::BucketInfo;
     use aruna_core::structs::storage::distribution::snapshot::{DistributionView, SignedSnapshot};
-    use aruna_ops_data::distribution::test_record::{binding, realm, replicated, secret};
+    use aruna_ops_data::distribution::test_record::{binding, realm, record, replicated, secret};
     use aruna_runner::testing::read_value;
 
     let runs = runs().await;
     let context = &runs.fixture.context;
-    seed_object(&runs, "results", "a/one.txt", Ulid::from_bytes([84; 16])).await;
+    let version_id = Ulid::from_bytes([84; 16]);
+    seed_object(&runs, "results", "a/one.txt", version_id).await;
     let run = runs.started().await;
     let name = b"results".to_vec();
     let row = read_value(&context.storage_handle, S3_BUCKET_KEYSPACE, name.clone()).await;
@@ -3926,6 +3928,18 @@ async fn refuses_split_folders() {
         HostRpcResult::Failed(error) => assert!(error.to_string().contains("on other nodes")),
         other => panic!("{other:?}"),
     };
+    let left_out = runs_left_out(&run);
+    let incomplete = async |call: DataCall| {
+        let read = ReadDataOperation::new(run.clone(), runs.fixture.node, call.clone());
+        let answer = drive(read, context).await;
+        assert!(
+            matches!(&answer, Err(CatalogError::Unavailable(text)) if text.contains("cannot be listed completely")),
+            "{call:?}: {answer:?}"
+        );
+        for run in &left_out {
+            refused(ask_as(run, call.clone()).await);
+        }
+    };
 
     // The other part begins with a longer name, which is no reason to refuse the shorter one.
     join(1, 0, "a2").await;
@@ -3936,7 +3950,7 @@ async fn refuses_split_folders() {
     );
     // The cut lies between a file and the folder of its name.
     join(1, 0, "a/").await;
-    refused(ask(stat("s3://results/a")).await);
+    incomplete(stat("s3://results/a")).await;
     join(2, 0, "a/").await;
     let started = start(json!({ "reads": "s3://results/a" }), "hello").await;
     assert!(
@@ -3962,10 +3976,13 @@ async fn refuses_split_folders() {
         panic!("a missing file is downloaded");
     };
     assert!(gone.to_string().contains("does not exist"), "{gone}");
-    refused(ask(list("s3://results/")).await);
-    refused(ask(list("s3://results/z/")).await);
-    // A named file is asked of the other member, which this test has no network for.
-    let left_out = runs_left_out(&run);
+    // The other member is asked for its names and files, which this test has no network for.
+    for folder in ["s3://results/", "s3://results/z/"] {
+        incomplete(list(folder)).await;
+        incomplete(stat(folder)).await;
+    }
+    // A version names one file, so its address is none of a folder that is listed instead.
+    refused(ask(stat(&format!("s3://results/z/?version={}", run.run_id))).await);
     for call in [
         download("s3://results/z/two.txt"),
         stat("s3://results/z/two.txt"),
@@ -3992,10 +4009,50 @@ async fn refuses_split_folders() {
     for reads in ["s3://results/", "s3://results/z/"] {
         let started = start(json!({ "reads": reads }), "hello").await;
         assert!(
-            matches!(&started, Err(CatalogError::Unsupported(text)) if text.contains("on other nodes")),
+            matches!(&started, Err(CatalogError::Unavailable(text)) if text.contains("cannot be listed completely")),
             "{reads}: {started:?}"
         );
     }
+    // A pin replaces the folder, so nobody is asked for it.
+    let mut pinned = runs.request(None, json!({ "reads": "s3://results/z/" }));
+    let pin =
+        json!({ "bucket": "results", "key": "a/one.txt", "version_id": version_id.to_string() });
+    pinned.inputs_json = Some(json!({ "reads": pin }).to_string());
+    pinned.inputs = vec![PinnedInput {
+        name: "reads".into(),
+        bucket: "results".into(),
+        key: "a/one.txt".into(),
+        version_id,
+        source_node_id: None,
+    }];
+    runs.start(&runs.fixture.alice, pinned).await.unwrap();
+    // Before each member is admitted, its node may have another bucket of this name.
+    let (snapshot, pending) = record(false);
+    let id = snapshot.set_id().to_bytes().to_vec();
+    write(context, DISTRIBUTION_KEYSPACE, id, pending).await;
+    for call in [list("s3://results/"), stat("s3://results/z")] {
+        let read = ReadDataOperation::new(run.clone(), runs.fixture.node, call);
+        let answer = drive(read, context).await;
+        assert!(
+            matches!(&answer, Err(CatalogError::Unavailable(text)) if text.contains("still being admitted"))
+                || matches!(&answer, Ok(HostRpcResult::Failed(error)) if error.to_string().contains("still being admitted")),
+            "{answer:?}"
+        );
+    }
+    let started = start(json!({ "reads": "s3://results/" }), "hello").await;
+    assert!(
+        matches!(&started, Err(CatalogError::Unavailable(text)) if text.contains("still being admitted")),
+        "{started:?}"
+    );
+    // The own area of the run is listed here, whoever has its part by now.
+    join(2, 0, "m").await;
+    let (_, area) = super::data::area_of(&run).unwrap();
+    let area = ask(list(&format!("s3://results/{area}"))).await;
+    assert!(
+        matches!(area, HostRpcResult::StorageList { .. }),
+        "{area:?}"
+    );
+    join(1, 0, "m").await;
     for prefix in ["", "z", "zebra/out/"] {
         let started = start(json!({}), prefix).await;
         assert!(
