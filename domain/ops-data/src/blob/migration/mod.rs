@@ -1203,7 +1203,11 @@ impl MigrateVersionOperation {
     }
 
     fn read_target(&mut self) -> Turn {
-        let key = self.target_key()?;
+        // A renamed file never gives way to an ordinary copy of the same content.
+        let key = match self.new.as_ref().filter(|_| self.renaming) {
+            Some(new) => new.location_key()?,
+            None => self.target_key()?,
+        };
         let claim = (self.adopt_claim.clone()).map(|claim| (DELETE_CLAIM_KEYSPACE, claim));
         let target = (BLOB_LOCATIONS_KEYSPACE, key.to_bytes().into());
         let reads = std::iter::once(target)
