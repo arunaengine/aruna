@@ -81,7 +81,19 @@ fn migrates_in_place() {
     assert_eq!(node_rows(&aside), before);
     assert_eq!(DatabaseKind::detect(&old.from).unwrap(), Some(named_kind()));
     assert_eq!(std::fs::read(&file).unwrap(), b"kept");
-    assert_eq!(names(&graphs), BTreeSet::from([OLD_NODE.to_string()]));
+    assert_eq!(
+        names(&graphs),
+        BTreeSet::from([OLD_NODE, "store"].map(str::to_string))
+    );
+    // An old release that starts here by mistake must not begin with an empty metadata database.
+    let mut stopped = vec![graphs.join("store")];
+    if named_kind() != DatabaseKind::Fjall {
+        stopped.push(old.from.clone());
+    }
+    for folder in stopped {
+        assert!(Database::open(DatabaseKind::Fjall, &folder, OpenOptions::new()).is_err());
+        assert!(!folder.join("version").exists());
+    }
     assert!(names(&graphs.join(OLD_NODE)).contains("store"));
     let report = std::fs::read_to_string(aside.join(REPORT_FILE)).unwrap();
     assert!(report.contains("\"keyspaces\""));
@@ -138,6 +150,7 @@ fn continues_after_kill() {
             aside.extend(["document-sync", REPORT_FILE, BACK_FILE].map(str::to_string));
             assert_eq!(names(&main.join(OLD_NODE)), aside, "{kills}");
             assert_eq!(names(&craqle.join(OLD_NODE)).len(), 1, "{kills}");
+            assert!(craqle.join("store").join(OLD_STOP).is_file(), "{kills}");
             assert!(swap.check_aside().is_err());
         } else {
             // Nothing had moved, so the old node is whole and the next run begins anew.

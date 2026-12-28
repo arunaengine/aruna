@@ -962,7 +962,8 @@ Then go back to the old release on all others, and migrate them again without it
 
 The old node stays in the folder `before-migration` below `DATABASE_DIR`, with a report. Delete it
 when you are satisfied. The file `way-back.txt` in it says how to go back to the old release, which
-all nodes have to do together and which loses what was written since.
+all nodes have to do together and which loses what was written since. Setting back only the image is
+not enough: the old release then stops with an error of its metadata store.
 
 #### Storage layout number
 
