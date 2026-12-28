@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::pin::Pin;
+use std::time::Duration;
 
 use aruna_core::workflow::WorkflowError;
 use aruna_workflow_contract::{
@@ -14,6 +15,9 @@ use aruna_workflow_contract::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::transport::{Attempt, AttemptGuard, crashed};
+
+/// How long a coordinator may leave one message unread, which only one that hangs does.
+const SEND_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 /// The reading half of a channel.
 pub struct FrameReader {
@@ -35,8 +39,14 @@ pub struct Connection {
 impl FrameWriter {
     pub async fn send(&mut self, message: &HostToCoordinator) -> Result<(), WorkflowError> {
         let frame = encode_message(message).map_err(frame_error)?;
-        self.writer.write_all(&frame).await.map_err(io_error)?;
-        self.writer.flush().await.map_err(io_error)
+        let write = async {
+            self.writer.write_all(&frame).await?;
+            self.writer.flush().await
+        };
+        match tokio::time::timeout(SEND_LIMIT, write).await {
+            Ok(written) => written.map_err(io_error),
+            Err(_) => Err(crashed("the coordinator reads no messages any more".into())),
+        }
     }
 }
 
@@ -164,4 +174,23 @@ fn io_error(error: std::io::Error) -> WorkflowError {
 
 fn frame_error(error: FrameError) -> WorkflowError {
     crashed(format!("a frame of the channel: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::Instant;
+
+    // A coordinator that reads nothing holds neither the start nor the end of a run for ever.
+    #[tokio::test(start_paused = true)]
+    async fn unread_message_fails() {
+        let (near, _far) = tokio::io::duplex(1);
+        let mut writer = FrameWriter {
+            writer: Box::pin(near),
+        };
+        let started = Instant::now();
+        let sent = writer.send(&HostToCoordinator::Shutdown).await;
+        assert!(matches!(sent, Err(WorkflowError::Crashed(_))), "{sent:?}");
+        assert_eq!(started.elapsed(), SEND_LIMIT);
+    }
 }
