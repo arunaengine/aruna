@@ -348,6 +348,8 @@ to the group data root and can never widen them.
 
 **Behavior**
 - The credential is always issued to the calling user, so no caller can mint one for somebody else.
+- The key opens the buckets of its group. A link or a bucket replication made with it can also reach
+  the buckets of other groups in which the user has the rights. A path-restricted key cannot.
 - The secret access key is returned in this response only: it is stored encrypted, later listings show
   only the access key id, and a lost secret means creating a new credential.
 - The credential is stored on the node that served the request and is accepted by that node's S3
