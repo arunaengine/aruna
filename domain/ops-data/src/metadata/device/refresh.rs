@@ -225,6 +225,8 @@ struct PlannedRefreshOperation {
     budget: Duration,
     step: PlannedStep,
     refusal: Option<SyncRefusal>,
+    /// How many of the holders did not say that they lack the document.
+    open_holders: usize,
     now_ms: u64,
 }
 
@@ -251,6 +253,7 @@ impl Operation for PlannedRefreshOperation {
     }
 
     fn first(&mut self) -> Refreshing {
+        self.open_holders = self.holders.len();
         self.ask_next()
     }
 
@@ -282,6 +285,7 @@ impl PlannedRefreshOperation {
             budget: REFRESH_BUDGET,
             step: PlannedStep::Holder,
             refusal: None,
+            open_holders: 0,
         }
     }
 
@@ -308,7 +312,11 @@ impl PlannedRefreshOperation {
                 }
             }
         }
-        Ok(Next::Done(RefreshOutcome::Unreachable))
+        // One holder may lag behind, all of them together know that the document is gone.
+        match self.refusal.take() {
+            Some(refusal) if self.open_holders == 0 => self.refused(refusal),
+            _ => Ok(Next::Done(RefreshOutcome::Unreachable)),
+        }
     }
 
     fn install(&mut self, state: GraphState) -> Refreshing {
@@ -353,6 +361,10 @@ impl PlannedRefreshOperation {
                     return self.refused(refusal);
                 }
                 debug!(%document_id, refusal = ?refusal, "A holder refused the graph state");
+                if refusal == SyncRefusal::NotFound {
+                    self.open_holders = self.open_holders.saturating_sub(1);
+                    self.refusal = Some(refusal);
+                }
             }
             Ok(other) => {
                 let message = transport_message_kind(&other);
