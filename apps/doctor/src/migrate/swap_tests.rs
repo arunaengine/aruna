@@ -86,7 +86,7 @@ fn migrates_in_place() {
         BTreeSet::from([OLD_NODE, "store"].map(str::to_string))
     );
     // An old release that starts here by mistake must not begin with an empty metadata database.
-    let mut stopped = vec![graphs.join("store")];
+    let mut stopped = vec![graphs.join("store"), old.from.join("document-sync")];
     if named_kind() != DatabaseKind::Fjall {
         stopped.push(old.from.clone());
     }
@@ -144,13 +144,15 @@ fn continues_after_kill() {
             swap.finish().unwrap();
             swap.clear_work().unwrap();
             let mut entries = database.clone();
-            entries.extend(["blobstore", OLD_NODE].map(str::to_string));
+            entries.extend(["blobstore", "document-sync", OLD_NODE].map(str::to_string));
             assert_eq!(names(&main), entries, "{kills}");
             let mut aside = database;
             aside.extend(["document-sync", REPORT_FILE, BACK_FILE].map(str::to_string));
             assert_eq!(names(&main.join(OLD_NODE)), aside, "{kills}");
             assert_eq!(names(&craqle.join(OLD_NODE)).len(), 1, "{kills}");
-            assert!(craqle.join("store").join(OLD_STOP).is_file(), "{kills}");
+            for folder in [craqle.join("store"), main.join("document-sync")] {
+                assert!(folder.join(OLD_STOP).is_file(), "{kills}");
+            }
             assert!(swap.check_aside().is_err());
         } else {
             // Nothing had moved, so the old node is whole and the next run begins anew.
@@ -197,10 +199,12 @@ fn nested_disks_stay() {
         main.join(OLD_NODE),
         craqle.join(OLD_NODE),
         craqle.join("search"),
+        main.join("document-sync").join(OLD_NODE),
     ] {
         std::fs::create_dir_all(folder).unwrap();
     }
     std::fs::write(main.join("version"), b"").unwrap();
+    stop_old(&main, &craqle).unwrap();
     let back = Swap::new(&main, &craqle).way_back().unwrap();
     let step = |folder: &Path, stays: &str| {
         let text = format!(
@@ -209,6 +213,7 @@ fn nested_disks_stay() {
         );
         assert!(back.contains(&text), "{back}");
     };
-    step(&main, "`before-migration`, `craqle`");
+    step(&main, "`before-migration`, `craqle`, `document-sync`");
     step(&craqle, "`before-migration`");
+    step(&main.join("document-sync"), "`before-migration`");
 }

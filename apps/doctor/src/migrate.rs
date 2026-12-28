@@ -27,7 +27,7 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use swap::{REPORT_FILE, Swap, is_own};
+use swap::{REPORT_FILE, Swap, is_own, stop_old};
 
 mod admin_events;
 mod announce;
@@ -334,6 +334,8 @@ fn migrate_from(
         let report = File::create(folder.join(REPORT_FILE))?;
         serde_json::to_writer_pretty(&report, &output).map_err(std::io::Error::other)?;
         report.sync_all()?;
+    } else {
+        stop_old(folder, &folder.join("craqle"))?;
     }
     staging.publish()?;
     if is_swap {
