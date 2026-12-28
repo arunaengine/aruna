@@ -104,6 +104,27 @@ fn replace_needs_expected() {
     assert_eq!(answer, Err(ActionError::RemoteUnavailable));
 }
 
+// Without the hashes a failure is accepted, but not a decision that came after it.
+#[test]
+fn resolve_needs_failure() {
+    let reason = "the download failed".to_string();
+    let deleted = EntryState::RemoteDeleted {
+        remote_version: Ulid::from_bytes([4; 16]),
+    };
+    for (state, outcome) in [
+        (EntryState::Error { reason }, ActionOutcome::Applied),
+        (deleted, ActionOutcome::Stale),
+    ] {
+        let mut resolve = entry(None, input(ActionKind::Resolve));
+        resolve.first().unwrap();
+        resolve.next(row(&base(state))).unwrap();
+        let Ok(Next::Done(record)) = resolve.next(IoResult::Done) else {
+            panic!("the action ends with its audit row");
+        };
+        assert_eq!(record.outcome, outcome);
+    }
+}
+
 // Keeping the local bytes writes the rows, then wakes the upload drain.
 #[test]
 fn keep_arms_uploads() {

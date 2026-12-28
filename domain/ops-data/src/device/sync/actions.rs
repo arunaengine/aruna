@@ -422,6 +422,13 @@ impl EntryActionOperation {
             ActionKind::Replace => self.replace(base),
             ActionKind::KeepLocal => self.keep_local(base),
             ActionKind::RemoveLocal => self.remove_local(&base),
+            // Without the hashes only a failure is accepted, never a newer decision.
+            ActionKind::Resolve
+                if self.input.expected.is_none()
+                    && !matches!(base.entry, EntryState::Error { .. }) =>
+            {
+                self.refuse()
+            }
             ActionKind::Resolve => self.settle(&base),
         }
     }
