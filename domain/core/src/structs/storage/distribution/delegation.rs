@@ -340,7 +340,7 @@ pub fn request_digest(
 pub const COPY_CONTEXT_HEADER: &str = "x-aruna-copy-context";
 
 /// What a copy that reaches its coordinator as a write keeps of its source, as a local copy
-/// would: the source's placement refs, the copy origin and the need for encryption.
+/// would: the source's placement refs, the need for encryption and the origin, a copy or a run.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CopyContext {
     pub policies: Vec<PlacementPolicyRef>,
@@ -365,10 +365,14 @@ impl CopyContext {
         // An older node sends no `encrypted`, which then reads as false; else this byte is spare.
         bytes.push(0);
         let context: Self = postcard::from_bytes(&bytes).map_err(|_| DelegationError::Encoding)?;
-        // A copy names only the version it copied, within the origin's size budget.
+        // It names only the version it copied or the run that made it, within the size budget.
         match &context.origin {
             None => Ok(context),
-            Some(origin @ VersionOrigin::Copy { .. }) if origin.bounded() => Ok(context),
+            Some(origin @ (VersionOrigin::Copy { .. } | VersionOrigin::Job { .. }))
+                if origin.bounded() =>
+            {
+                Ok(context)
+            }
             Some(_) => Err(DelegationError::Encoding),
         }
     }
@@ -407,7 +411,7 @@ mod tests {
         }
     }
 
-    // A copy context survives its header; an origin that is no copy is refused.
+    // A copy context survives its header; an origin that is neither a copy nor a run is refused.
     #[test]
     fn copy_context_bounded() {
         use crate::structs::storage::global_id::GlobalId;
@@ -436,6 +440,14 @@ mod tests {
         };
         let older = CopyContext::decode(&URL_SAFE_NO_PAD.encode(older));
         assert_eq!(older, Ok(plain));
+        let run = CopyContext {
+            origin: Some(VersionOrigin::Job {
+                run_id: Ulid::from_bytes([4; 16]),
+                started_by: None,
+            }),
+            ..CopyContext::default()
+        };
+        assert_eq!(CopyContext::decode(&run.encode().unwrap()), Ok(run));
         let upload = CopyContext {
             policies: Vec::new(),
             origin: Some(VersionOrigin::Upload {
