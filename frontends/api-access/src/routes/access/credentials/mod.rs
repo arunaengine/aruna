@@ -9,7 +9,7 @@ use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::inventory::InventoryQuery;
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
-use aruna_core::errors::AuthorizationError;
+use aruna_core::errors::{AuthorizationError, StorageError};
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission, SessionRef};
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::storage::blob::{UserAccess, group_permission_path, never_expiry};
@@ -18,7 +18,7 @@ use aruna_ops_data::s3::access::get::{GetAccessError, GetAccessOperation};
 use aruna_ops_data::s3::access::list::{ListUserInput, ListUserOperation};
 use aruna_ops_data::s3::access::revoke::{RevokeUserError, RevokeUserOperation};
 use aruna_ops_identity::abe::{KeyAction, KeyResult};
-use aruna_runner::driver::drive;
+use aruna_runner::driver::{drive, drive_retry};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -505,7 +505,9 @@ pub async fn create_s3_credentials(
         let buckets = buckets.iter().cloned().collect();
         operation = operation.with_tokens(buckets, (realm_id, node_id), unix_timestamp_millis());
     }
-    let (access_key_id, access_secret, access) = match drive(operation, &state.get_ctx()).await {
+    // Runs and other keys of the person write the same rows, so a lost commit runs again.
+    let created = drive_retry(|| operation.clone(), &state.get_ctx(), &retry_seed()).await;
+    let (access_key_id, access_secret, access) = match created {
         Ok(created) => created,
         Err(CreateUserError::LimitReached) => {
             return Err(ServerError::Conflict(
@@ -557,9 +559,12 @@ pub async fn create_s3_credentials(
 }
 
 /// The REST answer to a failed credential creation; token failures carry their own codes.
-fn token_refusal(error: CreateUserError) -> ServerError {
+pub(crate) fn token_refusal(error: CreateUserError) -> ServerError {
     let message = error.to_string();
     match error {
+        CreateUserError::StorageError(StorageError::TransactionConflict) => {
+            ServerError::Conflict("other keys change at the same time; retry".to_string())
+        }
         CreateUserError::NoSuchBucket(_) => ServerError::NotFound,
         CreateUserError::NotEncrypted(_) => {
             ServerError::Refused(StatusCode::BAD_REQUEST, "bucket_not_encrypted", message)
@@ -625,7 +630,8 @@ pub async fn revoke_s3_credentials(
         .await?;
     }
 
-    match drive(RevokeUserOperation::new(access_key_id), &state.get_ctx()).await {
+    let revoke = || RevokeUserOperation::new(access_key_id.clone());
+    match drive_retry(revoke, &state.get_ctx(), &retry_seed()).await {
         Ok(_) => {
             let group = Some(credential.group_id);
             crate::routes::storage::abe::records::epoch_due(&state, &auth, group).await;
@@ -634,6 +640,11 @@ pub async fn revoke_s3_credentials(
         Err(RevokeUserError::NotFound) => Err(ServerError::NotFound),
         Err(err) => Err(ServerError::InternalError(err.into())),
     }
+}
+
+/// Spreads the attempts of writes that lost to each other.
+pub(crate) fn retry_seed() -> [u8; 16] {
+    Ulid::generate().to_bytes()
 }
 
 fn map_redacted_access(access: UserAccess) -> S3CredentialResponse {

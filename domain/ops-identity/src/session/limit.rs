@@ -65,7 +65,9 @@ impl MakeRoomOperation {
         self.config.time = self.config.time.max(cutoff.unwrap_or(0));
         self.step = Step::Create;
         let create = CreateSessionOperation::new(self.config.clone());
-        Ok(Next::Call(IoCall::child(create)))
+        // Another sign-in of the person writes the same rows, so a lost commit runs again.
+        let seed = self.config.user_id.to_bytes();
+        Ok(Next::Call(IoCall::retry(create, &seed)))
     }
 
     fn retire(&mut self, oldest: u64) -> RoomTurn {

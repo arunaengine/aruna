@@ -22,7 +22,7 @@ use std::time::SystemTime;
 
 use aruna_ops_identity::groups::fence::group_fence_key;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CreateS3Config {
     pub user_identity: UserId,
     pub group_id: GroupId,
@@ -34,7 +34,7 @@ pub struct CreateS3Config {
     pub session: Option<SessionRef>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CreateS3Operation {
     /// The key id is minted when the run starts.
     mint_key: bool,

@@ -101,7 +101,7 @@ type SessionTurn = Result<Next<CreatedSession>, CreateSessionError>;
 
 /// Mints the session's token, then reads the owner's sessions, drops the stale ones and writes
 /// the new session with its index in one write transaction.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CreateSessionOperation {
     config: CreateSessionConfig,
     sid: String,

@@ -285,6 +285,26 @@ async fn viewer_takes_credential() {
     assert!(!response.access_secret.is_empty());
 }
 
+// Of keys made at the same moment only one commit wins. Each of the others loses at most once to
+// every other one, so four keys fit into the attempts of a request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_keys_stored() {
+    let group_id = Ulid::from_bytes([7u8; 16]);
+    let path = format!("/{}/g/{group_id}/data/**", RealmId::from_bytes([1u8; 32]));
+    let (_dir, state, auth, group_id) = scoped_state(vec![(path, Permission::READ)]).await;
+    for round in 1..=3 {
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let (state, auth) = (state.clone(), auth.clone());
+            requests.spawn(async move { create_credential(&state, &auth, group_id, None).await });
+        }
+        for created in requests.join_all().await {
+            assert_eq!(created.unwrap().0, StatusCode::CREATED);
+        }
+        assert_eq!(access_rows(&state).await.len(), 4 * round);
+    }
+}
+
 #[tokio::test]
 async fn viewer_cannot_write() {
     let realm_id = RealmId::from_bytes([1u8; 32]);

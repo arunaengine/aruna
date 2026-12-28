@@ -4,7 +4,7 @@
 
 use super::{
     authorize_credential_issuance, build_credential_restrictions, format_node_id,
-    format_system_time, serialize_restrictions,
+    format_system_time, retry_seed, serialize_restrictions,
 };
 use crate::auth::ValidatedBearer;
 use crate::auth::{RealmAuth, UnrestrictedAuth};
@@ -20,7 +20,7 @@ use aruna_ops_data::s3::session::refresh::{RefreshS3Config, RefreshS3Operation};
 use aruna_ops_data::s3::session::revoke::{RevokeS3Config, RevokeS3Operation};
 use aruna_ops_data::s3::session::{S3SessionCredentials, S3SessionError};
 use aruna_ops_identity::document_repository::{GetGroupConfig, GetGroupError, GetGroupOperation};
-use aruna_runner::driver::drive;
+use aruna_runner::driver::{drive, drive_retry};
 use aruna_wire::session::{
     S3SessionRequest, S3SessionsResponse, SessionGroupResponse, SessionIssuerResponse,
     SessionRestrictionResponse, SessionSummaryResponse, SessionTokenResponse,
@@ -111,23 +111,21 @@ pub async fn create_s3_session(
     let restrictions = session_scope(&state, &auth, group_id).await?;
     let now = SystemTime::now();
     let expiry = session_expiry(now, bearer.expires_at_secs())?;
-    let credentials = drive(
-        CreateS3Operation::new(
-            CreateS3Config {
-                user_identity: auth.user_id,
-                group_id,
-                now,
-                expiry,
-                path_restrictions: restrictions,
-                issued_by: *state.get_node_id().as_bytes(),
-                session: auth.session.as_ref().map(SessionRef::id_and_kind),
-            },
-            state.credential_encryption_key().clone(),
-        ),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(map_create_error)?;
+    let create = CreateS3Operation::new(
+        CreateS3Config {
+            user_identity: auth.user_id,
+            group_id,
+            now,
+            expiry,
+            path_restrictions: restrictions,
+            issued_by: *state.get_node_id().as_bytes(),
+            session: auth.session.as_ref().map(SessionRef::id_and_kind),
+        },
+        state.credential_encryption_key().clone(),
+    );
+    let credentials = drive_retry(|| create.clone(), &state.get_ctx(), &retry_seed())
+        .await
+        .map_err(map_create_error)?;
     let response = session_response(&state, credentials).await;
     Ok((StatusCode::CREATED, Json(response)))
 }

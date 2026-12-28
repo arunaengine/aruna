@@ -74,7 +74,7 @@ impl From<IoError> for CreateUserError {
 
 type CreateTurn = Result<Next<(String, Secret, UserAccess)>, CreateUserError>;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CreateUserConfig {
     pub user_identity: UserId,
     pub group_id: GroupId,
@@ -86,7 +86,7 @@ pub struct CreateUserConfig {
 }
 
 /// Creates the credential, its owner index entry and audit rows in one transaction.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CreateUserOperation {
     /// The key id is minted when the run starts.
     mint_key: bool,
@@ -440,7 +440,7 @@ impl CreateUserOperation {
 }
 
 /// The encrypted buckets a new credential reads with its token, and the audit rows of each.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct TokenPlan {
     buckets: Vec<String>,
     origin: Option<(RealmId, NodeId)>,
