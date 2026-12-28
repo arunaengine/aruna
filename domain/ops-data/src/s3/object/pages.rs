@@ -278,8 +278,8 @@ impl<O: PageObject> ObjectPageOperation<O> {
         }
     }
 
-    /// Leaves out a range whose holder refuses the caller, when this node too knows of no READ
-    /// for the caller there; any other refusal still fails the page.
+    /// Leaves out a range whose holder refuses the caller, when this node keeps no copy of it and
+    /// knows of no READ for the caller there either; any other refusal still fails the page.
     pub fn hiding_unreadable(mut self) -> Self {
         self.hides = true;
         self
@@ -724,6 +724,11 @@ impl<O: PageObject> MergedPageOperation<O> {
             && self.hides
             && refusal.status == 403
         {
+            if self.has_copy()? {
+                let range_id = self.current()?.range.range_id.to_string();
+                self.page.stale_ranges.push(range_id);
+                return self.list_here();
+            }
             let ids = (self.node.realm_id, self.info.group_id, refusal.node_id);
             let access = BucketAccessOperation::new(auth, ids, &self.request.bucket);
             self.step = MergeStep::Rights(error);
@@ -747,14 +752,18 @@ impl<O: PageObject> MergedPageOperation<O> {
         }
         let range = self.current()?.range.clone();
         self.page.stale_ranges.push(range.range_id.to_string());
-        let snapshot = self.view()?.snapshot();
-        let here = (snapshot.record_holders(&range).iter())
-            .any(|member| member.member_id == self.binding.member_id);
-        if here {
+        if self.has_copy()? {
             return self.list_here();
         }
-        let copies = self.others(snapshot.copy_holders(&range));
+        let copies = self.others(self.view()?.snapshot().copy_holders(&range));
         self.list_remote(copies, true, cursor, MergeStep::Copy(true))
+    }
+
+    /// Whether this node keeps the records of the current range.
+    fn has_copy(&self) -> Result<bool, PageError> {
+        let holders = self.view()?.snapshot();
+        let holders = holders.record_holders(&self.current()?.range);
+        Ok((holders.iter()).any(|member| member.member_id == self.binding.member_id))
     }
 
     fn apply(&mut self, part: ObjectPage<O>, lister: NodeId, copy: bool) -> PageTurn<O> {

@@ -1685,6 +1685,40 @@ async fn refuses_partial_folder() -> TestResult<()> {
     Ok(())
 }
 
+/// A complete copy of a folder on the run's own node may be behind, so the node that coordinates the
+/// folder is asked. The copy counts only while that node is silent or refuses the person.
+#[tokio::test]
+async fn copy_waits_behind() -> TestResult<()> {
+    let spread = SpreadRun::start().await?;
+    spread.fill().await?;
+    let mid = "s3://spread/reads/mid/";
+    let named = |node, name: &str| (node, format!("reads/mid/{name}"));
+    let older = spread.put([named(0, "two.fastq")], b"older").await?;
+    let files = [named(1, "two.fastq"), named(1, "new.fastq")];
+    let newest = spread.put(files, b"newest").await?;
+    spread.cut(true, Some(0)).await?;
+    assert_eq!(spread.names(mid).await, ["new.fastq", "two.fastq"]);
+    assert_eq!(captured(&spread.split.begin(mid).await?), newest);
+
+    let there = spread.nodes()[1];
+    let leave = |role: &mut Role, _: &str| {
+        role.assigned_users.remove(&spread.split.person);
+    };
+    let known = &there.context.storage_handle;
+    let group = spread.split.group_id.to_bytes().to_vec();
+    let rights = read_value(known, AUTH_KEYSPACE, group.clone()).await;
+    spread.change_role(&[there], leave).await?;
+    assert_eq!(spread.names(mid).await, ["two.fastq"]);
+    let rights = rights.ok_or("the group exists")?.to_vec();
+    write_value(known, AUTH_KEYSPACE, group, rights).await;
+    assert_eq!(spread.names(mid).await, ["new.fastq", "two.fastq"]);
+
+    spread.servers[0].abort();
+    assert_eq!(spread.names(mid).await, ["two.fastq"]);
+    assert_eq!(captured(&spread.split.begin(mid).await?), older);
+    Ok(())
+}
+
 /// The storage rules of each file of a folder count from the start of the run on. One that does not
 /// allow the node of the run refuses the start and names the file.
 #[tokio::test]

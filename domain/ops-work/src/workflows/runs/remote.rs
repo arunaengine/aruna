@@ -904,13 +904,14 @@ const LISTING_SECS: u64 = 60;
 
 /// Lists one page of a folder: of a bucket on this node every name, of a split bucket over all its
 /// nodes what the person may read. Such a page is refused when it may lack a file, also when a copy
-/// listed a part, which may be behind.
+/// listed a part, which may be behind. Only a complete copy here stands in for a silent node.
 #[derive(Debug, PartialEq)]
 pub(super) struct ListFolderOperation {
     auth: AuthContext,
     node: PageNode,
     info: BucketInfo,
     request: ListRequest,
+    copied: bool,
     now_ms: u64,
 }
 
@@ -942,7 +943,7 @@ impl Operation for ListFolderOperation {
         let prefix = self.request.prefix.as_deref().unwrap_or_default();
         let folder = format!("{}/{prefix}", self.request.bucket);
         let reason = match result.child::<Self::Output, PageError>()? {
-            Ok(page) if page.stale_ranges.is_empty() => return Ok(Next::Done(page)),
+            Ok(page) if page.stale_ranges.is_empty() || self.copied => return Ok(Next::Done(page)),
             Err(error) if self.info.distribution.is_none() => {
                 return Err(CatalogError::Storage(error.to_string()));
             }
@@ -979,8 +980,15 @@ impl ListFolderOperation {
             },
             info: info.clone(),
             request,
+            copied: false,
             now_ms: 0,
         }
+    }
+
+    /// Takes the answer of a copy too, as this node keeps a complete one of the folder.
+    pub(super) fn with_copy(mut self, copied: bool) -> Self {
+        self.copied = copied;
+        self
     }
 }
 
