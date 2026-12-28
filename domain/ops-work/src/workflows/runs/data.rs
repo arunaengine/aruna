@@ -462,6 +462,13 @@ pub(super) fn known_part(
     admitted(snapshot.read_route(member, &folder(key), true)?)
 }
 
+/// Whether `member` coordinates every part of the folder named `key`, so that its own list is the
+/// newest. A copy may still lack a file that was written on another node a moment ago.
+pub(super) fn leads_folder(view: &DistributionView, member: Ulid, key: &str) -> bool {
+    let ranges = view.snapshot().listed_ranges(&folder(key));
+    ranges.iter().all(|range| range.coordinator == member)
+}
+
 /// A read-only data call of the coordinator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataCall {
@@ -488,8 +495,10 @@ pub struct ReadDataOperation {
     call: DataCall,
     reported_version: Option<Ulid>,
     entries: Vec<ListEntry>,
-    /// Files of the folder lie on other nodes, which each page of it asks too.
+    /// Other nodes coordinate files of the folder, which each page of it asks too.
     spread: bool,
+    /// This node keeps a complete copy of the folder.
+    copied: bool,
     /// The node that coordinates the name has no file of it, so it can only be one of a folder.
     missing: bool,
     step: Option<ReadStep>,
@@ -690,24 +699,25 @@ impl Operation for ReadDataOperation {
             ReadStep::Head(target, info) => self.headed(target, *info, result.child()?),
             ReadStep::Whole(target, mut info) => {
                 let member = info.distribution.as_ref().map(|binding| binding.member_id);
+                let member = member.unwrap_or_default();
                 let asked = match &self.call {
                     DataCall::List { .. } => (false, true),
                     DataCall::Stat { .. } => (!self.missing, target.version.is_none()),
                     DataCall::Download { .. } => (true, false),
                 };
-                let route = result
-                    .child::<DistributionView, GuardError>()?
-                    .and_then(|view| {
-                        known_part(&view, member.unwrap_or_default(), &target.key, asked)
-                    });
-                self.spread = matches!(route, Ok(ReadRoute::Holder { .. }))
+                let split = result.child::<DistributionView, GuardError>()?;
+                let led =
+                    (split.as_ref()).is_ok_and(|view| leads_folder(view, member, &target.key));
+                let route = split.and_then(|view| known_part(&view, member, &target.key, asked));
+                self.copied = !led && matches!(route, Ok(ReadRoute::Local { catching_up: false }));
+                self.spread = (self.copied || matches!(route, Ok(ReadRoute::Holder { .. })))
                     && target.version.is_none()
                     && remote::reads_parts(&self.run);
                 if self.spread {
                     return self.accessed(target, *info);
                 }
                 match whole_folder(route, self.call.address()) {
-                    // This node knows every file of the folder, like one of its own bucket.
+                    // This node lists the folder alone, like one of its own bucket.
                     Ok(()) => {
                         info.distribution = None;
                         self.accessed(target, *info)
@@ -754,6 +764,7 @@ impl ReadDataOperation {
             reported_version: None,
             entries: Vec::new(),
             spread: false,
+            copied: false,
             missing: false,
             step: None,
         }
@@ -878,7 +889,8 @@ impl ReadDataOperation {
             partial: false,
         };
         let node = (self.node_id, self.run.realm_id);
-        let list = ListFolderOperation::new(&creator_auth(&self.run), node, &info, request);
+        let list = ListFolderOperation::new(&creator_auth(&self.run), node, &info, request)
+            .with_copy(self.copied);
         self.step = Some(match stat {
             true => ReadStep::Folder(target, Box::new(info)),
             false => ReadStep::List(target, Box::new(info)),

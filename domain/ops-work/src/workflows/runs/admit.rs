@@ -61,7 +61,7 @@ use serde_json::Value;
 use ulid::Ulid;
 
 use super::data::{
-    ObjectAccessOperation, Target, address_of, address_on, known_part, whole_folder,
+    ObjectAccessOperation, Target, address_of, address_on, known_part, leads_folder, whole_folder,
 };
 use super::remote::{FindPartOperation, ListFolderOperation, PartAnswer};
 use super::rules::{Carrier, RESUMED_FILE, StartRulesOperation, bucket_name, rules_answer};
@@ -524,12 +524,16 @@ impl Operation for StartRunOperation {
                     true => scan.prefix.as_str(),
                     false => scan.prefix.trim_end_matches('/'),
                 };
-                let route = result
-                    .child::<DistributionView, GuardError>()?
-                    .and_then(|split| known_part(&split, member, name, (true, true)));
-                if !matches!(route, Ok(ReadRoute::Holder { .. })) || !self.reads_parts() {
+                let split = result.child::<DistributionView, GuardError>()?;
+                let led = split
+                    .as_ref()
+                    .is_ok_and(|view| leads_folder(view, member, name));
+                let route = split.and_then(|split| known_part(&split, member, name, (true, true)));
+                scan.copied = !led && matches!(route, Ok(ReadRoute::Local { catching_up: false }));
+                let spread = scan.copied || matches!(route, Ok(ReadRoute::Holder { .. }));
+                if !spread || !self.reads_parts() {
                     whole_folder(route, &format!("{}/{name}", scan.bucket))?;
-                    // This node knows every file of the folder, like one of its own bucket.
+                    // This node lists the folder alone, like one of its own bucket.
                     scan.info.distribution = None;
                 }
                 self.list_dir(*view, *scan)
@@ -1175,6 +1179,7 @@ impl StartRunOperation {
             checking: None,
             asked: Vec::new(),
             next_cursor: None,
+            copied: false,
         });
         let Some(binding) = &scan.info.distribution else {
             return self.list_dir(*view, *scan);
@@ -1193,7 +1198,8 @@ impl StartRunOperation {
             limit: DIR_LIST_PAGE,
             partial: false,
         };
-        let list = ListFolderOperation::new(&self.auth, self.node, &scan.info, request);
+        let list = ListFolderOperation::new(&self.auth, self.node, &scan.info, request)
+            .with_copy(scan.copied);
         self.step = AdmitStep::DirList {
             view: Box::new(view),
             scan: Box::new(scan),
@@ -1838,6 +1844,8 @@ struct DirScan {
     /// The readable files of the page that other nodes listed.
     asked: Vec<PinnedInput>,
     next_cursor: Option<String>,
+    /// This node keeps a complete copy of the folder.
+    copied: bool,
 }
 
 #[derive(Debug, PartialEq)]

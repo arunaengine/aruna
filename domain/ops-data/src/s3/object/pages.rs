@@ -205,6 +205,7 @@ pub struct ObjectPageOperation<O> {
     bucket_access: Option<Arc<BucketAccess>>,
     request: ListRequest,
     hides: bool,
+    copied: bool,
     kind: PageKind,
     object: PhantomData<O>,
 }
@@ -245,7 +246,7 @@ impl<O: PageObject> Operation for ObjectPageOperation<O> {
                     self.request.clone(),
                 )
                 .with_access(self.bucket_access.take());
-                merged.hides = self.hides;
+                (merged.hides, merged.copied) = (self.hides, self.copied);
                 IoCall::child(merged)
             }
         };
@@ -273,15 +274,17 @@ impl<O: PageObject> ObjectPageOperation<O> {
             bucket_access: None,
             request,
             hides: false,
+            copied: false,
             kind: PageKind::Whole,
             object: PhantomData,
         }
     }
 
     /// Leaves out a range whose holder refuses the caller, when this node too knows of no READ
-    /// for the caller there; any other refusal still fails the page.
-    pub fn hiding_unreadable(mut self) -> Self {
-        self.hides = true;
+    /// for the caller there; any other refusal still fails the page. With `copied`, this node keeps
+    /// all that is listed, and its copy of the range is listed instead.
+    pub fn hiding_unreadable(mut self, copied: bool) -> Self {
+        (self.hides, self.copied) = (true, copied);
         self
     }
 
@@ -392,6 +395,7 @@ struct MergedPageOperation<O> {
     bucket_access: Option<Arc<BucketAccess>>,
     request: ListRequest,
     hides: bool,
+    copied: bool,
     checks: Option<Checks>,
     view: Option<DistributionView>,
     fence: Option<LocalFence>,
@@ -490,6 +494,11 @@ impl<O: PageObject> Operation for MergedPageOperation<O> {
                 if access.reads_some(self.request.prefix.as_deref().unwrap_or_default()) {
                     return Err(error);
                 }
+                if self.copied {
+                    let range_id = self.current()?.range.range_id.to_string();
+                    self.page.stale_ranges.push(range_id);
+                    return self.list_here();
+                }
                 self.skipped = true;
                 self.next_range()
             }
@@ -514,6 +523,7 @@ impl<O: PageObject> MergedPageOperation<O> {
             bucket_access: None,
             request,
             hides: false,
+            copied: false,
             checks: None,
             view: None,
             fence: None,
