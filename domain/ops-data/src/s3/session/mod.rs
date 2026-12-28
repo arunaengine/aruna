@@ -113,7 +113,7 @@ impl S3SessionError {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct S3SessionCredentials {
     pub access_key_id: String,
     pub secret_access_key: Secret,

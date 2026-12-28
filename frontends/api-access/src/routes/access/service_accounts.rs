@@ -7,7 +7,8 @@ use crate::auth::parse_group_id;
 use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::access::credentials::{
     CreatePathRestriction, CreateS3Response, authorize_credential_issuance,
-    build_credential_restrictions, credential_expiry, serialize_restrictions,
+    build_credential_restrictions, credential_expiry, retry_seed, serialize_restrictions,
+    token_refusal,
 };
 use crate::routes::access::sessions::{CreateSessionResponse, session_restrictions, unix_rfc3339};
 use crate::server::state::ServerState;
@@ -30,7 +31,7 @@ use aruna_ops_identity::users::service_account::create::{
 };
 use aruna_ops_identity::users::service_account::list::{ListServiceError, ListServiceOperation};
 use aruna_ops_work::plugins::account::PluginAccount;
-use aruna_runner::driver::drive;
+use aruna_runner::driver::{drive, drive_retry};
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -418,13 +419,13 @@ async fn create_credential(
     )
     .with_issuer(auth.user_id);
     let (access_key_id, secret, _) =
-        drive(operation, &state.get_ctx())
+        drive_retry(|| operation.clone(), &state.get_ctx(), &retry_seed())
             .await
             .map_err(|error| match error {
                 CreateUserError::LimitReached => {
                     ServerError::Conflict("active credential limit reached".to_string())
                 }
-                error => ServerError::InternalError(error.into()),
+                error => token_refusal(error),
             })?;
     Ok((
         StatusCode::CREATED,
