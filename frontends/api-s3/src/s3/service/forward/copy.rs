@@ -18,14 +18,16 @@ use aruna_core::structs::storage::distribution::delegation::{COPY_CONTEXT_HEADER
 use aruna_core::structs::storage::global_id::GlobalId;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
 use aruna_core::structs::storage::origin::{OriginVersion, VersionOrigin};
-use aruna_ops_data::s3::object::get::{GetObjectInput, GetObjectResult};
+use aruna_ops_data::s3::object::get::{GetObjectError, GetObjectInput, GetObjectResult};
 use aruna_ops_data::s3::object::member::read::Header;
 use aruna_ops_data::s3::object::member::write::CopyPath;
 use aruna_ops_data::s3::object::member::write::{
     CopyPathError, CopyPathOperation, answered_context, answered_metadata, copy_headers,
     source_read,
 };
-use aruna_ops_data::transfer::copy::{CopySourceConditions, ReadCopyOperation, source_origin};
+use aruna_ops_data::transfer::copy::{
+    CopyObjectError, CopySourceConditions, ReadCopyOperation, source_origin,
+};
 use s3s::dto::{
     CopyObjectOutput, CopyObjectResult, CopyPartResult, ETag, Timestamp, TimestampFormat,
     UploadPartCopyOutput,
@@ -200,9 +202,10 @@ impl ArunaS3Service {
     }
 
     /// Reads the source here, its conditions checked first, through a holder when this member
-    /// keeps only its record.
+    /// keeps only its record. A link is read at its target and answers with its own version.
     async fn read_copy(
         &self,
+        user: &UserAccess,
         source: CopySource<'_>,
         dest_bucket: &str,
         token: Option<&aruna_ops_data::transfer::read::TokenRead>,
@@ -219,11 +222,30 @@ impl ArunaS3Service {
         };
         let restrictions = source.auth.path_restrictions.clone();
         let conditions = source.conditions;
-        let token = token.cloned();
-        let read = ReadCopyOperation::new(input, dest_bucket, restrictions, conditions, token);
-        drive(read, &self.state)
-            .await
-            .map_err(IntoS3Error::into_s3_error)
+        let (first, token) = (input.clone(), token.cloned());
+        let read =
+            ReadCopyOperation::new(first, dest_bucket, restrictions, conditions, token.clone());
+        let linked = match drive(read, &self.state).await {
+            Err(CopyObjectError::Get(GetObjectError::Link(linked))) => *linked,
+            read => return read.map_err(IntoS3Error::into_s3_error),
+        };
+        let followed = self.copy_target((user, source.auth), &input.bucket, &linked, conditions);
+        let (target, auth) = followed.await?;
+        let encrypted = self.bucket_encrypted(&target.arn.bucket).await?;
+        let input = GetObjectInput {
+            bucket: target.arn.bucket,
+            key: target.arn.key,
+            version_id: Some(target.arn.version),
+            group_id: target.group_id,
+            ..input
+        };
+        let (restrictions, held) = (auth.path_restrictions, Default::default());
+        let read = ReadCopyOperation::new(input, dest_bucket, restrictions, &held, token);
+        let mut read = (drive(read, &self.state).await).map_err(IntoS3Error::into_s3_error)?;
+        read.holder_encrypted |= encrypted;
+        read.resolved_version_id = Some(linked.version_id);
+        read.metadata.extend(linked.metadata);
+        Ok(read)
     }
 
     /// Streams a source this member keeps to the destination's coordinator as its write.
@@ -238,7 +260,7 @@ impl ArunaS3Service {
     ) -> S3Result<S3Response<CopyObjectOutput>> {
         let (name, key_of) = (source.name.clone(), source.key.clone());
         let distributed = source.bucket.distribution.is_some();
-        let read = self.read_copy(source, &bucket, token).await?;
+        let read = self.read_copy(user, source, &bucket, token).await?;
         let version = read.resolved_version_id.or(read.version_id);
         let mut headers = copy_headers(metadata.as_ref().unwrap_or(&read.metadata), read.info.size);
         headers.extend(conditions);
@@ -304,7 +326,7 @@ impl ArunaS3Service {
         token: Option<&aruna_ops_data::transfer::read::TokenRead>,
     ) -> S3Result<S3Response<UploadPartCopyOutput>> {
         let encrypted = self.bucket_encrypted(&source.name).await?;
-        let read = self.read_copy(source, &bucket, token).await?;
+        let read = self.read_copy(user, source, &bucket, token).await?;
         let version = read.resolved_version_id.or(read.version_id);
         let length = (read.resolved_range.as_ref())
             .map_or(read.info.size, |range| range.range.end - range.range.start);

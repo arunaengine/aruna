@@ -2467,3 +2467,78 @@ async fn link_answers_target() {
     let gone = follow(&members, 0, "gone").await.unwrap_err();
     assert_eq!(*gone.code(), s3s::S3ErrorCode::NoSuchKey);
 }
+
+/// Copies bytes 2 to 5 of `source` through node 0 into a new upload of `key`, if its ETag is
+/// `tag`, and completes the upload.
+async fn copy_range(
+    members: &Members,
+    key: &str,
+    source: Source<'_>,
+    tag: Option<ETag>,
+) -> s3s::S3Result<()> {
+    use s3s::dto::{CompleteMultipartUploadInput, CompletedMultipartUpload, CompletedPart};
+    let (node, user) = (&members.nodes[0], members.user_on(0));
+    let upload_id = create_upload(members, 0, key).await;
+    let mut part = s3s::dto::UploadPartCopyInput::builder()
+        .bucket(BUCKET.to_string())
+        .key(key.to_string())
+        .copy_source(copy_source(source))
+        .copy_source_range(Some("bytes=2-5".to_string()))
+        .part_number(1)
+        .upload_id(upload_id.clone())
+        .build()
+        .unwrap();
+    part.copy_source_if_match = tag.map(ETagCondition::ETag);
+    let query = format!("partNumber=1&{}", upload_query(&upload_id));
+    let part = request(part, Method::PUT, user.clone(), node.bucket().await);
+    let part = node.service.upload_part_copy(at(part, key, &query)).await?;
+    let e_tag = part.output.copy_part_result.unwrap().e_tag;
+    let input = CompleteMultipartUploadInput {
+        bucket: BUCKET.to_string(),
+        key: key.to_string(),
+        upload_id: upload_id.clone(),
+        multipart_upload: Some(CompletedMultipartUpload {
+            parts: Some(vec![CompletedPart {
+                part_number: Some(1),
+                e_tag,
+                ..Default::default()
+            }]),
+        }),
+        ..Default::default()
+    };
+    let complete = request(input, Method::POST, user, node.bucket().await);
+    let complete = at(complete, key, &upload_query(&upload_id));
+    node.service.complete_multipart_upload(complete).await?;
+    Ok(())
+}
+
+// A copy in parts reads a link at its target, whether this member or another one writes the
+// part, and only for a caller who may read the target.
+#[tokio::test]
+async fn copies_linked_parts() {
+    let members = members(2, &["h"], 0).await;
+    for bucket in ["work", "plain", "sealed"] {
+        plain_bucket(&members, 0, bucket).await;
+    }
+    seal_bucket(&members, 0, "sealed").await;
+    plain_put(&members, (0, "plain"), b"0123456789").await;
+    plain_put(&members, (0, "sealed"), b"0123456789").await;
+    let tag = link(&members, 0, "open", ("plain", "src", None)).await;
+    link(&members, 0, "sealed", ("sealed", "src", None)).await;
+    hidden_link(&members, 0, "b/hidden").await;
+    for key in ["a/parts", "k/parts"] {
+        let open = ("work", "open", None);
+        let copied = copy_range(&members, key, open, Some(tag.clone())).await;
+        copied.unwrap();
+        assert_eq!(read(&members, 0, key).await.0, b"2345", "{key}");
+        let other = ETag::Strong("other".to_string());
+        let changed = copy_range(&members, key, open, Some(other)).await;
+        let changed = changed.unwrap_err();
+        assert_eq!(*changed.code(), s3s::S3ErrorCode::PreconditionFailed);
+        let hidden = copy_range(&members, key, (BUCKET, "b/hidden", None), None).await;
+        let hidden = hidden.unwrap_err();
+        assert_eq!(*hidden.code(), s3s::S3ErrorCode::AccessDenied, "{key}");
+        let sealed = copy_range(&members, key, ("work", "sealed", None), None).await;
+        assert!(downgrade_refused(sealed), "{key}");
+    }
+}

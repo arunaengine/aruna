@@ -18,6 +18,7 @@ use aruna_ops_data::s3::object::link::{
 };
 use aruna_ops_data::s3::object::versions::{ListVersionsInput, ListVersionsOperation};
 use aruna_ops_data::s3::object::visible::SCAN_BUDGET;
+use aruna_ops_data::transfer::copy::{CopySourceConditions, evaluate_source_conditions};
 use aruna_runner::driver::drive;
 use aruna_runner::position::seal_cursor;
 use s3s::dto::{ETag, ETagCondition, GetObjectOutput, StreamingBlob};
@@ -184,6 +185,37 @@ impl ArunaS3Service {
 }
 
 impl ArunaS3Service {
+    /// What a copy of `linked` reads, once its caller passed the check a GET of the link makes: a
+    /// file on this node. The conditions hold against what the link recorded, as its HEAD shows.
+    pub(super) async fn copy_target(
+        &self,
+        (access, auth): (&UserAccess, &AuthContext),
+        bucket: &str,
+        linked: &LinkedVersion,
+        conditions: &CopySourceConditions,
+    ) -> S3Result<(LinkTarget, AuthContext)> {
+        let target = LinkTarget::of(&linked.source, self.realm_id)
+            .ok_or_else(|| s3_error!(InternalError, "The link record is malformed"))?;
+        // A read from another node names neither its placement rules nor its encryption.
+        if target.arn.node_id != self.node_id || !linked.source_policies.is_empty() {
+            return Err(s3_error!(
+                NotImplemented,
+                "This copy does not follow the link"
+            ));
+        }
+        let caller = self.link_caller(access, bucket, Some(auth)).await;
+        let extras = caller.extras(READ_OPERATION);
+        let check = AuthorizeTargetOperation::new(&caller.auth, &target, extras);
+        drive(check, &self.state).await.map_err(link_error)?;
+        let (etag, modified) = (
+            linked.recorded.etag.as_deref(),
+            linked.recorded.last_modified,
+        );
+        evaluate_source_conditions(conditions, etag, modified, true)
+            .map_err(IntoS3Error::into_s3_error)?;
+        Ok((target, caller.auth))
+    }
+
     /// CopyObject with the link mode: a link at the destination to the source's exact version,
     /// on this node or on the node `x-aruna-copy-source-node` names.
     pub(super) async fn copy_link(
