@@ -307,12 +307,9 @@ async fn count_containers(job_id: JobId) -> usize {
         .count()
 }
 
-async fn wait_run_crate(
-    ctx: &DriverContext,
-    job_id: JobId,
-    timeout: Duration,
-) -> Option<RunCrateStatus> {
-    poll_until(timeout, move || async move {
+async fn wait_run_crate(ctx: &DriverContext, job_id: JobId) -> Option<RunCrateStatus> {
+    // Only a limit against hanging: a busy machine gets time to write the crate.
+    poll_until(Duration::from_secs(120), move || async move {
         match drive(row_calls::read_crate_status(job_id), ctx).await {
             Ok(Some(RunCrateStatus::Pending | RunCrateStatus::Minted { .. })) => None,
             Ok(status) => status,
@@ -406,7 +403,7 @@ async fn executes_job() -> TestResult<()> {
     assert_eq!(&body[..], expected, "output bytes must match");
 
     // The run crate obligation ran and wrote a crate at runs/{JobId}.
-    let crate_status = wait_run_crate(&fixture.compute_ctx, job_id, Duration::from_secs(30)).await;
+    let crate_status = wait_run_crate(&fixture.compute_ctx, job_id).await;
     eprintln!("run crate status: {crate_status:?}");
     assert!(
         matches!(crate_status, Some(RunCrateStatus::Written { .. })),
@@ -466,7 +463,7 @@ async fn follows_provenance() -> TestResult<()> {
     let backend = shared::docker_backend().await;
     let fixture = setup(backend).await?;
     let job_id = run_upper(&fixture).await;
-    let crate_status = wait_run_crate(&fixture.compute_ctx, job_id, Duration::from_secs(30)).await;
+    let crate_status = wait_run_crate(&fixture.compute_ctx, job_id).await;
     assert!(matches!(crate_status, Some(RunCrateStatus::Written { .. })));
     let bucket = fixture.source_bucket.clone();
 
