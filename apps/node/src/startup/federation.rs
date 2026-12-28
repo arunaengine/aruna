@@ -25,6 +25,8 @@ use tracing::{info, warn};
 
 use aruna_config::Config;
 
+use super::restored::is_held;
+
 /// Bound on resolving this node's own public host names.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -52,6 +54,10 @@ struct EntryPoints {
 /// Creates the default settings when the realm has none and this node reports for it.
 /// It never fails the start: a skip is one info line and a failure one warning.
 pub(crate) async fn register_default(config: &Config, ctx: &DriverContext) {
+    // A restored node may lack settings that the realm has.
+    if is_held(ctx).await {
+        return;
+    }
     let realm = match drive(GetConfigOperation::new(config.realm_id), ctx).await {
         Ok(realm) => realm,
         Err(error) => {
@@ -168,7 +174,9 @@ pub(super) mod tests {
     use super::*;
     use crate::startup::resources::resolve_settings;
     use aruna_config::settings::read_settings_from;
+    use aruna_core::effects::StorageEffect;
     use aruna_core::federation::FederationSettings;
+    use aruna_core::node::state::hold_row;
     use aruna_ops_identity::realm::create_realm::{CreateRealmConfig, CreateRealmOperation};
     use std::collections::BTreeMap;
     use tempfile::TempDir;
@@ -284,6 +292,22 @@ pub(super) mod tests {
 
         register_default(&config, &ctx).await;
         assert_eq!(stored(&config, &ctx).await, before);
+    }
+
+    #[tokio::test]
+    async fn restored_node_waits() {
+        // A restored node may lack the settings the realm has, so it writes none before it knows.
+        let (_dir, config, ctx) = node(&[]).await;
+        let (key_space, key) = hold_row();
+        let hold = StorageEffect::Write {
+            key_space,
+            key,
+            value: vec![1].into(),
+            txn_id: None,
+        };
+        ctx.storage_handle.send_storage_effect(hold).await;
+        register_default(&config, &ctx).await;
+        assert_eq!(stored(&config, &ctx).await, None);
     }
 
     #[tokio::test]

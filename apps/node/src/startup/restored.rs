@@ -23,9 +23,14 @@ const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// How often the log repeats what is still missing.
 const REPEAT_AFTER: Duration = Duration::from_secs(180);
 
-/// Lets `readiness` wait if a restore holds the start of this node. A mark that cannot be read
-/// counts as one.
+/// Lets `readiness` wait if a restore holds the start of this node.
 pub(crate) async fn note_hold(driver_ctx: &DriverContext, readiness: &Readiness) {
+    let is_held = is_held(driver_ctx).await;
+    readiness.set_waiting(is_held.then_some(StartWait::Restored));
+}
+
+/// Whether a restore holds the start of this node. A mark that cannot be read counts as one.
+pub(crate) async fn is_held(driver_ctx: &DriverContext) -> bool {
     let (key_space, key) = hold_row();
     let read = StorageEffect::Read {
         key_space,
@@ -33,11 +38,10 @@ pub(crate) async fn note_hold(driver_ctx: &DriverContext, readiness: &Readiness)
         txn_id: None,
     };
     let answer = driver_ctx.storage_handle.send_storage_effect(read).await;
-    let is_free = matches!(
+    !matches!(
         answer,
         Event::Storage(StorageEvent::ReadResult { value: None, .. })
-    );
-    readiness.set_waiting((!is_free).then_some(StartWait::Restored));
+    )
 }
 
 /// Returns once the node may open its ports, or once `stop` was requested.
