@@ -83,6 +83,12 @@ fn names_each_refusal() {
     let moving = MemberRefusal::Route(GuardError::Route(RouteError::Moving(Ulid(2))));
     let gone = MemberRefusal::Route(GuardError::Route(RouteError::NotMember(Ulid(1))));
     let broken = MemberRefusal::Broken("cut".into());
+    let stalled = MemberRefusal::Refused {
+        node_id: node(9),
+        status: 400,
+        code: Some("RequestTimeout".into()),
+        message: "S3 request made no progress".into(),
+    };
     let expired = MemberRefusal::Refused {
         node_id: node(9),
         status: 403,
@@ -94,6 +100,7 @@ fn names_each_refusal() {
         (moving, true),
         (broken, true),
         (expired, true),
+        (stalled, true),
         (refusal(500), true),
         (refusal(503), true),
         (refusal(403), false),

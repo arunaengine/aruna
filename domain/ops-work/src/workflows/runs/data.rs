@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, VecDeque};
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::Effect;
+use aruna_core::errors::BlobError;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
@@ -52,7 +53,9 @@ use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::groups::routing::{BucketRules, RoutingInputsError, SnapshotOperation};
-use aruna_ops_identity::placement::policy::gate::{GateContext, GateContextError, GateOperation};
+use aruna_ops_identity::placement::policy::gate::{
+    GateContext, GateContextError, GateOperation, PolicyGateError,
+};
 use aruna_workflow_contract::host::{ListEntry, StorageEntry, UploadReceipt};
 use aruna_workflow_contract::preflight::check_path;
 use aruna_workflow_contract::{ContractError, DATA_CHUNK_BYTES, HostRpcResult};
@@ -1661,13 +1664,7 @@ impl Operation for WriteObjectOperation {
                 match put {
                     Ok(put) => self.written(put),
                     Err(PutObjectError::ObjectExists) if self.create_only => self.head_target(None),
-                    Err(error @ PutObjectError::QuotaExceeded { .. }) => {
-                        Self::failed(ContractError::unsupported(error.to_string()))
-                    }
-                    Err(PutObjectError::IncompleteBody) => Self::failed(ContractError::invalid(
-                        "upload size did not match declared length",
-                    )),
-                    Err(error) => Self::failed(ContractError::internal(error.to_string())),
+                    Err(error) => Self::failed(put_failure(error)),
                 }
             }
             WriteStep::Record(receipt) => {
@@ -1987,6 +1984,25 @@ impl WriteObjectOperation {
     }
 }
 
+/// Why this node did not store a file. Only what waiting may change is a fault of the host.
+fn put_failure(error: PutObjectError) -> ContractError {
+    match error {
+        PutObjectError::IncompleteBody => {
+            ContractError::invalid("upload size did not match declared length")
+        }
+        PutObjectError::QuotaExceeded { .. }
+        | PutObjectError::RoutingFailed(_)
+        | PutObjectError::Unmapped
+        | PutObjectError::BlobWriteFailed(BlobError::KeyTooLong)
+        | PutObjectError::PolicyGate(
+            PolicyGateError::Denied { .. }
+            | PolicyGateError::ForeignPolicy { .. }
+            | PolicyGateError::NoSubject,
+        ) => ContractError::unsupported(error.to_string()),
+        error => ContractError::internal(error.to_string()),
+    }
+}
+
 /// The file at the target of a write, as the node that keeps it tells it.
 #[derive(Debug, PartialEq)]
 pub(super) struct StoredFile {
@@ -2050,4 +2066,30 @@ fn folder(key: &str) -> String {
 
 fn sha256_of(location: &BackendLocation) -> Option<String> {
     location.hashes.get(HASH_SHA256).map(hex::encode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aruna_core::errors::StorageError;
+    use aruna_core::structs::storage::blob::BackendRef;
+    use aruna_core::structs::storage::routing::RoutingError;
+
+    // A run waits only for what may pass by itself, never for a storage that is full.
+    #[test]
+    fn names_local_failure() {
+        let full = RoutingError::BackendFull(BackendRef::Group(Ulid(1)));
+        for (error, waits) in [
+            (PutObjectError::RoutingFailed(full), false),
+            (PutObjectError::QuotaExceeded { limit: 1, usage: 2 }, false),
+            (PolicyGateError::NoSubject.into(), false),
+            (PolicyGateError::Drift.into(), true),
+            (PutObjectError::UsageRebuilding, true),
+            (StorageError::TransactionConflict.into(), true),
+        ] {
+            let text = error.to_string();
+            let is_fault = matches!(put_failure(error), ContractError::Internal { .. });
+            assert_eq!(is_fault, waits, "{text}");
+        }
+    }
 }

@@ -38,6 +38,8 @@ const SILENT_LIMIT: Duration = Duration::from_secs(10 * 60);
 const EXISTS: u16 = 412;
 const FORBIDDEN: u16 = 403;
 const FAILED_THERE: u16 = 500;
+/// The code of a node that got no further bytes of an upload for too long, sent with status 400.
+const STALLED: &str = "RequestTimeout";
 
 /// The bytes of a file with their number, when it is known before.
 pub(super) type FileBody = (BackendStream<Result<Bytes, StreamError>>, Option<u64>);
@@ -209,6 +211,8 @@ impl ForwardFileOperation {
 /// Why a file was not taken by its node. Only what waiting may change is a fault of the host.
 pub(super) fn refused(refusal: MemberRefusal, address: &str) -> ContractError {
     let status = refusal.status();
+    let stalled =
+        matches!(&refusal, MemberRefusal::Refused { code: Some(code), .. } if code == STALLED);
     let reason = match refusal {
         MemberRefusal::Refused { message, code, .. } => match message.is_empty() {
             true => code.unwrap_or_else(|| format!("status {status}")),
@@ -224,7 +228,7 @@ pub(super) fn refused(refusal: MemberRefusal, address: &str) -> ContractError {
     let too_old = reason.contains(&DelegationError::Expired.to_string());
     let message = format!("the node that keeps {address} did not take the file: {reason}");
     match status {
-        _ if too_old => ContractError::internal(message),
+        _ if too_old || stalled => ContractError::internal(message),
         FAILED_THERE.. => ContractError::internal(message),
         FORBIDDEN => ContractError::Denied { message },
         _ => ContractError::unsupported(message),
