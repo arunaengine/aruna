@@ -67,6 +67,7 @@ fn sends_one_request() {
         assert!(call.contains(part), "{part}: {call}");
     }
     assert!(!call.contains("if-none-match"), "{call}");
+    assert!(call.contains("answer_limit: Some(600s)"), "{call}");
     assert!(sent(true).1.contains("if-none-match"));
 }
 
@@ -82,10 +83,17 @@ fn names_each_refusal() {
     let moving = MemberRefusal::Route(GuardError::Route(RouteError::Moving(Ulid(2))));
     let gone = MemberRefusal::Route(GuardError::Route(RouteError::NotMember(Ulid(1))));
     let broken = MemberRefusal::Broken("cut".into());
+    let expired = MemberRefusal::Refused {
+        node_id: node(9),
+        status: 403,
+        code: Some("AccessDenied".into()),
+        message: format!("Delegation refused: {}", DelegationError::Expired),
+    };
     for (refusal, waits) in [
         (silent, true),
         (moving, true),
         (broken, true),
+        (expired, true),
         (refusal(500), true),
         (refusal(503), true),
         (refusal(403), false),

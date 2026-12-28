@@ -817,10 +817,10 @@ fn filters_result_values() {
 }
 
 /// How a delivery ends, and after how long, when the host answers it with `answers` in turn and then
-/// always with the last one. The clock is paused, so that no test waits.
+/// always with the last one. The run is cancelled once `cancelled` ends.
 async fn delivered(
     answers: &[HostRpcResult],
-    cancel_after: Option<Duration>,
+    cancelled: impl Future<Output = ()>,
 ) -> (Result<Option<String>, ContractError>, Duration) {
     use aruna_workflow_contract::CoordinatorToHost;
     use tokio::io::AsyncReadExt as _;
@@ -846,13 +846,11 @@ async fn delivered(
             }
         }
     };
-    if let Some(after) = cancel_after {
-        let cancel = rpc.cancel_token();
-        tokio::spawn(async move {
-            tokio::time::sleep(after).await;
-            cancel.cancel();
-        });
-    }
+    let cancel = async {
+        cancelled.await;
+        rpc.cancel_token().cancel();
+        std::future::pending().await
+    };
     let call = HostRpcRequest::DeliverOutput {
         source_ref: "aruna://results/a.txt".into(),
         target_path: "a.txt".into(),
@@ -862,6 +860,7 @@ async fn delivered(
     tokio::select! {
         ended = deliver(&rpc, call, "a.txt") => (ended, start.elapsed()),
         () = host => unreachable!("the host never ends"),
+        () = cancel => unreachable!("a cancel only ends the delivery"),
     }
 }
 
@@ -869,6 +868,8 @@ async fn delivered(
 // a verdict after a quarter of an hour, and a refusal or a cancel ends the waiting at once.
 #[tokio::test(start_paused = true)]
 async fn waits_for_node() {
+    use std::future::pending;
+
     let away = HostRpcResult::Failed(ContractError::internal("node b does not answer"));
     let location = "aruna://results/a.txt".to_owned();
     let stored = HostRpcResult::Delivered {
@@ -877,10 +878,10 @@ async fn waits_for_node() {
     let secs = Duration::from_secs;
 
     let back = [away.clone(), away.clone(), away.clone(), stored];
-    let (ended, took) = delivered(&back, None).await;
+    let (ended, took) = delivered(&back, pending()).await;
     assert_eq!((ended, took), (Ok(Some(location)), secs(1 + 2 + 4)));
 
-    let (ended, took) = delivered(std::slice::from_ref(&away), None).await;
+    let (ended, took) = delivered(std::slice::from_ref(&away), pending()).await;
     let Err(ContractError::Internal { message }) = ended else {
         panic!("{ended:?}");
     };
@@ -889,13 +890,13 @@ async fn waits_for_node() {
     }
     assert_eq!(took, PATIENCE);
 
-    let (ended, took) = delivered(&[away], Some(secs(100))).await;
+    let (ended, took) = delivered(&[away], tokio::time::sleep(secs(100))).await;
     assert_eq!((ended, took), (Ok(None), secs(100)));
 
     let denied = ContractError::Denied {
         message: "the quota is full".into(),
     };
     let refused = [HostRpcResult::Failed(denied.clone())];
-    let (ended, took) = delivered(&refused, None).await;
+    let (ended, took) = delivered(&refused, pending()).await;
     assert_eq!((ended, took), (Err(denied), Duration::ZERO));
 }

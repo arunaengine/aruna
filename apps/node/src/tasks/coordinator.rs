@@ -552,6 +552,7 @@ impl<'a> Session<'a> {
         begun: Option<&WorkflowRunRecord>,
         reason: String,
     ) -> JobRunOutcome {
+        warn!(%reason, run = %run_id, "an attempt of a workflow run ended without a result");
         let interrupt = InterruptRunOperation::new(run_id, ctx.final_attempt, reason.clone());
         let result = drive(interrupt.since(begun), &ctx.driver).await;
         if matches!(result, Ok(Interrupted::Progressed)) {

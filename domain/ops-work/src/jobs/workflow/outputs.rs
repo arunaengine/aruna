@@ -12,6 +12,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::compute::effect::{ComputeAnswer, ComputeRequest, OutputBody, OutputFailure};
 use aruna_core::compute::{FenceContext, has_wildcard, normalize_container_path};
 use aruna_core::effects::{BlobEffect, Effect, OUTPUT_RECORD_BYTES};
+use aruna_core::errors::StorageError;
 use aruna_core::events::{BlobEvent, Event};
 use aruna_core::id::NodeId;
 use aruna_core::jobs::{JobEffect, JobEvent};
@@ -119,6 +120,8 @@ type CaptureNext = Result<Next<Captured>, JobError>;
 /// The largest list of results that is read of a step, by its capture and by its run.
 pub(crate) const CONTROL_LIMIT: u64 = 4 * 1024 * 1024;
 
+/// How often one output is copied again at once after a conflict at its node.
+const COPY_CONFLICTS: u8 = 8;
 /// Bytes kept free in an output record for everything beside its list: ids, digests, signature.
 const RECORD_HEAD_BYTES: usize = 1024;
 
@@ -593,6 +596,8 @@ pub struct PutOutputOperation {
     size: u64,
     failure: OutputFailure,
     result: Option<PutObjectResult>,
+    /// The copies that a conflict at the destination node undid.
+    conflicts: u8,
     now_ms: u64,
     step: PutStep,
 }
@@ -680,6 +685,7 @@ impl PutOutputOperation {
             size: 0,
             failure: OutputFailure::default(),
             result: None,
+            conflicts: 0,
             now_ms: 0,
             step: PutStep::Stage,
         }
@@ -773,12 +779,7 @@ impl PutOutputOperation {
         self.result = Some(result);
         let scope = self.scope.clone();
         if self.remote() {
-            let read = SourceAuthOperation::new(
-                scope.auth(),
-                scope.run.group_id,
-                scope.record.owner_node_id,
-            );
-            return self.call(PutStep::Source, IoCall::child(read));
+            return self.authorize_source();
         }
         // A retried capture hands back a committed version; its write was already announced.
         if replayed {
@@ -795,6 +796,13 @@ impl PutOutputOperation {
             size_bytes: self.size,
         });
         self.call(PutStep::Announce, IoCall::child(announce))
+    }
+
+    fn authorize_source(&mut self) -> PutNext {
+        let scope = self.scope.clone();
+        let (group_id, owner) = (scope.run.group_id, scope.record.owner_node_id);
+        let read = SourceAuthOperation::new(scope.auth(), group_id, owner);
+        self.call(PutStep::Source, IoCall::child(read))
     }
 
     fn replicate(&mut self, source: SourceAuthorization, routing: NodeRouting) -> PutNext {
@@ -940,18 +948,23 @@ impl PutOutputOperation {
     }
 
     fn copy_replicated(&mut self, result: IoResult) -> PutNext {
-        let copied = result
-            .child::<ReplicateScopeResult, ReplicateScopeError>()?
-            .map_err(|error| output_replication_error(error.failure(), error.to_string()))?;
-        if copied.failed > 0 || copied.replicated == 0 && copied.skipped == 0 {
-            return Err(output_replication_error(
+        let (failure, reason) = match result.child::<ReplicateScopeResult, ReplicateScopeError>()? {
+            Ok(copied) if copied.failed == 0 && copied.replicated + copied.skipped > 0 => {
+                return self.delete_copy();
+            }
+            Ok(copied) => (
                 copied.failure.unwrap_or(ReplicationFailure::Other),
-                copied
-                    .last_error
-                    .unwrap_or_else(|| "output copy made no progress".to_string()),
-            ));
+                (copied.last_error).unwrap_or("output copy made no progress".to_string()),
+            ),
+            Err(error) => (error.failure(), error.to_string()),
+        };
+        // Tasks that end together write to one group there, and one of them may lose.
+        let conflict = reason.contains(&StorageError::TransactionConflict.to_string());
+        if conflict && self.conflicts < COPY_CONFLICTS {
+            self.conflicts += 1;
+            return self.authorize_source();
         }
-        self.delete_copy()
+        Err(output_replication_error(failure, reason))
     }
 
     fn copy_deleted(&mut self, result: IoResult) -> PutNext {
@@ -968,7 +981,10 @@ impl PutOutputOperation {
 
     fn stage_deleted(&mut self, result: IoResult) -> PutNext {
         match result.child::<(), DeleteBucketError>()? {
-            Ok(()) | Err(DeleteBucketError::NotFound) => self.finish(),
+            // A file of an earlier try may wait there for its own turn.
+            Ok(()) | Err(DeleteBucketError::NotFound | DeleteBucketError::NotEmpty) => {
+                self.finish()
+            }
             Err(error) => Err(JobError::retryable(format!(
                 "output staging bucket delete failed: {error}"
             ))),

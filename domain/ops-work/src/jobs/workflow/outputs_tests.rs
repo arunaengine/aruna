@@ -939,7 +939,8 @@ fn staged_put_authorized() {
     assert_eq!(put.next(written), Ok(Next::Call(IoCall::child(source))));
 }
 
-// The staged copy and its bucket go away; both may be gone already.
+// The staged copy and its bucket go away; both may be gone already, and a file of an earlier try
+// may still lie there.
 #[test]
 fn staging_removed_after() {
     let mut put = put_to(other_node());
@@ -951,8 +952,40 @@ fn staging_removed_after() {
     ));
     let bucket = DeleteBucketOperation::new(put.write_bucket.clone());
     assert_eq!(put.next(gone), Ok(Next::Call(IoCall::child(bucket))));
-    let gone = child(Err::<(), _>(DeleteBucketError::NotFound));
-    assert_eq!(put.next(gone), Ok(Next::Done(object(other_node()))));
+    for left in [DeleteBucketError::NotFound, DeleteBucketError::NotEmpty] {
+        (put.step, put.result) = (PutStep::DeleteStage, Some(put_result(false)));
+        let left = child(Err::<(), _>(left));
+        assert_eq!(put.next(left), Ok(Next::Done(object(other_node()))));
+    }
+}
+
+// Outputs of tasks that end together may conflict at their node, which a new copy passes.
+#[test]
+fn conflicting_copy_repeated() {
+    let mut put = put_to(other_node());
+    put.first().unwrap();
+    put.result = Some(put_result(false));
+    let failed = |reason: String| {
+        child(Ok::<_, ReplicateScopeError>(ReplicateScopeResult {
+            failed: 1,
+            last_error: Some(reason),
+            ..Default::default()
+        }))
+    };
+    let conflict = format!(
+        "Replication rejected: {}",
+        StorageError::TransactionConflict
+    );
+    for _ in 0..COPY_CONFLICTS {
+        put.step = PutStep::Replicate;
+        assert!(is_child(&put.next(failed(conflict.clone()))));
+        assert_eq!(put.step, PutStep::Source);
+    }
+    for (conflicts, reason) in [(COPY_CONFLICTS, conflict), (0, "no space".to_string())] {
+        (put.step, put.conflicts) = (PutStep::Replicate, conflicts);
+        let message = format!("output copy failed: {reason}");
+        assert_eq!(put.next(failed(reason)), Err(JobError::retryable(message)));
+    }
 }
 
 fn run_id() -> Ulid {

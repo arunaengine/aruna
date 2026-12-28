@@ -1421,6 +1421,9 @@ async fn hidden_answers_missing() {
     };
 
     let id = describe(&test, "datasets/kept", true, "https://example.org/kept/").await;
+    let ctx = test.state.get_ctx();
+    let graphs = installed_graph_handle(ctx.as_ref());
+    graphs.flush_search_updates().await.unwrap();
     let shown = read_all(id).await;
     let (status, _) = send("DELETE", &format!("/metadata/{id}"), Value::Null).await;
     assert_eq!(status, StatusCode::NO_CONTENT);

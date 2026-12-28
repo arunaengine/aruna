@@ -292,6 +292,11 @@ fn keeps_named_rows() {
         });
         assert_eq!(written, kept);
         assert!(!leftovers(old.from.parent().unwrap()));
+        // An old release must not begin with empty databases in the new folder.
+        for name in ["document-sync", "craqle/store"] {
+            let begun = Database::open(DatabaseKind::Fjall, old.to.join(name), OpenOptions::new());
+            assert!(begun.is_err(), "{name}");
+        }
     }
 }
 
