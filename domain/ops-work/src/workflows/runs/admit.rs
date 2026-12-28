@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
 use aruna_core::compute::valid_vault_env;
 use aruna_core::effects::{Effect, EffectGroup, GroupForm};
+use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, GroupEvent};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
@@ -583,7 +584,9 @@ impl Operation for StartRunOperation {
                 self.make_area(*view, protected, local_only)
             }
             AdmitStep::Area(view, bucket) => {
-                area_created(result)?;
+                if !area_created(result)? {
+                    return self.ask_area(view, bucket);
+                }
                 let scope = (self.request.group_id, self.node.0);
                 let writer = Some(OutputWriter::submitter(self.auth.clone()));
                 let access = OutputAccessOperation::new(writer, scope, &bucket);
@@ -1119,10 +1122,14 @@ impl StartRunOperation {
         if self.split.is_none() || limited || protected || local_only {
             return self.record(view, protected, local_only);
         }
-        let group_id = self.request.group_id;
-        let bucket = run_area_bucket(group_id, self.node.0);
-        let create = create_area(&bucket, group_id, self.auth.user_id, self.now_ms);
-        self.step = AdmitStep::Area(Box::new(view), bucket);
+        let bucket = run_area_bucket(self.request.group_id, self.node.0);
+        self.ask_area(Box::new(view), bucket)
+    }
+
+    fn ask_area(&mut self, view: Box<VersionView>, bucket: String) -> AdmitNext {
+        let (group_id, user_id) = (self.request.group_id, self.auth.user_id);
+        let create = create_area(&bucket, group_id, user_id, self.now_ms);
+        self.step = AdmitStep::Area(view, bucket);
         Ok(Next::Call(create))
     }
 
@@ -2038,9 +2045,12 @@ fn require_owner(result: IoResult) -> Result<BucketInfo, CatalogError> {
     }
 }
 
-fn area_created(result: IoResult) -> Result<(), CatalogError> {
+/// Whether the bucket for the task files is there. When another start of the group made it at the
+/// same moment, this one lost the conflict, and asking again finds the bucket.
+fn area_created(result: IoResult) -> Result<bool, CatalogError> {
     match result.child::<BucketInfo, CreateBucketError>()? {
-        Ok(_) | Err(CreateBucketError::BucketAlreadyExists) => Ok(()),
+        Ok(_) | Err(CreateBucketError::BucketAlreadyExists) => Ok(true),
+        Err(CreateBucketError::StorageError(StorageError::TransactionConflict)) => Ok(false),
         Err(error) => Err(CatalogError::Storage(format!(
             "the bucket for the task files was not created: {error}"
         ))),
