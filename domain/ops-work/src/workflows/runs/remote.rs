@@ -1229,7 +1229,7 @@ fn remote_dir_checks(
 }
 
 /// Builds a holder read for the exact `(bucket, key, version)` without resolving precaptured links.
-fn exact_read(
+pub(super) fn exact_read(
     (auth, disallow_encrypted): (AuthContext, bool),
     holder: NodeId,
     target: Target,
