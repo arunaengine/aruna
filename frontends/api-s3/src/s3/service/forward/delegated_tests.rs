@@ -12,6 +12,7 @@ use s3s::dto::StreamingBlob;
 
 use super::forwarded_digest;
 use crate::tests::members::{BUCKET, Members, members};
+use crate::tests::routes::write_doc;
 use aruna_core::jobs::ByteStream;
 use aruna_core::member_read::{TrailerSeal, TrailerValue, framed_stream};
 use aruna_core::stream::BackendStream;
@@ -189,6 +190,62 @@ async fn share_session_kept() {
     let value = plain.sign(secret).encode().unwrap();
     let (status, body) = send(&members, 1, (Method::GET, "k/held"), &[value], None).await;
     assert_eq!((status, body.as_str()), (http::StatusCode::OK, "held"));
+}
+
+// A run sends for its creator, whose key nobody checked, so the account is judged here. The rules see
+// the creator's session as on the node of the run: one may refuse it, and one may ask for it.
+#[tokio::test]
+async fn session_without_key() {
+    use aruna_core::keyspaces::USER_KEYSPACE;
+    use aruna_core::structs::identity::user::User;
+    use aruna_core::user::validation::DEACTIVATED_ATTRIBUTE;
+
+    let members = members(3, &["h", "p"], 0).await;
+    stored(&members, "k/held").await;
+    let ask = async |credential: &str| {
+        let mut delegation = delegation(&members, (0, 1), &get("k/held"), &accept());
+        delegation.credential_id = credential.to_string();
+        let value = delegation.sign(&members.nodes[0].secret).encode().unwrap();
+        send(&members, 1, (Method::GET, "k/held"), &[value], None).await
+    };
+    let key = &members.user.access_key;
+    members.deny_on(1, "request.session.kind != 'portal'").await;
+    for (credential, status) in [
+        (":portal:one".to_string(), http::StatusCode::OK),
+        (":assistant:one".to_string(), http::StatusCode::FORBIDDEN),
+        // No session gives a key what it had not.
+        (format!("{key}:assistant:one"), http::StatusCode::FORBIDDEN),
+    ] {
+        let (found, body) = ask(&credential).await;
+        assert_eq!(found, status, "{credential}: {body}");
+    }
+
+    members.deny_on(1, "false").await;
+    let user_id = members.user.user_identity;
+    let user = User {
+        user_id,
+        name: "former".to_string(),
+        subject_ids: Vec::new(),
+        alias_user_ids: Default::default(),
+        attributes: [(DEACTIVATED_ATTRIBUTE.to_string(), "admin".to_string())].into(),
+    };
+    let row = postcard::to_allocvec(&user).unwrap();
+    let context = &members.nodes[1].context;
+    write_doc(
+        context,
+        USER_KEYSPACE,
+        user_id.to_bytes().into(),
+        row.into(),
+    )
+    .await;
+    for credential in ["", ":portal:one"] {
+        let (status, body) = ask(credential).await;
+        assert_eq!(status, http::StatusCode::FORBIDDEN, "{credential}: {body}");
+        assert!(
+            body.contains("Account is deactivated"),
+            "{credential}: {body}"
+        );
+    }
 }
 
 // The delegation binds the request: another key, a missing or doubled header, or a broken
