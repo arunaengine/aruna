@@ -22,6 +22,12 @@ const BACK_FILE: &str = "way-back.txt";
 /// A file that every Fjall database needs. The old one goes first, and a folder has its name until the
 /// last move, so the old release cannot start in between and change what a later run puts aside.
 const OLD_MARK: &str = "version";
+/// A folder that every Fjall database needs. Where an old database lay and none is now, a text file
+/// has this name. Otherwise the old release would make an empty one there and serve without the rows.
+const OLD_STOP: &str = "keyspaces";
+const STOP_TEXT: &str = "This node was migrated, so an earlier release cannot start on this folder. \
+     The old node lies in `before-migration` of the node folder, where `way-back.txt` tells how to go \
+     back.\n";
 
 /// The change of places in one node folder. Each step can be repeated after a kill.
 pub(super) struct Swap<'a> {
@@ -135,6 +141,7 @@ impl<'a> Swap<'a> {
         if placed.join(OLD_MARK).exists() {
             move_entry(&placed.join(OLD_MARK), &mark)?;
         }
+        stop_old(self.main, self.craqle.unwrap_or(&self.main.join("craqle")))?;
         std::fs::write(self.main.join(OLD_NODE).join(BACK_FILE), self.way_back()?)?;
         sync_folder(&self.main.join(OLD_NODE))?;
         sync_folder(self.main)?;
@@ -175,13 +182,26 @@ impl<'a> Swap<'a> {
         for folder in [Some(&*nested_graphs), self.craqle].into_iter().flatten() {
             step(folder, &|name| is_old(graph_entry(name)))?;
         }
-        step(&self.main.join("document-sync"), &|_| false)?;
+        step(&self.main.join("document-sync"), &|name| name == OLD_STOP)?;
         Ok(format!(
             "Way back, which loses what was written since: stop all nodes of the realm. {} Then \
              start the old release on all nodes.\n",
             steps.join(" ")
         ))
     }
+}
+
+/// Lets no old release begin with empty databases in the new node folder `main` and its metadata
+/// folder `craqle`.
+pub(super) fn stop_old(main: &Path, craqle: &Path) -> std::io::Result<()> {
+    for folder in [main, &main.join("document-sync"), &craqle.join("store")] {
+        let stop = folder.join(OLD_STOP);
+        if !stop.exists() {
+            std::fs::create_dir_all(folder)?;
+            std::fs::write(&stop, STOP_TEXT)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether the node database of any kind or something that a node makes again has this name.
