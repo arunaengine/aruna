@@ -119,6 +119,8 @@ enum RenameStep {
     Wait,
     Guarded,
     Copy,
+    /// Writes the parent marker of a linked folder before the move.
+    Linked,
     Change,
     Synced,
     Receipt,
@@ -246,6 +248,12 @@ impl Operation for VfsRenameOperation {
             }
             RenameStep::Guarded => self.guarded(result),
             RenameStep::Copy => self.copy(Some(result)),
+            RenameStep::Linked => {
+                let marked = result.child::<PutObjectResult, PutObjectError>()?;
+                marked.map_err(unwritten)?;
+                (self.committed, self.probe_after) = (false, None);
+                self.read_rows()
+            }
             RenameStep::Change => self.changed(result),
             RenameStep::Synced => {
                 result.done()?;
@@ -329,7 +337,8 @@ impl VfsRenameOperation {
     }
 
     /// The zero-length write of the source parent's marker `p/`, which a move out of an
-    /// implicit directory `p` creates in its own transaction when no live marker exists.
+    /// implicit directory `p` creates in its own transaction when no live marker exists, or
+    /// before it in a linked folder.
     pub fn with_parent_marker(mut self, put: PutObjectConfig) -> Self {
         self.marker = Some(put);
         self
@@ -609,6 +618,27 @@ impl VfsRenameOperation {
         })
     }
 
+    /// The write of the left parent's missing marker in a linked folder. It goes first and like
+    /// any other linked file, as the joint put would store it in Aruna's own layout.
+    fn linked_marker(&mut self) -> Result<Option<PutObjectOperation>, VfsError> {
+        let (left, id) = (self.left_parent(), self.input.attempt_id);
+        let linked = self.marker.take_if(|put| {
+            let (bucket, key) = (&put.request.bucket, &put.request.key);
+            left.as_ref() == Some(key) && put.routing.plain_target(bucket, key, id).is_some()
+        });
+        let row = self
+            .rows
+            .get(8 + usize::from(self.input.handle_id.is_some()));
+        let head = head_of(row.and_then(Option::as_ref))?;
+        let grant = self.grant.as_ref().ok_or(VfsError::Denied)?;
+        let missing = linked.filter(|_| live_life(head.as_ref()).is_none());
+        Ok(missing.map(|put| {
+            PutObjectOperation::new(put)
+                .with_bucket_guard(grant.bucket.clone())
+                .with_expected_life(None)
+        }))
+    }
+
     /// One put transaction: the destination version under a fresh life, the source's delete
     /// marker, the moved handle, stage and reverse rows, both range checks and the receipt. An
     /// unpublished source has no head to delete; its token goes with the put instead.
@@ -761,6 +791,9 @@ impl VfsRenameOperation {
                 let permit_id = self.held.permit.take().ok_or(VfsError::Conflict)?;
                 let release = vfs_call(VfsEffect::ReleasePermit { permit_id });
                 return self.call(RenameStep::Released, release);
+            }
+            if let Some(marker) = self.linked_marker()? {
+                return self.call(RenameStep::Linked, IoCall::child(marker));
             }
             return self.joint_change();
         }
