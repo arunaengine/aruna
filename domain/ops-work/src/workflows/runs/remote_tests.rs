@@ -1543,7 +1543,6 @@ fn deleted_file_missing() {
     use super::super::data::ReadDataOperation;
     use aruna_core::structs::storage::distribution::snapshot::DistributionView;
     use aruna_ops_data::distribution::test_record::{binding, replicated};
-    use aruna_ops_data::s3::object::list::{ListBucketError, ListBucketResult};
 
     let (snapshot, bytes) = replicated(true, 1);
     let mut bucket = aruna_test_harness::s3::bucket_info(Ulid::from_parts(2, 2), user());
@@ -1564,12 +1563,8 @@ fn deleted_file_missing() {
     });
     let view = DistributionView::from_bytes(&bytes).unwrap();
     stat.next(child(Ok::<_, GuardError>(view))).unwrap();
-    let listed = ListBucketResult {
-        objects: Vec::new(),
-        common_prefixes: Vec::new(),
-        continuation_token: None,
-    };
-    let told = stat.next(child(Ok::<_, ListBucketError>(listed)));
+    let listed = ObjectPage::<RangeEntry>::default();
+    let told = stat.next(child(Ok::<_, CatalogError>(listed)));
     assert_eq!(
         told,
         Ok(Next::Done(HostRpcResult::StorageStat { entry: None }))

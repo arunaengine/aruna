@@ -258,7 +258,7 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
   node, which keeps the results. The message names the file, the rule and the node; write the
   results to a bucket on a node that all rules allow, or start without that input.
 - 503 when this realm server holds no job family shard, so it cannot admit the run's tasks, or when
-  the node that keeps a named file of a distributed bucket does not answer."#,
+  a node that keeps a named file or a part of a folder of a distributed bucket does not answer."#,
     params(("Idempotency-Key" = Option<String>, Header, description = "Starts the run once; 1 to 256 bytes")),
     request_body(content = WorkflowRunRequest, example = json!({
         "group_id": "01JABCDEF0123456789ABCDEFG", "workflow_id": "01K8W1B3D5F7H9KMQ1S3V5X7Z2",

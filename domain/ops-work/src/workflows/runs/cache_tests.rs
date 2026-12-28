@@ -989,6 +989,8 @@ async fn hides_denied_listing() {
     // Policy unavailability during listing must fail the call instead of silently dropping items.
     use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
     use aruna_core::operation::Operation;
+    use aruna_core::outbound::RangeEntry;
+    use aruna_ops_data::s3::object::pages::ObjectPage;
     use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
     let mut op = super::super::data::ReadDataOperation::new(
         record,
@@ -1017,16 +1019,14 @@ async fn hides_denied_listing() {
         ))))
         .unwrap();
     let _ = op.next(IoResult::Values(vec![None])).unwrap();
-    let listed_page = aruna_ops_data::s3::object::list::ListBucketResult {
-        objects: Vec::new(),
-        common_prefixes: vec!["dir/open/".into()],
-        continuation_token: None,
+    let listed_page = ObjectPage::<RangeEntry> {
+        prefixes: vec!["dir/open/".into()],
+        ..ObjectPage::default()
     };
     let Next::Call(IoCall::Child(_)) = op
-        .next(IoResult::Child(ChildOutcome::new(Ok::<
-            _,
-            aruna_ops_data::s3::object::list::ListBucketError,
-        >(listed_page))))
+        .next(IoResult::Child(ChildOutcome::new(Ok::<_, CatalogError>(
+            listed_page,
+        ))))
         .unwrap()
     else {
         panic!("expected entry authorize check");

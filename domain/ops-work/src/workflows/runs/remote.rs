@@ -14,6 +14,7 @@ use aruna_core::id::NodeId;
 use aruna_core::jobs::{JobEffect, JobEvent};
 use aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE;
 use aruna_core::operation::Operation;
+use aruna_core::outbound::RangeEntry;
 use aruna_core::replication_protocol::{
     BaoReadRefusal, BaoReadRequest, BaoReadTarget, LocationSummary, LocationSummaryRequest,
 };
@@ -22,6 +23,7 @@ use aruna_core::structs::checksum::HASH_SHA256;
 use aruna_core::structs::execution::job::input::{CapturedInput, InputContent, InputSource};
 use aruna_core::structs::execution::workflow_run::WorkflowRunRecord;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::route::ReadRoute;
@@ -37,6 +39,10 @@ use aruna_ops_data::replication::managed_read::ManagedReadOperation;
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
+use aruna_ops_data::s3::object::pages::{
+    ListRequest, ObjectPage, ObjectPageOperation, PageError, PageNode,
+};
+use aruna_ops_data::s3::object::range_list::{DelegatedCaller, MemberAccess};
 use aruna_ops_identity::placement::policy::gate::PolicyGateError;
 use aruna_workflow_contract::host::{ListEntry, StorageEntry};
 use aruna_workflow_contract::{ContractError, DATA_CHUNK_BYTES, HostRpcResult};
@@ -893,6 +899,101 @@ impl FindPartOperation {
     }
 }
 
+/// How long one page of a listing may ask other nodes in the name of a person.
+const LISTING_SECS: u64 = 60;
+
+/// Lists one page of a folder: of a bucket on this node every name, of a split bucket over all its
+/// nodes what the person may read. Such a page is refused when it may lack a file, also when a copy
+/// listed a part, which may be behind. Only a complete copy here stands in for a silent node.
+#[derive(Debug, PartialEq)]
+pub(super) struct ListFolderOperation {
+    auth: AuthContext,
+    node: PageNode,
+    info: BucketInfo,
+    request: ListRequest,
+    copied: bool,
+    now_ms: u64,
+}
+
+impl Operation for ListFolderOperation {
+    type Output = ObjectPage<RangeEntry>;
+    type Error = CatalogError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<Self::Output>, CatalogError> {
+        let expiry = self.now_ms / 1000 + LISTING_SECS;
+        let access = MemberAccess::Delegated(DelegatedCaller {
+            user_id: self.auth.user_id,
+            group_id: self.info.group_id,
+            credential_id: String::new(),
+            restrictions: self.auth.path_restrictions.clone(),
+            credential_expiry: expiry,
+        });
+        let split = self.info.distribution.is_some();
+        let (caller, request) = (split.then_some((&self.auth, expiry)), self.request.clone());
+        let list =
+            ObjectPageOperation::<RangeEntry>::new(self.node, access, &self.info, caller, request);
+        Ok(Next::Call(IoCall::child(
+            list.hiding_unreadable(self.copied),
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, CatalogError> {
+        let prefix = self.request.prefix.as_deref().unwrap_or_default();
+        let folder = format!("{}/{prefix}", self.request.bucket);
+        let reason = match result.child::<Self::Output, PageError>()? {
+            Ok(page) if page.stale_ranges.is_empty() || self.copied => return Ok(Next::Done(page)),
+            Err(error) if self.info.distribution.is_none() => {
+                return Err(CatalogError::Storage(error.to_string()));
+            }
+            Err(PageError::Relay(refusal)) if refusal.status == 403 => {
+                return Err(CatalogError::Refused(format!(
+                    "Files of {folder} cannot be listed, since a node that keeps some of them \
+                     refuses the run's creator ({}). Check the account and its rights.",
+                    refusal.message
+                )));
+            }
+            Ok(_) | Err(PageError::Unanswered { .. }) => "a node does not answer".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        Err(CatalogError::Unavailable(format!(
+            "Files of {folder} cannot be listed completely, since {reason}. Try again later."
+        )))
+    }
+}
+
+impl ListFolderOperation {
+    pub(super) fn new(
+        auth: &AuthContext,
+        (node_id, realm_id): (NodeId, RealmId),
+        info: &BucketInfo,
+        request: ListRequest,
+    ) -> Self {
+        let ids = Some((node_id, realm_id));
+        Self {
+            auth: auth.clone(),
+            node: PageNode {
+                realm_id,
+                node_id,
+                ids,
+            },
+            info: info.clone(),
+            request,
+            copied: false,
+            now_ms: 0,
+        }
+    }
+
+    /// Takes the answer of a copy too, as this node keeps a complete one of the folder.
+    pub(super) fn with_copy(mut self, copied: bool) -> Self {
+        self.copied = copied;
+        self
+    }
+}
+
 /// A refused read of a file that is there: one that its node no longer has may only be moving.
 pub(super) fn not_missing(error: ContractError, address: &str) -> ContractError {
     match error {
@@ -903,7 +1004,7 @@ pub(super) fn not_missing(error: ContractError, address: &str) -> ContractError 
     }
 }
 
-/// Whether a run reads named files in the parts of other nodes. Such a node knows neither path
+/// Whether a run reads files in the parts of other nodes. Such a node knows neither path
 /// limits nor who is behind an applet or a firing, and a protected run may read encrypted files.
 pub(super) fn reads_parts(run: &WorkflowRunRecord) -> bool {
     let limited = run.path_restrictions.is_some() || run.applet.is_some();

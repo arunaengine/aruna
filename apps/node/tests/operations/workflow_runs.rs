@@ -6,15 +6,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use aruna::inbound::initialize_held_holder;
+use aruna_api::cors::CorsConfig;
 use aruna_api::monitoring::{Readiness, StartWait};
+use aruna_api::s3::server::{S3Server, S3ServerHandle, S3Settings};
 use aruna_compute::registry::ExecutorRegistry;
 use aruna_core::compute::Secret;
+use aruna_core::credential_encryption::CredentialEncryptionKey;
 use aruna_core::effects::StorageEffect;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, DISTRIBUTION_KEYSPACE, S3_BUCKET_KEYSPACE,
-    USER_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
+    AUTH_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, DISTRIBUTION_KEYSPACE, NODE_INFO_KEYSPACE,
+    S3_BUCKET_KEYSPACE, USER_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
 };
+use aruna_core::metrics::NodeMetrics;
 use aruna_core::node::vault::NodeVaultKey;
 use aruna_core::secrets::{
     Delivery, ResponseExposure, SecretConsumer, SecretFields, SecretKind, SecretName, UseRule,
@@ -31,18 +35,25 @@ use aruna_core::structs::execution::workflow_run::{
     RunOutput, RunState, WorkflowRunRecord, WorkflowSecretBinding, WorkflowSecretScope,
     WorkflowTaskRecord, run_key, task_key,
 };
+use aruna_core::structs::identity::auth::{Permission, Role};
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::distribution::snapshot::{DistributionView, SignedSnapshot};
+use aruna_core::structs::storage::distribution::{DistributionMember, KeyRange};
 use aruna_core::structs::storage::encryption::{BucketEncryption, EncryptionMode};
+use aruna_core::structs::storage::node_info::{
+    AdvertisementEpoch, NodeInfoDocument, NodeUrls, NodeUtilization, node_info_key,
+};
 use aruna_core::structs::storage::routing::{NodeRouting, RoutingSnapshot};
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
 use aruna_core::user::validation::DEACTIVATED_ATTRIBUTE;
 use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowHost};
-use aruna_ops_data::distribution::test_record::{binding, realm as test_realm, record, secret};
+use aruna_ops_data::distribution::test_record::{
+    binding, member, realm as test_realm, record, secret,
+};
 use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
 use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectInput, PutObjectOperation};
 use aruna_ops_identity::secrets::SecretChange;
@@ -81,6 +92,7 @@ use aruna_workflow_contract::{
 };
 use futures_util::StreamExt;
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
 use crate::federation_regime::workflow_federation::{seed_blob, seed_policy};
@@ -920,8 +932,9 @@ async fn reads_other_part() -> TestResult<()> {
     let unknown = format!("s3://split/{FAR_KEY}?version={}", split.run.run_id);
     let gone = split.refusal(&unknown).await;
     assert!(gone.contains("moving to another node"), "{gone}");
+    // The name may be one of a folder, which this node cannot list without an S3 address.
     let missing = split.refusal("s3://split/z/none.txt").await;
-    assert!(missing.contains("does not exist as a file"), "{missing}");
+    assert!(missing.contains("cannot be listed completely"), "{missing}");
 
     split.encrypt(true).await?;
     let encrypted = split.refusal(&exact).await;
@@ -1125,8 +1138,8 @@ async fn starts_other_part() -> TestResult<()> {
 
     let missing = split.begin("s3://split/z/none.txt").await;
     assert!(
-        matches!(&missing, Err(CatalogError::Unsupported(text))
-            if text.contains("z/none.txt does not exist as a file")),
+        matches!(&missing, Err(CatalogError::Unavailable(text))
+            if text.contains("split/z/none.txt/ cannot be listed completely")),
         "{missing:?}"
     );
     Ok(())
@@ -1228,5 +1241,541 @@ async fn start_keeps_rules() -> TestResult<()> {
         let pinned = drive(start, &split.ctx).await?.record;
         assert_eq!(pinned.storage_rules, vec![open], "{replaced}");
     }
+    Ok(())
+}
+
+/// The bucket `spread` of three nodes: the folder `reads/` is cut between all of them, and the first
+/// one keeps the run. The two others list their parts over S3.
+struct SpreadRun {
+    split: SplitRun,
+    servers: Vec<S3ServerHandle>,
+}
+
+/// Where the parts of the second and the third node begin.
+const CUTS: [&str; 2] = ["reads/h", "reads/p"];
+/// The node of each file; `reads/none/` is a folder without files.
+const SPREAD_KEYS: [(usize, &str); 8] = [
+    (0, "reads/a.txt"),
+    (0, "reads/deep/one.fastq"),
+    (1, "reads/k.txt"),
+    (1, "reads/mid/two.fastq"),
+    (1, "reads/none/"),
+    (2, "reads/q.txt"),
+    (2, "reads/z/three.fastq"),
+    (2, "rest/four.fastq"),
+];
+const READS: &str = "s3://spread/reads/";
+
+impl SpreadRun {
+    async fn start() -> TestResult<Self> {
+        let split = SplitRun::start(3).await?;
+        let mut spread = Self {
+            split,
+            servers: Vec::new(),
+        };
+        let (group, owner) = (spread.split.group_id, spread.split.realm.user_id);
+        for node in spread.nodes() {
+            seed_bucket(&node.context, "spread", group, owner, Vec::new()).await;
+        }
+        for index in [1, 2] {
+            let server = spread.serve(index).await?;
+            spread.servers.push(server);
+        }
+        Ok(spread)
+    }
+
+    fn nodes(&self) -> [&TestNode; 3] {
+        let (realm, first) = (&self.split.realm, self.split.here());
+        let others = realm.node_ids().into_iter();
+        let mut others = others.filter(|node| *node != first.node_id());
+        [
+            Some(first.node_id()),
+            Some(others.next().unwrap()),
+            others.next(),
+        ]
+        .map(|node| realm.find(node.unwrap()))
+    }
+
+    /// Starts the S3 server of a node and tells the first node its address.
+    async fn serve(&self, index: usize) -> TestResult<S3ServerHandle> {
+        let (node, realm_id) = (self.nodes()[index], self.split.realm.realm_id);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?.to_string();
+        let settings = S3Settings {
+            realm_id,
+            node_id: node.node_id(),
+            encryption_key: CredentialEncryptionKey::random(),
+            rocrate_limits: RoCrateLimits::default(),
+            cors: CorsConfig::default(),
+        };
+        let metrics = Arc::new(NodeMetrics::new());
+        let context = node.context.clone();
+        let server = S3Server::new("127.0.0.1:0", &address, context, settings, metrics).await?;
+        let (_, handle) = server.run_with_listener(listener, CancellationToken::new())?;
+        let epoch = AdvertisementEpoch {
+            membership_generation: 1,
+            publisher_generation: 1,
+            observed_at_ms: 1,
+        };
+        let document = NodeInfoDocument {
+            node_id: node.node_id(),
+            executors: Vec::new(),
+            labels: BTreeMap::new(),
+            urls: NodeUrls {
+                api: None,
+                s3: Some(format!("http://{address}")),
+            },
+            utilization: NodeUtilization {
+                storage_bytes_used: 0,
+                documents_held: None,
+                load_permille: None,
+                heartbeat_at_ms: 1,
+                download_slots: None,
+                storage_capacity_bytes: None,
+            },
+            updated_at_ms: 1,
+            epoch,
+            compute_draining: false,
+            leaving: false,
+            demand: Default::default(),
+            reservation: Default::default(),
+        };
+        let (storage, key) = (
+            &self.split.ctx.storage_handle,
+            node_info_key(node.node_id()),
+        );
+        write_value(
+            storage,
+            NODE_INFO_KEYSPACE,
+            key.to_vec(),
+            document.to_bytes()?,
+        )
+        .await;
+        Ok(handle)
+    }
+
+    /// Cuts the bucket, with a copy of the second part on the node `copy`, or joins it again.
+    async fn cut(&self, cut: bool, copy: Option<usize>) -> TestResult<()> {
+        let (mut snapshot, _) = record(true);
+        let config = &mut snapshot.config;
+        config.bucket = "spread".to_owned();
+        config.members.push(DistributionMember {
+            member_id: member(3),
+            ..config.members[1].clone()
+        });
+        for (member, node) in config.members.iter_mut().zip(self.nodes()) {
+            member.node_id = node.node_id();
+        }
+        config.ranges.push(KeyRange {
+            range_id: Ulid::from_bytes([77; 16]),
+            lower: CUTS[1].to_owned(),
+            coordinator: member(3),
+            ..config.ranges[1].clone()
+        });
+        config.ranges[0].upper = Some(CUTS[0].to_owned());
+        config.ranges[1].lower = CUTS[0].to_owned();
+        config.ranges[1].upper = Some(CUTS[1].to_owned());
+        let copy = copy.map(|index| config.members[index].member_id);
+        config.ranges[1].replicas = copy.into_iter().collect();
+        let head = SignedSnapshot::sign(snapshot.clone(), test_realm(), &secret(1))?;
+        let conflict = None;
+        let view = DistributionView { head, conflict }.to_bytes()?;
+        for (seed, node) in (1..).zip(self.nodes()) {
+            let (storage, name) = (&node.context.storage_handle, b"spread".to_vec());
+            let set_id = snapshot.set_id().to_bytes().to_vec();
+            write_value(storage, DISTRIBUTION_KEYSPACE, set_id, view.clone()).await;
+            let row = read_value(storage, S3_BUCKET_KEYSPACE, name.clone()).await;
+            let mut info = BucketInfo::from_bytes(&row.ok_or("the bucket exists")?)?;
+            info.distribution = cut.then(|| binding(&snapshot, seed, 5));
+            write_value(storage, S3_BUCKET_KEYSPACE, name, info.to_bytes()?).await;
+        }
+        Ok(())
+    }
+
+    /// Writes files on their nodes; the bucket is joined meanwhile.
+    async fn put(
+        &self,
+        files: impl IntoIterator<Item = (usize, String)>,
+        data: &'static [u8],
+    ) -> TestResult<BTreeMap<String, Ulid>> {
+        self.cut(false, None).await?;
+        let (realm, group, nodes) = (&self.split.realm, self.split.group_id, self.nodes());
+        let puts = files.into_iter().map(|(index, key)| async move {
+            let version = put_object(realm, nodes[index], group, "spread", &key, data).await;
+            version.map(|version| (key, version)).unwrap()
+        });
+        let versions = futures_util::stream::iter(puts).buffer_unordered(16);
+        let versions = versions.collect().await;
+        self.cut(true, None).await?;
+        Ok(versions)
+    }
+
+    async fn fill(&self) -> TestResult<BTreeMap<String, Ulid>> {
+        let files = SPREAD_KEYS.map(|(index, key)| (index, key.to_owned()));
+        self.put(files, b"first").await
+    }
+
+    /// The names of a folder, those of folders in it with `/` at the end.
+    async fn names(&self, address: &str) -> Vec<String> {
+        let address = address.to_owned();
+        let request = HostRpcRequest::StorageList { address };
+        let HostRpcResult::StorageList { entries } = self.split.ask(request.clone()).await else {
+            panic!("{request:?} is not answered");
+        };
+        let mark = |directory| if directory { "/" } else { "" };
+        let named = entries.into_iter();
+        let mut names: Vec<_> = named
+            .map(|entry| format!("{}{}", entry.name, mark(entry.directory)))
+            .collect();
+        names.sort();
+        names
+    }
+
+    async fn is_folder(&self, address: &str) -> Option<bool> {
+        match self.split.stat(address).await {
+            HostRpcResult::StorageStat { entry } => entry.map(|entry| entry.directory),
+            other => panic!("{address}: {other:?}"),
+        }
+    }
+
+    /// The refusals of the start with the folder `reads/`, of its listing and of a stat of it.
+    async fn refusals(&self) -> (CatalogError, [String; 2]) {
+        let start = self.split.begin(READS).await.unwrap_err();
+        let address = READS.to_owned();
+        let list = self.split.ask(HostRpcRequest::StorageList { address });
+        let HostRpcResult::Failed(list) = list.await else {
+            panic!("a part of the folder is listed");
+        };
+        let stat = self.split.refusal("s3://spread/reads").await;
+        (start, [list.to_string(), stat])
+    }
+
+    /// Changes the rights of the person's role on `nodes`.
+    async fn change_role(
+        &self,
+        nodes: &[&TestNode],
+        change: impl Fn(&mut Role, &str),
+    ) -> TestResult<()> {
+        let (realm, group) = (&self.split.realm, self.split.group_id);
+        let data = format!("/{}/g/{group}/data", realm.realm_id);
+        for node in nodes {
+            let (storage, key) = (&node.context.storage_handle, group.to_bytes().to_vec());
+            let row = read_value(storage, AUTH_KEYSPACE, key.clone()).await;
+            let mut rights =
+                GroupAuthorizationDocument::from_bytes(&row.ok_or("the group exists")?)?;
+            let mut roles = rights.roles.values_mut();
+            let role = roles.find(|role| role.assigned_users.contains(&self.split.person));
+            change(role.ok_or("the person has a role")?, &data);
+            let row = rights.to_bytes(&realm.actor(node))?;
+            write_value(storage, AUTH_KEYSPACE, key, row).await;
+        }
+        Ok(())
+    }
+}
+
+/// The captured files of a run by their names, each of which the run holds once.
+fn captured(run: &WorkflowRunRecord) -> BTreeMap<String, Ulid> {
+    let pins = run.directory_pins.iter();
+    let files: BTreeMap<_, _> = pins.map(|pin| (pin.key.clone(), pin.version_id)).collect();
+    assert_eq!(files.len(), run.directory_pins.len());
+    files
+}
+
+/// A run starts with a folder over three nodes and keeps every file of it in the version it had then,
+/// also a repeat and a resume of the run, whatever is written later.
+#[tokio::test]
+async fn starts_spread_folder() -> TestResult<()> {
+    let mut spread = SpreadRun::start().await?;
+    let mut files = spread.fill().await?;
+    let run = spread.split.begin(READS).await?;
+    files.remove("rest/four.fastq");
+    let empty = files.remove("reads/none/");
+    assert_eq!(captured(&run), files);
+    let roots = run.directory_roots.iter();
+    let roots: Vec<_> = roots
+        .map(|root| (root.prefix.as_str(), root.version_id))
+        .collect();
+    assert_eq!(roots, [("reads/", None), ("reads/none/", empty)]);
+
+    let later = [(1, "reads/k.txt".to_owned()), (2, "reads/r.txt".to_owned())];
+    spread.put(later, b"second").await?;
+    spread.split.run = run.clone();
+    let names = ["a.txt", "deep/", "k.txt", "mid/", "none/", "q.txt", "z/"];
+    assert_eq!(spread.names(READS).await, names);
+    assert_eq!(spread.names("s3://spread/reads/mid").await, ["two.fastq"]);
+    for folder in ["s3://spread/reads/none/", "s3://spread/reads/z"] {
+        assert_eq!(spread.is_folder(folder).await, Some(true), "{folder}");
+    }
+    let file = "s3://spread/reads/k.txt";
+    let first = files["reads/k.txt"];
+    let kept = (b"first".to_vec(), Some(first.to_string()));
+    assert_eq!(spread.split.content(file).await, kept);
+    let job = spread.split.submit(1, file).await.unwrap();
+    assert_eq!(job.captured_inputs[0].version_id, first);
+    let there = spread.nodes()[1].node_id();
+    assert_eq!(job.captured_inputs[0].source_node_id, there);
+
+    let creator = spread.split.realm.auth_for(spread.split.person);
+    let follow = async |follow, state| {
+        let mut ended = run.clone();
+        ended.state = state;
+        let storage = &spread.split.ctx.storage_handle;
+        let key = run_key(run.run_id).to_vec();
+        write_value(storage, WORKFLOW_RUN_KEYSPACE, key, ended.to_bytes()?).await;
+        let serving = spread.split.serving();
+        let next = FollowRunOperation::new(&creator, serving, run.run_id, follow);
+        TestResult::Ok(drive(next, &spread.split.ctx).await)
+    };
+    let ways = [
+        (Follow::Repeat, RunState::Succeeded),
+        (Follow::Resume, RunState::Failed),
+    ];
+    for (way, state) in ways {
+        let next = follow(way, state).await??;
+        assert_ne!(next.run_id, run.run_id);
+        assert_eq!(next.directory_pins, run.directory_pins);
+        assert_eq!(next.directory_roots, run.directory_roots);
+    }
+    // The node of a kept file has to answer for it.
+    spread.split.realm.limit_dials(there).await;
+    stop_node(spread.nodes()[1]).await;
+    for (way, state) in ways {
+        let next = follow(way, state).await?;
+        assert!(
+            matches!(&next, Err(CatalogError::Unavailable(text)) if text.contains("does not answer")),
+            "{next:?}"
+        );
+    }
+    Ok(())
+}
+
+/// While a workflow lists, it sees the names of all three nodes, as a file pattern needs them. What
+/// the person may not read stays hidden, also a whole node.
+#[tokio::test]
+async fn lists_spread_folder() -> TestResult<()> {
+    let spread = SpreadRun::start().await?;
+    spread.fill().await?;
+    assert_eq!(spread.names("s3://spread/").await, ["reads/", "rest/"]);
+    let names = ["a.txt", "deep/", "k.txt", "mid/", "none/", "q.txt", "z/"];
+    assert_eq!(spread.names(READS).await, names);
+    assert_eq!(spread.names("s3://spread/reads/mid/").await, ["two.fastq"]);
+    assert_eq!(spread.names("s3://spread/reads/none/").await, [""; 0]);
+    let folders = [("s3://spread/reads/mid", Some(true)), (READS, Some(true))];
+    let missing = ["s3://spread/reads/n.txt", "s3://spread/rest/*.fastq"];
+    for (address, folder) in folders.into_iter().chain(missing.map(|name| (name, None))) {
+        assert_eq!(spread.is_folder(address).await, folder, "{address}");
+    }
+    for pattern in ["s3://spread/*/*.fastq", missing[0]] {
+        let run = spread.split.begin(pattern).await?;
+        let kept = (run.directory_pins.len(), run.directory_roots.len());
+        assert_eq!(kept, (0, 0), "{pattern}");
+    }
+
+    let hide = |role: &mut Role, data: &str| {
+        let file = format!("{data}/*/spread/reads/k.txt");
+        role.permissions.insert(file, Permission::DENY);
+    };
+    spread.change_role(&spread.nodes(), hide).await?;
+    let names = ["a.txt", "deep/", "mid/", "none/", "q.txt", "z/"];
+    assert_eq!(spread.names(READS).await, names);
+    let run = spread.split.begin(READS).await?;
+    assert_eq!(captured(&run).len(), 5);
+    assert!(!captured(&run).contains_key("reads/k.txt"));
+
+    let ids = spread.nodes().map(TestNode::node_id);
+    let narrow = |role: &mut Role, data: &str| {
+        role.permissions.remove(&format!("{data}/**"));
+        for node in [ids[0], ids[2]] {
+            let part = format!("{data}/{node}/**");
+            role.permissions.insert(part, Permission::WRITE);
+        }
+    };
+    spread.change_role(&spread.nodes(), narrow).await?;
+    let names = ["a.txt", "deep/", "q.txt", "z/"];
+    assert_eq!(spread.names(READS).await, names);
+    let run = spread.split.begin(READS).await?;
+    assert_eq!(captured(&run).len(), 4);
+    Ok(())
+}
+
+/// A folder over several pages of names is listed and kept whole, each file once.
+#[tokio::test]
+async fn pages_spread_folder() -> TestResult<()> {
+    let spread = SpreadRun::start().await?;
+    let keys = (0..1100).map(|number| (1 + number % 2, number));
+    let keys = keys.map(|(node, number)| (node, format!("reads/{}{number}", ["", "k", "q"][node])));
+    let files = spread.put(keys, b"first").await?;
+    let names: Vec<_> = files.keys().map(|key| key[6..].to_owned()).collect();
+    assert_eq!(spread.names(READS).await, names);
+    assert_eq!(captured(&spread.split.begin(READS).await?), files);
+    Ok(())
+}
+
+/// No run goes on with a part of a folder: neither when a node is away or waits, also with a copy of
+/// its part elsewhere, nor when it refuses the person, whom the node of the run still knows.
+#[tokio::test]
+async fn refuses_partial_folder() -> TestResult<()> {
+    let spread = SpreadRun::start().await?;
+    spread.fill().await?;
+    let there = spread.nodes()[1];
+    let denied = async |reason: &str| {
+        let (start, calls) = spread.refusals().await;
+        let CatalogError::Refused(start) = &start else {
+            panic!("{start:?}");
+        };
+        for text in [start].into_iter().chain(&calls) {
+            assert!(text.contains("Files of spread/reads/ cannot be"), "{text}");
+            assert!(text.contains(reason), "{text}");
+        }
+    };
+    spread.split.switch_off(true).await?;
+    denied("Account is deactivated").await;
+    spread.split.switch_off(false).await?;
+    spread.split.begin(READS).await?;
+    let leave = |role: &mut Role, _: &str| {
+        role.assigned_users.remove(&spread.split.person);
+    };
+    let known = &there.context.storage_handle;
+    let group = spread.split.group_id.to_bytes().to_vec();
+    let rights = read_value(known, AUTH_KEYSPACE, group.clone()).await;
+    spread.change_role(&[there], leave).await?;
+    denied("Permission denied").await;
+    let rights = rights.ok_or("the group exists")?.to_vec();
+    write_value(known, AUTH_KEYSPACE, group, rights).await;
+
+    let (readiness, shutdown) = (Readiness::new(), Shutdown::new());
+    readiness.set_waiting(Some(StartWait::Restored));
+    initialize_held_holder(
+        there.context.clone(),
+        RoCrateLimits::default(),
+        BTreeSet::new(),
+        JobsRuntime::new(),
+        &shutdown,
+        readiness.clone(),
+    );
+    let waits = spread.split.begin(READS).await;
+    assert!(
+        matches!(&waits, Err(CatalogError::Unavailable(text)) if text.contains("does not answer")),
+        "{waits:?}"
+    );
+    // A complete copy here may still be behind the names that the node listed.
+    spread.cut(true, Some(0)).await?;
+    let behind = spread.split.begin(READS).await;
+    assert!(
+        matches!(&behind, Err(CatalogError::Unavailable(text)) if text.contains("Try again later")),
+        "{behind:?}"
+    );
+    spread.cut(true, None).await?;
+    readiness.set_waiting(None);
+    spread.split.begin(READS).await?;
+
+    spread.servers[0].abort();
+    for copy in [None, Some(2), Some(0)] {
+        spread.cut(true, copy).await?;
+        let (start, calls) = spread.refusals().await;
+        assert!(matches!(start, CatalogError::Unavailable(_)), "{start:?}");
+        for text in [start.to_string()].into_iter().chain(calls) {
+            let reason = "cannot be listed completely, since a node does not answer";
+            assert!(text.contains(reason), "{copy:?}: {text}");
+        }
+    }
+    shutdown
+        .drain(crate::convergence::NO_PROGRESS_TIMEOUT)
+        .await;
+    Ok(())
+}
+
+/// A complete copy of a folder on the run's own node may be behind, so the node that coordinates the
+/// folder is asked. The copy counts only while that node is silent, or when the person has no right
+/// there. A refusal of a person who should have that right stops the run.
+#[tokio::test]
+async fn copy_waits_behind() -> TestResult<()> {
+    let spread = SpreadRun::start().await?;
+    spread.fill().await?;
+    let mid = "s3://spread/reads/mid/";
+    let named = |node, name: &str| (node, format!("reads/mid/{name}"));
+    let older = spread.put([named(0, "two.fastq")], b"older").await?;
+    let files = [named(1, "two.fastq"), named(1, "new.fastq")];
+    let newest = spread.put(files, b"newest").await?;
+    spread.cut(true, Some(0)).await?;
+    assert_eq!(spread.names(mid).await, ["new.fastq", "two.fastq"]);
+    assert_eq!(captured(&spread.split.begin(mid).await?), newest);
+
+    let there = spread.nodes()[1];
+    let leave = |role: &mut Role, _: &str| {
+        role.assigned_users.remove(&spread.split.person);
+    };
+    let known = &there.context.storage_handle;
+    let group = spread.split.group_id.to_bytes().to_vec();
+    let rights = read_value(known, AUTH_KEYSPACE, group.clone()).await;
+    spread.change_role(&[there], leave).await?;
+    let refused = spread.split.begin(mid).await;
+    assert!(
+        matches!(refused, Err(CatalogError::Refused(_))),
+        "{refused:?}"
+    );
+    let rights = rights.ok_or("the group exists")?.to_vec();
+    let restore = async || {
+        for node in spread.nodes() {
+            let storage = &node.context.storage_handle;
+            write_value(storage, AUTH_KEYSPACE, group.clone(), rights.clone()).await;
+        }
+    };
+    restore().await;
+    let here = spread.nodes()[0].node_id();
+    let narrow = |role: &mut Role, data: &str| {
+        role.permissions.remove(&format!("{data}/**"));
+        let part = format!("{data}/{here}/**");
+        role.permissions.insert(part, Permission::WRITE);
+    };
+    spread.change_role(&spread.nodes(), narrow).await?;
+    assert_eq!(spread.names(mid).await, ["two.fastq"]);
+    // The whole folder has no complete copy here, so its unreadable parts stay left out.
+    assert_eq!(spread.names(READS).await, ["a.txt", "deep/"]);
+    restore().await;
+    assert_eq!(spread.names(mid).await, ["new.fastq", "two.fastq"]);
+
+    spread.servers[0].abort();
+    assert_eq!(spread.names(mid).await, ["two.fastq"]);
+    assert_eq!(captured(&spread.split.begin(mid).await?), older);
+    Ok(())
+}
+
+/// The storage rules of each file of a folder count from the start of the run on. One that does not
+/// allow the node of the run refuses the start and names the file.
+#[tokio::test]
+async fn folder_keeps_rules() -> TestResult<()> {
+    let spread = SpreadRun::start().await?;
+    spread.fill().await?;
+    let (nodes, group) = (spread.nodes(), spread.split.group_id);
+    let [here, there, _] = nodes;
+    let both = [here, there];
+    let closed = seed_policy(&spread.split.realm, group, &[there], &both).await?;
+    let open = seed_policy(&spread.split.realm, group, &both, &both).await?;
+    let mut starts = Vec::new();
+    for policy in [open, closed] {
+        spread.cut(false, None).await?;
+        let (storage, name) = (&there.context.storage_handle, b"spread".to_vec());
+        let row = read_value(storage, S3_BUCKET_KEYSPACE, name.clone()).await;
+        let mut info = BucketInfo::from_bytes(&row.ok_or("the bucket exists")?)?;
+        info.placement_policies = vec![policy];
+        write_value(storage, S3_BUCKET_KEYSPACE, name, info.to_bytes()?).await;
+        seed_blob(
+            &spread.split.realm,
+            there,
+            group,
+            "spread",
+            "reads/k.txt",
+            5,
+        )
+        .await?;
+        spread.cut(true, None).await?;
+        starts.push(spread.split.begin(READS).await);
+    }
+    assert_eq!(starts[0].as_ref().unwrap().storage_rules, vec![open]);
+    assert!(
+        matches!(&starts[1], Err(CatalogError::StorageRules(text)) if text.contains("reads/k.txt")),
+        "{starts:?}"
+    );
     Ok(())
 }
