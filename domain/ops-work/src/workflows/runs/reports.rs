@@ -26,9 +26,10 @@ use ulid::Ulid;
 
 use super::admit::PinnedInput;
 use super::control::pins_of;
-use super::data::ObjectAccessOperation;
+use super::data::{ObjectAccessOperation, Target};
 use super::events::{run_json, time_text};
 use super::log::{LineageLogOperation, LoadLogOperation, pages_answer};
+use super::remote::{FindPartOperation, PartAnswer};
 use super::run::{replay_chunks, workflow_answer, workflow_call};
 use super::{RunAccessOperation, RunTasksOperation, access_of, tasks_answer};
 use crate::workflows::versions::{GetVersionOperation, VersionView};
@@ -684,6 +685,8 @@ enum ChangesStep {
     Report(Box<WorkflowRunRecord>),
     Version(Box<Found>),
     Input(Box<Found>, PinnedInput),
+    /// Whether another node keeps the input, and its current version there.
+    Part(Box<Found>, PinnedInput),
     Head(Box<Found>, PinnedInput),
 }
 
@@ -806,13 +809,16 @@ impl Operation for RunChangesOperation {
             }
             ChangesStep::Input(found, pin) => match result.child::<BucketInfo, CatalogError>()? {
                 Ok(_) => {
-                    let head = HeadObjectOperation::new(HeadObjectInput {
+                    let target = Target {
                         bucket: pin.bucket.clone(),
                         key: pin.key.clone(),
-                        version_id: None,
-                    });
-                    self.step = ChangesStep::Head(found, pin);
-                    Ok(Next::Call(IoCall::child(head)))
+                        version: None,
+                        owned: false,
+                        node: None,
+                    };
+                    self.step = ChangesStep::Part(found, pin);
+                    let find = FindPartOperation::new(self.auth.clone(), self.node_id, target);
+                    Ok(Next::Call(IoCall::child(find)))
                 }
                 Err(CatalogError::NotFound | CatalogError::Forbidden) => {
                     let mut found = found;
@@ -823,6 +829,30 @@ impl Operation for RunChangesOperation {
                 }
                 Err(error) => Err(error),
             },
+            ChangesStep::Part(mut found, pin) => {
+                let (current, summary) = match result.child::<PartAnswer, CatalogError>()? {
+                    Ok(PartAnswer::Here) => {
+                        let head = HeadObjectOperation::new(HeadObjectInput {
+                            bucket: pin.bucket.clone(),
+                            key: pin.key.clone(),
+                            version_id: None,
+                        });
+                        self.step = ChangesStep::Head(found, pin);
+                        return Ok(Next::Call(IoCall::child(head)));
+                    }
+                    Ok(PartAnswer::There(_, there)) => {
+                        (there.version, "the input has a newer version")
+                    }
+                    Ok(PartAnswer::Missing) => (None, "the input was deleted"),
+                    // That node did not tell, so the input is left out like one of another node.
+                    Ok(_) | Err(CatalogError::Unavailable(_)) => return self.next_input(found),
+                    Err(error) => return Err(error),
+                };
+                if current != Some(pin.version_id) {
+                    found.changes.push(input_change(&pin, current, summary));
+                }
+                self.next_input(found)
+            }
             ChangesStep::Head(mut found, pin) => {
                 match result.child::<HeadObjectResult, HeadObjectError>()? {
                     Ok(head) => {
