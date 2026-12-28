@@ -39,6 +39,8 @@ use aruna_core::structs::storage::replication_queue::{
     ReplicateScopeInput, ReplicateScopeTarget, ReplicationMode,
 };
 use aruna_core::structs::storage::routing::{NodeRouting, RoutingSnapshot};
+use aruna_core::types::GroupId;
+use aruna_core::user::id::UserId;
 use tracing::debug;
 use ulid::Ulid;
 
@@ -156,19 +158,8 @@ impl Operation for CaptureOutputsOperation {
             return self.resolve_next();
         };
         let run = &self.scope.run;
-        let info = BucketInfo {
-            group_id: run.group_id,
-            created_at: SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms),
-            created_by: run.user_id,
-            cors_configuration: None,
-            storage_routing: Vec::new(),
-            placement_policies: Vec::new(),
-            placement_policy_generation: 0,
-            compression: Compression::Off,
-            distribution: None,
-        };
-        let create = CreateBucketOperation::new(bucket, info);
-        self.call(CaptureStep::Area, IoCall::child(create))
+        let create = create_area(&bucket, run.group_id, run.user_id, self.now_ms);
+        self.call(CaptureStep::Area, create)
     }
 
     fn next(&mut self, result: IoResult) -> CaptureNext {
@@ -1006,6 +997,27 @@ enum PutStep {
     DeleteCopy,
     DeleteStage,
     Announce,
+}
+
+/// Creates the run area bucket of a group on this node.
+pub(crate) fn create_area(
+    bucket: &str,
+    group_id: GroupId,
+    created_by: UserId,
+    now_ms: u64,
+) -> IoCall {
+    let info = BucketInfo {
+        group_id,
+        created_at: SystemTime::UNIX_EPOCH + Duration::from_millis(now_ms),
+        created_by,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Compression::Off,
+        distribution: None,
+    };
+    IoCall::child(CreateBucketOperation::new(bucket.to_owned(), info))
 }
 
 /// How many of the first `selections` one output record can name. The version, size and digest of

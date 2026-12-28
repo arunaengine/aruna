@@ -52,7 +52,8 @@ use aruna_core::heartbeat::{HeartbeatEffect, HeartbeatEvent, MAX_HEARTBEAT_AGE};
 use aruna_core::id::NodeId;
 use aruna_core::job_request::{SubmissionScope, SubmitJobError, SubmitJobResult};
 use aruna_core::keyspaces::{
-    BUCKET_ENCRYPTION_KEYSPACE, RUN_LOG_KEYSPACE, WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
+    BUCKET_ENCRYPTION_KEYSPACE, RUN_LOG_KEYSPACE, S3_BUCKET_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
+    WORKFLOW_TASK_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::family::{
@@ -127,6 +128,8 @@ pub struct RunTaskOperation {
     written: Vec<PlacementPolicyRef>,
     /// The inputs that lie in other nodes' parts of split buckets, as those nodes admitted them.
     parts: Vec<PrecapturedInput>,
+    /// The task files go into a split bucket, which only the node of the run can write.
+    split: bool,
     waits: u32,
     /// How often the files of the ended child could not be read.
     rereads: u32,
@@ -199,10 +202,14 @@ impl Operation for RunTaskOperation {
     fn first(&mut self) -> TaskNext {
         let key = task_key(self.run.run_id, self.task_id);
         self.step = TaskStep::Stored;
-        Ok(Next::Call(IoCall::Read(vec![
+        let mut reads = vec![
             (WORKFLOW_TASK_KEYSPACE, key),
             (WORKFLOW_RUN_KEYSPACE, run_key(self.run.run_id)),
-        ])))
+        ];
+        let own = self.run.task_bucket.is_some();
+        let output = self.run.output.as_ref().filter(|_| !own);
+        reads.extend(output.map(|output| (S3_BUCKET_KEYSPACE, output.bucket.as_bytes().into())));
+        Ok(Next::Call(IoCall::Read(reads)))
     }
 
     fn next(&mut self, result: IoResult) -> TaskNext {
@@ -216,6 +223,9 @@ impl Operation for RunTaskOperation {
                 if let Some(run) = rows.next().flatten() {
                     self.run.storage_rules = WorkflowRunRecord::from_bytes(&run)?.storage_rules;
                 }
+                let output = rows.next().flatten();
+                let output = output.map(|row| BucketInfo::from_bytes(&row)).transpose()?;
+                self.split = output.is_some_and(|output| output.distribution.is_some());
                 // A stored row belongs to the current start: adopt its child or keep its job name.
                 if let Some(task) = stored
                     && task.attempt == self.request.attempt
@@ -412,6 +422,7 @@ impl RunTaskOperation {
             scope,
             placed: None,
             key_origin: None,
+            split: false,
             prior_times: None,
             written: Vec::new(),
             parts: Vec::new(),
@@ -773,10 +784,13 @@ impl RunTaskOperation {
     }
 
     fn submit(&mut self) -> TaskNext {
-        let spec = match task_spec(&self.run, &self.request, &self.task_key) {
+        let mut spec = match task_spec(&self.run, &self.request, &self.task_key) {
             Ok(spec) => spec,
             Err(error) => return self.refuse(error.to_string(), false),
         };
+        if self.split {
+            spec.target_node_id = Some(self.run.node_id);
+        }
         if self.run.path_restrictions.is_some() {
             let local = self.run.node_id;
             let area = area_of(&self.run);

@@ -2011,6 +2011,7 @@ fn keeps_normal_run() {
         Ok(Next::Call(IoCall::Read(vec![
             (WORKFLOW_TASK_KEYSPACE, task_key(run.run_id, 7)),
             (WORKFLOW_RUN_KEYSPACE, run_key(run.run_id)),
+            (S3_BUCKET_KEYSPACE, b"results".to_vec().into()),
         ])))
     );
     let lookup = task.next(IoResult::Values(vec![None]));
@@ -2897,4 +2898,36 @@ fn cleans_wdl_command() {
     let stored = task_record(&run, &direct_req, "k3", RunState::Queued);
     assert_eq!(stored.command, vec!["bash", "-c", runner]);
     assert!(!stored.command.iter().any(|arg| arg.contains("/@uwe@/")));
+}
+
+// Task files below the output lie in the output bucket. When that one is split, no other node can
+// write them, so the tasks run on the node of the run; with a plain bucket or one of their own they
+// run anywhere.
+#[test]
+fn split_output_pins() {
+    use aruna_ops_data::distribution::test_record::{binding, record};
+
+    for (own, split, pinned) in [
+        (false, true, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
+        let mut run = sample_run();
+        run.task_bucket = own.then(|| "runs-own".to_owned());
+        let mut bucket = aruna_test_harness::s3::bucket_info(run.group_id, run.created_by);
+        bucket.distribution = split.then(|| binding(&record(true).0, 1, 5));
+        let mut task = RunTaskOperation::new(run.clone(), ingress(), Box::new(start_task()));
+        let Ok(Next::Call(IoCall::Read(reads))) = task.first() else {
+            panic!("the task reads its rows");
+        };
+        assert_eq!(reads.len(), if own { 2 } else { 3 });
+        let mut rows = vec![None, None];
+        rows.extend((!own).then(|| Some(bucket.to_bytes().unwrap().into())));
+        task.next(IoResult::Values(rows)).unwrap();
+        task.request.staged_files.clear();
+        task.request.direct_inputs.clear();
+        let call = format!("{:?}", task.submit().unwrap());
+        let target = format!("target_node_id: Some({:?})", run.node_id);
+        assert_eq!(call.contains(&target), pinned, "{own} {split}: {call}");
+    }
 }
