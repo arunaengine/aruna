@@ -14,9 +14,9 @@ use ulid::Ulid;
 
 use super::route_query::RouteOperation;
 use super::route_query::{
-    Bound, Decide, Interval, coordinator_of, copied_interval, fence_row, held_view, interval,
-    listed_interval, listed_tags, new_tag, range_coordinated, range_holders, range_kept,
-    range_readers, read_route, record_read, upload_held, write_route,
+    Bound, Decide, Interval, active_coordinator, coordinator_of, copied_interval, fence_row,
+    held_view, interval, listed_interval, listed_tags, new_tag, range_coordinated, range_holders,
+    range_kept, range_readers, read_route, record_read, upload_held, write_route,
 };
 use crate::distribution::guard::authority_reads;
 
@@ -98,6 +98,15 @@ pub fn read_coordinator(
     key: &str,
 ) -> BoundQuestion<String, Option<(Ulid, NodeId)>> {
     of_authority(binding, key.to_string(), coordinator_of)
+}
+
+/// As [`read_coordinator`], once every member is admitted: until then the node may still have
+/// another bucket of this name.
+pub fn current_coordinator(
+    binding: &DistributionBinding,
+    key: &str,
+) -> BoundQuestion<String, Option<(Ulid, NodeId)>> {
+    of_authority(binding, key.to_string(), active_coordinator)
 }
 
 /// Names a new upload of `key` by the range and epoch this member coordinates it under.

@@ -51,12 +51,16 @@ use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::realm::mutate_placement::node_kind;
+use aruna_workflow_contract::ContractError;
 use byteview::ByteView;
 use serde_json::Value;
 use ulid::Ulid;
 
-use super::data::{ObjectAccessOperation, address_on, known_part, whole_folder};
-use super::rules::{RESUMED_FILE, StartRulesOperation, bucket_name, rules_answer};
+use super::data::{
+    ObjectAccessOperation, Target, address_of, address_on, known_part, whole_folder,
+};
+use super::remote::{FindPartOperation, PartAnswer};
+use super::rules::{Carrier, RESUMED_FILE, StartRulesOperation, bucket_name, rules_answer};
 use super::run::merge_run_inputs;
 use super::{RunChange, change_call, changed, events};
 use crate::jobs::lifecycle::remote_inputs::{RemoteInputsOperation, ResolveCaller};
@@ -189,6 +193,12 @@ pub struct StartRunOperation {
     applet: Option<AppletOrigin>,
     bad_address: Option<String>,
     pending: Vec<PinnedInput>,
+    /// The files that the values name, but for the pinned ones.
+    refs: Vec<FileRef>,
+    /// The asked files of split buckets, and the storage rules of those on other nodes.
+    parts: Vec<PinnedInput>,
+    part_rules: Vec<Carrier>,
+    protected: bool,
     value_heads: Vec<(String, String)>,
     value_dirs: Vec<(String, String)>,
     value_versions: BTreeMap<(String, String), Ulid>,
@@ -214,11 +224,23 @@ type AdmitNext = Result<Next<AdmittedRun>, CatalogError>;
 impl StartRunOperation {
     pub fn new(auth: &AuthContext, node: (NodeId, RealmId), request: RunRequest) -> Self {
         let mut pending = request.inputs.clone();
+        // A pin replaces the address of its input, which the run then never reads. Inputs that do
+        // not fit the values are refused once the start is checked.
+        let (values, inputs) = (request.values.to_string(), &request.inputs_json);
+        let merged = merge_run_inputs(node.0, &values, inputs.as_deref());
         let mut refs = Vec::new();
-        let bad_address = value_refs(&request.values, &mut refs).err();
+        let named = merged.as_ref().unwrap_or(&request.values);
+        let bad_address = value_refs(named, &mut refs).err();
+        refs.retain(|(bucket, key, version, holder)| {
+            let holder = holder.unwrap_or(node.0);
+            !pending.iter().any(|pin| {
+                let pinned = (&pin.bucket, &pin.key, Some(pin.version_id));
+                pinned == (bucket, key, *version) && pin.source_node_id.unwrap_or(node.0) == holder
+            })
+        });
         let mut value_heads = Vec::new();
         let mut value_dirs = Vec::new();
-        for (bucket, key, version, source_node_id) in refs {
+        for (bucket, key, version, source_node_id) in refs.clone() {
             if version.is_none() && source_node_id.is_none_or(|n| n == node.0) {
                 if key.is_empty() || key.ends_with('/') {
                     if !value_dirs.iter().any(|(b, k)| b == &bucket && k == &key) {
@@ -244,6 +266,10 @@ impl StartRunOperation {
             node,
             disabled_features: BTreeSet::new(),
             pending,
+            refs,
+            parts: Vec::new(),
+            part_rules: Vec::new(),
+            protected: false,
             value_heads,
             value_dirs,
             value_versions: BTreeMap::new(),
@@ -457,10 +483,14 @@ impl Operation for StartRunOperation {
             }
             AdmitStep::Key(view) => self.find_key(view, result),
             AdmitStep::Existing { view, digest } => self.repeat_key(view, digest, result),
-            AdmitStep::Inputs(view) => {
-                require_bucket(result, "a pinned input's bucket does not exist")?;
+            AdmitStep::Inputs(view, input) => {
+                let info = require_bucket(result, "a pinned input's bucket does not exist")?;
+                if info.distribution.is_some() && !self.parts.contains(&input) {
+                    self.parts.push(input);
+                }
                 self.next_input(*view)
             }
+            AdmitStep::Part(view, input) => self.part_found(view, input, result),
             AdmitStep::Head { view, bucket, key } => self.pin_head(view, bucket, key, result),
             AdmitStep::DirVersion {
                 view,
@@ -475,10 +505,12 @@ impl Operation for StartRunOperation {
                     true => scan.prefix.as_str(),
                     false => scan.prefix.trim_end_matches('/'),
                 };
+                // Its node was asked before, unless the run may not ask it.
+                let missing = !scan.folder && self.reads_parts();
                 let route = result
                     .child::<DistributionView, GuardError>()?
-                    .and_then(|split| known_part(&split, member, name, (true, true)));
-                whole_folder(route, &format!("{}/{name}", scan.bucket))?;
+                    .and_then(|split| known_part(&split, member, name, (!missing, true)));
+                whole_folder(route, &format!("{}/{name}", scan.bucket), missing)?;
                 self.list_dir(*view, *scan)
             }
             AdmitStep::DirList { view, scan } => self.queue_listed(view, *scan, result),
@@ -503,8 +535,8 @@ impl Operation for StartRunOperation {
                 self.encryption(*view)
             }
             AdmitStep::Encryption(view) => {
-                let protected = self.protection(result)?;
-                self.read_config(view, protected)
+                self.protected = self.protection(result)?;
+                self.next_part(*view)
             }
             AdmitStep::Config { view, protected } => self.check_node(view, protected, result),
             AdmitStep::Remote {
@@ -559,6 +591,7 @@ impl Operation for StartRunOperation {
             error,
             CatalogError::NotFound
                 | CatalogError::Forbidden
+                | CatalogError::Refused(_)
                 | CatalogError::FeatureOff(..)
                 | CatalogError::Invalid(_)
                 | CatalogError::Unsupported(_)
@@ -710,10 +743,73 @@ impl StartRunOperation {
             )
             .for_tool(self.tool.clone())
             .at_version(input.version_id);
-            self.step = AdmitStep::Inputs(Box::new(view));
+            self.step = AdmitStep::Inputs(Box::new(view), input);
             return Ok(Next::Call(IoCall::child(access)));
         }
+        self.check_output(view)
+    }
+
+    /// Whether the run reads named files in the parts of other nodes, as its record will say.
+    fn reads_parts(&self) -> bool {
+        let limited = self.auth.path_restrictions.is_some() || self.applet.is_some();
+        !limited && self.automation.is_none() && !self.protected
+    }
+
+    /// Asks the node that coordinates the next named file for its exact version and rules. This
+    /// comes once it is known whether the run is protected.
+    fn next_part(&mut self, view: VersionView) -> AdmitNext {
+        while let Some(input) = self.parts.pop().filter(|_| self.reads_parts()) {
+            let (bucket, key) = (&input.bucket, &input.key);
+            if key.is_empty() || key.ends_with('/') || self.is_retained(bucket, key) {
+                continue;
+            }
+            let target = Target {
+                bucket: bucket.clone(),
+                key: key.clone(),
+                version: (!input.version_id.is_nil()).then_some(input.version_id),
+                owned: false,
+                node: None,
+            };
+            let find = FindPartOperation::new(self.auth.clone(), self.node.0, target).described();
+            self.step = AdmitStep::Part(Box::new(view), input);
+            return Ok(Next::Call(IoCall::child(find)));
+        }
         self.next_head(view)
+    }
+
+    fn part_found(
+        &mut self,
+        view: Box<VersionView>,
+        input: PinnedInput,
+        result: IoResult,
+    ) -> AdmitNext {
+        let name = (input.bucket, input.key);
+        match result.child::<PartAnswer, CatalogError>()?? {
+            PartAnswer::Here | PartAnswer::There(..) => return self.next_part(*view),
+            // The name may still be one of a folder.
+            PartAnswer::Missing => self.value_dirs.push(name.clone()),
+            PartAnswer::Described(file) => {
+                let carrier = format!("the file {}", address_of(&name.0, &name.1, None));
+                self.part_rules.push((carrier, file.policies));
+                if input.version_id.is_nil() {
+                    self.value_versions.insert(name.clone(), file.version_id);
+                }
+            }
+            PartAnswer::Ruled(error) => return Err(error),
+            PartAnswer::Refused(ContractError::Internal { message }) => {
+                return Err(CatalogError::Unavailable(message));
+            }
+            // The same text for each reason, so it does not tell whether the file is there.
+            PartAnswer::Refused(ContractError::Denied { message }) => {
+                return Err(CatalogError::Refused(format!(
+                    "{}/{}: {message}",
+                    name.0, name.1
+                )));
+            }
+            PartAnswer::Refused(_) => return Err(CatalogError::Forbidden),
+        }
+        self.value_heads.retain(|head| *head != name);
+        self.next_part(*view)
     }
 
     /// Resolves head versions of local unversioned file parameters so cross-node resumes keep
@@ -838,7 +934,8 @@ impl StartRunOperation {
             };
             return Ok(Next::Call(IoCall::child(access)));
         }
-        self.check_output(view)
+        let protected = self.protected;
+        self.read_config(Box::new(view), protected)
     }
 
     /// Whether a resumed or repeated run holds the address, or a folder it lies in, as the earlier
@@ -1107,15 +1204,13 @@ impl StartRunOperation {
     /// Reads whether local input buckets (from pins and `values`) and the output bucket encrypt.
     fn encryption(&mut self, view: VersionView) -> AdmitNext {
         let local = self.node.0;
-        let mut refs = Vec::new();
-        value_refs(&self.request.values, &mut refs).map_err(CatalogError::Invalid)?;
         let mut buckets: Vec<String> = (self.request.inputs.iter())
             .filter(|input| input.source_node_id.is_none_or(|node| node == local))
             .map(|input| input.bucket.clone())
             .chain(
-                refs.into_iter()
+                (self.refs.iter())
                     .filter(|(_, _, _, node)| node.is_none_or(|n| n == local))
-                    .map(|(bucket, _, _, _)| bucket),
+                    .map(|(bucket, _, _, _)| bucket.clone()),
             )
             .collect();
         buckets.sort_unstable();
@@ -1338,6 +1433,7 @@ impl StartRunOperation {
         let local = self.node.0;
         let earlier = self.lineage.storage_rules.clone();
         let mut carriers = vec![(RESUMED_FILE.to_owned(), earlier)];
+        carriers.append(&mut self.part_rules);
         let mut files = Vec::new();
         for (node, file) in self.taken_files()? {
             let captured = (self.captured.iter()).find(|entry| {
@@ -1411,9 +1507,7 @@ impl StartRunOperation {
         let local = self.node.0;
         let now_secs = self.now_ms / 1000;
         let mut pins = self.request.inputs.clone();
-        let mut refs = Vec::new();
-        value_refs(&self.request.values, &mut refs).map_err(CatalogError::Invalid)?;
-        for (bucket, key, version, source_node_id) in refs {
+        for (bucket, key, version, source_node_id) in self.refs.clone() {
             if let Some(version_id) = version {
                 pins.push(PinnedInput {
                     name: String::new(),
@@ -1599,7 +1693,8 @@ enum AdmitStep {
         view: Box<VersionView>,
         digest: [u8; 32],
     },
-    Inputs(Box<VersionView>),
+    Inputs(Box<VersionView>, PinnedInput),
+    Part(Box<VersionView>, PinnedInput),
     Head {
         view: Box<VersionView>,
         bucket: String,
@@ -1660,12 +1755,12 @@ enum AdmitStep {
     Rollback(CatalogError),
 }
 
+/// Bucket, key, version and node of a file that a value names.
+type FileRef = (String, String, Option<Ulid>, Option<NodeId>);
+
 /// Extracts `aruna://` and `s3://` addresses from workflow values so access, encryption, and
 /// remote capture checks cover file-valued parameters under every scheme the coordinator serves.
-fn value_refs(
-    value: &Value,
-    out: &mut Vec<(String, String, Option<Ulid>, Option<NodeId>)>,
-) -> Result<(), String> {
+fn value_refs(value: &Value, out: &mut Vec<FileRef>) -> Result<(), String> {
     match value {
         Value::String(text) if text.starts_with("aruna://") || text.starts_with("s3://") => {
             let parsed = super::data::parse_value(text).map_err(|error| error.to_string())?;

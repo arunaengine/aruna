@@ -462,7 +462,7 @@ impl CommitBundleOperation {
 pub(crate) fn map_catalog(error: CatalogError) -> AutomationError {
     match error {
         CatalogError::NotFound => AutomationError::NotFound,
-        CatalogError::Forbidden => AutomationError::Forbidden,
+        CatalogError::Forbidden | CatalogError::Refused(_) => AutomationError::Forbidden,
         CatalogError::FeatureOff(feature, resolved) => {
             AutomationError::FeatureOff(feature, resolved)
         }

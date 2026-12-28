@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::LocationSummaryError;
+use crate::distribution::guard::GuardError;
+use crate::distribution::routing::read_coordinator;
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::{BlobEffect, Effect, StorageEffect};
 use aruna_core::events::{BlobEvent, Event};
@@ -89,6 +91,7 @@ enum SummaryState {
     Init,
     ReadRealm,
     ReadBucket,
+    ReadCoordinator,
     Snapshot,
     ReadPolicy,
     ReadHead,
@@ -127,6 +130,16 @@ impl Operation for LocationSummaryOperation {
             SummaryState::Init => self.first(),
             SummaryState::ReadRealm => self.accept_realm(result.value()?),
             SummaryState::ReadBucket => self.accept_bucket(result.value()?),
+            // Another member may take an older version for the current one, so it tells none. An
+            // answer without a group is no refusal: the part is moving, or did already.
+            SummaryState::ReadCoordinator => {
+                match result.child::<Option<(Ulid, NodeId)>, GuardError>()? {
+                    Ok(None) => self.open_snapshot(),
+                    _ => self.refuse(VersionReplicationMessage::LocationSummaryResponse(
+                        LocationSummary::absent(),
+                    )),
+                }
+            }
             SummaryState::Snapshot => {
                 self.accept_snapshot(result.child::<LocalSummary, LocationSummaryError>()?)
             }
@@ -213,6 +226,7 @@ impl LocationSummaryOperation {
             SummaryState::Init => "init",
             SummaryState::ReadRealm => "read_realm",
             SummaryState::ReadBucket => "read_bucket",
+            SummaryState::ReadCoordinator => "read_coordinator",
             SummaryState::Snapshot => "snapshot",
             SummaryState::ReadPolicy => "read_policy",
             SummaryState::ReadHead => "read_head",
@@ -351,7 +365,10 @@ impl LocationSummaryOperation {
         let Some(stream_id) = self.stream_id else {
             return Ok(Next::Done(local));
         };
-        let summary = local.summary.clone();
+        let mut summary = local.summary.clone();
+        if self.version_id.is_none() && local.delete_marker {
+            summary.version_id = None;
+        }
         let payload = VersionReplicationMessage::LocationSummaryResponse(summary).to_bytes()?;
         self.answer = Some(local);
         self.send(SummaryState::SendSummary, stream_id, payload)
@@ -360,11 +377,14 @@ impl LocationSummaryOperation {
     /// A refusal is answered rather than dropped: a caller must be able to tell
     /// a node that will not answer from one that cannot.
     fn deny(&mut self) -> Turn {
+        self.refuse(VersionReplicationMessage::LocationSummaryDenied)
+    }
+
+    fn refuse(&mut self, answer: VersionReplicationMessage) -> Turn {
         let Some(stream_id) = self.stream_id else {
             return Err(LocationSummaryError::Denied);
         };
-        let payload = VersionReplicationMessage::LocationSummaryDenied.to_bytes()?;
-        self.send(SummaryState::SendDenial, stream_id, payload)
+        self.send(SummaryState::SendDenial, stream_id, answer.to_bytes()?)
     }
 
     fn accept_sent(&mut self, event: Event) -> Turn {
@@ -430,6 +450,17 @@ impl LocationSummaryOperation {
             )
         };
         self.permission_path = Some(path);
+        // Only a peer asks here for the version that is current everywhere.
+        let current = self.peer.is_some() && self.version_id.is_none();
+        let binding = self.bucket.as_ref().and_then(|it| it.distribution.as_ref());
+        if let Some(binding) = binding.filter(|_| current) {
+            let ask = IoCall::child(read_coordinator(binding, &self.request.key));
+            return self.call(SummaryState::ReadCoordinator, ask);
+        }
+        self.open_snapshot()
+    }
+
+    fn open_snapshot(&mut self) -> Turn {
         let child = IoCall::child(self.snapshot_child());
         self.call(SummaryState::Snapshot, child)
     }

@@ -124,6 +124,11 @@ async fn silent_coordinator_unknown() {
     let bearer = ValidatedBearer::new_for_test("caller-token");
     let sizes = range_sizes(&node.state, Some(&bearer), snapshot.set_id()).await;
     assert!(sizes.unwrap().is_empty());
+    // One that has not made its bucket yet is asked again for its admission, so it is no error.
+    let absent = mock_peer(StatusCode::NOT_FOUND, "{}").await;
+    publish_api(&node.state, node_id(PEER), &absent.url).await;
+    let sizes = range_sizes(&node.state, Some(&bearer), snapshot.set_id()).await;
+    assert!(sizes.unwrap().is_empty());
 }
 
 #[tokio::test]

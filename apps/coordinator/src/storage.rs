@@ -293,8 +293,10 @@ fn details(address: &str, entry: StorageEntry) -> Details {
         .and_then(|milliseconds| {
             SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(milliseconds))
         });
+    // A task reads the version that was found here, also after the file is overwritten.
+    let version = entry.version.as_deref().unwrap_or_default();
     let direct = (!entry.directory).then(|| DirectRef {
-        url: address.to_owned(),
+        url: pin_version(address, version),
         aruna_id: entry.aruna_id.clone(),
         endpoint: entry.endpoints.first().cloned(),
         ..DirectRef::default()
@@ -631,6 +633,25 @@ mod tests {
             pin_version("aruna-staging://x/0", "v1"),
             "aruna-staging://x/0"
         );
+    }
+
+    // A task gets the version that the workflow found, not one that is written after it.
+    #[test]
+    fn reference_names_version() {
+        let found = |version: Option<&str>| {
+            let entry = StorageEntry {
+                directory: false,
+                size: 1,
+                modified_ms: None,
+                version: version.map(str::to_owned),
+                sha256: None,
+                aruna_id: None,
+                endpoints: Vec::new(),
+            };
+            details("s3://b/k", entry).direct.unwrap().url
+        };
+        assert_eq!(found(Some("v1")), "s3://b/k?version=v1");
+        assert_eq!(found(None), "s3://b/k");
     }
 
     #[test]

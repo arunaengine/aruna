@@ -79,6 +79,7 @@ fn opened_candidate_selected() {
         blake3: [1; 32],
         etag: None,
         hashes: HashMap::new(),
+        policies: Vec::new(),
     });
     let Ok(Next::Done(probed)) = probe.next(answer(opened)) else {
         panic!("expected the finished probe");

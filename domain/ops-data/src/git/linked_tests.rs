@@ -25,6 +25,7 @@ fn metadata(hashes: HashMap<String, Vec<u8>>) -> IoResult {
         blake3: [1; 32],
         etag: None,
         hashes,
+        policies: Vec::new(),
     }))
 }
 

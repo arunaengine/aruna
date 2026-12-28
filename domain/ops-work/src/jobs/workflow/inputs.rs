@@ -359,7 +359,9 @@ impl InputSourceOperation {
         let Some(captured) = self.captured() else {
             return self.fail(JobError::retryable("input is not readable"));
         };
-        let Some(blake3) = captured.content.blake3() else {
+        // Without a grant only the owning node admits the input, whoever has the same bytes.
+        let blake3 = captured.content.blake3();
+        let Some(blake3) = blake3.filter(|_| captured.grant.is_some()) else {
             return self.remote();
         };
         let paths = ResolvePathsOperation::new(blake3);

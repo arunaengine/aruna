@@ -75,6 +75,8 @@ pub enum BaoReadOutput {
         blake3: [u8; 32],
         etag: Option<String>,
         hashes: HashMap<String, Vec<u8>>,
+        /// The placement policies that the holder named for the version.
+        policies: Vec<PlacementPolicyRef>,
     },
     /// Authorization-only probe succeeded for a `LinkAccess` target; carries no digest or bytes.
     Authorized,
@@ -313,6 +315,7 @@ impl BaoReadOperation {
                 blake3,
                 etag,
                 hashes: hashes.into_iter().collect(),
+                policies: std::mem::take(&mut self.request.known_refs),
             });
             self.state = BaoReadState::CloseMetadata;
             return Ok(blob_call(BlobEffect::CloseConnection { stream_id }));
@@ -391,7 +394,7 @@ pub struct IncomingBaoOperation {
 enum IncomingBaoState {
     Init,
     ReadRealm,
-    /// A device peer waits for the account status of its owner.
+    /// The account status of the person the peer names is read.
     OwnerStatus,
     /// A logical version target is looked up in this node's member bucket of the set.
     LocateVersion,
@@ -1010,10 +1013,7 @@ impl IncomingBaoOperation {
     /// Who this serve runs as. A User peer is owner-bound: admitted as a realm member
     /// without internal trust and forced to its config-named owner, so a device cannot
     /// read as anyone else (D12). Other kinds keep the internal-trust gate.
-    fn admit_peer(
-        &mut self,
-        document: &RealmConfigDocument,
-    ) -> Result<Option<UserId>, BaoReadRefusal> {
+    fn admit_peer(&mut self, document: &RealmConfigDocument) -> Result<(), BaoReadRefusal> {
         let owner = node_kind(document, self.peer).and_then(|kind| kind.owner());
         let internal_trust = owner.is_none();
         if ensure_realm_peer(document, self.peer, self.request.realm_id, internal_trust).is_err() {
@@ -1025,7 +1025,7 @@ impl IncomingBaoOperation {
             }
             self.request.auth_context.user_id = owner;
         }
-        Ok(owner)
+        Ok(())
     }
 
     fn handle_realm(&mut self, value: Option<Value>) -> ServeTurn {
@@ -1036,22 +1036,22 @@ impl IncomingBaoOperation {
             Ok(document) => document,
             Err(_) => return self.send_refusal(BaoReadRefusal::BackendFailure),
         };
-        let owner = match self.admit_peer(&document) {
-            Ok(owner) => owner,
-            Err(refusal) => return self.send_refusal(refusal),
-        };
+        if let Err(refusal) = self.admit_peer(&document) {
+            return self.send_refusal(refusal);
+        }
         self.local_owner = node_kind(&document, self.local_node).and_then(|kind| kind.owner());
         self.peer_is_infra = document
             .sync_eligible_nodes()
             .is_ok_and(|ids| ids.contains(&self.peer));
         self.peer_placement = document.placement_entry(self.peer).cloned();
-        let Some(owner) = owner else {
+        let person = self.request.auth_context.user_id;
+        if person.is_nil() {
             return self.serve_target();
-        };
-        // A device names its owner without a credential the owner's cutoff could judge, so it
-        // reads only while the owner's account is active.
+        }
+        // A peer names a person without a credential the person's cutoff could judge, so it reads
+        // only while the account is active.
         self.state = IncomingBaoState::OwnerStatus;
-        let status = AccountDeactivatedOperation::new(&owner);
+        let status = AccountDeactivatedOperation::new(&person);
         Ok(Next::Call(IoCall::child(status)))
     }
 

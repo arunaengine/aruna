@@ -134,7 +134,9 @@ impl Operation for StartStageRun {
             }
             RunStep::Start => match result.child::<AdmittedRun, CatalogError>()? {
                 Ok(admitted) => Ok(Next::Done(admitted.record.run_id)),
-                Err(CatalogError::Forbidden) => Err(AutomationError::Forbidden),
+                Err(CatalogError::Forbidden | CatalogError::Refused(_)) => {
+                    Err(AutomationError::Forbidden)
+                }
                 Err(CatalogError::Capacity(msg)) => Err(AutomationError::Capacity(msg)),
                 Err(CatalogError::Conflict(msg) | CatalogError::StorageRules(msg)) => {
                     Err(AutomationError::Conflict(msg))

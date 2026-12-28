@@ -348,6 +348,7 @@ fn ok_meta() -> IoResult {
             blake3: [7; 32],
             etag: None,
             hashes: Default::default(),
+            policies: Vec::new(),
         },
     )))
 }
@@ -1404,4 +1405,309 @@ fn reads_far_target() {
     copy.next(linked()).unwrap();
     let asked = prepare(&mut copy);
     assert!(far(&asked), "{asked:?}");
+}
+
+fn child<T, E>(result: Result<T, E>) -> IoResult
+where
+    T: Send + std::fmt::Debug + PartialEq + 'static,
+    E: Send + std::fmt::Debug + PartialEq + 'static,
+{
+    IoResult::Child(aruna_core::calls::ChildOutcome::new(result))
+}
+
+/// The search for the node of a name that starts with "z", up to the node that coordinates it.
+fn finding(version: Option<Ulid>, describe: bool) -> (FindPartOperation, PartNext) {
+    use aruna_ops_data::distribution::test_record::{binding, record};
+
+    let mut bucket = aruna_test_harness::s3::bucket_info(Ulid::from_parts(2, 2), user());
+    bucket.distribution = Some(binding(&record(true).0, 1, 5));
+    let target = Target {
+        bucket: "data".into(),
+        key: "z.txt".into(),
+        version,
+        owned: false,
+        node: None,
+    };
+    let mut find = FindPartOperation::new(creator_auth(&base_run()), node(1), target);
+    if describe {
+        find = find.described();
+    }
+    find.first().unwrap();
+    find.next(child(Ok::<_, GetBucketError>(bucket))).unwrap();
+    let routed = find.next(there(2));
+    match version {
+        Some(_) => {
+            let copy = find.next(child(Err::<HeadObjectResult, _>(
+                HeadObjectError::NoSuchVersion,
+            )));
+            (find, copy)
+        }
+        None => (find, routed),
+    }
+}
+
+fn there(seed: u8) -> IoResult {
+    child(Ok::<_, GuardError>(Some((Ulid::nil(), node(seed)))))
+}
+
+// An exact version needs only the node. The current one is asked there, and a refusal is asked
+// again once at the node that coordinates the name by then.
+#[test]
+fn finds_coordinating_node() {
+    let version = Some(Ulid::from_parts(3, 1));
+    let (_, exact) = finding(version, false);
+    let Ok(Next::Done(PartAnswer::There(holder, target))) = exact else {
+        panic!("{exact:?}");
+    };
+    assert_eq!(
+        (holder, target.node, target.version),
+        (node(2), Some(node(2)), version)
+    );
+
+    let told = |version_id| LocationSummary {
+        version_id,
+        group_id: Some(Ulid::from_parts(2, 2)),
+        ..LocationSummary::absent()
+    };
+    let (mut gone, asked) = finding(None, false);
+    assert!(matches!(asked, Ok(Next::Call(IoCall::Child(_)))));
+    let missing = gone.next(child(Ok::<_, LocationSummaryError>(told(None))));
+    assert_eq!(missing, Ok(Next::Done(PartAnswer::Missing)));
+
+    let denied = || child(Err::<LocationSummary, _>(LocationSummaryError::Denied));
+    let (mut moved, _) = finding(None, false);
+    assert!(matches!(moved.next(denied()), Ok(Next::Call(_))));
+    moved.next(there(4)).unwrap();
+    let found = moved.next(child(Ok::<_, LocationSummaryError>(told(version))));
+    assert!(matches!(found, Ok(Next::Done(PartAnswer::There(holder, _))) if holder == node(4)));
+
+    let (mut refused, _) = finding(None, false);
+    refused.next(denied()).unwrap();
+    refused.next(there(2)).unwrap();
+    let Ok(Next::Done(PartAnswer::Refused(error))) = refused.next(denied()) else {
+        panic!("a second refusal stands");
+    };
+    assert!(
+        error.to_string().contains("moving to another node"),
+        "{error}"
+    );
+}
+
+// As over S3: a silent node leaves the current version to a complete copy here, and an exact one is
+// read from here at once. A node that does not coordinate the name any more is no refusal.
+#[test]
+fn copy_stands_in() {
+    use aruna_core::structs::storage::distribution::route::ReadRoute;
+
+    for (kept, here) in [
+        (ReadRoute::Local { catching_up: false }, true),
+        (ReadRoute::Local { catching_up: true }, false),
+        (
+            ReadRoute::Holder {
+                range_id: Ulid::nil(),
+                node_id: node(2),
+            },
+            false,
+        ),
+    ] {
+        let (mut find, _) = finding(None, false);
+        let silent = child(Err::<LocationSummary, _>(LocationSummaryError::PeerDenied));
+        assert!(matches!(find.next(silent), Ok(Next::Call(_))));
+        match find.next(child(Ok::<_, GuardError>(kept))) {
+            Ok(Next::Done(PartAnswer::Here)) => assert!(here),
+            Ok(Next::Done(PartAnswer::Refused(error))) => {
+                assert!(
+                    !here && error.to_string().contains("does not answer"),
+                    "{error}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    let untold = || child(Ok::<_, LocationSummaryError>(LocationSummary::absent()));
+    let (mut moving, _) = finding(None, false);
+    moving.next(untold()).unwrap();
+    moving.next(there(2)).unwrap();
+    let Ok(Next::Done(PartAnswer::Refused(error))) = moving.next(untold()) else {
+        panic!("a moving part is no missing file");
+    };
+    let later = matches!(&error, ContractError::Internal { message }
+        if message.contains("is moving to another node; try again later"));
+    assert!(later, "{error:?}");
+}
+
+// A copy here may still have a file that the coordinating node has no more. The file is missing.
+#[test]
+fn deleted_file_missing() {
+    use super::super::data::ReadDataOperation;
+    use aruna_core::structs::storage::distribution::snapshot::DistributionView;
+    use aruna_ops_data::distribution::test_record::{binding, replicated};
+    use aruna_ops_data::s3::object::list::{ListBucketError, ListBucketResult};
+
+    let (snapshot, bytes) = replicated(true, 1);
+    let mut bucket = aruna_test_harness::s3::bucket_info(Ulid::from_parts(2, 2), user());
+    bucket.distribution = Some(binding(&snapshot, 1, 5));
+    let address = "s3://data/z.txt".to_owned();
+    let missing = |call| {
+        let mut read = ReadDataOperation::new(base_run(), node(1), call);
+        read.first().unwrap();
+        read.next(child(Ok::<_, CatalogError>(bucket.clone())))
+            .unwrap();
+        read.next(child(Ok::<_, CatalogError>(PartAnswer::Missing)))
+            .unwrap();
+        let next = read.next(IoResult::Values(vec![None])).unwrap();
+        (read, next)
+    };
+    let (mut stat, _) = missing(DataCall::Stat {
+        address: address.clone(),
+    });
+    let view = DistributionView::from_bytes(&bytes).unwrap();
+    stat.next(child(Ok::<_, GuardError>(view))).unwrap();
+    let listed = ListBucketResult {
+        objects: Vec::new(),
+        common_prefixes: Vec::new(),
+        continuation_token: None,
+    };
+    let told = stat.next(child(Ok::<_, ListBucketError>(listed)));
+    assert_eq!(
+        told,
+        Ok(Next::Done(HostRpcResult::StorageStat { entry: None }))
+    );
+    let (_, read) = missing(DataCall::Download { address, offset: 0 });
+    let gone = matches!(
+        read,
+        Next::Done(HostRpcResult::Failed(ContractError::NotFound { .. }))
+    );
+    assert!(gone, "{read:?}");
+}
+
+// A run holds the storage rules of a file of another node before it learns anything about it, so
+// they choose the saved results that its tasks may take.
+#[test]
+fn stat_adds_rules() {
+    let (_, exact) = finding(Some(Ulid::from_parts(3, 1)), false);
+    let Ok(Next::Done(PartAnswer::There(holder, target))) = exact else {
+        panic!("{exact:?}");
+    };
+    let rule = aruna_core::structs::placement::policy::PlacementPolicyRef {
+        policy_id: Ulid::from_parts(5, 5),
+        digest: [5; 32],
+    };
+    let stat = DataCall::Stat {
+        address: "s3://data/z.txt".into(),
+    };
+    let governed = BaoReadOutput::Metadata {
+        size: 4,
+        blake3: [7; 32],
+        etag: None,
+        hashes: Default::default(),
+        policies: vec![rule],
+    };
+    let mut read = RemoteReadOperation::new(base_run(), target, holder, stat);
+    read.first().unwrap();
+    let adding = read.next(child(Ok::<_, BaoReadError>(governed)));
+    assert!(
+        matches!(adding, Ok(Next::Call(IoCall::Child(_)))),
+        "{adding:?}"
+    );
+    let told = read.next(child(Ok::<_, CatalogError>(vec![rule])));
+    assert!(matches!(
+        told,
+        Ok(Next::Done(HostRpcResult::StorageStat { entry: Some(entry) })) if entry.size == 4
+    ));
+}
+
+// A file that its node no longer has may only be moving, so it is an error and not a missing file.
+// One without a verified checksum would be copied to where others can read it.
+#[test]
+fn moved_file_fails() {
+    use super::super::data::ReadDataOperation;
+
+    let answered = |answer: HostRpcResult| {
+        use aruna_ops_data::distribution::test_record::{binding, record};
+        let mut bucket = aruna_test_harness::s3::bucket_info(Ulid::from_parts(2, 2), user());
+        bucket.distribution = Some(binding(&record(true).0, 1, 5));
+        let address = format!("s3://data/z.txt?version={}", Ulid::from_parts(3, 1));
+        let mut read = ReadDataOperation::new(base_run(), node(1), DataCall::Stat { address });
+        read.first().unwrap();
+        read.next(child(Ok::<_, CatalogError>(bucket))).unwrap();
+        let (_, exact) = finding(Some(Ulid::from_parts(3, 1)), false);
+        let Ok(Next::Done(found)) = exact else {
+            panic!("{exact:?}");
+        };
+        read.next(child(Ok::<_, CatalogError>(found))).unwrap();
+        read.next(child(Ok::<_, CatalogError>(answer))).unwrap()
+    };
+    let message = "gone".to_string();
+    let gone = answered(HostRpcResult::Failed(ContractError::NotFound { message }));
+    assert!(matches!(
+        gone,
+        Next::Done(HostRpcResult::Failed(ContractError::Internal { .. }))
+    ));
+    for (sha256, passed) in [(None, false), (Some("aa".to_string()), true)] {
+        let entry = Some(StorageEntry {
+            sha256,
+            directory: false,
+            ..super::super::data::folder_entry()
+        });
+        let told = answered(HostRpcResult::StorageStat { entry });
+        let refused = matches!(told, Next::Done(HostRpcResult::Failed(_)));
+        assert_eq!(refused, !passed, "{told:?}");
+    }
+}
+
+// A task input takes over the storage rules of the file and has no grant. A rule that forbids the
+// node of the run is named, and a file that is gone is not taken as missing.
+#[test]
+fn describes_task_input() {
+    let version = Ulid::from_parts(3, 1);
+    let rule = aruna_core::structs::placement::policy::PlacementPolicyRef {
+        policy_id: Ulid::from_parts(5, 5),
+        digest: [5; 32],
+    };
+    let told = |answer: Result<BaoReadOutput, BaoReadError>| {
+        let (mut find, asked) = finding(Some(version), true);
+        assert!(matches!(asked, Ok(Next::Call(IoCall::Child(_)))));
+        find.next(child(answer))
+    };
+    let governed = told(Ok(BaoReadOutput::Metadata {
+        size: 4,
+        blake3: [7; 32],
+        etag: None,
+        hashes: Default::default(),
+        policies: vec![rule],
+    }));
+    let Ok(Next::Done(PartAnswer::Described(captured))) = governed else {
+        panic!("{governed:?}");
+    };
+    assert_eq!(captured.policies, vec![rule]);
+    assert_eq!(
+        (captured.source_node_id, captured.version_id),
+        (node(2), version)
+    );
+    assert_eq!(captured.source_group_id, Ulid::from_parts(2, 2));
+    assert!(captured.grant.is_none());
+
+    let policy_ids = vec![rule.policy_id];
+    let ruled = told(Err(BaoReadError::PolicyDenied { policy_ids }));
+    let Ok(Next::Done(PartAnswer::Ruled(CatalogError::StorageRules(forbidden)))) = ruled else {
+        panic!("{ruled:?}");
+    };
+    assert!(
+        forbidden.contains("which does not allow node"),
+        "{forbidden}"
+    );
+    assert!(
+        forbidden.contains(&rule.policy_id.to_string()),
+        "{forbidden}"
+    );
+    let gone = told(Err(BaoReadError::Refused(BaoReadRefusal::NotFound)));
+    let kept = matches!(
+        gone,
+        Ok(Next::Done(PartAnswer::Refused(
+            ContractError::Internal { .. }
+        )))
+    );
+    assert!(kept, "{gone:?}");
 }

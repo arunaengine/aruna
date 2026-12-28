@@ -476,6 +476,11 @@ fn exact_probe_hash() {
     let mut request = read_request(remote_node, hash);
     request.expected_blake3 = None;
     request.metadata_only = true;
+    let rule = PlacementPolicyRef {
+        policy_id: Ulid::from(21u128),
+        digest: [7u8; 32],
+    };
+    request.known_refs = vec![rule];
     let mut operation = BaoReadOperation::new(remote_node, request);
 
     let _ = operation.first();
@@ -505,6 +510,7 @@ fn exact_probe_hash() {
             blake3: hash,
             etag: Some("etag-1".to_string()),
             hashes: HashMap::from([("md5".to_string(), vec![3u8; 16])]),
+            policies: vec![rule],
         })
     );
 }
@@ -872,6 +878,29 @@ fn refuses_deactivated_owner() {
         let turn = operation.next(owner_status(answer));
         assert_eq!(refusal_from(&turn), refusal);
     }
+}
+
+// A server reads for a person only while the account is active, as a device does for its owner;
+// a read without a person, as of a public file, asks for no account.
+#[test]
+fn server_needs_account() {
+    let (local_node, peer) = (node_from_seed(1), node_from_seed(2));
+    let person = UserId::new(Ulid::from(11u128), test_realm());
+    let naming = |user_id| {
+        let mut operation = device_operation(local_node, peer, user_id);
+        operation.first().unwrap();
+        let turn = operation.next(row(Some(realm_value(peer))));
+        (operation, turn)
+    };
+    let status = IoCall::child(AccountDeactivatedOperation::new(&person));
+    let (mut active, asked) = naming(person);
+    assert_eq!(asked, Ok(Next::Call(status)));
+    let turn = active.next(owner_status(Ok(false)));
+    assert!(matches!(&turn, Ok(Next::Call(IoCall::Read(_)))));
+    let turn = naming(person).0.next(owner_status(Ok(true)));
+    assert_eq!(refusal_from(&turn), BaoReadRefusal::ReadDenied);
+    let (_, turn) = naming(UserId::nil(test_realm()));
+    assert!(matches!(&turn, Ok(Next::Call(IoCall::Read(_)))));
 }
 
 #[test]

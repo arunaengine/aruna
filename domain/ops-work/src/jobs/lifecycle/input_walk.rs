@@ -24,7 +24,7 @@ use super::submission_rules::{input_reference, source_error};
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::job_request::SubmitJobError;
 use aruna_ops_data::distribution::guard::GuardError;
-use aruna_ops_data::distribution::routing::read_coordinator;
+use aruna_ops_data::distribution::routing::current_coordinator;
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
@@ -418,11 +418,13 @@ impl Operation for ExpandDirectoryOperation {
 enum HolderStep {
     Bucket,
     Coordinator,
+    /// Whether the bytes of the exact version lie here too.
+    Copy(NodeId),
 }
 
 /// Points a local input of a distributed bucket at the member that coordinates its key, so it
-/// is captured and pinned there, as an S3 read of the key is served there. A missing or
-/// unreadable bucket is refused by the capture with its own message.
+/// is captured and pinned there, as an S3 read of the key is served there. An exact version with a
+/// copy here stays here. A missing or unreadable bucket is refused by the capture.
 #[derive(Debug, PartialEq)]
 pub(super) struct RangeHolderOperation {
     input: Option<InputSelection>,
@@ -444,6 +446,13 @@ impl RangeHolderOperation {
     fn input(&self) -> Result<&InputSelection, SubmitJobError> {
         let lost = || SubmitJobError::PlacementUnavailable("the input was lost".to_string());
         self.input.as_ref().ok_or_else(lost)
+    }
+
+    fn point(&mut self, node: NodeId) -> HolderNext {
+        if let Some(input) = self.input.as_mut() {
+            input.source_node_id = Some(node);
+        }
+        self.finish()
     }
 
     fn finish(&mut self) -> HolderNext {
@@ -468,14 +477,14 @@ impl Operation for RangeHolderOperation {
     }
 
     fn next(&mut self, result: IoResult) -> HolderNext {
-        match self.step {
+        match std::mem::replace(&mut self.step, HolderStep::Bucket) {
             HolderStep::Bucket => {
                 let info = result.child::<BucketInfo, GetBucketError>()?;
                 let Some(binding) = info.ok().and_then(|info| info.distribution) else {
                     return self.finish();
                 };
                 let (_, key, _) = source_parts(self.input()?);
-                let route = read_coordinator(&binding, key);
+                let route = current_coordinator(&binding, key);
                 self.step = HolderStep::Coordinator;
                 Ok(Next::Call(IoCall::child(route)))
             }
@@ -485,11 +494,25 @@ impl Operation for RangeHolderOperation {
                     let reference = self.input().map(reference_of).unwrap_or_default();
                     SubmitJobError::PlacementUnavailable(format!("{reference}: {error}"))
                 })?;
-                if let (Some((_, node)), Some(input)) = (coordinator, self.input.as_mut()) {
-                    input.source_node_id = Some(node);
-                }
-                self.finish()
+                let Some((_, node)) = coordinator else {
+                    return self.finish();
+                };
+                let (bucket, key, version) = source_parts(self.input()?);
+                let Some(version) = version.and_then(|text| text.parse().ok()) else {
+                    return self.point(node);
+                };
+                let head = HeadObjectOperation::new(HeadObjectInput {
+                    bucket: bucket.to_string(),
+                    key: key.to_string(),
+                    version_id: Some(version),
+                });
+                self.step = HolderStep::Copy(node);
+                Ok(Next::Call(IoCall::child(head)))
             }
+            HolderStep::Copy(node) => match result.child::<HeadObjectResult, HeadObjectError>()? {
+                Ok(head) if head.location.is_some() => self.finish(),
+                _ => self.point(node),
+            },
         }
     }
 }
@@ -500,6 +523,7 @@ mod tests {
     use crate::tests::records::{captured_input, node, user};
     use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::execution::job::input::InputMode;
+    use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
     use aruna_core::structs::storage::distribution::{DistributionBinding, DistributionRevision};
     use aruna_core::structs::storage::format::Compression;
     use aruna_core::structs::storage::multipart::MultipartChecksumType;
@@ -687,7 +711,43 @@ mod tests {
         ));
     }
 
-    // A plain bucket keeps the input here; a distributed one points it at the coordinator.
+    fn version_head(location: Option<BackendLocation>) -> HeadObjectResult {
+        HeadObjectResult {
+            location,
+            metadata: Default::default(),
+            source_metadata: None,
+            last_refresh: None,
+            version_created_at: None,
+            version_id: Some(Ulid::from_parts(7, 7)),
+            resolved_version_id: None,
+            checksum_type: MultipartChecksumType::FullObject,
+            composite_hashes: Default::default(),
+            part_count: None,
+            source_policies: Vec::new(),
+            source_binding: None,
+        }
+    }
+
+    fn stored() -> BackendLocation {
+        BackendLocation {
+            backend: BackendRef::node_default(),
+            storage_class: None,
+            root: "/data".to_string(),
+            storage_bucket: String::new(),
+            backend_path: "a".to_string(),
+            ulid: Ulid::from_parts(7, 7),
+            format: Default::default(),
+            created_by: user(),
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+            staging: false,
+            partial: false,
+            blob_size: 4,
+            hashes: Default::default(),
+        }
+    }
+
+    // A plain bucket keeps the input here; a distributed one points it at the coordinator, but for
+    // an exact version whose bytes lie here.
     #[test]
     fn holder_follows_coordinator() {
         let mut plain = RangeHolderOperation::new(input("a", "a"), node(1));
@@ -703,12 +763,34 @@ mod tests {
         };
         let mut routed = RangeHolderOperation::new(input("a", "a"), node(1));
         routed.first().expect("bucket read");
-        let found = child(Ok::<_, GetBucketError>(bucket(Some(binding))));
+        let found = child(Ok::<_, GetBucketError>(bucket(Some(binding.clone()))));
         routed.next(found).expect("coordinator read");
         let route = Some((Ulid::from_parts(6, 6), node(2)));
         let Ok(Next::Done(pinned)) = routed.next(child(Ok::<_, GuardError>(route))) else {
             panic!("the coordinator answers");
         };
         assert_eq!(pinned.source_node_id, Some(node(2)));
+
+        let mut exact = input("a", "a");
+        exact.source = InputSource::S3 {
+            bucket: "b".to_string(),
+            key: "a".to_string(),
+            version_id: Some(Ulid::from_parts(7, 7).to_string()),
+        };
+        for (location, node_id) in [(None, Some(node(2))), (Some(stored()), None)] {
+            let mut copied = RangeHolderOperation::new(exact.clone(), node(1));
+            copied.first().expect("bucket read");
+            let found = child(Ok::<_, GetBucketError>(bucket(Some(binding.clone()))));
+            copied.next(found).expect("coordinator read");
+            let route = Ok::<_, GuardError>(Some((Ulid::from_parts(6, 6), node(2))));
+            copied
+                .next(child(route))
+                .expect("the version is looked up here");
+            let head = child(Ok::<_, HeadObjectError>(version_head(location)));
+            let Ok(Next::Done(kept)) = copied.next(head) else {
+                panic!("the copy is known");
+            };
+            assert_eq!(kept.source_node_id, node_id);
+        }
     }
 }

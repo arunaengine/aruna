@@ -90,18 +90,14 @@ pub fn member_need(
     Ok(need)
 }
 
-/// `sizes` with a confirmed empty size for each range no admitted member holds, since only an
-/// admission opens a range on a node.
+/// `sizes` with a confirmed empty size for each range whose coordinator is not admitted yet, since
+/// only the coordinator takes writes. A copy on an admitted member is empty until then.
 pub fn with_unopened(snapshot: &DistributionSnapshot, sizes: &[RangeSize]) -> Vec<RangeSize> {
-    let admitted = (snapshot.config.members.iter()).filter(|member| member.incarnation.is_some());
-    let opened: Vec<Ulid> = admitted
-        .flat_map(|member| snapshot.held_ranges(member.member_id))
-        .map(|range| range.range_id)
-        .collect();
     let mut sizes = sizes.to_vec();
     for range in &snapshot.config.ranges {
         let known = sizes.iter().any(|size| size.range_id == range.range_id);
-        if !known && !opened.contains(&range.range_id) {
+        let coordinator = snapshot.member(range.coordinator);
+        if !known && coordinator.is_none_or(|member| member.incarnation.is_none()) {
             sizes.push(RangeSize {
                 range_id: range.range_id,
                 ..RangeSize::default()
@@ -190,7 +186,8 @@ mod tests {
         assert_eq!(need, Err(ranges[1].range_id));
     }
 
-    /// Only a range no admitted member holds counts as confirmed empty.
+    /// A range counts as confirmed empty until its coordinator is admitted, also where an admitted
+    /// member already has a copy of it.
     #[test]
     fn unopened_ranges_empty() {
         use crate::structs::identity::realm::RealmId;
@@ -210,7 +207,7 @@ mod tests {
             (member, secret(1).public()),
             (Ulid::from_bytes([2; 16]), secret(2).public()),
         ];
-        let layout = shard_layout(root.set_id(), &nodes, &["m".to_string()], 0).unwrap();
+        let layout = shard_layout(root.set_id(), &nodes, &["m".to_string()], 1).unwrap();
         let create = DistributionRequest::Create {
             root: root.clone(),
             config: DistributionConfig {

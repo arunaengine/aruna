@@ -58,6 +58,8 @@ pub struct StageInputOperation {
     blake3: [u8; 32],
     serving: ServingNode,
     disallow_encrypted: bool,
+    /// The owning node admitted the input without a grant, so no other node is asked.
+    owner_only: bool,
     /// Holders still to try, the next one last.
     holders: Vec<NodeId>,
     /// Reads of the current holder still to try, the next one last.
@@ -83,11 +85,12 @@ impl StageInputOperation {
         };
         // Only ingress owns the bucket/key/version identity; any other holder has a
         // registered copy, asked by content hash when the version is not its own.
-        let ingress = record
+        let captured = record
             .captured_inputs
             .iter()
-            .find(|captured| captured.destination_key == input.dest_key)
-            .map(|captured| captured.source_node_id);
+            .find(|captured| captured.destination_key == input.dest_key);
+        let ingress = captured.map(|captured| captured.source_node_id);
+        let owner_only = captured.is_some_and(|captured| captured.grant.is_none());
         let disallow_encrypted = match &record.payload {
             JobPayload::Execution(spec) => spec.tags.contains_key(WORKFLOW_UNPROTECTED_TAG),
             _ => false,
@@ -95,7 +98,7 @@ impl StageInputOperation {
         Self {
             created_by: record.created_by,
             session: record.session.clone(),
-            source_node: input.source_node_id,
+            source_node: ingress.filter(|_| owner_only).or(input.source_node_id),
             ingress,
             bucket: bucket.to_string(),
             key: key.to_string(),
@@ -103,6 +106,7 @@ impl StageInputOperation {
             blake3,
             serving,
             disallow_encrypted,
+            owner_only,
             holders: Vec::new(),
             targets: Vec::new(),
             holder: None,
@@ -181,6 +185,9 @@ impl Operation for StageInputOperation {
 
     fn first(&mut self) -> StageNext {
         let (local, realm_id) = self.serving.ok_or_else(no_network)?;
+        if self.owner_only {
+            return self.holders_found(Vec::new());
+        }
         let holders = GetHoldersOperation::new(self.blake3, realm_id, local);
         Ok(Next::Call(IoCall::child(holders)))
     }
@@ -202,6 +209,12 @@ impl Operation for StageInputOperation {
                 Ok(Next::Done(StagedInput { blob, size }))
             }
             Ok(BaoReadOutput::Metadata { .. } | BaoReadOutput::Authorized) => self.next_read(),
+            Err(BaoReadError::Refused(BaoReadRefusal::ReadDenied)) if self.owner_only => {
+                Err(StageError(JobError::permanent(format!(
+                    "node {holder}, which keeps the input {}/{}, does not give it any more",
+                    self.bucket, self.key
+                ))))
+            }
             Err(error) => {
                 warn!(peer = %holder, error = %error, "Remote input read failed");
                 self.last = Some(error);
@@ -229,6 +242,9 @@ pub(crate) fn read_targets(
 /// else may still succeed from another holder later.
 pub(crate) fn stage_error(bucket: &str, key: &str, error: Option<BaoReadError>) -> JobError {
     let message = match &error {
+        Some(BaoReadError::Blob(error)) => format!(
+            "staging {bucket}/{key}: a node that keeps it does not answer, try again later: {error}"
+        ),
         Some(error) => format!("staging {bucket}/{key} failed: {error}"),
         None => format!("staging {bucket}/{key} found no usable holder"),
     };
@@ -247,10 +263,11 @@ pub(crate) fn stage_error(bucket: &str, key: &str, error: Option<BaoReadError>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::records::{REALM, node, payload, user};
+    use crate::tests::records::{REALM, captured_input, node, payload, user};
     use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::execution::job::identity::JobId;
     use aruna_core::structs::execution::job::input::JobPayload;
+    use aruna_core::structs::execution::job::local::JobErrorKind;
     use futures_util::stream;
 
     fn child<T, E>(result: Result<T, E>) -> IoResult
@@ -339,6 +356,43 @@ mod tests {
             staged.next(answer),
             Ok(Next::Done(StagedInput { size: 4, .. }))
         ));
+    }
+
+    // Without a grant only the owning node is asked, for the exact version, whatever the plan names.
+    // Its refusal ends the attempt for good, and a node that is away may answer the next one.
+    #[test]
+    fn owner_decides_alone() {
+        let staging = || {
+            let mut record = JobRecord::new(
+                JobId::from_bytes([1u8; 16]),
+                JobPayload::Execution(payload()),
+                user(),
+                node(1),
+                1,
+                1,
+                None,
+            );
+            record.captured_inputs = vec![captured_input(&input(), node(7))];
+            let serving = Some((node(1), REALM));
+            let mut staged =
+                StageInputOperation::new(&record, &input(), Ulid::nil(), [2u8; 32], serving);
+            assert!(matches!(staged.first(), Ok(Next::Call(IoCall::Child(_)))));
+            assert_eq!(staged.holder, Some(node(7)));
+            assert!(staged.holders.is_empty() && staged.targets.is_empty());
+            staged
+        };
+        let denied = BaoReadError::Refused(BaoReadRefusal::ReadDenied);
+        for (error, permanent) in [(denied, true), (BaoReadError::NotFinished, false)] {
+            let answer = child(Err::<BaoReadOutput, _>(error));
+            let Err(StageError(error)) = staging().next(answer) else {
+                panic!("no other node is asked");
+            };
+            assert_eq!(
+                error.kind == JobErrorKind::Permanent,
+                permanent,
+                "{error:?}"
+            );
+        }
     }
 
     // With every holder tried, the last failure decides how the attempt ends.

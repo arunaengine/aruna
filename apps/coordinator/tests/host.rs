@@ -405,7 +405,9 @@ impl MockNode {
                         "malformed escape in {address}"
                     ))));
                 };
-                let Some(bytes) = self.files.get(&decoded) else {
+                // Every file here has the one version that a stat tells.
+                let named = decoded.strip_suffix("?version=v1").unwrap_or(&decoded);
+                let Some(bytes) = self.files.get(&decoded).or_else(|| self.files.get(named)) else {
                     let message = format!("no file {address}");
                     return Some(HostRpcResult::Failed(ContractError::NotFound { message }));
                 };

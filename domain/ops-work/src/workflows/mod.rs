@@ -52,6 +52,9 @@ pub enum CatalogError {
     NotFound,
     #[error("permission denied")]
     Forbidden,
+    /// Another node refuses a file. The text names every reason it may have.
+    #[error("{0}")]
+    Refused(String),
     #[error("feature `{0:?}` is disabled")]
     FeatureOff(Feature, Resolved),
     #[error("{0}")]

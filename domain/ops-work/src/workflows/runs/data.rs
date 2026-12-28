@@ -58,7 +58,7 @@ use aruna_workflow_contract::{ContractError, DATA_CHUNK_BYTES, HostRpcResult};
 use bytes::Bytes;
 use ulid::Ulid;
 
-use super::remote::{self, RemoteReadOperation};
+use super::remote::{self, FindPartOperation, PartAnswer, RemoteReadOperation};
 use super::rules::{AddRulesOperation, rules_answer};
 use super::{RunChange, changed, creator_auth, start_call};
 use crate::jobs::copy::source_length;
@@ -419,11 +419,16 @@ pub(crate) fn refusal(error: CatalogError, address: &str) -> Result<ContractErro
 pub(super) fn whole_folder(
     route: Result<ReadRoute, GuardError>,
     address: &str,
+    missing: bool,
 ) -> Result<(), CatalogError> {
     match route {
         Ok(ReadRoute::Local { catching_up: false }) => Ok(()),
         Ok(ReadRoute::Local { catching_up: true }) => Err(CatalogError::Unavailable(format!(
             "This node still copies the list of {address}. Try again later."
+        ))),
+        Ok(ReadRoute::Holder { .. }) if missing => Err(CatalogError::Unsupported(format!(
+            "{address} does not exist as a file, and a run cannot read folders or patterns of \
+             other nodes yet."
         ))),
         Ok(ReadRoute::Holder { .. }) => Err(CatalogError::Unsupported(format!(
             "Files of {address} lie on other nodes. A run cannot read them yet."
@@ -478,6 +483,8 @@ pub struct ReadDataOperation {
     entries: Vec<ListEntry>,
     /// This node knows every file of the folder, as asked for a distributed bucket.
     whole: bool,
+    /// The node that coordinates the name has no file of it, so it can only be one of a folder.
+    missing: bool,
     step: Option<ReadStep>,
 }
 
@@ -498,6 +505,10 @@ enum ReadStep {
     PinEncrypt(Target, Target),
     PinHead(Target),
     Access(Target),
+    /// Who coordinates the name in a split bucket.
+    Part(Target, Box<BucketInfo>),
+    /// A read at the node that coordinates the name.
+    Elsewhere,
     Encryption(Target, Box<BucketInfo>),
     Head(Target, Box<BucketInfo>),
     Whole(Target, Box<BucketInfo>),
@@ -620,19 +631,40 @@ impl Operation for ReadDataOperation {
                 }
             }
             ReadStep::Access(target) => match bucket_answer(result) {
-                Ok(info) if !self.run.protected && !target.owned => {
-                    let key = aruna_core::types::Key::from(target.bucket.as_bytes().to_vec());
-                    self.step = Some(ReadStep::Encryption(target, Box::new(info)));
-                    Ok(Next::Call(IoCall::Read(vec![(
-                        aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE,
-                        key,
-                    )])))
-                }
+                Ok(info) if !self.run.protected && !target.owned => self.find_part(target, info),
                 Ok(info) => self.accessed(target, info),
                 Err(CatalogError::NotFound) if matches!(self.call, DataCall::Stat { .. }) => {
                     Ok(Next::Done(HostRpcResult::StorageStat { entry: None }))
                 }
                 Err(error) => Self::failed(refusal(error, self.call.address())?),
+            },
+            ReadStep::Part(target, info) => match result.child::<PartAnswer, CatalogError>()?? {
+                PartAnswer::Here => self.check_encryption(target, info),
+                PartAnswer::Missing => {
+                    self.missing = true;
+                    self.check_encryption(target, info)
+                }
+                PartAnswer::There(node, target) => {
+                    let (run, call) = (self.run.clone(), self.call.clone());
+                    self.step = Some(ReadStep::Elsewhere);
+                    let read = RemoteReadOperation::new(run, target, node, call);
+                    Ok(Next::Call(IoCall::child(read)))
+                }
+                PartAnswer::Refused(error) => Self::failed(error),
+                PartAnswer::Described(_) | PartAnswer::Ruled(_) => Err(IoError::Unfinished.into()),
+            },
+            ReadStep::Elsewhere => match result.child::<HostRpcResult, CatalogError>()?? {
+                HostRpcResult::Failed(error) => {
+                    Self::failed(remote::not_missing(error, self.call.address()))
+                }
+                // Such a file would be copied to where all readers of the results can read it.
+                HostRpcResult::StorageStat { entry: Some(entry) } if entry.sha256.is_none() => {
+                    Self::failed(ContractError::unsupported(format!(
+                        "{} lies on another node and has no SHA-256 checksum",
+                        self.call.address()
+                    )))
+                }
+                answer => Ok(Next::Done(answer)),
             },
             ReadStep::Encryption(target, info) => {
                 let row = result.value()?;
@@ -648,12 +680,12 @@ impl Operation for ReadDataOperation {
                 }
                 self.accessed(target, *info)
             }
-            ReadStep::Head(target, info) => self.headed(target, *info, result),
+            ReadStep::Head(target, info) => self.headed(target, *info, result.child()?),
             ReadStep::Whole(target, info) => {
                 let member = info.distribution.as_ref().map(|binding| binding.member_id);
                 let asked = match &self.call {
                     DataCall::List { .. } => (false, true),
-                    DataCall::Stat { .. } => (true, target.version.is_none()),
+                    DataCall::Stat { .. } => (!self.missing, target.version.is_none()),
                     DataCall::Download { .. } => (true, false),
                 };
                 let route = result
@@ -661,7 +693,7 @@ impl Operation for ReadDataOperation {
                     .and_then(|view| {
                         known_part(&view, member.unwrap_or_default(), &target.key, asked)
                     });
-                match whole_folder(route, self.call.address()) {
+                match whole_folder(route, self.call.address(), self.missing) {
                     Ok(()) => {
                         self.whole = true;
                         self.accessed(target, *info)
@@ -708,8 +740,30 @@ impl ReadDataOperation {
             reported_version: None,
             entries: Vec::new(),
             whole: false,
+            missing: false,
             step: None,
         }
+    }
+
+    /// Asks first who coordinates a named file of a split bucket, if the run may read it there.
+    fn find_part(&mut self, target: Target, info: BucketInfo) -> ReadNext {
+        let listed = matches!(self.call, DataCall::List { .. }) || target.key.ends_with('/');
+        if listed || info.distribution.is_none() || !remote::reads_parts(&self.run) {
+            return self.check_encryption(target, Box::new(info));
+        }
+        let auth = creator_auth(&self.run);
+        let find = FindPartOperation::new(auth, self.node_id, target.clone());
+        self.step = Some(ReadStep::Part(target, Box::new(info)));
+        Ok(Next::Call(IoCall::child(find)))
+    }
+
+    fn check_encryption(&mut self, target: Target, info: Box<BucketInfo>) -> ReadNext {
+        let key = aruna_core::types::Key::from(target.bucket.as_bytes().to_vec());
+        self.step = Some(ReadStep::Encryption(target, info));
+        Ok(Next::Call(IoCall::Read(vec![(
+            aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE,
+            key,
+        )])))
     }
 
     /// Asks once whether this node knows what lies at the target and below it, which a distributed
@@ -727,6 +781,13 @@ impl ReadDataOperation {
 
     fn accessed(&mut self, target: Target, info: BucketInfo) -> ReadNext {
         match self.call.clone() {
+            // A copy here may still have the file that the coordinating node has no more.
+            DataCall::Stat { .. } if self.missing => {
+                self.headed(target, info, Err(HeadObjectError::NoSuchKey))
+            }
+            DataCall::Download { address, .. } if self.missing => {
+                Self::failed(not_found(format!("{address} does not exist")))
+            }
             DataCall::Stat { .. } => {
                 let head = HeadObjectOperation::new(HeadObjectInput {
                     bucket: target.bucket.clone(),
@@ -814,8 +875,12 @@ impl ReadDataOperation {
         Ok(Next::Call(IoCall::child(list)))
     }
 
-    fn headed(&mut self, target: Target, info: BucketInfo, result: IoResult) -> ReadNext {
-        let head = result.child::<HeadObjectResult, HeadObjectError>()?;
+    fn headed(
+        &mut self,
+        target: Target,
+        info: BucketInfo,
+        head: Result<HeadObjectResult, HeadObjectError>,
+    ) -> ReadNext {
         let missing = matches!(
             head,
             Err(HeadObjectError::NoSuchKey
@@ -1721,7 +1786,7 @@ impl WriteObjectOperation {
         &self,
         result: IoResult,
     ) -> Result<Result<BaoReadOutput, ContractError>, CatalogError> {
-        remote::file_answer(result, &self.run, &self.source_name())
+        remote::file_answer(result, self.run.node_id, &self.source_name())
     }
 
     /// Adds the rules of a copied source to the run and reads all the run holds, which every

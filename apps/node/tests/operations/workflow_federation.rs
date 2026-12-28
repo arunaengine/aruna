@@ -165,7 +165,7 @@ fn attach_host(
     (ctx, sent)
 }
 
-async fn seed_blob(
+pub(crate) async fn seed_blob(
     realm: &Topology,
     node: &TestNode,
     group_id: GroupId,
@@ -204,7 +204,7 @@ async fn seed_blob(
 }
 
 /// Publishes a policy of the group that admits only `nodes`, and lets `readers` know it.
-async fn seed_policy(
+pub(crate) async fn seed_policy(
     realm: &Topology,
     group_id: GroupId,
     nodes: &[&TestNode],
