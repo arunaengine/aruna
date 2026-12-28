@@ -1958,6 +1958,22 @@ fn behind_member_refuses() {
     assert!(refuse_behind(false, false, Some(&info)).is_ok());
 }
 
+// A link into a locked bucket answers as a read of the file itself does.
+#[test]
+fn locked_link_named() {
+    use aruna_core::errors::ConversionError;
+    use aruna_core::structs::storage::encryption::BucketKeyError;
+    use aruna_ops_data::s3::object::get::GetObjectError;
+    use aruna_ops_data::s3::object::link::LinkError;
+    let locked = BucketKeyError::Locked(Ulid::from_parts(4, 4));
+    let direct = GetObjectError::ConversionError(ConversionError::BucketKey(locked));
+    let direct = crate::s3::error::IntoS3Error::into_s3_error(direct);
+    let linked = super::link::link_error(LinkError::Locked);
+    assert_eq!(linked.code(), direct.code());
+    assert_eq!(linked.status_code(), direct.status_code());
+    assert_eq!(linked.headers(), direct.headers());
+}
+
 #[tokio::test]
 async fn link_copy_asks() {
     // A copied link answers the ETag it records, which names the version of its target.

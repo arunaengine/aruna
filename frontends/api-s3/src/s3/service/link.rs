@@ -28,12 +28,13 @@ use super::ArunaS3Service;
 use super::object::object_range_request;
 use super::reads::ReadConditions;
 use super::response::{ApplyKept, ObjectResponseFields};
-use crate::s3::error::IntoS3Error;
+use crate::s3::error::{IntoS3Error, bucket_locked_error};
 
 pub(in crate::s3::service) fn link_error(error: LinkError) -> s3s::S3Error {
     match error {
         LinkError::Denied => s3_error!(AccessDenied, "The link target may not be read"),
         LinkError::NotFound => s3_error!(NoSuchKey, "The link target does not exist."),
+        LinkError::Locked => bucket_locked_error(),
         LinkError::PreconditionFailed => {
             s3_error!(PreconditionFailed, "The ETag does not match")
         }

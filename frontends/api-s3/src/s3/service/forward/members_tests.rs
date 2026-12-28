@@ -2379,3 +2379,91 @@ async fn replication_refused() {
     assert_eq!(several, [refused.clone(), refused.clone()]);
     assert_eq!(rule_errors(1, &[]).await, [None, refused]);
 }
+
+/// Seeds the ordinary bucket `name` of the members' group on node `on`.
+async fn plain_bucket(members: &Members, on: usize, name: &str) {
+    let (context, owner) = (&members.nodes[on].context, members.user.user_identity);
+    aruna_runner::testing::seed_bucket(context, name, members.group_id, owner, vec![]).await;
+}
+
+/// A request of the members' user on the ordinary bucket `name` of node `on`.
+async fn plain_request<T>(
+    members: &Members,
+    (on, name): (usize, &str),
+    method: Method,
+    input: T,
+) -> S3Request<T> {
+    let info = aruna_core::bucket_read::GetBucketOperation::new(name.to_string());
+    let info = aruna_runner::driver::drive(info, &members.nodes[on].context).await;
+    request(input, method, members.user_on(on), info.unwrap())
+}
+
+/// Puts `body` as `src` into the ordinary bucket `name` of node `on`.
+async fn plain_put(members: &Members, (on, name): (usize, &str), body: &[u8]) -> String {
+    let input = PutObjectInput {
+        bucket: name.to_string(),
+        key: "src".to_string(),
+        content_length: Some(body.len() as i64),
+        body: Some(StreamingBlob::from(bytes::Bytes::copy_from_slice(body))),
+        ..Default::default()
+    };
+    let put = plain_request(members, (on, name), Method::PUT, input).await;
+    let output = members.nodes[on].service.put_object(put).await.unwrap();
+    output.output.version_id.expect("a version id")
+}
+
+/// Links `at` in the ordinary bucket `work` of node `on` to `source`; returns its ETag.
+async fn link(members: &Members, on: usize, at: &str, source: Source<'_>) -> ETag {
+    let copy = s3s::dto::CopyObjectInput::builder()
+        .bucket("work".to_string())
+        .key(at.to_string())
+        .copy_source(copy_source(source))
+        .build()
+        .unwrap();
+    let mut copy = plain_request(members, (on, "work"), Method::PUT, copy).await;
+    copy.headers
+        .insert("x-aruna-copy-mode", "link".parse().unwrap());
+    members.nodes[on].service.copy_object(copy).await.unwrap();
+    let head = s3s::dto::HeadObjectInput {
+        bucket: "work".to_string(),
+        key: at.to_string(),
+        ..Default::default()
+    };
+    let head = plain_request(members, (on, "work"), Method::HEAD, head).await;
+    let output = members.nodes[on].service.head_object(head).await.unwrap();
+    output.output.e_tag.expect("the ETag of the link")
+}
+
+/// Reads the link `at` in `work` through node `on`.
+async fn follow(members: &Members, on: usize, at: &str) -> s3s::S3Result<Vec<u8>> {
+    let input = GetObjectInput {
+        bucket: "work".to_string(),
+        key: at.to_string(),
+        ..Default::default()
+    };
+    let get = plain_request(members, (on, "work"), Method::GET, input).await;
+    let output = members.nodes[on].service.get_object(get).await?;
+    Ok(body_of(output.output.body).await)
+}
+
+// A link answers with the bytes of its target, and as missing once that was deleted for good.
+#[tokio::test]
+async fn link_answers_target() {
+    let members = members(2, &["h"], 0).await;
+    plain_bucket(&members, 0, "work").await;
+    plain_bucket(&members, 0, "plain").await;
+    let version = plain_put(&members, (0, "plain"), b"doomed").await;
+    link(&members, 0, "gone", ("plain", "src", None)).await;
+    assert_eq!(follow(&members, 0, "gone").await.unwrap(), b"doomed");
+    let input = s3s::dto::DeleteObjectInput {
+        bucket: "plain".to_string(),
+        key: "src".to_string(),
+        version_id: Some(version),
+        ..Default::default()
+    };
+    let delete = plain_request(&members, (0, "plain"), Method::DELETE, input).await;
+    let node = &members.nodes[0];
+    node.service.delete_object(delete).await.unwrap();
+    let gone = follow(&members, 0, "gone").await.unwrap_err();
+    assert_eq!(*gone.code(), s3s::S3ErrorCode::NoSuchKey);
+}

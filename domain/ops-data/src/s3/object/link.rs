@@ -12,7 +12,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, NetEffect};
-use aruna_core::errors::StagingSourceError;
+use aruna_core::errors::{ConversionError, StagingSourceError};
 use aruna_core::events::{Event, NetEvent};
 use aruna_core::id::NodeId;
 use aruna_core::native_reference::{DelegatedBody, DelegatedReadEffect, NativeRange};
@@ -38,6 +38,8 @@ use crate::s3::object::reference::{
     MaterializeReferenceError, ReferenceWrite, WriteReferenceOperation,
 };
 use aruna_core::request_policy::PolicyRequestExtras;
+use aruna_core::structs::storage::abe::AbeError;
+use aruna_core::structs::storage::encryption::BucketKeyError;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
 use aruna_core::structs::storage::read_grant::{self, GrantScope, HEAD_OPERATION, READ_OPERATION};
 use aruna_ops_identity::auth::error::AuthorizeError;
@@ -50,6 +52,8 @@ pub enum LinkError {
     Denied,
     #[error("the link target is not found")]
     NotFound,
+    #[error("the bucket of the link target is locked")]
+    Locked,
     #[error("the link target lacks a byte-bound validator")]
     PreconditionFailed,
     #[error("the link target is unavailable: {0}")]
@@ -284,7 +288,7 @@ impl Operation for ReadTargetOperation {
             }
             ReadTargetStep::Local => {
                 let read = result.child::<GetObjectResult, GetObjectError>()?;
-                let read = read.map_err(unavailable)?;
+                let read = read.map_err(read_error)?;
                 if self.require_bound && !read.reference_byte_bound() {
                     return Err(LinkError::PreconditionFailed);
                 }
@@ -671,6 +675,19 @@ fn unavailable(error: impl std::fmt::Display) -> LinkError {
     LinkError::Unavailable(error.to_string())
 }
 
+/// Why the target itself cannot be read on this node.
+fn read_error(error: GetObjectError) -> LinkError {
+    match error {
+        GetObjectError::NoSuchKey
+        | GetObjectError::NoSuchVersion
+        | GetObjectError::DeleteMarker => LinkError::NotFound,
+        GetObjectError::ConversionError(ConversionError::BucketKey(BucketKeyError::Locked(_)))
+        | GetObjectError::PendingContent(_)
+        | GetObjectError::Abe(AbeError::Pending | AbeError::Required) => LinkError::Locked,
+        other => unavailable(other),
+    }
+}
+
 /// The verified caller a delegation carries; the read fills in what it binds. A signed-out
 /// caller has no credential to bound it, so its own validity does and the target checks READ.
 fn delegation(caller: &LinkCaller, target: NodeId, now_secs: u64) -> DelegationInput {
@@ -887,6 +904,32 @@ mod tests {
         read.first().unwrap();
         let answer = read.next(outcome::<()>(Err(LinkError::Denied)));
         assert_eq!(answer, Err(LinkError::Denied));
+    }
+
+    #[test]
+    fn local_failure_named() {
+        // Only a failure that a retry may clear answers as unavailable.
+        let answer = |error: GetObjectError| {
+            let (caller, target, node) = step_target();
+            let mut read = ReadTargetOperation::new(&caller, &target, node, None);
+            read.first().unwrap();
+            read.next(outcome(Ok(()))).unwrap();
+            let failed = Err::<GetObjectResult, _>(error);
+            let failed = IoResult::Child(aruna_core::calls::ChildOutcome::new(failed));
+            read.next(failed).unwrap_err()
+        };
+        for gone in [
+            GetObjectError::NoSuchKey,
+            GetObjectError::NoSuchVersion,
+            GetObjectError::DeleteMarker,
+        ] {
+            assert_eq!(answer(gone), LinkError::NotFound);
+        }
+        let locked = BucketKeyError::Locked(Ulid::from_parts(4, 4));
+        let locked = answer(ConversionError::BucketKey(locked).into());
+        assert_eq!(locked, LinkError::Locked);
+        let down = answer(GetObjectError::HoldersUnavailable);
+        assert!(matches!(down, LinkError::Unavailable(_)), "{down:?}");
     }
 
     #[test]
