@@ -936,7 +936,9 @@ impl Operation for ListFolderOperation {
         let (caller, request) = (split.then_some((&self.auth, expiry)), self.request.clone());
         let list =
             ObjectPageOperation::<RangeEntry>::new(self.node, access, &self.info, caller, request);
-        Ok(Next::Call(IoCall::child(list.hiding_unreadable())))
+        Ok(Next::Call(IoCall::child(
+            list.hiding_unreadable(self.copied),
+        )))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, CatalogError> {

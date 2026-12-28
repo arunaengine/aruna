@@ -1686,7 +1686,8 @@ async fn refuses_partial_folder() -> TestResult<()> {
 }
 
 /// A complete copy of a folder on the run's own node may be behind, so the node that coordinates the
-/// folder is asked. The copy counts only while that node is silent or refuses the person.
+/// folder is asked. The copy counts only while that node is silent, or when the person has no right
+/// there. A refusal of a person who should have that right stops the run.
 #[tokio::test]
 async fn copy_waits_behind() -> TestResult<()> {
     let spread = SpreadRun::start().await?;
@@ -1708,9 +1709,30 @@ async fn copy_waits_behind() -> TestResult<()> {
     let group = spread.split.group_id.to_bytes().to_vec();
     let rights = read_value(known, AUTH_KEYSPACE, group.clone()).await;
     spread.change_role(&[there], leave).await?;
-    assert_eq!(spread.names(mid).await, ["two.fastq"]);
+    let refused = spread.split.begin(mid).await;
+    assert!(
+        matches!(refused, Err(CatalogError::Refused(_))),
+        "{refused:?}"
+    );
     let rights = rights.ok_or("the group exists")?.to_vec();
-    write_value(known, AUTH_KEYSPACE, group, rights).await;
+    let restore = async || {
+        for node in spread.nodes() {
+            let storage = &node.context.storage_handle;
+            write_value(storage, AUTH_KEYSPACE, group.clone(), rights.clone()).await;
+        }
+    };
+    restore().await;
+    let here = spread.nodes()[0].node_id();
+    let narrow = |role: &mut Role, data: &str| {
+        role.permissions.remove(&format!("{data}/**"));
+        let part = format!("{data}/{here}/**");
+        role.permissions.insert(part, Permission::WRITE);
+    };
+    spread.change_role(&spread.nodes(), narrow).await?;
+    assert_eq!(spread.names(mid).await, ["two.fastq"]);
+    // The whole folder has no complete copy here, so its unreadable parts stay left out.
+    assert_eq!(spread.names(READS).await, ["a.txt", "deep/"]);
+    restore().await;
     assert_eq!(spread.names(mid).await, ["new.fastq", "two.fastq"]);
 
     spread.servers[0].abort();
