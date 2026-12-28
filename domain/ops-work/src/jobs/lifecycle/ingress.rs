@@ -48,8 +48,9 @@ mod tests {
         assert!(admitted_description(Err(DescriptionError::Unavailable)).is_err());
     }
 
-    // A plain s3:// input of a distributed bucket is captured at the member that coordinates
-    // its key, not refused because this member holds no copy.
+    // A plain s3:// input of a distributed bucket is captured at the member that coordinates its
+    // key, not refused because this member holds no copy. Before every member is admitted, that node
+    // may have another bucket of this name, so it is not asked.
     #[tokio::test]
     async fn routes_range_holder() {
         use aruna_ops_data::distribution::test_record::{binding, record, secret};
@@ -102,6 +103,18 @@ mod tests {
 
         assert_eq!(lower.source_node_id, None);
         assert_eq!(upper.source_node_id, Some(secret(2).public()));
+
+        aruna_runner::testing::write_value(
+            &handle,
+            aruna_core::keyspaces::DISTRIBUTION_KEYSPACE,
+            snapshot.set_id().to_bytes().to_vec(),
+            record(false).1,
+        )
+        .await;
+        let pending = holder("x").await;
+        let waits = matches!(&pending, Err(SubmitJobError::PlacementUnavailable(reason))
+            if reason.contains("not active yet"));
+        assert!(waits, "{pending:?}");
     }
 
     fn s3_input(bucket: &str, key: &str, version: Option<&str>) -> InputSelection {
