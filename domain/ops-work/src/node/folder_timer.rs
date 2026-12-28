@@ -168,6 +168,8 @@ pub struct FolderTimerOperation {
     deadline_ms: u64,
     /// Delay of the next folder pass, bounding `finish` if the clock steps back mid-run.
     after_ms: u64,
+    /// Whether the realm answered in this pass.
+    fetched: bool,
     step: TimerStep,
 }
 
@@ -181,6 +183,7 @@ impl FolderTimerOperation {
             memory: input.memory.clone(),
             deadline_ms: input.now_ms.saturating_add(after_ms),
             after_ms,
+            fetched: false,
             step: TimerStep::Folders,
         }
     }
@@ -246,6 +249,7 @@ impl Operation for FolderTimerOperation {
             }
             TimerStep::Documents => {
                 let fetched = result.child::<bool, IoError>()?.unwrap_or(false);
+                self.fetched = fetched;
                 let attempts = match fetched {
                     true => 0,
                     false => self.memory.attempts.saturating_add(1),
@@ -269,7 +273,7 @@ impl Operation for FolderTimerOperation {
                 self.start_replicas()
             }
             TimerStep::Replicas => {
-                if result.child::<usize, IoError>()?.unwrap_or(0) > 0 {
+                if result.child::<usize, IoError>()?.unwrap_or(0) > 0 || self.fetched {
                     self.step = TimerStep::NoteReplica;
                     let note = NoteSyncOperation::new(SyncNote::Finished, self.now_ms);
                     return Ok(Next::Call(IoCall::retry(note, b"sync-note")));
@@ -417,8 +421,12 @@ mod state_machine_tests {
         operation.next(IoResult::Child(fetched)).unwrap();
         let noted = ChildOutcome::new(Ok::<(), NoteError>(()));
         operation.next(IoResult::Child(noted)).unwrap();
+        // The realm answered, so the pass is noted as finished without any dataset kept offline.
         let refreshed = ChildOutcome::new(Ok::<usize, IoError>(0));
-        let Ok(Next::Done(plan)) = operation.next(IoResult::Child(refreshed)) else {
+        operation.next(IoResult::Child(refreshed)).unwrap();
+        assert_eq!(operation.step, TimerStep::NoteReplica);
+        let noted = ChildOutcome::new(Ok::<(), NoteError>(()));
+        let Ok(Next::Done(plan)) = operation.next(IoResult::Child(noted)) else {
             panic!("timer ends with plan");
         };
         assert_eq!(
