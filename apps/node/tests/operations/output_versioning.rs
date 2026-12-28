@@ -850,6 +850,32 @@ async fn run_capture(
     .unwrap()
 }
 
+/// Ends a job on `driver` whose one output goes to the place that `spec` names, and saves it there.
+pub(crate) async fn capture_on(
+    driver: &DriverContext,
+    created_by: UserId,
+    spec: ExecutionSpec,
+) -> Result<Vec<OutputObject>, JobError> {
+    let (node_id, realm_id) = driver.node_and_realm().expect("the node has a network");
+    let harness = Harness {
+        _temp_dir: tempfile::tempdir().unwrap(),
+        driver: driver.clone(),
+        realm_id,
+        node_id,
+        created_by,
+        group_id: spec.group_id,
+    };
+    let (record, control) = seed_execution(&harness, spec.clone()).await;
+    let fence = FenceContext {
+        attempt: AttemptRef::new(record.job_id.to_string().to_lowercase(), 1),
+        attempt_epoch: control.attempt_epoch,
+        controller_generation: 1,
+    };
+    let backend: Arc<dyn ExecutorBackend> = Arc::new(StubBackend::default());
+    let place = (node_id, &CancellationToken::new());
+    capture_outputs(driver, &backend, &fence, &spec, &record, place).await
+}
+
 /// Whether the object exists at all, at any version.
 async fn object_exists(harness: &Harness, bucket: &str, key: &str) -> bool {
     drive(
