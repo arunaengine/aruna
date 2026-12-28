@@ -4,9 +4,9 @@
 
 use super::list::{GroupTokensConfig, ListTokensOperation, TokenPage};
 use super::revoke::{RevokeTarget, RevokeTokensConfig, RevokeTokensOperation};
-use super::{GroupTokensError, TokenCursor, TokenKind, TokenStatus};
+use super::{Cutoffs, GroupTokensError, TokenCursor, TokenKind, TokenStatus};
 use crate::s3::access::admit::{AdmitOwnerConfig, AdmitOwnerOperation};
-use aruna_core::auth::bearer_token_hash;
+use aruna_core::auth::{bearer_token_hash, user_cutoff_expiry, user_cutoff_hash};
 use aruna_core::credential_encryption::EncryptedS3Secret;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
@@ -15,12 +15,16 @@ use aruna_core::keyspaces::{
     ACCESS_OWNER_KEYSPACE, AUTH_KEYSPACE, GROUP_KEYSPACE, USER_ACCESS_KEYSPACE, USER_KEYSPACE,
     USER_OWNER_KEYSPACE, USER_SESSION_KEYSPACE,
 };
+use aruna_core::structs::execution::job::local::workspace_credential_id;
 use aruna_core::structs::identity::auth::{Actor, AuthContext, SessionKind};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
-use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmId};
+use aruna_core::structs::identity::realm::{
+    RealmAuthorizationDocument, RealmConfigDocument, RealmId, TokenRevocation,
+};
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::identity::user::session::UserSession;
 use aruna_core::structs::storage::blob::UserAccess;
+use aruna_core::testing::job_at;
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
 use aruna_core::user::validation::SERVICE_GROUP_ATTRIBUTE;
@@ -501,6 +505,39 @@ async fn foreign_token_missing() {
         .await;
     assert_eq!(revoked, Err(GroupTokensError::NotFound));
     assert!(exists(&fixture.context, USER_ACCESS_KEYSPACE, &other).await);
+}
+
+/// A run's key is listed with the time its run was started, and as revoked only before the cutoff.
+#[test]
+fn run_keys_dated() {
+    let (cutoff, realm_id) = (1_000_000, RealmId::from_bytes([1; 32]));
+    let owner = UserId::local(Ulid::from_bytes([2; 16]), realm_id);
+    let mut config = RealmConfigDocument::new(realm_id, Vec::new(), 3);
+    config.revoked_tokens.push(TokenRevocation {
+        token_hash: user_cutoff_hash(&owner),
+        expires_at: user_cutoff_expiry(cutoff),
+    });
+    let cutoffs = Cutoffs {
+        config: Some(&config),
+        now: cutoff + 60,
+    };
+    for (started, status) in [
+        (cutoff, TokenStatus::Active),
+        (cutoff - 1, TokenStatus::Revoked),
+    ] {
+        let listed = cutoffs.credential(UserAccess {
+            access_key: workspace_credential_id(job_at(started * 1000, 7)),
+            user_identity: owner,
+            group_id: Ulid::from_bytes([9; 16]),
+            secret: EncryptedS3Secret::empty(),
+            expiry: SystemTime::UNIX_EPOCH + Duration::from_secs(cutoff + 3_600),
+            path_restrictions: None,
+            issued_by: [0u8; 32],
+            revoked_at: None,
+            session: None,
+        });
+        assert_eq!((listed.created_at, listed.status), (Some(started), status));
+    }
 }
 
 async fn cutoff_of(fixture: &Fixture, user: UserId) -> Option<u64> {

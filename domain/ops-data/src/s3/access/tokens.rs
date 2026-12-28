@@ -16,7 +16,7 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::rows::read_row;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
-use aruna_core::structs::identity::s3_session::{S3Session, SESSION_ACCESS_PREFIX};
+use aruna_core::structs::identity::s3_session::S3Session;
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::identity::user::session::UserSession;
 use aruna_core::structs::storage::blob::UserAccess;
@@ -24,8 +24,8 @@ use aruna_core::types::{GroupId, Key, Value};
 use aruna_core::user::id::UserId;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use ulid::Ulid;
 
+use crate::s3::access::admit::issued_secs;
 use crate::s3::session::S3SessionError;
 use aruna_ops_identity::session::index::{decode_index, owner_key};
 
@@ -350,12 +350,6 @@ fn unix_secs(time: SystemTime) -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
-fn key_time(key_id: &str) -> Option<u64> {
-    Ulid::from_string(key_id)
-        .ok()
-        .map(|id| id.timestamp_ms() / 1000)
-}
-
 /// Reads the realm configuration that holds the owners' revocation cutoffs.
 pub fn config_read(realm_id: RealmId) -> IoCall {
     let target = DocumentTarget::RealmConfig { realm_id };
@@ -417,7 +411,7 @@ impl Cutoffs<'_> {
     }
 
     pub fn credential(&self, access: UserAccess) -> GroupToken {
-        let created_at = key_time(&access.access_key);
+        let created_at = issued_secs(&access.access_key);
         let expires_at = unix_secs(access.expiry);
         let revoked = access.revoked_at.is_some();
         let status = self.status(&access.user_identity, created_at, revoked, expires_at);
@@ -434,8 +428,7 @@ impl Cutoffs<'_> {
     }
 
     pub fn s3_session(&self, session: S3Session) -> GroupToken {
-        let key_id = session.access_key.strip_prefix(SESSION_ACCESS_PREFIX);
-        let created_at = key_id.and_then(key_time);
+        let created_at = issued_secs(&session.access_key);
         let expires_at = unix_secs(session.expiry);
         let status = self.status(&session.user_identity, created_at, false, expires_at);
         GroupToken {

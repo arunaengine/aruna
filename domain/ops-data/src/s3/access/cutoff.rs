@@ -14,8 +14,8 @@ use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::blob::UserAccess;
 use aruna_core::structs::storage::share::ShareLink;
 use thiserror::Error;
-use ulid::Ulid;
 
+use super::admit::issued_secs;
 use super::revoke::{RevokeUserError, RevokeUserOperation};
 
 /// Credentials or links read per storage page.
@@ -87,7 +87,7 @@ impl CutoffSweepOperation {
 
     /// Whether this node issued the credential before a live cutoff of its owner.
     fn cut_off(&self, access: &UserAccess) -> bool {
-        let issued = Ulid::from_string(&access.access_key).map_or(0, |id| id.timestamp_ms() / 1000);
+        let issued = issued_secs(&access.access_key).unwrap_or(0);
         let cutoff = (self.cutoffs.as_ref())
             .and_then(|config| config.user_cutoff(&access.user_identity, self.config.now));
         access.issued_by == *self.config.node_id.as_bytes()
