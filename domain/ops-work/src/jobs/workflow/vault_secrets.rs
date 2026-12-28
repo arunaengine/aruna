@@ -22,7 +22,7 @@ use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::plan_target_placement;
 use aruna_core::placement::resolver::PlacementResolutionContext;
 use aruna_core::realm_vault::{RealmSealed, RealmSecretRef, RealmVaultError, RealmVaultRecord};
-use aruna_core::request_policy::PolicyRequest;
+use aruna_core::request_policy::{PolicyRequest, PolicySession};
 use aruna_core::secret_registers::{SecretBody, SecretEntry, SecretOwner};
 use aruna_core::secrets::{
     Delivery, SecretConsumer, SecretFields, SecretKind, SecretRecord, SecretScope, UseRequest,
@@ -37,6 +37,7 @@ use aruna_core::structs::execution::workflow_run::{
 use aruna_core::structs::identity::admin_audit::{
     AdminAuditAction, AdminAuditRecord, SecretAudit, SecretUse,
 };
+use aruna_core::structs::identity::auth::SessionRef;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_ops_identity::auth::enforcement::{compiled_policies, policy_reads, read_policies};
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
@@ -55,6 +56,8 @@ pub struct ReleaseVaultSecrets {
     run_id: Ulid,
     pending: Vec<(String, TaskSecretBinding)>,
     released: BTreeMap<String, Secret>,
+    /// The session of the job, which the request policies see.
+    session: Option<SessionRef>,
     ids: IdMint,
     now_ms: u64,
     step: Step,
@@ -132,10 +135,16 @@ impl ReleaseVaultSecrets {
             run_id,
             pending,
             released: BTreeMap::new(),
+            session: None,
             ids: IdMint::default(),
             now_ms: 0,
             step: Step::Idle,
         }
+    }
+
+    pub fn with_session(mut self, session: Option<SessionRef>) -> Self {
+        self.session = session;
+        self
     }
 
     fn scope_of(&self, scope: WorkflowSecretScope) -> SecretScope {
@@ -370,7 +379,11 @@ impl ReleaseVaultSecrets {
             params,
             headers: BTreeMap::new(),
             body: None,
-            session: None,
+            session: (self.session.as_ref()).map(|session| PolicySession {
+                sid: session.sid.clone(),
+                kind: session.kind.to_string(),
+                label: String::new(),
+            }),
             session_narrows: false,
         }
     }

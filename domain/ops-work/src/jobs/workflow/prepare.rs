@@ -571,7 +571,8 @@ impl PrepareAttemptOperation {
                     .ok_or_else(|| {
                         JobError::permanent("workflow secret bindings require a valid workflow run")
                     })?;
-                let release = ReleaseVaultSecrets::new(self.run, run_id, bindings);
+                let release = ReleaseVaultSecrets::new(self.run, run_id, bindings)
+                    .with_session(self.record.session.clone());
                 return self.call(PrepareStep::VaultSecrets, IoCall::child(release));
             }
         }
