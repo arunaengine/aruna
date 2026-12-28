@@ -282,8 +282,10 @@ async fn wait_state(
             Some(Some(state)) => return state,
             Some(None) => {}
             None => {
-                let state = progress.lock().unwrap().map(|(state, _)| state);
-                panic!("timed out waiting for {want:?}, last state {state:?}");
+                let record = drive(row_calls::read_job_record(job_id), ctx).await;
+                let last =
+                    record.map(|record| record.map(|record| (record.state, record.last_error)));
+                panic!("timed out waiting for {want:?}, last state and error {last:?}");
             }
         }
     }
