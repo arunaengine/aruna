@@ -21,6 +21,7 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::metrics::NodeMetrics;
 use aruna_core::node::vault::NodeVaultKey;
+use aruna_core::request_policy::{PolicyKind, RequestPolicy};
 use aruna_core::secrets::{
     Delivery, ResponseExposure, SecretConsumer, SecretFields, SecretKind, SecretName, UseRule,
 };
@@ -36,7 +37,7 @@ use aruna_core::structs::execution::workflow_run::{
     RunOutput, RunState, WorkflowRunRecord, WorkflowSecretBinding, WorkflowSecretScope,
     WorkflowTaskRecord, run_key, task_key,
 };
-use aruna_core::structs::identity::auth::{Permission, Role};
+use aruna_core::structs::identity::auth::{Permission, Role, SessionKind, SessionRef};
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::identity::user::User;
@@ -1862,6 +1863,19 @@ impl SpreadRun {
         }
     }
 
+    /// Delivers a file until its node decides. A connection may break off before the reason of a refusal
+    /// arrives, and then the run tries again as well.
+    async fn decided(&self, name: &str) -> Result<String, ContractError> {
+        let mut answer = self.deliver(name, false).await;
+        for _ in 0..20 {
+            if !matches!(answer, Err(ContractError::Internal { .. })) {
+                break;
+            }
+            answer = self.deliver(name, false).await;
+        }
+        answer
+    }
+
     /// The record of the run as it is stored now.
     async fn stored(&self) -> WorkflowRunRecord {
         let key = run_key(self.split.run.run_id).to_vec();
@@ -2074,7 +2088,7 @@ async fn far_node_decides() -> TestResult<()> {
         (closed, "q.txt", true),
     ] {
         rule_run(vec![rule]).await;
-        let answer = spread.deliver(name, false).await;
+        let answer = spread.decided(name).await;
         if allowed {
             answer.unwrap();
             let index = if name == "k.txt" { 1 } else { 2 };
@@ -2096,10 +2110,101 @@ async fn far_node_decides() -> TestResult<()> {
     config.quota.default_quota_bytes = Some(1);
     let row = config.to_bytes(&realm.actor(there))?;
     write_value(storage, REALM_CONFIG_KEYSPACE, id, row).await;
-    let error = spread.deliver("n.txt", false).await.unwrap_err();
+    let error = spread.decided("n.txt").await.unwrap_err();
     assert!(matches!(error, ContractError::Denied { .. }), "{error:?}");
     assert!(error.to_string().contains("quota exceeded"), "{error}");
     assert_eq!(spread.stored().await.outputs.len(), 2);
+    Ok(())
+}
+
+/// The person needs WRITE at each node that keeps a part of the folder, at the start by what the own
+/// node knows, and at each delivery by what the other node knows. A node outside the folder is not asked.
+#[tokio::test]
+async fn needs_far_right() -> TestResult<()> {
+    let mut spread = SpreadRun::start().await?;
+    spread.cut(true, None).await?;
+    spread.begin_into("reads/").await?;
+    let there = spread.nodes()[1];
+    let denied = async |reason: &str| {
+        let error = spread.decided("k.txt").await.unwrap_err();
+        assert!(matches!(error, ContractError::Denied { .. }), "{error:?}");
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(spread.newest(1, "reads/k.txt").await, None);
+        assert!(spread.stored().await.outputs.is_empty());
+    };
+    spread.split.switch_off(true).await?;
+    denied("Account is deactivated").await;
+    spread.split.switch_off(false).await?;
+    let ids = spread.nodes().map(TestNode::node_id);
+    let narrow = |role: &mut Role, data: &str| {
+        role.permissions.remove(&format!("{data}/**"));
+        for (node, right) in
+            ids.iter()
+                .zip([Permission::WRITE, Permission::READ, Permission::WRITE])
+        {
+            role.permissions.insert(format!("{data}/{node}/**"), right);
+        }
+    };
+    spread.change_role(&[there], narrow).await?;
+    denied("Permission denied").await;
+    spread.deliver("q.txt", false).await.unwrap();
+
+    // Now the own node knows it too.
+    spread.change_role(&[spread.nodes()[0]], narrow).await?;
+    for (prefix, allowed) in [
+        ("reads/", false),
+        ("reads/h", false),
+        ("a/", true),
+        ("rest/", true),
+    ] {
+        let start = spread.begin_into(prefix).await;
+        match allowed {
+            true => start?,
+            false => assert!(
+                matches!(start, Err(CatalogError::Forbidden)),
+                "{prefix}: {start:?}"
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// A rule of the other node about sessions sees the session that the run was started in.
+#[tokio::test]
+async fn rules_see_session() -> TestResult<()> {
+    let mut spread = SpreadRun::start().await?;
+    spread.cut(true, None).await?;
+    spread.begin_into("reads/").await?;
+    let there = spread.nodes()[1];
+    let (storage, group) = (&there.context.storage_handle, spread.split.group_id);
+    let key = group.to_bytes().to_vec();
+    let row = read_value(storage, AUTH_KEYSPACE, key.clone()).await;
+    let mut rights = GroupAuthorizationDocument::from_bytes(&row.ok_or("the group exists")?)?;
+    rights.policies.push(RequestPolicy {
+        policy_id: Ulid::generate(),
+        name: "no-assistants".to_owned(),
+        kind: PolicyKind::Deny,
+        when: None,
+        expression: "request.session.kind == 'assistant'".to_owned(),
+        enabled: true,
+    });
+    let row = rights.to_bytes(&spread.split.realm.actor(there))?;
+    write_value(storage, AUTH_KEYSPACE, key, row).await;
+    for (kind, allowed) in [(SessionKind::Assistant, false), (SessionKind::Portal, true)] {
+        spread.split.run.session = Some(SessionRef {
+            sid: "one".to_owned(),
+            kind,
+            name: None,
+            via: None,
+        });
+        let answer = spread.decided("k.txt").await;
+        assert_eq!(answer.is_ok(), allowed, "{kind:?}: {answer:?}");
+        if let Err(error) = answer {
+            assert!(matches!(error, ContractError::Denied { .. }), "{error:?}");
+            // The rule refuses the upload itself, not only the look at what arrived.
+            assert_eq!(spread.newest(1, "reads/k.txt").await, None);
+        }
+    }
     Ok(())
 }
 
