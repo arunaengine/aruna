@@ -92,6 +92,7 @@ fn workflow_run(node_id: NodeId, state: RunState) -> WorkflowRunRecord {
         applet: None,
         session: None,
         storage_rules: Vec::new(),
+        task_bucket: None,
     }
 }
 
@@ -135,8 +136,8 @@ fn open_runs_stop() {
             true => (OPEN_RUNS, true),
             false => (AGAIN_RUNS, false),
         };
-        // The old record lacks the last field, and before the first step the one before it too.
-        for _ in 0..3 {
+        // The old record lacks the last two fields, and before the first step the one before too.
+        for _ in 0..4 {
             assert_eq!(told(&old, name, b"", &own), [expected]);
             own.pop();
         }
@@ -197,7 +198,7 @@ fn old_runs_restart() {
     let main = open_database(&folder.from);
     let (key, bytes) = (run_key(run.run_id), run.to_bytes().unwrap());
     let (runs, logs) = (names::WORKFLOW_RUN_KEYSPACE, names::RUN_LOG_KEYSPACE);
-    insert(&main, runs, &key, &bytes[..bytes.len() - 1]);
+    insert(&main, runs, &key, &bytes[..bytes.len() - 2]);
     // The saved results are left out, also one that waits for the end of its step.
     let head = head_key(run.run_id);
     insert(&main, logs, &head, b"any form");
@@ -215,6 +216,7 @@ fn old_runs_restart() {
     rows.retain(|(name, _), _| spaces.contains(&name.as_str()));
     run.cache_scope = CacheScope::Run;
     run.captured_remote.truncate(1);
+    assert_eq!((&run.storage_rules, &run.task_bucket), (&Vec::new(), &None));
     let expected = [
         (runs, key, run.to_bytes().unwrap()),
         (logs, head, b"any form".to_vec()),
@@ -230,7 +232,7 @@ fn stops_are_named() {
     let run = workflow_run(folder.open().node, RunState::Running);
     let main = open_database(&folder.from);
     let (id, mut bytes) = (run.run_id.to_bytes(), run.to_bytes().unwrap());
-    bytes.pop();
+    bytes.truncate(bytes.len() - 2);
     insert(&main, names::WORKFLOW_RUN_KEYSPACE, &id, &bytes);
     insert(&main, names::APPLIED_SYNC_KEYSPACE, &[1; 16], b"any form");
     insert(&main, names::NFS_STATE_KEYSPACE, &[STAGE_TAG, 1], b"");
@@ -712,8 +714,8 @@ fn check_tells_beforehand() {
     let store = |node_id| {
         let run = workflow_run(node_id, RunState::Running);
         let mut row = run.to_bytes().unwrap();
-        // The old form lacks the last field.
-        row.pop();
+        // The old form lacks the last two fields.
+        row.truncate(row.len() - 2);
         let key = run.run_id.to_bytes();
         insert(
             &open_database(&folder.from),

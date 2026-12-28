@@ -1014,6 +1014,7 @@ fn run_record(restrictions: Option<Vec<PathRestriction>>) -> WorkflowRunRecord {
         applet: None,
         session: None,
         storage_rules: Vec::new(),
+        task_bucket: None,
     }
 }
 

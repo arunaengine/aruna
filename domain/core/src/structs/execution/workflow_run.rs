@@ -108,6 +108,9 @@ pub struct WorkflowRunRecord {
     /// each file the run writes takes them over.
     #[serde(default)]
     pub storage_rules: Vec<PlacementPolicyRef>,
+    /// The bucket on the run's node that holds its task files; `None` keeps them below the output.
+    #[serde(default)]
+    pub task_bucket: Option<String>,
 }
 
 impl WorkflowRunRecord {

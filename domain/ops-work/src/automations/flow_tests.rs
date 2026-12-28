@@ -317,6 +317,7 @@ impl Env {
             applet: None,
             session: None,
             storage_rules: Vec::new(),
+            task_bucket: None,
         }
     }
 

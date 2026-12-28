@@ -1562,6 +1562,7 @@ async fn write_owned(fixture: &Fixture, (group_id, created_by): (Ulid, UserId), 
         applet: None,
         session: None,
         storage_rules: Vec::new(),
+        task_bucket: None,
     };
     let automation = automation::Automation {
         automation_id: id,

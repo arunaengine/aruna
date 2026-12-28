@@ -89,12 +89,12 @@ fn queued_run_stops() {
         WORKFLOW_RUN_KEYSPACE.to_string(),
         run_id.to_bytes().to_vec(),
     );
-    // The old form lacks the last field.
-    let stored = [&node_rows(&folder.from)[&key][..], &[0]].concat();
+    // The old form lacks the last two fields.
+    let stored = [&node_rows(&folder.from)[&key][..], &[0, 0]].concat();
     let mut run: WorkflowRunRecord = decode(&stored).unwrap();
     run.state = RunState::Queued;
     let mut value = run.to_bytes().unwrap();
-    value.pop();
+    value.truncate(value.len() - 2);
     let main = open_database(&folder.from);
     insert(&main, WORKFLOW_RUN_KEYSPACE, &key.1, &value);
     drop(main);
