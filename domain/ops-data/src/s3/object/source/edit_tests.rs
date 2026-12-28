@@ -130,8 +130,7 @@ fn changed_guards_refused() {
             to: String::new(),
         },
         connector: mirror.clone(),
-        rules: PermissionRules::default(),
-        read_root: String::new(),
+        access: readers("/sources/refseq/*a.fna"),
     };
     let mut recreated = bucket();
     recreated.created_at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
@@ -175,8 +174,7 @@ fn mapping_adds_sources() {
     let mut operation = edit(SourceChange::Add {
         mapping,
         connector: mirror.clone(),
-        rules: readers("/sources/refseq/*a.fna"),
-        read_root: "/sources".to_string(),
+        access: readers("/sources/refseq/*a.fna"),
     });
     let first = reference("genomes/a.fna");
     let turn = operation.next(IoResult::Page {
@@ -230,10 +228,13 @@ fn added_twice(
     added(source, &observed(), rule, node_id, |_| true) == Addition::Added
 }
 
-/// Rules granting READ on `pattern` only.
-fn readers(pattern: &str) -> PermissionRules {
-    use aruna_core::structs::identity::auth::{Permission, Role};
-    use aruna_ops_identity::auth::permission_rules::CollectedRole;
+/// Access to the sources below `/sources` with READ on `pattern` only and no request rules.
+fn readers(pattern: &str) -> Arc<BucketAccess> {
+    use aruna_core::events::{Event, StorageEvent};
+    use aruna_core::request_policy::{CompiledPolicySet, CompiledSets};
+    use aruna_core::structs::identity::auth::{AuthContext, Permission, Role};
+    use aruna_ops_identity::auth::enforcement::compiled_policies;
+    use aruna_ops_identity::auth::permission_rules::{CollectedRole, PermissionRules};
     let role = Role {
         role_id: Ulid::from_bytes([6; 16]),
         name: "reader".into(),
@@ -245,7 +246,14 @@ fn readers(pattern: &str) -> PermissionRules {
         direct: true,
         public: false,
     };
-    PermissionRules::from_roles(vec![collected], None).unwrap()
+    let rules = PermissionRules::from_roles(vec![collected], None).unwrap();
+    let compiled = Arc::new(CompiledPolicySet::compile(&[]).unwrap());
+    let compiled = StorageEvent::PoliciesCompiled(CompiledSets(vec![Ok(compiled)]));
+    let compiled = IoResult::Event(Box::new(Event::Storage(compiled)));
+    let policies = compiled_policies(compiled).unwrap();
+    let auth = AuthContext::anonymous(RealmId([0; 32]));
+    let access = BucketAccess::from_parts(auth, "/sources".to_string(), rules, policies);
+    Arc::new(access)
 }
 
 // Removing the first source makes the next one first and drops the first one's validators;

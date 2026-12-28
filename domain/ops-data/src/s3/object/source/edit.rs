@@ -23,17 +23,17 @@ use ulid::Ulid;
 
 use crate::connectors::descriptor::build_source_descriptor;
 use crate::connectors::repository::{connector_reference_write, source_connector_key};
-use aruna_ops_identity::auth::permission_rules::PermissionRules;
+use aruna_ops_identity::auth::request_authorization::BucketAccess;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SourceChange {
     /// Adds the connector's path for each source path the mapping covers, when the caller's
-    /// `rules` allow READ on it below `read_root`, the connector's permission path.
+    /// `access` to the connector allows READ on it.
     Add {
         mapping: SourceMapping,
         connector: SourceConnector,
-        rules: PermissionRules,
-        read_root: String,
+        access: Arc<BucketAccess>,
     },
     /// Removes the sources below `from`, of `connector_id` when given; never the last one.
     Remove {
@@ -224,12 +224,9 @@ impl SourceEditOperation {
                 SourceChange::Add {
                     mapping,
                     connector,
-                    rules,
-                    read_root,
+                    access,
                 } => {
-                    let readable = |path: &str| {
-                        rules.allows(&format!("{read_root}/{path}"), &Permission::READ)
-                    };
+                    let readable = |path: &str| access.allows(Some(path), &Permission::READ);
                     let rule = (mapping, connector);
                     match added(source, cached_metadata, rule, self.input.node_id, readable) {
                         Addition::Added => true,

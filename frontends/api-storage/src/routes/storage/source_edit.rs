@@ -28,7 +28,7 @@ use crate::auth::UnrestrictedAuth;
 use crate::auth::ensure_permission;
 use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::server::state::ServerState;
-use aruna_ops_identity::auth::request_authorization::rules_operation;
+use aruna_ops_identity::auth::request_authorization::BucketAccessOperation;
 
 /// Version rows one call reads; `next` continues after them.
 const PAGE: usize = 1000;
@@ -184,19 +184,15 @@ pub async fn add_sources(
         to: request.to,
     };
     // The caller must be allowed to read every new source; each is checked in the edit.
-    let read_root = format!(
-        "/{}/g/{group_id}/data/{}/_sources/{connector_id}",
-        state.get_realm_id(),
-        state.get_node_id()
-    );
-    let rules = drive(rules_operation(&auth, &read_root), &state.get_ctx())
+    let ids = (state.get_realm_id(), group_id, state.get_node_id());
+    let load = BucketAccessOperation::new(&auth, ids, &format!("_sources/{connector_id}"));
+    let access = drive(load, &state.get_ctx())
         .await
-        .map_err(|error| ServerError::InternalError(error.into()))?;
+        .map_err(ServerError::from)?;
     let change = SourceChange::Add {
         mapping,
         connector,
-        rules,
-        read_root,
+        access: Arc::new(access),
     };
     let keys = (request.key, request.prefix, request.after);
     edit(&state, (bucket, info), keys, change).await
@@ -324,4 +320,130 @@ async fn authorize(
 fn ulid(value: &str) -> ServerResult<Ulid> {
     Ulid::from_string(value)
         .map_err(|_| ServerError::BadRequestMessage(format!("`{value}` is no connector id")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::distributed::{BUCKET, node_state, write};
+    use aruna_core::keyspaces::{AUTH_KEYSPACE, BLOB_VERSIONS_KEYSPACE};
+    use aruna_core::request_policy::{PolicyKind, RequestPolicy};
+    use aruna_core::structs::execution::source_access::SourceMetadata;
+    use aruna_core::structs::execution::source_connector::SourceConnectorKind;
+    use aruna_core::structs::execution::staging::{
+        PortableSourceDescriptor, StagingStrategy, VersionSourceBinding,
+    };
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::group::GroupAuthorizationDocument;
+    use aruna_core::structs::storage::blob::{BlobVersion, VersionKey};
+    use aruna_ops_data::connectors::create_connector::{
+        SourceConnectorInput, SourceConnectorOperation,
+    };
+    use std::collections::HashMap;
+    use std::time::SystemTime;
+
+    /// Adds `mirror/a.fna` to the linked file `a.fna`; with `ruled`, a request rule of the
+    /// group forbids reads of that source.
+    async fn add(ruled: bool) -> SourceEditResponse {
+        let node = node_state().await;
+        let (realm_id, node_id) = (node.state.get_realm_id(), node.state.get_node_id());
+        let (user_id, group_id) = (node.owner.user_id, node.group_id);
+        let connector_id = Ulid::from_bytes([30; 16]);
+        let input = SourceConnectorInput {
+            group_id,
+            created_by: user_id,
+            name: "mirror".to_string(),
+            kind: SourceConnectorKind::S3,
+            public_config: HashMap::from([
+                ("bucket".to_string(), "mirror".to_string()),
+                ("endpoint".to_string(), "https://s3.example.org".to_string()),
+                ("skip_signature".to_string(), "true".to_string()),
+            ]),
+            secret_config: HashMap::new(),
+        };
+        let create = SourceConnectorOperation::with_id(input, connector_id);
+        drive(create, &node.state.get_ctx()).await.unwrap();
+        let binding = VersionSourceBinding {
+            strategy: StagingStrategy::Reference,
+            descriptor: PortableSourceDescriptor {
+                kind: SourceConnectorKind::Http,
+                public_config: HashMap::new(),
+                source_path: "genomes/a.fna".to_string(),
+                version_selector: None,
+                capabilities: Vec::new(),
+                origin_node_id: None,
+                namespace: None,
+                root: None,
+            },
+            connector_id: Some(Ulid::from_bytes([31; 16])),
+            mirrors: Vec::new(),
+        };
+        let metadata = SourceMetadata {
+            content_length: 4,
+            content_type: None,
+            etag: None,
+            last_modified: None,
+            source_version: None,
+            digests: Default::default(),
+        };
+        let at = SystemTime::UNIX_EPOCH;
+        let version = BlobVersion::reference(binding, metadata, at, user_id, at);
+        let key = VersionKey::new(BUCKET, "a.fna", Ulid::from_bytes([3; 16]));
+        let (key, row) = (key.to_bytes().unwrap(), version.to_bytes().unwrap());
+        write(&node.state, BLOB_VERSIONS_KEYSPACE, key, row).await;
+        if ruled {
+            let mut document =
+                GroupAuthorizationDocument::default_group_doc(user_id, realm_id, group_id);
+            let sources = bucket_permission_path(
+                realm_id,
+                group_id,
+                node_id,
+                &format!("_sources/{connector_id}"),
+            );
+            document.policies.push(RequestPolicy {
+                policy_id: Ulid::from_bytes([7; 16]),
+                name: "no-mirror".to_string(),
+                kind: PolicyKind::Deny,
+                when: None,
+                expression: format!("path == '{sources}/mirror/a.fna'"),
+                enabled: true,
+            });
+            let actor = Actor {
+                node_id,
+                user_id,
+                realm_id,
+            };
+            let row = document.to_bytes(&actor).unwrap();
+            write(
+                &node.state,
+                AUTH_KEYSPACE,
+                group_id.to_bytes().to_vec(),
+                row,
+            )
+            .await;
+        }
+        let request = AddSourcesRequest {
+            key: None,
+            prefix: String::new(),
+            connector_id: connector_id.to_string(),
+            from: "genomes/".to_string(),
+            to: "mirror/".to_string(),
+            after: None,
+        };
+        let (state, auth) = (
+            State(node.state.clone()),
+            UnrestrictedAuth(node.owner.clone()),
+        );
+        let added = add_sources(state, auth, Path(BUCKET.to_string()), JsonBody(request)).await;
+        added.unwrap().0
+    }
+
+    #[tokio::test]
+    async fn rules_guard_sources() {
+        // A request rule refuses a source here as it does when the file is linked first.
+        let open = add(false).await;
+        assert_eq!((open.scanned, open.changed, open.denied), (1, 1, 0));
+        let ruled = add(true).await;
+        assert_eq!((ruled.scanned, ruled.changed, ruled.denied), (1, 0, 1));
+    }
 }
