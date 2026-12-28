@@ -144,6 +144,36 @@ fn keep_arms_uploads() {
     assert!(matches!(keep.next(failed), Ok(Next::Done(_))));
 }
 
+// The kept bytes replace the version that the owner saw, never a newer one of another person.
+#[test]
+fn keep_names_version() {
+    let seen = Ulid::from_bytes([4; 16]);
+    let conflict = SyncBase {
+        local: Some(EntrySide {
+            size: 4,
+            modified_at_ms: None,
+            fingerprint: Some("4-1".to_string()),
+            blake3: Some([7; 32]),
+            version_id: Some(Ulid::from_bytes([3; 16])),
+        }),
+        pending_at: Some(PendingMark {
+            fingerprint: Some("4-1".to_string()),
+            remote_version: Some(seen),
+        }),
+        ..base(EntryState::Conflict {
+            remote_version: seen,
+            conflicted_copy: "a (conflict).txt".to_string(),
+        })
+    };
+    let mut keep = entry(None, input(ActionKind::KeepLocal));
+    keep.first().unwrap();
+    let written = keep.next(row(&conflict));
+    let mut upload = queued_upload(folder().folder_id, "a.txt", &conflict, 0).unwrap();
+    upload.remote_version = Some(seen);
+    let published = upload_entry(&upload).unwrap();
+    assert!(format!("{written:?}").contains(&format!("{:?}", published.2)));
+}
+
 // The kept bytes go out as a new version: the realm answers one it took before with the receipt
 // of that time, and a deletion since would stay.
 #[test]
