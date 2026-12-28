@@ -28,7 +28,9 @@ use ulid::Ulid;
 
 use super::creator_auth;
 use super::data::{StoredFile, Target, address_of, run_origin};
-use super::remote::{FindPartOperation, PartAnswer, exact_read, file_answer, not_missing};
+use super::remote::{
+    FindPartOperation, PartAnswer, exact_read, file_answer, not_missing, session_credential,
+};
 use crate::workflows::CatalogError;
 
 /// How long the node may take to accept an upload in the name of a person.
@@ -92,13 +94,10 @@ impl Operation for ForwardFileOperation {
         if self.create_only {
             headers.push(("if-none-match".to_owned(), "*".to_owned()));
         }
-        // Without a key of the person, that node judges the account; it learns the session here.
-        let session = self.run.session.as_ref();
-        let session = session.map(|session| format!(":{}:{}", session.kind, session.sid));
         let caller = DelegatedCaller {
             user_id: self.run.created_by,
             group_id: self.group_id,
-            credential_id: session.unwrap_or_default(),
+            credential_id: session_credential(self.run.session.as_ref()),
             restrictions: self.run.path_restrictions.clone(),
             credential_expiry: self.now_ms / 1000 + UPLOAD_SECS,
         };

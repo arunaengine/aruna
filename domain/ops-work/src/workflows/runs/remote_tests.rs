@@ -1496,6 +1496,54 @@ fn finds_coordinating_node() {
     );
 }
 
+// A listing asks the other nodes with the session of the person, which their rules may refuse or
+// demand; without a session they learn of none.
+#[test]
+fn lists_with_session() {
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+    use aruna_ops_data::distribution::test_record::{binding, record};
+
+    let mut bucket = aruna_test_harness::s3::bucket_info(Ulid::from_parts(2, 2), user());
+    bucket.distribution = Some(binding(&record(true).0, 1, 5));
+    for (kind, credential_id) in [
+        (Some(SessionKind::Assistant), ":assistant:one"),
+        (Some(SessionKind::Portal), ":portal:one"),
+        (None, ""),
+    ] {
+        let mut auth = creator_auth(&base_run());
+        auth.session = kind.map(|kind| SessionRef {
+            sid: "one".into(),
+            kind,
+            name: None,
+            via: None,
+        });
+        let place = (node(1), REALM);
+        let request = ListRequest {
+            bucket: "data".into(),
+            prefix: Some("dir/".into()),
+            delimiter: None,
+            cursor: None,
+            limit: 10,
+            partial: false,
+        };
+        let mut list = ListFolderOperation::new(&auth, place, &bucket, request.clone());
+        list.stamp(1_000_000);
+        let expiry = 1_000 + LISTING_SECS;
+        let caller = MemberAccess::Delegated(DelegatedCaller {
+            user_id: auth.user_id,
+            group_id: bucket.group_id,
+            credential_id: credential_id.into(),
+            restrictions: None,
+            credential_expiry: expiry,
+        });
+        let person = Some((&auth, expiry));
+        let page =
+            ObjectPageOperation::<RangeEntry>::new(list.node, caller, &bucket, person, request);
+        let asked = Next::Call(IoCall::child(page.hiding_unreadable(false)));
+        assert!(list.first() == Ok(asked), "{credential_id}");
+    }
+}
+
 // As over S3: a silent node leaves the current version to a complete copy here, and an exact one is
 // read from here at once. A node that does not coordinate the name any more is no refusal.
 #[test]
