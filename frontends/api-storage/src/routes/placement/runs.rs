@@ -133,7 +133,7 @@ operation.
         (status = 400, description = "Malformed body, the operation id or cursor could not be parsed, or the captured default references a rule owned by another group", body = ErrorResponse),
         (status = 403, description = "Token from another realm, or neither realm-configuration write nor admin write on the bucket's group", body = ErrorResponse),
         (status = 404, description = "No bucket of that name is known to this node", body = ErrorResponse),
-        (status = 409, description = "The run was captured against a different bucket record, or the bucket now belongs to another group", body = ErrorResponse),
+        (status = 409, description = "The run was captured against a different bucket record, or the bucket now belongs to another group; or `table_bucket`: the bucket is a table bucket", body = ErrorResponse),
         (status = 503, description = "This node advertises no placement subject or is not admitting governed data, so nothing governed can be minted here; the run was not started. For a distributed bucket also: no pending coordinator answered, or this node has no record of the set yet", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -147,6 +147,7 @@ pub async fn run_bucket_placement(
     JsonBody(request): JsonBody<BulkRunRequest>,
 ) -> ServerResult<Json<BulkRunResponse>> {
     ensure_placement_writer(&state, &auth, &bucket).await?;
+    crate::routes::iceberg::refuse_table(&state, &bucket).await?;
     let info = bucket_info(&state, &bucket).await?;
     crate::routes::relay::relayed_set(&info, &headers)?;
     Ulid::from_string(&request.operation_id).map_err(|_| ServerError::BadRequest)?;

@@ -472,8 +472,10 @@ mod runs {
     use crate::error::{JsonBody, ServerError};
     use crate::tests::distributed::{
         BUCKET, CLOSED_API, Node, PEER, advertise, distribute, mock_peer, node_id, node_state,
-        publish_api, replicate,
+        publish_api, replicate, write,
     };
+    use aruna_core::keyspaces::TABLE_BUCKET_KEYSPACE;
+    use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
     use axum::Extension;
     use axum::extract::{Path, State};
     use axum::http::{HeaderMap, StatusCode};
@@ -498,6 +500,33 @@ mod runs {
         )
         .await?;
         Ok(answer.0)
+    }
+
+    #[tokio::test]
+    async fn refuses_table_bucket() {
+        // A pass would give every file of the tables a second version.
+        let node = node_state().await;
+        advertise(&node).await;
+        run(&node, request(None)).await.unwrap();
+        let table = TableBucket {
+            incarnation: 1,
+            created_at_ms: 0,
+            created_by: node.owner.user_id,
+        };
+        let row = table.to_bytes().unwrap();
+        write(&node.state, TABLE_BUCKET_KEYSPACE, bucket_key(BUCKET), row).await;
+        let refused = run(&node, request(None)).await;
+        assert!(
+            matches!(
+                refused,
+                Err(ServerError::Refused(
+                    StatusCode::CONFLICT,
+                    "table_bucket",
+                    _
+                ))
+            ),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]
