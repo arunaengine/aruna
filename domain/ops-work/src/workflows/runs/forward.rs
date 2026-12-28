@@ -3,6 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::time::Duration;
+
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::member_read::{MemberBody, MemberMethod};
@@ -11,7 +13,9 @@ use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::checksum::HASH_SHA256;
 use aruna_core::structs::execution::workflow_run::WorkflowRunRecord;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
-use aruna_core::structs::storage::distribution::delegation::{COPY_CONTEXT_HEADER, CopyContext};
+use aruna_core::structs::storage::distribution::delegation::{
+    COPY_CONTEXT_HEADER, CopyContext, DelegationError,
+};
 use aruna_core::types::GroupId;
 use aruna_ops_data::replication::bao_read::BaoReadOutput;
 use aruna_ops_data::s3::object::member::read::{
@@ -29,6 +33,8 @@ use crate::workflows::CatalogError;
 
 /// How long the node may take to accept an upload in the name of a person.
 const UPLOAD_SECS: u64 = 60;
+/// How long that node may take no byte and give no answer. Storing the end of a large file counts.
+const SILENT_LIMIT: Duration = Duration::from_secs(10 * 60);
 const EXISTS: u16 = 412;
 const FORBIDDEN: u16 = 403;
 const FAILED_THERE: u16 = 500;
@@ -105,7 +111,7 @@ impl Operation for ForwardFileOperation {
         };
         let ids = Some((self.run.node_id, self.run.realm_id));
         let send = MemberCallOperation::write(ids, caller, self.there.clone(), request);
-        Ok(Next::Call(IoCall::child(send)))
+        Ok(Next::Call(IoCall::child(send.answer_within(SILENT_LIMIT))))
     }
 
     fn next(&mut self, result: IoResult) -> ForwardNext {
@@ -214,8 +220,11 @@ pub(super) fn refused(refusal: MemberRefusal, address: &str) -> ContractError {
             "it does not answer".to_owned()
         }
     };
+    // A node that hung or whose clock is off finds the request too old; a new one may pass.
+    let too_old = reason.contains(&DelegationError::Expired.to_string());
     let message = format!("the node that keeps {address} did not take the file: {reason}");
     match status {
+        _ if too_old => ContractError::internal(message),
         FAILED_THERE.. => ContractError::internal(message),
         FORBIDDEN => ContractError::Denied { message },
         _ => ContractError::unsupported(message),

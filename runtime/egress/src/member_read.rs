@@ -15,9 +15,10 @@ use aruna_core::member_read::{
 };
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::storage::distribution::delegation::BodyTrailer;
-use futures_util::{Stream, stream};
+use futures_util::{Stream, StreamExt, stream};
 use reqwest::redirect::Policy;
 use reqwest::{Body, Certificate, Client, ClientBuilder, Method, Response};
+use tokio::sync::Notify;
 use tracing::warn;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -60,10 +61,18 @@ impl MemberClients {
 /// Sends `request` to a member; `seal` signs the trailer of a framed body.
 pub async fn fetch_member(
     clients: &MemberClients,
-    request: MemberFetch,
+    mut request: MemberFetch,
     seal: Arc<dyn TrailerSeal>,
 ) -> MemberAnswer {
-    within_limit(request.answer_limit, send_fetch(clients, request, seal)).await
+    let (limit, taken) = (request.answer_limit, Arc::new(Notify::new()));
+    if let MemberSend::Framed { stream, .. } = &mut request.body {
+        let (body, taken) = (
+            std::mem::replace(stream, BackendStream::empty()),
+            taken.clone(),
+        );
+        *stream = BackendStream::new(body.0.inspect(move |_| taken.notify_one()));
+    }
+    within_limit(limit, &taken, send_fetch(clients, request, seal)).await
 }
 
 /// A seal for a backend run without a node key.
@@ -130,14 +139,23 @@ async fn send_fetch(
     }
 }
 
-/// `answer`, or [`MemberAnswer::Late`] once `limit` passed without one.
+/// `answer`, or [`MemberAnswer::Late`] once `limit` passed without one and without a byte `taken`.
 async fn within_limit(
     limit: Option<Duration>,
+    taken: &Notify,
     answer: impl Future<Output = MemberAnswer>,
 ) -> MemberAnswer {
-    match limit {
-        Some(limit) => (tokio::time::timeout(limit, answer).await).unwrap_or(MemberAnswer::Late),
-        None => answer.await,
+    let Some(limit) = limit else {
+        return answer.await;
+    };
+    let mut answer = std::pin::pin!(answer);
+    loop {
+        tokio::select! {
+            biased;
+            answer = &mut answer => return answer,
+            () = taken.notified() => {}
+            () = tokio::time::sleep(limit) => return MemberAnswer::Late,
+        }
     }
 }
 
@@ -216,7 +234,6 @@ async fn refusal_text(mut response: Response) -> String {
 
 #[cfg(test)]
 mod tests {
-    use futures_util::StreamExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::time::{Instant, sleep, timeout};
@@ -393,7 +410,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn silent_member_late() {
         let started = Instant::now();
-        let answer = within_limit(Some(LIMIT), std::future::pending()).await;
+        let answer = within_limit(Some(LIMIT), &Notify::new(), std::future::pending()).await;
         assert_eq!(answer, MemberAnswer::Late);
         let waited = started.elapsed();
         assert!(waited >= LIMIT && waited < LIMIT + Duration::from_secs(1));
@@ -406,15 +423,55 @@ mod tests {
             MemberAnswer::Silent
         };
         assert_eq!(
-            within_limit(Some(LIMIT), answer).await,
+            within_limit(Some(LIMIT), &Notify::new(), answer).await,
             MemberAnswer::Silent
         );
     }
 
     #[tokio::test(start_paused = true)]
     async fn no_limit_waits() {
-        let waiting = within_limit(None, std::future::pending());
+        let taken = Notify::new();
+        let waiting = within_limit(None, &taken, std::future::pending());
         assert!(timeout(LIMIT * 100, waiting).await.is_err());
+    }
+
+    // A large body may take long, as long as the member goes on taking it.
+    #[tokio::test(start_paused = true)]
+    async fn taken_bytes_count() {
+        let (started, taken) = (Instant::now(), Notify::new());
+        let step = LIMIT - Duration::from_secs(1);
+        let answer = async {
+            for _ in 0..3 {
+                sleep(step).await;
+                taken.notify_one();
+            }
+            std::future::pending().await
+        };
+        let answer = within_limit(Some(LIMIT), &taken, answer).await;
+        assert_eq!(answer, MemberAnswer::Late);
+        assert!(started.elapsed() >= step * 3 + LIMIT);
+    }
+
+    // The system still accepts connections and bytes for a member that hangs.
+    #[tokio::test]
+    async fn hanging_member_late() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/spire/a", listener.local_addr().unwrap());
+        let mut request = fetch(url, MemberMethod::Put);
+        request.answer_limit = Some(Duration::from_secs(1));
+        request.body = MemberSend::Framed {
+            stream: BackendStream::once(bytes::Bytes::from_static(b"data")),
+            nonce: [0; 16],
+            checksum: None,
+        };
+        struct Signed;
+        impl TrailerSeal for Signed {
+            fn seal(&self, _: &BodyTrailer, _: &[u8; 16]) -> Option<Vec<u8>> {
+                Some(vec![1])
+            }
+        }
+        let answer = fetch_member(&MEMBERS, request, Arc::new(Signed)).await;
+        assert_eq!(answer, MemberAnswer::Late);
     }
 
     #[tokio::test(start_paused = true)]
