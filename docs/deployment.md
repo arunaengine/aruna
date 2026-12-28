@@ -935,8 +935,8 @@ release. All nodes of a realm migrate together, and the settings stay as they ar
 - **Every node has to be up to date.** If a node was off while another one joined the realm, start it
   with the old release and let it catch up before you stop all nodes. Otherwise it turns the new node
   away, and the realm can stay closed while the new node reports that its realm went on without it.
-  No data is lost then: go back to the old release on all nodes, let that node catch up, and migrate
-  again.
+  If no node has served since the migration, follow `before-migration/way-back.txt` on all nodes, let
+  the node that was off catch up, and migrate again.
 - **Plan a break.** The realm serves nobody from the stop until all nodes have migrated and met. A
   small realm needs about a minute, and a node with 22 million file versions needed 20 minutes.
 - **Probes in Kubernetes:** a node that waits for the others answers `/healthz`, but not `/readyz`. So
