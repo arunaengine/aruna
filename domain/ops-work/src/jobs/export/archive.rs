@@ -13,6 +13,7 @@ use aruna_core::structs::execution::job::input::{
 use aruna_core::structs::execution::job::local::JobError;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::data::identity::{DataIdentity, ObjectLocation, content_id};
+use aruna_core::structs::storage::replication::{ARUNA_DATA_PREFIX, W3idIdentifier};
 use oxrdf::{NamedOrBlankNode, Term};
 use oxttl::NQuadsParser;
 use serde_json::{Value as JsonValue, json};
@@ -170,7 +171,7 @@ pub fn recognize_entities(
 ) -> Result<Vec<ExportEntity>, ExportFailure> {
     let keywords = JsonLdKeywords::new(document);
     let raw_ids = raw_entity_ids(document, &keywords)?;
-    let mut files = BTreeSet::new();
+    let mut files = BTreeMap::<String, String>::new();
     let mut content_urls = BTreeMap::<String, Vec<String>>::new();
     let mut local_paths = BTreeMap::<String, Vec<String>>::new();
     let mut texts = BTreeSet::new();
@@ -179,7 +180,9 @@ pub fn recognize_entities(
         let NamedOrBlankNode::NamedNode(subject) = quad.subject else {
             continue;
         };
-        let subject = subject.as_str().to_string();
+        // The raw ids are compared as URLs, where a letter like `ü` is encoded.
+        let written = subject.as_str().to_string();
+        let subject = Url::parse(&written).map_or_else(|_| written.clone(), String::from);
         match quad.predicate.as_str() {
             RDF_TYPE_IRI
                 if matches!(
@@ -188,7 +191,15 @@ pub fn recognize_entities(
                         if is_file_type(node.as_str())
                 ) =>
             {
-                files.insert(subject);
+                // Two spellings of one address can be two files, and only one would be exported.
+                if files
+                    .insert(subject.clone(), written.clone())
+                    .is_some_and(|first| first != written)
+                {
+                    return Err(ExportFailure::Permanent(format!(
+                        "JSON-LD entity `{subject}` uses ambiguous identifiers"
+                    )));
+                }
             }
             SCHEMA_CONTENT_IRI | CONTENT_HTTPS_IRI => {
                 if let Some(value) = term_value(&quad.object) {
@@ -209,11 +220,14 @@ pub fn recognize_entities(
 
     let mut entities = Vec::new();
     for (subject, entity_id, raw_path) in raw_ids {
-        if !files.remove(&subject) {
+        if files.remove(&subject).is_none() {
             continue;
         }
         let urls = content_urls.get(&subject).map_or(&[][..], Vec::as_slice);
-        let identity = DataIdentity::read(&entity_id, urls);
+        // An Aruna address keeps the version it names, also with other letters or an upper-case host.
+        let aruna =
+            subject.starts_with(ARUNA_DATA_PREFIX) && W3idIdentifier::parse(&entity_id).is_err();
+        let identity = DataIdentity::read(if aruna { &subject } else { &entity_id }, urls);
         // Its content is in the description, such as the rules of a Profile.
         if texts.contains(&subject) && !identity.is_aruna() {
             continue;
@@ -277,7 +291,7 @@ pub fn recognize_entities(
             content: None,
         });
     }
-    if let Some(subject) = files.into_iter().next() {
+    if let Some((subject, _)) = files.into_iter().next() {
         return Err(ExportFailure::Permanent(format!(
             "expanded File entity `{subject}` has no raw JSON-LD definition"
         )));
