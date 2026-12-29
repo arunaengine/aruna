@@ -11,8 +11,8 @@ use aruna_core::keyspaces::{
     MATERIALIZATION_STATUS_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
 };
 use aruna_core::metadata::{
-    EventSize, MaterializationStatusRecord, MetadataBatch, MetadataBatchSource,
-    MetadataEventPayload, MetadataEventRecord, MetadataMaterializationRecord,
+    EventSize, MaterializationState, MaterializationStatusRecord, MetadataBatch,
+    MetadataBatchSource, MetadataEventPayload, MetadataEventRecord, MetadataMaterializationRecord,
 };
 use aruna_core::storage_entries::{
     checkpoint_entry, document_event_key, document_job_entry, document_job_key,
@@ -94,7 +94,7 @@ pub(super) fn rewrite_events(run: &mut Run<'_>, name: &str) -> Result<(), Backup
 
 /// The attempts of a job that makes the text of a document with this merged edit anew from its
 /// graph, or none. The old release left late edits and entities that nothing names out of it. The
-/// job needs the readers of the document and as many attempts as the status, else it is dropped.
+/// job needs the readers of the document and the attempts of the status. A failed edit stays failed.
 fn renewed_attempts(old: &OldNode, event: &MetadataEventRecord) -> Result<Option<u32>, RowError> {
     if !matches!(event.payload, MetadataEventPayload::ApplyBatch { .. }) {
         return Ok(None);
@@ -111,7 +111,9 @@ fn renewed_attempts(old: &OldNode, event: &MetadataEventRecord) -> Result<Option
     };
     let record: MetadataRegistryRecord = decode(&record)?;
     let status: MaterializationStatusRecord = decode(&status)?;
-    let renews = status.event_id >= event.event_id
+    let is_made =
+        status.event_id == event.event_id && status.state == MaterializationState::Materialized;
+    let renews = (is_made || status.event_id > event.event_id)
         && record.public == edit.public
         && record.permission_path == edit.permission_path;
     Ok(renews.then_some(status.attempts))
@@ -458,6 +460,25 @@ pub(super) mod tests {
             &value,
         );
         assert!(jobs(&old).iter().all(|job| job.document_id != document_id));
+    }
+
+    // Such a document has no graph of its newest edit, and a job would not change that.
+    #[test]
+    fn failed_edits_stay() {
+        let old = OldFolder::new(named_kind(), 1);
+        let single = jobs(&old)[1].document_id;
+        let key = materialization_status_key(single);
+        let row = (MATERIALIZATION_STATUS_KEYSPACE.to_string(), key.to_vec());
+        let mut status: MaterializationStatusRecord = decode(&node_rows(&old.from)[&row]).unwrap();
+        status.state = MaterializationState::Failed;
+        let value = postcard::to_allocvec(&status).unwrap();
+        insert(
+            &open_database(&old.from),
+            MATERIALIZATION_STATUS_KEYSPACE,
+            &key,
+            &value,
+        );
+        assert!(jobs(&old).iter().all(|job| job.document_id != single));
     }
 
     #[test]
