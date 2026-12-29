@@ -1236,7 +1236,7 @@ fn unavailable(error: impl std::fmt::Display) -> PublishError {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{pinned_ids, upstream_of};
+    use super::super::upstream_of;
     use super::*;
     use aruna_core::calls::ChildOutcome;
     use aruna_core::structs::identity::identifier::IdentifierTarget;
@@ -1293,8 +1293,14 @@ mod tests {
         let graph = |crate_json: &Value| -> Vec<Value> {
             crate_json["@graph"].as_array().cloned().unwrap_or_default()
         };
-        let pinned = pinned_ids(&crate_json);
-        assert!(pinned.contains(&version(2).to_id()) && pinned.contains(&version(3).to_id()));
+        let pinned: Vec<Value> = (graph(&crate_json).iter())
+            .map(|entity| entity["@id"].clone())
+            .collect();
+        assert!(
+            [2, 3]
+                .iter()
+                .all(|seed| pinned.contains(&json!(version(*seed).to_id())))
+        );
         assert_eq!(upstream_of(&crate_json), spec.upstream);
         let reference = graph(&crate_json)
             .into_iter()

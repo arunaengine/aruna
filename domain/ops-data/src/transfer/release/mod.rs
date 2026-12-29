@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -425,12 +425,11 @@ impl ReleaseMembersOperation {
             upstream: upstream_of(&crate_json),
         };
         // The ids are of another kind when the bucket joined or left a distributed bucket since.
-        let pinned: BTreeSet<Ulid> = (pinned_ids(&crate_json).iter())
-            .filter_map(|id| view::version_of(id))
-            .collect();
+        let pinned = view::pinned_files(&crate_json);
         for (index, query) in config.queries.iter().enumerate() {
-            let member =
-                query.key.starts_with(&pointer.prefix) && pinned.contains(&query.version_id);
+            let member = query.key.starts_with(&pointer.prefix)
+                && (pinned.iter())
+                    .any(|file| (&file.key, file.version_id) == (&query.key, query.version_id));
             if member {
                 self.output.answers[index].releases.push(release.clone());
             }
@@ -533,14 +532,6 @@ pub struct MembershipCaller<'a> {
 
 fn graph(crate_json: &Value) -> impl Iterator<Item = &Value> {
     crate_json["@graph"].as_array().into_iter().flatten()
-}
-
-/// The exact version ids the release crate names as its files.
-pub fn pinned_ids(crate_json: &Value) -> BTreeSet<String> {
-    graph(crate_json)
-        .filter(|entity| entity["@type"] == "File")
-        .filter_map(|entity| entity["@id"].as_str().map(str::to_string))
-        .collect()
 }
 
 /// The exact version the release crate pins for `key`, `None` when it pins none of it. A crate

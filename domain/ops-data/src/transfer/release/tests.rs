@@ -181,7 +181,7 @@ fn rows(pointers: &[(Ulid, &str)]) -> IoResult {
 
 fn crate_read(label: &str, pinned: &[String]) -> IoResult {
     let files: Vec<_> = (pinned.iter())
-        .map(|id| json!({"@id": id, "@type": "File"}))
+        .map(|id| json!({"@id": id, "@type": "File", "name": "db/a.fasta"}))
         .collect();
     let mut graph = vec![json!({"@id": "./", "@type": "Dataset"})];
     graph.extend(files);
@@ -268,7 +268,11 @@ async fn pins_after_leaving() {
         realm_id: fixture.realm_id,
         version_id,
     });
-    let queries = vec![query("db/a.fasta", 10), query("db/a.fasta", 11)];
+    let queries = vec![
+        query("db/a.fasta", 10),
+        query("db/a.fasta", 11),
+        query("db/copy.fasta", 10),
+    ];
     let mut op = operation(&fixture, (&fixture.owner, info), queries, None).await;
     op.first().unwrap();
     op.next(rows(&[(Ulid::from_bytes([20; 16]), "db/release.json")]))
@@ -276,6 +280,7 @@ async fn pins_after_leaving() {
     let output = output(op.next(crate_read("6.0", &[pinned.to_id()])));
     assert_eq!(output.answers[0].releases.len(), 1);
     assert!(output.answers[1].releases.is_empty());
+    assert!(output.answers[2].releases.is_empty(), "a copy of it");
 }
 
 // The listed version is read, also when the file was deleted or changed since the listing.

@@ -147,7 +147,7 @@ impl Operation for ReleaseViewOperation {
 }
 
 /// The version an id names, on one node or in the whole realm.
-pub(super) fn version_of(id: &str) -> Option<Ulid> {
+fn version_of(id: &str) -> Option<Ulid> {
     match W3idIdentifier::parse(id).ok()? {
         W3idIdentifier::VersionedObject(arn) => Some(arn.version),
         W3idIdentifier::Global(GlobalId::Version { version_id, .. }) => Some(version_id),
@@ -156,7 +156,7 @@ pub(super) fn version_of(id: &str) -> Option<Ulid> {
 }
 
 /// The files a release crate pins, in key order; entities without a key or version are left out.
-fn pinned_files(crate_json: &Value) -> Vec<PinnedFile> {
+pub(super) fn pinned_files(crate_json: &Value) -> Vec<PinnedFile> {
     let graph = crate_json["@graph"].as_array().into_iter().flatten();
     let mut files: Vec<PinnedFile> = graph
         .filter(|entity| entity["@type"] == "File")
