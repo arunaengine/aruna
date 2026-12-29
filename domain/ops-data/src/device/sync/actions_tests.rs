@@ -302,6 +302,14 @@ fn answer_settles_download() {
             assert_eq!(next(seen), SyncAction::Nothing);
             assert!(matches!(next(newer), SyncAction::ConflictCopy { .. }));
             assert_eq!(answered.entry, EntryState::LocalChanged);
+            // The same answer again, as after a lost connection, changes nothing.
+            let mut again = entry(node(), input(ActionKind::Resolve));
+            again.input.expected = Some(expected());
+            again.folder = folder.clone();
+            again.first().unwrap();
+            let written = format!("{:?}", again.next(row(&answered)));
+            let kept = answered.to_bytes().unwrap();
+            assert!(written.contains(&format!("{:?}", ByteView::from(kept))));
         }
     }
 }

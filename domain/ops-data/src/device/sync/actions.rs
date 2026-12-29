@@ -538,10 +538,12 @@ impl EntryActionOperation {
     /// decides it again on the next pass.
     fn settle(&mut self, base: &SyncBase) -> EntryTurn {
         let synced = self.seen(base);
-        let entry = match synced {
+        let entry = match (&base.entry, &synced) {
+            // Answered before: the same request came again.
+            (EntryState::LocalChanged | EntryState::LocalNew, _) => base.entry.clone(),
             _ if synced == base.synced => EntryState::InSync,
-            Some(_) => EntryState::LocalChanged,
-            None => EntryState::LocalNew,
+            (_, Some(_)) => EntryState::LocalChanged,
+            (_, None) => EntryState::LocalNew,
         };
         let cleared = SyncBase {
             entry,
