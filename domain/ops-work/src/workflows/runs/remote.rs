@@ -778,7 +778,7 @@ impl FindPartOperation {
     }
 
     /// Takes the current version only from the node that coordinates the name.
-    pub(super) fn from_owner(mut self) -> Self {
+    pub(super) fn owner_only(mut self) -> Self {
         self.owner_only = true;
         self
     }

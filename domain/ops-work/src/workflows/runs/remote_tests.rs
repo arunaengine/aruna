@@ -1589,7 +1589,7 @@ fn copy_stands_in() {
     // A report of changes takes no copy here, which may lag behind.
     let (find, _) = finding(None, false);
     let silent = child(Err::<LocationSummary, _>(LocationSummaryError::PeerDenied));
-    let told = find.from_owner().next(silent);
+    let told = find.owner_only().next(silent);
     assert!(matches!(told, Ok(Next::Done(PartAnswer::Refused(_)))));
 }
 
