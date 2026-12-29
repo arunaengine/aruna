@@ -17,17 +17,18 @@ use std::path::{Path, PathBuf};
 const MIB: u64 = 1024 * 1024;
 
 pub async fn copy(context: &mut Context<'_>, args: CopyArgs) -> Result<(), CliError> {
-    let copied = copy_file(context, args).await?;
+    let copied = copy_file(context, args, None).await?;
     if context.out.json {
         return context.out.json(&copied);
     }
     print_copied(context, &copied)
 }
 
-/// Copies one file without printing the result.
+/// Copies one file without printing the result; `node` names the one that holds the bucket.
 pub(super) async fn copy_file(
     context: &mut Context<'_>,
     args: CopyArgs,
+    node: Option<&str>,
 ) -> Result<Copied, CliError> {
     let part_size = args.part_size * MIB;
     match is_upload(&args.source, &args.target)? {
@@ -44,7 +45,7 @@ pub(super) async fn copy_file(
                 let name = local.file_name().unwrap_or_default().to_string_lossy();
                 target.key = format!("{}{name}", target.key);
             }
-            let mut bucket = Bucket::open(context, &target.bucket, false).await?;
+            let mut bucket = Bucket::open(context, &target.bucket, false, node).await?;
             let copied = upload_one(&mut bucket, &local, &target.key, part_size).await;
             bucket.close().await;
             copied
@@ -61,7 +62,7 @@ pub(super) async fn copy_file(
                 let name = source.key.rsplit('/').next().unwrap_or(&source.key);
                 dest = sync::local_path(&dest, name)?;
             }
-            let mut bucket = Bucket::open(context, &source.bucket, true).await?;
+            let mut bucket = Bucket::open(context, &source.bucket, true, node).await?;
             let copied = download_one(&mut bucket, &source, &dest).await;
             bucket.close().await;
             copied
@@ -102,7 +103,7 @@ pub async fn sync(context: &mut Context<'_>, args: SyncArgs) -> Result<(), CliEr
     let target = RemotePath::parse(remote_raw)?;
     let prefix = target.folder();
     let read_only = direction == Direction::Download;
-    let mut bucket = Bucket::open(context, &target.bucket, read_only).await?;
+    let mut bucket = Bucket::open(context, &target.bucket, read_only, None).await?;
     let listed = remote::list_all(&bucket.node_api, &target.bucket, &prefix).await?;
     let remote_files: Vec<RemoteFile> = listed
         .iter()
@@ -240,9 +241,15 @@ struct Bucket {
 }
 
 impl Bucket {
-    async fn open(context: &Context<'_>, bucket: &str, read_only: bool) -> Result<Self, CliError> {
+    async fn open(
+        context: &Context<'_>,
+        bucket: &str,
+        read_only: bool,
+        node: Option<&str>,
+    ) -> Result<Self, CliError> {
         let api = context.api()?;
-        let (placement, node_api) = remote::locate(&api, bucket, context.node.as_deref()).await?;
+        let wanted = node.or(context.node.as_deref());
+        let (placement, node_api) = remote::locate(&api, bucket, wanted).await?;
         Ok(Self {
             placement,
             node_api,

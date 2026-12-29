@@ -88,7 +88,7 @@ pub async fn query(context: &mut Context<'_>, args: QueryArgs) -> Result<(), Cli
         }
         body["output"] = output;
     }
-    let (_, node_api) = remote::locate(&api, &args.bucket, context.node.as_deref()).await?;
+    let (placement, node_api) = remote::locate(&api, &args.bucket, context.node.as_deref()).await?;
     let path = format!("data/buckets/{}/sql", args.bucket);
     let mut answer: Value = node_api.send(Method::POST, &path, &body).await?;
     if let (Some(download), Some(bucket), Some(key)) = (
@@ -96,12 +96,13 @@ pub async fn query(context: &mut Context<'_>, args: QueryArgs) -> Result<(), Cli
         answer["bucket"].as_str(),
         answer["key"].as_str(),
     ) {
+        // The result lies on the node that ran the query, and never on this computer.
         let copy = CopyArgs {
-            source: format!("{bucket}/{key}"),
+            source: format!("s3://{bucket}/{key}"),
             target: download,
             part_size: 64,
         };
-        let copied = super::copy::copy_file(context, copy).await?;
+        let copied = super::copy::copy_file(context, copy, Some(&placement.node_id)).await?;
         match context.out.json {
             true => answer["download"] = serde_json::to_value(&copied)?,
             false => super::copy::print_copied(context, &copied)?,
