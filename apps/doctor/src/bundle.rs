@@ -8,10 +8,13 @@ use crate::error::CliError;
 use crate::repair::node_layout::open_stopped;
 use crate::repair::node_state;
 use crate::storage::unix_now;
-use aruna_core::keyspaces::RETIRED_KEYSPACES;
+use aruna_core::keyspaces::{
+    BLOB_LOCATIONS_KEYSPACE, PENDING_LOCATION_KEYSPACE, RETIRED_KEYSPACES,
+};
+use aruna_core::structs::storage::blob::BackendLocation;
 use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, skips_git};
 use commonstorage::backup::{BackupError, BackupStats, BackupWriter};
-use commonstorage::{Database, DatabaseKind, ErrorKind, OpenOptions};
+use commonstorage::{Database, DatabaseKind, ErrorKind, KeyspaceOptions, OpenOptions, Readable};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::BufWriter;
@@ -70,6 +73,7 @@ pub fn write_bundle(
         );
         return Err(std::io::Error::new(std::io::ErrorKind::NotFound, missing).into());
     }
+    check_content(sources, &main)?;
     let roots: [&Path; 3] = [
         &sources.database_dir,
         &sources.craqle_path,
@@ -141,6 +145,42 @@ pub(crate) fn check_target_path(roots: &[&Path], target: &Path) -> Result<(), Ba
                 ),
             )
             .into());
+        }
+    }
+    Ok(())
+}
+
+/// Refuses an empty content folder while the node store `main` names files in it, as below a volume
+/// that is not mounted. The stored locations name the folder as the node sees it.
+fn check_content(sources: &BundleSources, main: &Database) -> Result<(), BackupError> {
+    if std::fs::read_dir(&sources.content_dir)?.next().is_some() {
+        return Ok(());
+    }
+    let mut roots = vec![sources.content_dir.clone()];
+    let vars = dotenvy::from_path_iter(&sources.env_file).map_err(std::io::Error::other)?;
+    for (name, value) in vars.flatten() {
+        match name.as_str() {
+            "CONTENT_DIR" => roots.push(value.into()),
+            "DATABASE_DIR" => roots.push(content_root(Path::new(&value))),
+            _ => {}
+        }
+    }
+    let names = main.keyspace_names()?;
+    for name in [BLOB_LOCATIONS_KEYSPACE, PENDING_LOCATION_KEYSPACE] {
+        // Opening a missing keyspace would create it.
+        if !names.iter().any(|held| held.to_string() == name) {
+            continue;
+        }
+        let rows = main.keyspace(name, KeyspaceOptions::default())?;
+        for entry in main.snapshot().iter(&rows) {
+            let location = BackendLocation::from_bytes(&entry.value()?);
+            if location.is_ok_and(|location| roots.contains(&location.root.into())) {
+                let unmounted = format!(
+                    "content folder {} is empty, but the node stores files in it; mount it first",
+                    sources.content_dir.display()
+                );
+                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, unmounted).into());
+            }
         }
     }
     Ok(())
