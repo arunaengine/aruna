@@ -424,17 +424,13 @@ impl ReleaseMembersOperation {
             label: pointer.label.clone(),
             upstream: upstream_of(&crate_json),
         };
-        let pinned = pinned_ids(&crate_json);
+        // The ids are of another kind when the bucket joined or left a distributed bucket since.
+        let pinned: BTreeSet<Ulid> = (pinned_ids(&crate_json).iter())
+            .filter_map(|id| view::version_of(id))
+            .collect();
         for (index, query) in config.queries.iter().enumerate() {
-            let id = exact_id(
-                config.realm_id,
-                config.node_id,
-                scope,
-                &query.key,
-                query.version_id,
-            );
-            let member = query.key.starts_with(&pointer.prefix)
-                && id.is_some_and(|id| pinned.contains(&id.to_id()));
+            let member =
+                query.key.starts_with(&pointer.prefix) && pinned.contains(&query.version_id);
             if member {
                 self.output.answers[index].releases.push(release.clone());
             }

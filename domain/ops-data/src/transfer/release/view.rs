@@ -10,6 +10,7 @@ use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::bucket_metadata::ReleasePointer;
+use aruna_core::structs::storage::global_id::GlobalId;
 use aruna_core::structs::storage::release::{CrateBytes, CrateRead, CrateReadError};
 use aruna_core::structs::storage::replication::W3idIdentifier;
 use serde_json::Value;
@@ -145,6 +146,15 @@ impl Operation for ReleaseViewOperation {
     }
 }
 
+/// The version an id names, on one node or in the whole realm.
+pub(super) fn version_of(id: &str) -> Option<Ulid> {
+    match W3idIdentifier::parse(id).ok()? {
+        W3idIdentifier::VersionedObject(arn) => Some(arn.version),
+        W3idIdentifier::Global(GlobalId::Version { version_id, .. }) => Some(version_id),
+        _ => None,
+    }
+}
+
 /// The files a release crate pins, in key order; entities without a key or version are left out.
 fn pinned_files(crate_json: &Value) -> Vec<PinnedFile> {
     let graph = crate_json["@graph"].as_array().into_iter().flatten();
@@ -152,15 +162,7 @@ fn pinned_files(crate_json: &Value) -> Vec<PinnedFile> {
         .filter(|entity| entity["@type"] == "File")
         .filter_map(|entity| {
             let id = entity["@id"].as_str()?;
-            let version_id = match W3idIdentifier::parse(id).ok()? {
-                W3idIdentifier::VersionedObject(arn) => arn.version,
-                W3idIdentifier::Global(
-                    aruna_core::structs::storage::global_id::GlobalId::Version {
-                        version_id, ..
-                    },
-                ) => version_id,
-                _ => return None,
-            };
+            let version_id = version_of(id)?;
             Some(PinnedFile {
                 key: entity["name"].as_str()?.to_string(),
                 version_id,

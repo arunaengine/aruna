@@ -257,6 +257,27 @@ async fn pins_exact_versions() {
     assert!(output.complete);
 }
 
+// A bucket that left its distributed bucket keeps the releases from before, whose ids name the
+// version in the whole realm.
+#[tokio::test]
+async fn pins_after_leaving() {
+    let fixture = fixture().await;
+    let info = info(fixture.group_id);
+    let version_id = Ulid::from_bytes([10; 16]);
+    let pinned = OriginVersion::Global(GlobalId::Version {
+        realm_id: fixture.realm_id,
+        version_id,
+    });
+    let queries = vec![query("db/a.fasta", 10), query("db/a.fasta", 11)];
+    let mut op = operation(&fixture, (&fixture.owner, info), queries, None).await;
+    op.first().unwrap();
+    op.next(rows(&[(Ulid::from_bytes([20; 16]), "db/release.json")]))
+        .unwrap();
+    let output = output(op.next(crate_read("6.0", &[pinned.to_id()])));
+    assert_eq!(output.answers[0].releases.len(), 1);
+    assert!(output.answers[1].releases.is_empty());
+}
+
 // The listed version is read, also when the file was deleted or changed since the listing.
 #[tokio::test]
 async fn pins_listed_version() {
