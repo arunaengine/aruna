@@ -358,13 +358,6 @@ impl JoinWrite {
                 } else {
                     JoinDecisionKind::Denied
                 };
-                if let Some(decision) = &existing.decision {
-                    let others = !role_ids.is_empty() && decision.role_ids != *role_ids;
-                    if decision.kind != kind || (*approve && others) {
-                        return Err(GroupJoinError::Conflict);
-                    }
-                    return Ok(Next::Done(existing.clone()));
-                }
                 let role_ids = if *approve {
                     let roles = if role_ids.is_empty() {
                         let roles: BTreeSet<_> = auth
@@ -386,6 +379,12 @@ impl JoinWrite {
                 } else {
                     BTreeSet::new()
                 };
+                if let Some(decision) = &existing.decision {
+                    if decision.kind != kind || decision.role_ids != role_ids {
+                        return Err(GroupJoinError::Conflict);
+                    }
+                    return Ok(Next::Done(existing.clone()));
+                }
                 let reason = if *approve { None } else { normalized(reason) };
                 if !valid_message(&reason) {
                     return Err(GroupJoinError::InvalidMessage);
@@ -790,26 +789,40 @@ mod pure_tests {
             matches!(outbox.event, DocumentOutboxEvent::AdminOperation { event, .. }
         if matches!(event.op, AdminDocumentOperation::GroupJoinDecided { .. }))
         );
-        // The same decision again is fine, one for another role is told that it did not count.
+        // The same decision again is fine, one for other roles is told that it did not count.
         let admin_role = auth_doc.roles.values().find(|role| role.name == "admin");
         let admin_role = admin_role.unwrap().role_id;
-        let mut decided = values;
-        decided[1] = Some(value(AUTH_KEYSPACE).clone());
-        decided[2] = Some(value(DOCUMENT_STATE_KEYSPACE).clone());
-        for (role, fits) in [(user_role, true), (admin_role, false)] {
+        let approve = |role: Option<Ulid>, values: Vec<Option<Value>>| {
             let mut input = checked.input.clone();
             input.action = JoinAction::Decide {
                 request_id,
                 approve: true,
-                role_ids: BTreeSet::from([role]),
+                role_ids: role.into_iter().collect(),
                 reason: None,
             };
-            let mut again = JoinWrite::new(input);
-            again.first().unwrap();
-            match again.next(IoResult::Values(decided.clone())) {
-                Ok(Next::Done(_)) => assert!(fits, "another role must not look approved"),
-                Err(GroupJoinError::Conflict) => assert!(!fits, "the same decision is fine"),
-                other => panic!("unexpected answer: {other:?}"),
+            let mut decide = JoinWrite::new(input);
+            decide.first().unwrap();
+            decide.next(IoResult::Values(values))
+        };
+        for saved in [user_role, admin_role] {
+            let Ok(Next::Call(IoCall::Write(rows))) = approve(Some(saved), values.clone()) else {
+                panic!("the first decision is stored");
+            };
+            let mut decided = values.clone();
+            for (space, _, row) in rows {
+                match space {
+                    AUTH_KEYSPACE => decided[1] = Some(row),
+                    DOCUMENT_STATE_KEYSPACE => decided[2] = Some(row),
+                    _ => {}
+                }
+            }
+            for asked in [None, Some(user_role), Some(admin_role)] {
+                // Without a role the group's `user` role is meant.
+                match approve(asked, decided.clone()) {
+                    Ok(Next::Done(_)) => assert_eq!(asked.unwrap_or(user_role), saved),
+                    Err(GroupJoinError::Conflict) => assert_ne!(asked.unwrap_or(user_role), saved),
+                    other => panic!("unexpected answer: {other:?}"),
+                }
             }
         }
     }
