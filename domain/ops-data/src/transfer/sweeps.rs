@@ -1,18 +1,21 @@
-//! Checks vault-locked buckets for a recovery path that weakened.
+//! Seals the copies that vault-locked buckets miss and checks them for a recovery path that
+//! weakened.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::{BTreeSet, VecDeque};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
-use aruna_core::errors::StorageError;
+use aruna_core::errors::{BlobError, StorageError};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{BUCKET_ENCRYPTION_KEYSPACE, S3_BUCKET_KEYSPACE};
 use aruna_core::operation::Operation;
 use aruna_core::rows::{PrefixPages, read_row};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::BucketInfo;
-use aruna_core::structs::storage::encryption::{BucketEncryption, EncryptionMode};
+use aruna_core::structs::storage::encryption::{
+    BucketEncryption, BucketKeyError, BucketKeyRef, EncryptionMode,
+};
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_core::user::id::UserId;
 use tracing::warn;
@@ -21,7 +24,9 @@ use crate::s3::bucket::holders::{LookupError, LookupKeysOperation, Lookups};
 use crate::s3::bucket::key::recovery::{
     RecoveryInput, RecoveryNoticeError, RecoveryNoticeOperation,
 };
+use crate::s3::bucket::seal_missing::SealMissingError;
 use crate::transfer::key_status::{KeySnapshot, KeyStatusError, KeyStatusOperation};
+use crate::transfer::seal_bucket::SealBucketOperation;
 
 /// Encryption rows one sweep page reads.
 const SWEEP_PAGE: usize = 1_000;
@@ -116,20 +121,21 @@ impl Operation for RecoveryCheckOperation {
 #[derive(Clone, Debug, PartialEq)]
 enum SweepStep {
     Page,
-    Group(String),
+    Group(String, BucketKeyRef),
+    Seal(String, GroupId),
     Check(String),
 }
 
 type SweepTurn = Result<Next<()>, IoError>;
 
-/// Checks every vault-locked bucket of this node once. A bucket that cannot be checked only
-/// warns, and the next sweep tries it again.
+/// Checks every vault-locked bucket of this node once. An unlocked one first seals the copies of
+/// keys that were published on another node. A failure only warns until the next sweep.
 #[derive(Debug, PartialEq)]
 pub struct RecoverySweepOperation {
     origin: (RealmId, NodeId),
     now_ms: u64,
     pages: PrefixPages,
-    locked: VecDeque<String>,
+    locked: VecDeque<(String, BucketKeyRef)>,
     step: SweepStep,
 }
 
@@ -155,19 +161,20 @@ impl RecoverySweepOperation {
 
     fn page_read(&mut self, rows: Vec<(Key, Value)>) -> SweepTurn {
         self.locked = (rows.into_iter())
-            .filter(|(_, value)| {
-                BucketEncryption::from_bytes(value.as_ref())
-                    .is_ok_and(|settings| settings.mode == EncryptionMode::VaultLocked)
+            .filter_map(|(bucket, value)| {
+                let settings = BucketEncryption::from_bytes(value.as_ref()).ok()?;
+                let key = (settings.mode == EncryptionMode::VaultLocked)
+                    .then(|| settings.active_key())??;
+                Some((String::from_utf8_lossy(bucket.as_ref()).into_owned(), key))
             })
-            .map(|(key, _)| String::from_utf8_lossy(key.as_ref()).into_owned())
             .collect();
         self.next_bucket()
     }
 
     fn next_bucket(&mut self) -> SweepTurn {
-        if let Some(bucket) = self.locked.pop_front() {
+        if let Some((bucket, key)) = self.locked.pop_front() {
             let read = read_row(S3_BUCKET_KEYSPACE, bucket.as_bytes().to_vec());
-            return self.call(SweepStep::Group(bucket), read);
+            return self.call(SweepStep::Group(bucket, key), read);
         }
         if self.pages.done() {
             return Ok(Next::Done(()));
@@ -176,12 +183,29 @@ impl RecoverySweepOperation {
         self.call(SweepStep::Page, page)
     }
 
-    fn group_read(&mut self, bucket: String, value: Option<Value>) -> SweepTurn {
+    fn group_read(&mut self, bucket: String, key: BucketKeyRef, value: Option<Value>) -> SweepTurn {
         let info = value.and_then(|value| BucketInfo::from_bytes(value.as_ref()).ok());
         let Some(info) = info else {
             return self.next_bucket();
         };
-        let check = RecoveryCheckOperation::new(self.origin, &bucket, info.group_id, self.now_ms);
+        let group = Some(info.group_id);
+        let seal = SealBucketOperation::new(bucket.clone(), group, self.origin, key);
+        self.call(SweepStep::Seal(bucket, info.group_id), IoCall::child(seal))
+    }
+
+    fn sealed(
+        &mut self,
+        bucket: String,
+        group_id: GroupId,
+        result: Result<Vec<UserId>, SealMissingError>,
+    ) -> SweepTurn {
+        match result {
+            // A locked key waits for its next unlock.
+            Ok(_)
+            | Err(SealMissingError::Blob(BlobError::BucketKey(BucketKeyError::Locked(_)))) => {}
+            Err(error) => warn!(%bucket, %error, "Missing key copies stay pending"),
+        }
+        let check = RecoveryCheckOperation::new(self.origin, &bucket, group_id, self.now_ms);
         self.call(SweepStep::Check(bucket), IoCall::child(check))
     }
 }
@@ -201,7 +225,8 @@ impl Operation for RecoverySweepOperation {
                 let rows = self.pages.take(result)?;
                 self.page_read(rows)
             }
-            SweepStep::Group(bucket) => self.group_read(bucket, result.value()?),
+            SweepStep::Group(bucket, key) => self.group_read(bucket, key, result.value()?),
+            SweepStep::Seal(bucket, group_id) => self.sealed(bucket, group_id, result.child()?),
             SweepStep::Check(bucket) => {
                 if let Err(error) = result.child::<Vec<UserId>, RecoveryNoticeError>()? {
                     warn!(%bucket, error = %error, "Bucket recovery check failed");
@@ -234,6 +259,10 @@ mod tests {
         settings.to_bytes().unwrap().into()
     }
 
+    fn key() -> BucketKeyRef {
+        BucketKeyRef::new(Ulid::from_bytes([4; 16]), 1)
+    }
+
     fn page(rows: Vec<(&str, Value)>) -> IoResult {
         IoResult::Page {
             rows: (rows.into_iter())
@@ -255,7 +284,33 @@ mod tests {
             sweep.next(page(rows)),
             Ok(Next::Call(IoCall::Read(_)))
         ));
-        assert_eq!(sweep.step, SweepStep::Group("sealed".to_string()));
+        assert_eq!(sweep.step, SweepStep::Group("sealed".to_string(), key()));
+    }
+
+    // A key that its owner published on another node gets its copy here while the bucket is
+    // unlocked, before the check of the recovery path.
+    #[test]
+    fn copies_sealed_first() {
+        let mut sweep = RecoverySweepOperation::new(origin(), 1);
+        sweep.first().unwrap();
+        let rows = vec![("sealed", settings(EncryptionMode::VaultLocked))];
+        sweep.next(page(rows)).unwrap();
+        let info =
+            aruna_test_harness::s3::bucket_info(Ulid::from_bytes([7; 16]), UserId::default());
+        let row = Value::from(info.to_bytes().unwrap());
+        let seal =
+            SealBucketOperation::new("sealed".to_string(), Some(info.group_id), origin(), key());
+        assert_eq!(
+            sweep.next(IoResult::Values(vec![Some(row)])),
+            Ok(Next::Call(IoCall::child(seal)))
+        );
+        let locked = BlobError::BucketKey(BucketKeyError::Locked(key().bucket_id));
+        let locked = Err::<Vec<UserId>, _>(SealMissingError::Blob(locked));
+        let check = RecoveryCheckOperation::new(origin(), "sealed", info.group_id, 1);
+        assert_eq!(
+            sweep.next(IoResult::Child(ChildOutcome::new(locked))),
+            Ok(Next::Call(IoCall::child(check)))
+        );
     }
 
     #[test]
