@@ -15,7 +15,7 @@ use aruna_core::structs::storage::blob::BackendLocation;
 use aruna_storage::snapshot::{GIT_KEYSPACE, MAIN_PREFIX, skips_git};
 use commonstorage::backup::{BackupError, BackupStats, BackupWriter};
 use commonstorage::{Database, DatabaseKind, ErrorKind, KeyspaceOptions, OpenOptions, Readable};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -156,25 +156,27 @@ fn check_content(sources: &BundleSources, main: &Database) -> Result<(), BackupE
     if std::fs::read_dir(&sources.content_dir)?.next().is_some() {
         return Ok(());
     }
-    let mut roots = vec![sources.content_dir.clone()];
     let vars = dotenvy::from_path_iter(&sources.env_file).map_err(std::io::Error::other)?;
-    for (name, value) in vars.flatten() {
-        match name.as_str() {
-            "CONTENT_DIR" => roots.push(value.into()),
-            "DATABASE_DIR" => roots.push(content_root(Path::new(&value))),
-            _ => {}
-        }
-    }
+    let vars: HashMap<_, _> = vars.flatten().collect();
+    // The names of a setting, the present one first, as the node reads them.
+    let set = |names: [&str; 2]| {
+        let mut values = names.iter().filter_map(|name| vars.get(*name));
+        values.find(|value| !value.trim().is_empty())
+    };
+    let named = (set(["CONTENT_DIR", "BLOB_ROOT"]).map(PathBuf::from)).or_else(|| {
+        set(["DATABASE_DIR", "STORAGE_PATH"]).map(|folder| content_root(Path::new(folder)))
+    });
+    let roots = [Some(sources.content_dir.clone()), named];
     let names = main.keyspace_names()?;
     for name in [BLOB_LOCATIONS_KEYSPACE, PENDING_LOCATION_KEYSPACE] {
         // Opening a missing keyspace would create it.
-        if !names.iter().any(|held| held.to_string() == name) {
+        if !names.iter().any(|held| held == name) {
             continue;
         }
         let rows = main.keyspace(name, KeyspaceOptions::default())?;
         for entry in main.snapshot().iter(&rows) {
             let location = BackendLocation::from_bytes(&entry.value()?);
-            if location.is_ok_and(|location| roots.contains(&location.root.into())) {
+            if location.is_ok_and(|location| roots.contains(&Some(location.root.into()))) {
                 let unmounted = format!(
                     "content folder {} is empty, but the node stores files in it; mount it first",
                     sources.content_dir.display()

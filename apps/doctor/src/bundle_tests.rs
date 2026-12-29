@@ -110,8 +110,25 @@ fn rejects_unmounted_content() {
     std::fs::remove_file(&file).unwrap();
 
     let elsewhere = dir.path().join("bucket").display().to_string();
-    // The `.env` of the node puts its database folder at `/data`.
-    for (root, refused) in [(elsewhere, false), ("/data/blobstore".to_string(), true)] {
+    let fallback = "/data/blobstore".to_string();
+    // The folder as the `.env` of the node names it, by the present and the old names.
+    for (settings, root, refused) in [
+        ("DATABASE_DIR=/data", elsewhere, false),
+        ("DATABASE_DIR=/data", fallback.clone(), true),
+        ("STORAGE_PATH=/data", fallback.clone(), true),
+        ("DATABASE_DIR=/data\nCONTENT_DIR=/blobs", fallback, false),
+        (
+            "DATABASE_DIR=/data\nCONTENT_DIR=/blobs",
+            "/blobs".into(),
+            true,
+        ),
+        (
+            "DATABASE_DIR=/data\nBLOB_ROOT=/blobs",
+            "/blobs".into(),
+            true,
+        ),
+    ] {
+        std::fs::write(&sources.env_file, settings).unwrap();
         let location = BackendLocation {
             backend: BackendRef::node_default(),
             storage_class: None,
@@ -131,7 +148,11 @@ fn rejects_unmounted_content() {
         let value = location.to_bytes().unwrap();
         insert(&main, BLOB_LOCATIONS_KEYSPACE, b"file", &value);
         drop(main);
-        assert_eq!(write_bundle(&sources, &file).is_err(), refused);
+        assert_eq!(
+            write_bundle(&sources, &file).is_err(),
+            refused,
+            "{settings}"
+        );
         assert_eq!(file.exists(), !refused);
         let _ = std::fs::remove_file(&file);
     }
