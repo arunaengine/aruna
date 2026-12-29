@@ -4,9 +4,9 @@
 
 use super::{
     AddMemberRequest, CreateGroupRequest, DataPathKind, DataPathsQuery, GroupInfoResponse,
-    UpdateGroupRequest, add_group_member, create_group, get_group_usage, list_data_paths,
-    list_group_members, member_page, run_get_group, run_group_members, run_group_usage,
-    update_group,
+    UpdateGroupRequest, add_group_member, create_group, delete_group, get_group_usage,
+    list_data_paths, list_group_members, member_page, run_get_group, run_group_members,
+    run_group_usage, update_group,
 };
 use crate::auth::UnrestrictedAuth;
 use crate::auth::ValidatedBearer;
@@ -1877,4 +1877,31 @@ mod distributed {
         assert!(paths.entries[0].permission_path.ends_with("/dir/"));
         assert_eq!(paths.continuation_token.as_deref(), Some("more"));
     }
+}
+
+// A guest of another realm learns why it cannot delete a group, also one it administers. A member
+// of this realm without the right is refused as before.
+#[tokio::test]
+async fn guest_deletion_explained() {
+    let node = crate::tests::distributed::node_state().await;
+    let delete = |user_id: UserId| {
+        let auth = AuthContext {
+            user_id,
+            ..node.owner.clone()
+        };
+        delete_group(
+            State(node.state.clone()),
+            UnrestrictedAuth(auth),
+            Extension(Some(ValidatedBearer::new_for_test("caller-token"))),
+            Path(node.group_id.to_string()),
+        )
+    };
+    let guest = UserId::new(Ulid::from_bytes([1; 16]), RealmId([9; 32]));
+    let Err(ServerError::Refused(status, code, text)) = delete(guest).await else {
+        panic!("the guest is told why");
+    };
+    assert_eq!((status, code), (StatusCode::FORBIDDEN, "guest_refused"));
+    assert!(text.contains("another realm"), "{text}");
+    let stranger = delete(node.stranger.user_id).await;
+    assert!(matches!(stranger, Err(ServerError::Forbidden)));
 }
