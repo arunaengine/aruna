@@ -395,7 +395,9 @@ impl Decision {
             let Some(mut settings) = state.materialized_realm_federation() else {
                 continue;
             };
-            if settings.descriptor.verify(realm_id).is_ok() {
+            let facts = &settings.descriptor.payload;
+            let is_earlier = facts.contact.is_none() && facts.login_providers.is_empty();
+            if !is_earlier || settings.descriptor.verify(realm_id).is_ok() {
                 continue;
             }
             let signed = Signed::sign(settings.descriptor.payload, key);
