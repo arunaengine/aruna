@@ -5,6 +5,7 @@
 use serde_json::{Value, json};
 
 use super::{ExportIdentity, RepositoryError};
+use crate::catalog::rocrate_jsonld::plain_text;
 use crate::repository::kind::kinds;
 use crate::structs::secondary_id::{SecondaryIdKind, normalize_value};
 
@@ -77,7 +78,7 @@ pub fn entity<'a>(graph: &'a [Value], value: &'a Value) -> &'a Value {
 /// Reads a person or organization, following references into `graph`.
 pub fn person(graph: &[Value], value: &Value) -> Person {
     let value = entity(graph, value);
-    let text = |name| schema_value(value, name).as_str().map(str::to_string);
+    let text = |name| plain_text(schema_value(value, name));
     let organization = values(&value["@type"]).iter().any(|kind| {
         kind.as_str().is_some_and(|kind| {
             matches!(
@@ -100,10 +101,7 @@ pub fn person(graph: &[Value], value: &Value) -> Person {
             .collect(),
         affiliations: values(schema_value(value, "affiliation"))
             .iter()
-            .filter_map(|affiliation| {
-                let name = schema_value(entity(graph, affiliation), "name").as_str()?;
-                Some(name.to_string())
-            })
+            .filter_map(|affiliation| plain_text(schema_value(entity(graph, affiliation), "name")))
             .collect(),
     }
 }

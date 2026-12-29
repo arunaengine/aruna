@@ -11,8 +11,8 @@ use aruna_core::keyspaces::{
     MATERIALIZATION_STATUS_KEYSPACE, PENDING_PROJECTION_KEYSPACE,
 };
 use aruna_core::metadata::{
-    EventSize, MaterializationStatusRecord, MetadataBatch, MetadataBatchSource,
-    MetadataEventPayload, MetadataEventRecord, MetadataMaterializationRecord,
+    EventSize, MaterializationState, MaterializationStatusRecord, MetadataBatch,
+    MetadataBatchSource, MetadataEventPayload, MetadataEventRecord, MetadataMaterializationRecord,
 };
 use aruna_core::storage_entries::{
     checkpoint_entry, document_event_key, document_job_entry, document_job_key,
@@ -61,8 +61,13 @@ pub(super) fn rewrite_events(run: &mut Run<'_>, name: &str) -> Result<(), Backup
             }
         }
         let document_id = Some(event.record.document_id);
-        if renewed != document_id && is_overtaken(old, &event)? {
-            let job = MetadataMaterializationRecord::new(&event, event.occurred_at_ms);
+        if renewed != document_id
+            && let Some(attempts) = renewed_attempts(old, &event)?
+        {
+            let job = MetadataMaterializationRecord {
+                attempts,
+                ..MetadataMaterializationRecord::new(&event, event.occurred_at_ms)
+            };
             new.write_entry(materialization_job_entry(&job)?)?;
             new.write_entry(document_job_entry(&job)?)?;
             renewed = document_id;
@@ -87,12 +92,12 @@ pub(super) fn rewrite_events(run: &mut Run<'_>, name: &str) -> Result<(), Backup
     Ok(())
 }
 
-/// Whether a newer event was merged already, so that the old release may have left this edit out of
-/// the text of its document. A job of the edit makes the text anew from the graph. It sets the
-/// readers of its event, so these have to be those of the document.
-fn is_overtaken(old: &OldNode, event: &MetadataEventRecord) -> Result<bool, RowError> {
+/// The attempts of a job that makes the text of a document with this merged edit anew from its
+/// graph, or none. The old release left late edits and entities that nothing names out of it. The
+/// job needs the readers of the document and the attempts of the status. A failed edit stays failed.
+fn renewed_attempts(old: &OldNode, event: &MetadataEventRecord) -> Result<Option<u32>, RowError> {
     if !matches!(event.payload, MetadataEventPayload::ApplyBatch { .. }) {
-        return Ok(false);
+        return Ok(None);
     }
     let (edit, id) = (&event.record, event.record.document_id);
     let record = old.get(DOCUMENT_INDEX_KEYSPACE, &metadata_document_key(id))?;
@@ -102,13 +107,16 @@ fn is_overtaken(old: &OldNode, event: &MetadataEventRecord) -> Result<bool, RowE
     )?;
     let job = old.get(DOCUMENT_JOB_KEYSPACE, &document_job_key(id, event.event_id))?;
     let (Some(record), Some(status), None) = (record, status, job) else {
-        return Ok(false);
+        return Ok(None);
     };
     let record: MetadataRegistryRecord = decode(&record)?;
     let status: MaterializationStatusRecord = decode(&status)?;
-    Ok(status.event_id > event.event_id
+    let is_made =
+        status.event_id == event.event_id && status.state == MaterializationState::Materialized;
+    let renews = (is_made || status.event_id > event.event_id)
         && record.public == edit.public
-        && record.permission_path == edit.permission_path)
+        && record.permission_path == edit.permission_path;
+    Ok(renews.then_some(status.attempts))
 }
 
 /// Drops the old size rows, since [`rewrite_events`] writes them.
@@ -408,17 +416,23 @@ pub(super) mod tests {
         jobs
     }
 
-    // One document got several edits, and the second node merged one of them after a newer one.
+    // Two documents got merged edits, one of them several, and each needs one job.
     #[test]
-    fn overtaken_edits_run() {
+    fn merged_texts_renew() {
         for number in 1..=3 {
             let old = OldFolder::new(named_kind(), number);
             let found = jobs(&old);
-            let [job] = &found[..] else {
-                panic!("node {number}: {found:?}");
-            };
-            assert_eq!(job.document_id.to_string(), "01MAKP56QT000109KMQ4MTZ5ED");
+            let documents: Vec<_> = found
+                .iter()
+                .map(|job| job.document_id.to_string())
+                .collect();
+            assert_eq!(
+                documents,
+                ["01MAKP56QT000109KMQ4MTZ5ED", "01MAKP57BW00010D65A130E7A5"],
+                "node {number}"
+            );
             // The node has this work already.
+            let job = &found[0];
             let (space, key, value) = document_job_entry(job).unwrap();
             insert(&open_database(&old.from), space, &key, &value);
             assert!(
@@ -431,9 +445,10 @@ pub(super) mod tests {
 
     // A document that everybody could read before must not open again.
     #[test]
-    fn overtaken_readers_stay() {
+    fn renewed_readers_stay() {
         let old = OldFolder::new(named_kind(), 2);
-        let key = metadata_document_key(jobs(&old)[0].document_id);
+        let document_id = jobs(&old)[0].document_id;
+        let key = metadata_document_key(document_id);
         let row = (DOCUMENT_INDEX_KEYSPACE.to_string(), key.to_vec());
         let mut record: MetadataRegistryRecord = decode(&node_rows(&old.from)[&row]).unwrap();
         record.public = !record.public;
@@ -444,7 +459,26 @@ pub(super) mod tests {
             &key,
             &value,
         );
-        assert_eq!(jobs(&old), []);
+        assert!(jobs(&old).iter().all(|job| job.document_id != document_id));
+    }
+
+    // Such a document has no graph of its newest edit, and a job would not change that.
+    #[test]
+    fn failed_edits_stay() {
+        let old = OldFolder::new(named_kind(), 1);
+        let single = jobs(&old)[1].document_id;
+        let key = materialization_status_key(single);
+        let row = (MATERIALIZATION_STATUS_KEYSPACE.to_string(), key.to_vec());
+        let mut status: MaterializationStatusRecord = decode(&node_rows(&old.from)[&row]).unwrap();
+        status.state = MaterializationState::Failed;
+        let value = postcard::to_allocvec(&status).unwrap();
+        insert(
+            &open_database(&old.from),
+            MATERIALIZATION_STATUS_KEYSPACE,
+            &key,
+            &value,
+        );
+        assert!(jobs(&old).iter().all(|job| job.document_id != single));
     }
 
     #[test]

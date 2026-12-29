@@ -68,6 +68,11 @@ fn resolves_person_references() {
         [id("orcid", "0000-0002-1825-0097"), id("gnd", "118640445")]
     );
     assert_eq!(ada.affiliations, ["Institute", "Inline"]);
+    let names = json!([{"@value": "Institut", "@language": "de"}, "Institute"]);
+    let translated = json!({"name": names, "affiliation": {"name": names}});
+    let translated = person(&graph, &translated);
+    assert_eq!(translated.name.as_deref(), Some("Institut"));
+    assert_eq!(translated.affiliations, ["Institut"]);
     let org = person(&graph, &graph[0]);
     assert!(org.organization);
     assert_eq!(org.identifiers, [id("ror", "01ggx4157")]);

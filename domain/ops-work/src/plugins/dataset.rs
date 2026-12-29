@@ -3,6 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::rocrate_jsonld::plain_text;
+use aruna_ops_data::metadata::public_preview::is_file;
 use aruna_plugin_contract::calls::{ErrorKind, HostError, merge_into};
 use serde_json::Value;
 use ulid::Ulid;
@@ -43,6 +45,7 @@ pub(crate) fn dataset_of(jsonld: &str) -> Result<String, HostError> {
         serde_json::from_str(jsonld).map_err(|_| unavailable("the stored crate is not JSON"))?;
     let dataset = dataset_mut(&mut crate_json)?;
     plain_objects(dataset);
+    plain_names(dataset);
     Ok(dataset.to_string())
 }
 
@@ -62,6 +65,7 @@ pub fn dataset_change(jsonld: &str, patch: &str) -> Result<String, HostError> {
         serde_json::from_str(jsonld).map_err(|_| unavailable("the stored crate is not JSON"))?;
     let dataset = dataset_mut(&mut crate_json)?;
     plain_objects(dataset);
+    plain_names(dataset);
     let mut merged = dataset.clone();
     let fields: Vec<String> = changes.keys().cloned().collect();
     merge_into(&mut merged, Value::Object(changes));
@@ -85,13 +89,7 @@ pub(crate) fn file_entities(jsonld: &str) -> Result<Vec<String>, HostError> {
         serde_json::from_str(jsonld).map_err(|_| unavailable("the stored page is not JSON"))?;
     let graph = (page.get("@graph").and_then(Value::as_array))
         .ok_or_else(|| unavailable("the stored page has no graph"))?;
-    // RO-Crate's `File` is `schema:MediaObject`; an export may name it by either term.
-    let named = |kind: &Value| kind == "File" || kind == "MediaObject";
-    let file = |entity: &&Value| match entity.get("@type") {
-        Some(Value::Array(kinds)) => kinds.iter().any(named),
-        Some(kind) => named(kind),
-        None => false,
-    };
+    let file = |entity: &&Value| entity.get("@type").is_some_and(is_file);
     let files = graph.iter().filter(file).cloned().map(|mut entity| {
         plain_objects(&mut entity);
         entity.to_string()
@@ -114,12 +112,7 @@ pub fn file_entity(file: &str) -> Result<String, HostError> {
     if matches!(id, "" | "./" | "ro-crate-metadata.json") {
         return Err(invalid("the file needs its own @id"));
     }
-    let named = |kind: &Value| kind == "File" || kind == "MediaObject";
-    let typed = match fields.get("@type") {
-        Some(Value::Array(kinds)) => kinds.iter().any(named),
-        Some(kind) => named(kind),
-        None => false,
-    };
+    let typed = fields.get("@type").is_some_and(is_file);
     if !typed || fields.contains_key("@graph") || nested_entity(fields) {
         return Err(invalid("the file is one File entity naming others by @id"));
     }
@@ -186,6 +179,17 @@ pub fn dataset_crate(dataset: &str) -> Result<String, HostError> {
     let graph = graph.to_string();
     craqle::validate_rocrate_jsonld(&graph).map_err(|error| invalid(&error.to_string()))?;
     Ok(graph)
+}
+
+/// Gives a plugin the first name and description as a text, without their languages.
+fn plain_names(dataset: &mut Value) {
+    for field in ["name", "description"] {
+        if let Some(value) = dataset.get_mut(field)
+            && let Some(text) = plain_text(value)
+        {
+            *value = Value::String(text);
+        }
+    }
 }
 
 /// Turns the dataset's JSON literals back into the objects a plugin wrote.
@@ -288,6 +292,38 @@ pub(crate) fn parse_document(resource: &str) -> Result<Ulid, HostError> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A plugin gets one plain name, and each patch sends it along.
+    #[test]
+    fn reads_plain_names() {
+        let stored = json!({
+            "@graph": [
+                {"@id": "ro-crate-metadata.json", "about": {"@id": "./"}},
+                {
+                    "@id": "./",
+                    "@type": "Dataset",
+                    "name": [
+                        {"@value": "Bodenproben", "@language": "de"},
+                        {"@value": "Soil samples", "@language": "en"}
+                    ],
+                    "description": {"@value": "Proben", "@language": "de"}
+                },
+                {"@id": "a.csv", "@type": "https://schema.org/MediaObject", "name": "a.csv"},
+                {"@id": "b.csv", "@type": "http://schema.org/File", "name": "b.csv"}
+            ]
+        })
+        .to_string();
+        let read: Value = serde_json::from_str(&dataset_of(&stored).unwrap()).unwrap();
+        assert_eq!(read["name"], "Bodenproben");
+        assert_eq!(read["description"], "Proben");
+        let change = dataset_change(&stored, r#"{"keywords": ["soil"]}"#).unwrap();
+        let change: Value = serde_json::from_str(&change).unwrap();
+        assert_eq!(change["name"], "Bodenproben");
+        assert!(change.get("description").is_none());
+        let files = file_entities(&stored).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|file| file_entity(file).is_ok()));
+    }
 
     #[test]
     fn unwraps_object_lists() {

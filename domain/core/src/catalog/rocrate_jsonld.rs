@@ -10,8 +10,35 @@ pub const RDF_TYPE_IRI: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
 pub const SCHEMA_MEDIA_IRI: &str = "http://schema.org/MediaObject";
 pub const MEDIA_HTTPS_IRI: &str = "https://schema.org/MediaObject";
 
+/// Whether `value` is the full type of a file. Earlier releases stored the name `File` as it is.
 pub fn is_file_type(value: &str) -> bool {
-    matches!(value, SCHEMA_MEDIA_IRI | MEDIA_HTTPS_IRI)
+    matches!(
+        value,
+        SCHEMA_MEDIA_IRI | MEDIA_HTTPS_IRI | "http://schema.org/File" | "https://schema.org/File"
+    )
+}
+
+/// A plain value as text: a string, a number, a `@value` or the first of a list.
+pub fn plain_text(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::String(text) => text.trim().to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::Array(values) => return values.iter().find_map(plain_text),
+        Value::Object(object) => return object.get("@value").and_then(plain_text),
+        _ => return None,
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+/// Whether an entity with this `@type` has the schema.org type `name`, in its short or full form.
+pub fn has_type(kind: &Value, name: &str) -> bool {
+    match kind {
+        Value::Array(kinds) => kinds.iter().any(|kind| has_type(kind, name)),
+        Value::String(kind) => (kind.strip_prefix("http://schema.org/"))
+            .or_else(|| kind.strip_prefix("https://schema.org/"))
+            .map_or(kind == name, |short| short == name),
+        _ => false,
+    }
 }
 
 pub struct JsonLdKeywords {
@@ -111,6 +138,7 @@ mod pure_tests {
     fn recognizes_file_iris() {
         assert!(is_file_type(SCHEMA_MEDIA_IRI));
         assert!(is_file_type(MEDIA_HTTPS_IRI));
+        assert!(is_file_type("http://schema.org/File"));
         assert!(!is_file_type("https://schema.org/Dataset"));
     }
 }

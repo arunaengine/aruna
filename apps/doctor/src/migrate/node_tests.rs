@@ -9,7 +9,7 @@ use crate::migrate::compare::Comparison;
 use crate::migrate::peer_tests::{CAP, Peer};
 use aruna::tasks::incoming::outbox::drive_sync_drain;
 use aruna_clock::testing::poll_until;
-use aruna_core::keyspaces::RAW_REVISION_KEYSPACE;
+use aruna_core::keyspaces::{DOCUMENT_JOB_KEYSPACE, RAW_REVISION_KEYSPACE};
 use aruna_core::placement::transition::{TransitionRequest, plan_transition};
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use aruna_core::structs::placement::record::NodePlacementEntry;
@@ -382,10 +382,24 @@ fn differing_texts(folders: [&Path; 2]) -> Vec<String> {
     found
 }
 
-// The old release left a late edit out of a text of the second node. Once migrated and started, that
-// node shows the same text as the first one, which it makes from its own graph.
+/// Empties the texts that a stopped node shows of the documents with merged edits.
+fn empty_texts(folder: &Path) {
+    let rows = node_rows(folder);
+    let database = open_database(folder);
+    for (key, value) in rows_of(&rows, RAW_REVISION_KEYSPACE) {
+        let mut state: RawRevisionState = decode(value).unwrap();
+        if state.merged {
+            state.revision.as_mut().unwrap().jsonld = "{}".to_string();
+            let value = postcard::to_allocvec(&state).unwrap();
+            insert(&database, RAW_REVISION_KEYSPACE, key, &value);
+        }
+    }
+}
+
+// The old release left a late edit out of a text of the second node, and a person that nothing names
+// out of the same text on both. Once started, each node makes all such texts from its own graph.
 #[test]
-fn started_node_renews() {
+fn started_nodes_renew() {
     let kind = named_kind();
     let [first, second] = [1, 2].map(|number| OldFolder::new(kind, number));
     for folder in [&first, &second] {
@@ -395,15 +409,26 @@ fn started_node_renews() {
     assert_eq!(texts.len(), 2);
     assert_ne!(merged_texts(&rows), texts);
     assert_eq!(differing_texts([&first.to, &second.to]).len(), 1);
-    let state = &rows[&(NODE_STATE_KEYSPACE.to_string(), NODE_STATE_KEY.to_vec())];
-    let state: PersistedNodeState = decode(state).unwrap();
-    let secret = iroh::SecretKey::from_bytes(&state.net_secret_key);
-    let node = Peer::open(&second.to, kind, secret.clone(), state.realm_id);
-    wait_until(|| {
+    let shown = [&first, &second].map(|folder| {
+        empty_texts(&folder.to);
+        let rows = node_rows(&folder.to);
+        let state = &rows[&(NODE_STATE_KEYSPACE.to_string(), NODE_STATE_KEY.to_vec())];
+        let state: PersistedNodeState = decode(state).unwrap();
+        let secret = iroh::SecretKey::from_bytes(&state.net_secret_key);
+        let node = Peer::open(&folder.to, kind, secret, state.realm_id);
+        wait_until(|| {
+            let jobs = rows_of(&node.rows(), DOCUMENT_JOB_KEYSPACE).count();
+            (jobs > 0).then(|| format!("{jobs} jobs"))
+        });
         let shown = merged_texts(&node.rows());
-        (shown != texts).then(|| format!("{shown:?}"))
+        node.stop(&folder.to, kind);
+        shown
     });
-    node.stop(&second.to, kind);
+    assert_eq!(shown[0], shown[1]);
+    assert!(shown[0].len() == 2 && shown[0].values().all(|text| text != "{}"));
+    let names_person =
+        |texts: &BTreeMap<_, String>| (texts.values()).any(|text| text.contains("Josiah Carberry"));
+    assert!(!names_person(&texts) && names_person(&shown[0]));
     assert_eq!(
         differing_texts([&first.to, &second.to]),
         Vec::<String>::new()

@@ -8,6 +8,7 @@ use thiserror::Error;
 use ulid::Ulid;
 
 use crate::calls::IoError;
+use crate::catalog::rocrate_jsonld::{has_type, plain_text as text};
 use crate::metadata::AuthToken;
 use crate::structs::identity::auth::AuthContext;
 use crate::structs::identity::identifier::{Identifier, IdentifierTarget};
@@ -67,7 +68,7 @@ pub fn describe(jsonld: &str) -> Result<DatasetDescription, String> {
         .and_then(|descriptor| id_of(&descriptor["about"]))
         .unwrap_or("./");
     let root = entity(root_id).ok_or("the dataset has no root entity")?;
-    if !one_or_many(&root["@type"]).any(|kind| kind == "Dataset") {
+    if !has_type(&root["@type"], "Dataset") {
         return Err("the dataset's root entity is not a Dataset".to_string());
     }
     let title = text(&root["name"]).ok_or("the dataset has no name")?;
@@ -100,18 +101,6 @@ fn one_or_many(value: &Value) -> impl Iterator<Item = &Value> {
 
 fn id_of(value: &Value) -> Option<&str> {
     value["@id"].as_str()
-}
-
-/// A plain value as text: a string, a number, a `@value` or the first of a list.
-fn text(value: &Value) -> Option<String> {
-    let text = match value {
-        Value::String(text) => text.trim().to_string(),
-        Value::Number(number) => number.to_string(),
-        Value::Array(values) => return values.iter().find_map(text),
-        Value::Object(object) => return object.get("@value").and_then(text),
-        _ => return None,
-    };
-    (!text.is_empty()).then_some(text)
 }
 
 /// One identifier with a web link: a URL, a DOI, or a `PropertyValue`. Others have no link.
@@ -180,6 +169,17 @@ mod tests {
         ];
         graph.extend(more);
         json!({"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": graph}).to_string()
+    }
+
+    #[test]
+    fn full_types_read() {
+        let root = json!({
+            "@id": "./",
+            "@type": "http://schema.org/Dataset",
+            "name": {"@value": "Bodenproben", "@language": "de"}
+        });
+        let described = describe(&crate_of(root, Vec::new())).unwrap();
+        assert_eq!(described.title.as_deref(), Some("Bodenproben"));
     }
 
     #[test]

@@ -97,8 +97,17 @@ fn root_entity(rocrate: &Value) -> Option<&Value> {
 }
 
 pub fn root_name(rocrate: &Value) -> Option<String> {
-    let name = root_entity(rocrate)?.get("name")?.as_str()?.trim();
+    let name = first_text(root_entity(rocrate)?.get("name")?)?.trim();
     (!name.is_empty()).then(|| name.to_string())
+}
+
+/// The first text of a value, which can be a list and have languages.
+fn first_text(value: &Value) -> Option<&str> {
+    match value {
+        Value::Array(values) => values.iter().find_map(first_text),
+        Value::Object(value) => value.get("@value")?.as_str(),
+        value => value.as_str(),
+    }
 }
 
 /// A metadata path from the root name, such as `datasets/proteomics-run-42`.
@@ -279,6 +288,15 @@ mod tests {
         rocrate["@graph"][0]["about"]["@id"] = "missing".into();
         let error = add_profile(&mut rocrate, "d").unwrap_err().to_string();
         assert_eq!(error, "the crate has no root data entity");
+    }
+
+    #[test]
+    fn names_have_languages() {
+        let mut rocrate = sample();
+        let name = serde_json::json!([{"@value": "Soil samples", "@language": "en"}, "Boden"]);
+        rocrate["@graph"][1]["name"] = name;
+        assert_eq!(root_name(&rocrate).unwrap(), "Soil samples");
+        assert_eq!(default_path(&rocrate).unwrap(), "datasets/soil-samples");
     }
 
     #[test]
