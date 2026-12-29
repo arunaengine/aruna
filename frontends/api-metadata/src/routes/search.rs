@@ -457,14 +457,16 @@ pub async fn unified_search(
     description = r#"Searches or lists bucket names across the realm's serving nodes and merges the authorized matches.
 
 **Authentication**: realm bearer token. Every node applies its own authorization and deny policies
-to its own buckets, so a bucket the caller may not read never appears. Without a token, only
-buckets that public roles grant READ on appear.
+to its own buckets, so a bucket the caller may not read never appears. A role on all files of a
+bucket is enough to find it. Without a token, only buckets that public roles grant READ on appear,
+and a role on the files alone does not count.
 
 **Behavior**
 - The search fans out over the realm's serving nodes under one shared deadline of about 12 seconds.
 - An empty or missing `q` lists every bucket the caller may read; `group_id` keeps only the
   buckets of that group.
-- Every hit carries the bucket's current `metadata`, if it has any. A database hit also
+- Every hit carries the bucket's current `metadata`, if it has any and the caller has READ on the
+  bucket itself; a caller who may only read its files gets no `metadata`. A database hit also
   carries `description`, read now from its linked dataset with the caller's access; it is
   absent while that dataset cannot be read. Queries match bucket names only.
 - `database=true` keeps only buckets whose current metadata marks them as a database, across
