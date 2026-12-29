@@ -30,8 +30,8 @@ use aruna_core::structs::execution::job::input::is_run_area;
 use aruna_core::structs::execution::table::searchable;
 use aruna_core::structs::storage::blob::{
     ArchiveKey, BackendLocation, BackendRef, BlobCleanupWork, BlobHeadKey, BlobLocationKey,
-    BlobVersion, BlobVersionState, CopyOrigin, CopyOwner, CurrentVersionPointer, VersionKey,
-    WriteOwner,
+    BlobVersion, BlobVersionState, CopyOrigin, CopyOwner, CurrentVersionPointer, TIME_COUNT,
+    VersionKey, WriteOwner,
 };
 use aruna_core::structs::storage::distribution::OriginalEpoch;
 use aruna_core::structs::storage::distribution::inventory::{VersionEntry, logical_identity};
@@ -341,6 +341,12 @@ impl IncomingVersionOperation {
             Ok(pointer) => pointer,
             Err(err) => return self.fail(err.into()),
         };
+        // In a bucket that left a distributed one the heads keep their epoch, as after an own
+        // write, so there too only the count decides.
+        let epoch = match (self.destination_bound, existing_pointer.as_ref()) {
+            (false, Some(head)) => head.epoch,
+            _ => self.original_epoch(),
+        };
         if let Some(advance) = self.manifest.reference_advance.as_ref() {
             let Some(previous_generation) = advance.generation.checked_sub(1) else {
                 return self.fail(IncomingVersionError::InvalidReferenceAdvance);
@@ -355,7 +361,7 @@ impl IncomingVersionOperation {
                 self.manifest.version_id,
                 advance.generation,
             )
-            .with_epoch(self.original_epoch());
+            .with_epoch(epoch);
             if self.advance_version_exists
                 && (advanced == pointer || pointer.order() > advanced.order())
             {
@@ -384,7 +390,7 @@ impl IncomingVersionOperation {
             self.manifest.version_id,
             incoming_generation,
         )
-        .with_epoch(self.original_epoch());
+        .with_epoch(epoch);
         let should_write = candidate.supersedes(existing_pointer.as_ref());
 
         self.existing_current_pointer = existing_pointer.clone();
@@ -427,15 +433,18 @@ impl IncomingVersionOperation {
     }
 
     /// The generation the version was written as, kept whether or not it is the current version.
-    /// An ordinary bucket records only that of a head installed here, now or before a repair:
-    /// another node's count would sort a version above the local head.
+    /// An ordinary bucket records that of a head installed here, now or before a repair, else the
+    /// time of a version shown at the source: an old count would sort it above the head.
     pub(super) fn version_generation(&self) -> u64 {
         let current = self.manifest.current_version_generation;
         match (self.destination_bound, self.manifest.version_generation) {
             (false, _) => {
                 let replaced = self.replaced_version.as_ref();
                 (self.installed_head.as_ref().map(|head| head.generation))
-                    .or(replaced.map(|version| version.generation))
+                    .or(replaced
+                        .map(|version| version.generation)
+                        .filter(|count| *count > 0))
+                    .or(current.filter(|count| *count >= TIME_COUNT && !self.left_set))
                     .unwrap_or_default()
             }
             (true, 0) => current.unwrap_or_default(),
@@ -991,6 +1000,8 @@ impl IncomingVersionOperation {
         let existing_pointer = value
             .as_ref()
             .and_then(|value| CurrentVersionPointer::from_bytes(value.as_ref()).ok());
+        self.left_set = !self.destination_bound
+            && (existing_pointer.as_ref()).is_some_and(|head| head.epoch != Default::default());
         let incoming_generation = self.manifest.current_version_generation;
         let pointer_will_update = incoming_generation.is_some_and(|generation| {
             CurrentVersionPointer::new_with_generation(self.manifest.version_id, generation)

@@ -261,7 +261,7 @@ impl MintSuccessorOperation {
         .with_policies(self.predecessor.placement_policies.clone())?;
         let version_key = VersionKey::new(&refresh.bucket, &refresh.key, version_id);
         let life_id = self.ids.mint(self.now_ms);
-        let next = CurrentVersionPointer::next_live_inherit(Some(&pointer), version_id, life_id)?;
+        let next = CurrentVersionPointer::next_step(Some(&pointer), version_id, Some(life_id))?;
         let binding = bucket.distribution.as_ref();
         let next = stamp_head(next, binding, epoch);
         let successor = stamp_version(successor, binding, next.generation, epoch);

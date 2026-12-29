@@ -6,8 +6,8 @@ use super::{
     ArchiveKey, Backend, BackendLocation, BackendRef, BlobHeadKey, BlobLocationKey, BlobVersion,
     BucketCorsConfiguration, BucketCorsRule, BucketInfo, CopyOwner, CurrentVersionPointer,
     HashIndex, HiddenBlobKey, ManagedCopyKey, ManagedCopyQuarantine, ManagedCopyRecord,
-    ManagedCopyState, VersionKey, bucket_permission_path, group_permission_path, key_content_type,
-    object_permission_path,
+    ManagedCopyState, TIME_COUNT, VersionKey, bucket_permission_path, group_permission_path,
+    key_content_type, object_permission_path,
 };
 use crate::errors::ConversionError;
 use crate::id::NodeId;
@@ -145,6 +145,42 @@ fn local_advance_checked() {
         Err(ConversionError::HeadGenerationExhausted),
         "a wrapped generation would no longer be newer"
     );
+}
+
+#[test]
+fn newest_commit_wins() {
+    // New content counts from the time of its commit, not of its id; a step without any by one.
+    let at = |ms: u64| Ulid::from_parts(1_700_000_000_000 + ms, 1);
+    let inherit = CurrentVersionPointer::next_live_inherit;
+    let old = pointer(3, 1);
+    let upload = inherit(Some(&old), at(10), at(50)).unwrap();
+    assert_eq!(upload.generation, at(50).timestamp_ms());
+    let rules = CurrentVersionPointer::next_step(Some(&upload), at(60), Some(at(60))).unwrap();
+    assert_eq!(rules.generation, upload.generation + 1);
+    assert_eq!(rules.life_id, upload.life_id);
+
+    // An upload that began first and commits last, after a removal for good, is the newest.
+    let anew = inherit(None, at(5), at(70)).unwrap();
+    assert!(anew.supersedes(Some(&rules)));
+    // A clock that went back still counts on, and an old count only rises with new content.
+    let marker = CurrentVersionPointer::next_deleted(Some(&anew), at(20)).unwrap();
+    assert_eq!(marker.generation, anew.generation + 1);
+    let step = CurrentVersionPointer::next_step(Some(&old), at(80), None).unwrap();
+    assert_eq!((step.generation, step.life_id), (4, None));
+}
+
+#[test]
+fn equal_times_agree() {
+    // Two uploads of one millisecond: both nodes end with the higher id, whichever arrives.
+    let (low, high) = (pointer(TIME_COUNT, 1), pointer(TIME_COUNT, 2));
+    assert!(high.supersedes(Some(&low)));
+    assert!(!low.supersedes(Some(&high)));
+    // So do the heads of a bucket that left a distributed one, which keep their epoch.
+    let left = |head: &CurrentVersionPointer| head.clone().with_epoch(OriginalEpoch(1));
+    assert!(left(&high).supersedes(Some(&left(&low))));
+    assert!(!left(&low).supersedes(Some(&left(&high))));
+    // An old count says nothing about another node.
+    assert!(!pointer(TIME_COUNT - 1, 2).supersedes(Some(&pointer(TIME_COUNT - 1, 1))));
 }
 
 #[test]

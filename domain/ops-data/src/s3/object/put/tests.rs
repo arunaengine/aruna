@@ -1041,10 +1041,9 @@ pub async fn test_put_object() {
     else {
         panic!("missing blob head entry");
     };
-    assert_eq!(
-        CurrentVersionPointer::from_bytes(blob_head_value.as_ref()).unwrap(),
-        CurrentVersionPointer::new_with_generation(result.version_id, 1)
-    );
+    let head = CurrentVersionPointer::from_bytes(blob_head_value.as_ref()).unwrap();
+    assert_eq!(head.version_id, result.version_id);
+    assert!(head.generation >= result.version_id.timestamp_ms());
 
     let Event::Storage(StorageEvent::ReadResult {
         value: Some(blob_version_value),
@@ -1171,10 +1170,9 @@ pub async fn test_put_object() {
     else {
         panic!("missing blob head entry");
     };
-    assert_eq!(
-        CurrentVersionPointer::from_bytes(blob_head_value.as_ref()).unwrap(),
-        CurrentVersionPointer::new_with_generation(result.version_id, 1)
-    );
+    let head = CurrentVersionPointer::from_bytes(blob_head_value.as_ref()).unwrap();
+    assert_eq!(head.version_id, result.version_id);
+    assert!(head.generation >= result.version_id.timestamp_ms());
 
     // A create-only write replays its own version but never replaces a live head.
     let create = |version_id| {
@@ -1340,10 +1338,9 @@ pub async fn deduplicates_blob() {
         )
         .await
         .expect("missing blob head entry");
-        assert_eq!(
-            CurrentVersionPointer::from_bytes(blob_head_value.as_ref()).unwrap(),
-            CurrentVersionPointer::new_with_generation(expected_version_id, 1)
-        );
+        let head = CurrentVersionPointer::from_bytes(blob_head_value.as_ref()).unwrap();
+        assert_eq!(head.version_id, expected_version_id);
+        assert!(head.generation >= expected_version_id.timestamp_ms());
 
         let blob_version_value = read_value(
             &context,
@@ -1793,10 +1790,9 @@ pub async fn overwrite_retains_index() {
     )
     .await
     .expect("missing blob head entry");
-    assert_eq!(
-        CurrentVersionPointer::from_bytes(current_blob_head.as_ref()).unwrap(),
-        CurrentVersionPointer::new_with_generation(second.version_id, 2)
-    );
+    let head = CurrentVersionPointer::from_bytes(current_blob_head.as_ref()).unwrap();
+    assert_eq!(head.version_id, second.version_id);
+    assert!(head.generation >= second.version_id.timestamp_ms());
 
     let historical_hash_path = read_value(
         &context,
@@ -2123,7 +2119,9 @@ fn history_keeps_head() {
         std::time::SystemTime::UNIX_EPOCH,
         user_id,
         None,
-    );
+    )
+    .with_epoch(OriginalEpoch(2))
+    .with_generation(3);
     // The head is not written; the version itself is read inside the transaction.
     let turn = child.liveness_read(Some(live.to_bytes().unwrap().into()));
     assert_eq!(read_spaces(&turn), [BLOB_VERSIONS_KEYSPACE]);
@@ -2131,8 +2129,10 @@ fn history_keeps_head() {
     let turn = child.history_read(None);
     let spaces: Vec<_> = written(&turn).iter().map(|(space, ..)| *space).collect();
     assert_eq!(spaces, [BLOB_LOCATIONS_KEYSPACE, PATHS_INDEX_KEYSPACE]);
-    // It joins the history of the head it lies below, where its older id sorts it.
-    assert_eq!(written_generation(&child.write_version()), 4);
+    // It joins the history at the place of the head version it lies below, not of the pointer,
+    // which can be ahead; its older id sorts it.
+    let version = written_version(&child.write_version());
+    assert_eq!((version.original_epoch.0, version.generation), (2, 3));
 
     // No replication obligation, no new live object and the head keeps its charge.
     child.config.quota_ceiling = None;
@@ -2159,12 +2159,16 @@ fn history_keeps_head() {
 
 /// The generation of the version row a turn writes.
 fn written_generation(turn: &Turn) -> u64 {
+    written_version(turn).generation
+}
+
+fn written_version(turn: &Turn) -> BlobVersion {
     let rows = written(turn);
     let row = rows
         .iter()
         .find(|(space, ..)| *space == BLOB_VERSIONS_KEYSPACE);
     let (_, _, value) = row.expect("version row");
-    BlobVersion::from_bytes(value.as_ref()).unwrap().generation
+    BlobVersion::from_bytes(value.as_ref()).unwrap()
 }
 
 // A version of an ordinary bucket records the generation its head commits with.

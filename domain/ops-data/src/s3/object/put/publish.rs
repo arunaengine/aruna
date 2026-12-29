@@ -322,6 +322,9 @@ impl PutObjectOperation {
     pub(super) fn liveness_read(&mut self, value: Option<Value>) -> Turn {
         let head = value.and_then(|value| BlobVersion::from_bytes(value.as_ref()).ok());
         self.was_live = head.as_ref().is_some_and(|version| !version.is_deleted());
+        self.head_place = (head.as_ref())
+            .map(|head| (head.original_epoch, head.generation))
+            .unwrap_or_default();
         // A write that names an ETag to match gets its own answer, never the replay of a head.
         if self.create_only
             && self.was_live
@@ -439,6 +442,8 @@ impl PutObjectOperation {
                 CurrentVersionPointer::next_live_inherit(existing, version_id, life_id)?
             }
         };
+        // A rename mints its life before the bytes are copied, so the commit gives its own time.
+        let pointer = pointer.at(self.now_ms);
         let pointer = stamp_head(pointer, self.binding.as_ref(), self.version_epoch);
         let head = (
             BLOB_HEAD_KEYSPACE,
@@ -542,17 +547,19 @@ impl PutObjectOperation {
         )));
         let version = version.with_policies(self.effective_policies())?;
         let version_key = self.version_key(version_id);
-        // History joins an ordinary bucket beside the head it lies below; its older id sorts it.
-        let beside = self.existing_pointer.as_ref();
-        let beside = beside.filter(|_| self.keep_head && self.binding.is_none());
-        let head = self.head_pointer.as_ref().or(beside);
-        let generation = head.map_or(0, |head| head.generation);
+        let generation = (self.head_pointer.as_ref()).map_or(0, |head| head.generation);
         let version = stamp_version(
             version,
             self.binding.as_ref(),
             generation,
             self.version_epoch,
         );
+        // History joins an ordinary bucket at the place of the stored head version, where its
+        // older id sorts it below.
+        let version = match self.keep_head && self.binding.is_none() {
+            true => (version.with_epoch(self.head_place.0)).with_generation(self.head_place.1),
+            false => version,
+        };
         self.stored_policies = version.placement_policies.clone();
         self.version_epoch = version.original_epoch;
         let mut rows = vec![(
@@ -947,6 +954,7 @@ impl PutObjectOperation {
         let config = &self.config;
         let (bucket, marker) = (config.request.bucket.clone(), source.marker_version);
         let pointer = CurrentVersionPointer::next_deleted(self.source_head.as_ref(), marker)?;
+        let pointer = pointer.at(self.now_ms);
         let head = BlobHeadKey::new(bucket.clone(), source.key.clone()).to_bytes()?;
         let created_at = UNIX_EPOCH + Duration::from_millis(marker.timestamp_ms());
         let version =
@@ -1137,6 +1145,7 @@ impl PutObjectOperation {
         let hash = hash.ok_or(PutObjectError::MissingHash("blake3".to_string()))?;
         let hash = <[u8; 32]>::try_from(hash).map_err(ConversionError::from)?;
         let pointer = CurrentVersionPointer::next_live_fresh(existing, version_id, marker.life_id)?;
+        let pointer = pointer.at(self.now_ms);
         let context = HeadAliasContext::new(
             config.realm_id,
             config.group_id,

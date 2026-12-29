@@ -41,7 +41,7 @@ use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::{QuotaConfig, RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::blob::{
     BackendLocation, BackendRef, BlobCleanupWork, BlobLocationKey, BlobVersion, BlobVersionState,
-    BucketInfo, CurrentVersionPointer, HashIndex, VersionKey, WriteOwner,
+    BucketInfo, CurrentVersionPointer, HashIndex, TIME_COUNT, VersionKey, WriteOwner,
 };
 use aruna_core::structs::storage::cleanup::ReclaimCandidateKey;
 use aruna_core::structs::storage::multipart::MultipartObjectKey;
@@ -1205,8 +1205,8 @@ fn epoch_needs_binding() {
 
 #[test]
 fn history_keeps_generation() {
-    // A member keeps the generation a version was written as. An ordinary bucket records only
-    // that of a head it installed, so no replica sorts above its own current version.
+    // A member keeps the generation a version was written as. An ordinary bucket records that of a
+    // head it installed, or a time: an old count would sort a replica above its current version.
     let repaired = std::cell::Cell::new(None);
     let stored = |bound: bool, current: Option<u64>, installed: Option<u64>| {
         let mut manifest = make_reference_manifest();
@@ -1232,13 +1232,19 @@ fn history_keeps_generation() {
     };
     assert_eq!(stored(false, None, None).generation, 0);
     assert_eq!(stored(false, Some(8), None).generation, 0);
+    let time = TIME_COUNT + 8;
+    assert_eq!(stored(false, Some(time), None).generation, time);
     let head = stored(false, Some(8), Some(8));
     assert_eq!(head.generation, 8);
     assert_eq!(stored(true, None, None).generation, 5);
     assert_eq!(stored(true, Some(8), Some(8)).generation, 5);
     // The repair of a version that was the head here keeps its place.
-    repaired.set(Some(head));
+    repaired.set(Some(head.clone()));
     assert_eq!(stored(false, None, None).generation, 8);
+    // So does one of a distributed bucket that this bucket has left.
+    repaired.set(Some(head.with_epoch(OriginalEpoch(3))));
+    let kept = stored(false, None, None);
+    assert_eq!((kept.original_epoch.0, kept.generation), (3, 8));
 }
 
 // Two nodes may order the same ordinary version differently; it still is the same version.
@@ -2575,6 +2581,36 @@ fn higher_ulid_skips() {
     ));
 }
 
+// The epoch in the head of a bucket that left a distributed one holds back no newer upload, and an
+// older one is kept below the versions of the set. Inside a distributed bucket the epoch decides.
+#[test]
+fn left_head_yields() {
+    for (bound, count, shown) in [(false, 8, true), (false, 6, false), (true, 8, false)] {
+        let mut manifest = make_manifest(ReplicationItemKind::DeleteMarker);
+        manifest.version_id = Ulid::from_bytes([9u8; 16]);
+        manifest.current_version_generation = Some(TIME_COUNT + count);
+        let mut op = IncomingVersionOperation::new(
+            Ulid::from_parts(50, 50),
+            iroh::SecretKey::from_bytes(&[91; 32]).public(),
+            RealmId::from_bytes([7u8; 32]),
+            manifest,
+        );
+        start_apply_transaction(&mut op);
+        op.destination_bound = bound;
+        let stored = Ulid::from_bytes([1u8; 16]);
+        let head = CurrentVersionPointer::new_with_generation(stored, TIME_COUNT + 7);
+        let head = head.with_epoch(OriginalEpoch(3)).to_bytes().unwrap();
+        let turn = op.next(head_row(Some(head.into())));
+        let head = op.pending_head.as_ref().map(|head| head.pointer.epoch.0);
+        assert_eq!(head, shown.then_some(3), "{bound} {count}");
+        if !shown && !bound {
+            let (_, _, value) = &written(&turn)[0];
+            let kept = BlobVersion::from_bytes(value.as_ref()).unwrap();
+            assert_eq!(kept.generation, 0);
+        }
+    }
+}
+
 #[test]
 fn lower_ulid_skips() {
     let existing_version_id = Ulid::from_bytes([9u8; 16]);
@@ -2597,6 +2633,82 @@ fn lower_ulid_skips() {
         &effects,
         Ok(Next::Call(IoCall::Write(rows))) if rows[0].0 == BLOB_VERSIONS_KEYSPACE
     ));
+}
+
+/// The version `head` names as its source sends it: a link, and with `before` its automatic
+/// update after a read at the source found the file changed.
+fn sent_link(
+    head: &CurrentVersionPointer,
+    before: Option<&CurrentVersionPointer>,
+) -> VersionReplicationManifest {
+    let mut manifest = make_reference_manifest();
+    manifest.version_id = head.version_id;
+    manifest.current_version_generation = Some(head.generation);
+    manifest.origin = Some(SyncOrigin {
+        relationship_id: Ulid::from_bytes([26; 16]),
+        hop_count: 1,
+    });
+    let selector = format!("version:{}", head.version_id);
+    let source = manifest.source.as_mut().unwrap();
+    source.descriptor.version_selector = Some(selector);
+    match before {
+        Some(before) => {
+            manifest.writer_auth_context = None;
+            manifest.reference_advance_count = Some(1);
+            manifest.reference_advance = Some(ReferenceAdvance {
+                generation: head.generation,
+                predecessor: before.version_id,
+            });
+        }
+        None => manifest.writer_auth_context = Some(manifest.auth_context.clone()),
+    }
+    manifest
+}
+
+/// The head and version rows a destination holds for one key.
+type Held = (CurrentVersionPointer, BlobVersion);
+
+/// Applies `manifest` over `held`: the head afterwards and the row that was written.
+fn deliver(manifest: VersionReplicationManifest, held: Option<&Held>) -> Held {
+    let publisher = iroh::SecretKey::from_bytes(&[0x31; 32]).public();
+    let mut op = advance_operation(manifest, publisher);
+    op.destination_group_id = Some(test_group_id());
+    let stored = held.map(|(head, _)| head.to_bytes().unwrap());
+    let mut turn = op.write_compared_object(stored.as_deref());
+    if op.state == IncomingVersionState::ReadCurrentVersion {
+        let version = held.unwrap().1.to_bytes().unwrap();
+        turn = op.next(row(Some(version.into())));
+    }
+    let mut head = held.map(|(head, _)| head.clone());
+    if op.state == IncomingVersionState::ApplyHeadTransition {
+        let (space, _, value) = &written(&turn)[0];
+        assert_eq!(*space, BLOB_HEAD_KEYSPACE);
+        head = Some(CurrentVersionPointer::from_bytes(value).unwrap());
+        turn = op.next(IoResult::Done);
+    }
+    let (space, _, value) = &written(&turn)[0];
+    assert_eq!(*space, BLOB_VERSIONS_KEYSPACE);
+    (head.unwrap(), BlobVersion::from_bytes(value).unwrap())
+}
+
+/// A file that was removed and linked again at its source replaces its old link here, and the
+/// update that a read at the source makes of the new link still fits.
+#[test]
+fn relinked_file_advances() {
+    let id = |ms: u64| Ulid::from_parts(1_700_000_000_000 + ms, 1);
+    let first = CurrentVersionPointer::next_live_fresh(None, id(1), id(1)).unwrap();
+    let second = CurrentVersionPointer::next_step(Some(&first), id(2), Some(id(2))).unwrap();
+    let old = deliver(sent_link(&first, None), None);
+    let old = deliver(sent_link(&second, Some(&first)), Some(&old));
+    assert_eq!(old.0.version_id, second.version_id);
+
+    // Removing the last version leaves no head, so the new link begins anew.
+    let linked = CurrentVersionPointer::next_live_fresh(None, id(10), id(10)).unwrap();
+    let new = deliver(sent_link(&linked, None), Some(&old));
+    assert_eq!(new.0.version_id, linked.version_id, "the new link is shown");
+    let read = CurrentVersionPointer::next_step(Some(&linked), id(20), Some(id(20))).unwrap();
+    let updated = deliver(sent_link(&read, Some(&linked)), Some(&new));
+    assert_eq!(updated.0.version_id, read.version_id, "its update fits");
 }
 
 #[test]

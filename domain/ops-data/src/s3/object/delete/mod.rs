@@ -873,13 +873,9 @@ impl DeleteObjectOperation {
             // The surviving version decides liveness; a live one keeps a live head's life.
             Some((version_id, new_hash)) => {
                 self.pending_hash = new_hash;
-                let pointer = match remaining.is_some_and(|metadata| metadata.deleted) {
-                    true => CurrentVersionPointer::next_deleted(existing, version_id)?,
-                    false => {
-                        let life_id = self.ids.mint(self.now_ms);
-                        CurrentVersionPointer::next_live_inherit(existing, version_id, life_id)?
-                    }
-                };
+                let deleted = remaining.is_some_and(|metadata| metadata.deleted);
+                let life_id = (!deleted).then(|| self.ids.mint(self.now_ms));
+                let pointer = CurrentVersionPointer::next_step(existing, version_id, life_id)?;
                 self.pending_new_pointer = Some(pointer);
             }
             None => {

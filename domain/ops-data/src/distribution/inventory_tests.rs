@@ -72,7 +72,8 @@ fn restored_writes_win() {
     };
     let write = |existing: Option<&CurrentVersionPointer>, at_ms: u64| {
         let version_id = Ulid::from_parts(at_ms, 1);
-        let head = CurrentVersionPointer::next_live_inherit(existing, version_id, id(2)).unwrap();
+        let life_id = Ulid::from_parts(at_ms, 2);
+        let head = CurrentVersionPointer::next_live_inherit(existing, version_id, life_id).unwrap();
         stamp_head(head, Some(&binding), OriginalEpoch(1))
     };
     let backup = write(None, 1_000);

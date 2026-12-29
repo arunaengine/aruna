@@ -26,6 +26,7 @@ use crate::user::id::UserId;
 use byteview::ByteView;
 use core::fmt;
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::path::{Component, Path, PathBuf};
@@ -34,6 +35,9 @@ use std::time::{Duration, SystemTime};
 use ulid::Ulid;
 
 const KEY_MAX_LEN: usize = 128;
+/// A head count from here on is a time in milliseconds and says the same on each node. A lower one
+/// is from before and only counts the writes of one node.
+pub const TIME_COUNT: u64 = 1 << 40;
 pub const HIDDEN_BLOB_PREFIX: &str = "_jobs";
 /// Reserved container prefix holding in-flight multipart parts, so parts never
 /// share a namespace with tenant-written keys.
@@ -1143,6 +1147,7 @@ pub(crate) fn checked_refs(refs: &[PlacementPolicyRef]) -> Result<(), Conversion
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CurrentVersionPointer {
     pub version_id: Ulid,
+    /// Rises with each write: to the time of the commit, or by one for a step without new content.
     pub generation: u64,
     /// The head version's original epoch; always 0 in an ordinary bucket.
     pub epoch: OriginalEpoch,
@@ -1191,13 +1196,14 @@ impl CurrentVersionPointer {
 
     /// A live successor that keeps the live object's identity; `fresh_life_id` is used only
     /// when `existing` holds none, so a successor of a marker or of no head starts a new life.
+    /// Like the other two below it brings new content, so it counts from the time of its fresh id.
     pub fn next_live_inherit(
         existing: Option<&Self>,
         version_id: Ulid,
         fresh_life_id: Ulid,
     ) -> Result<Self, ConversionError> {
-        let life_id = existing.and_then(|pointer| pointer.life_id);
-        Ok(Self::next_for(existing, version_id)?.with_life(life_id.or(Some(fresh_life_id))))
+        let pointer = Self::next_step(existing, version_id, Some(fresh_life_id))?;
+        Ok(pointer.at(fresh_life_id.timestamp_ms()))
     }
 
     /// A live successor with a new identity: a recreation, a moved-in object or a replacement
@@ -1207,7 +1213,8 @@ impl CurrentVersionPointer {
         version_id: Ulid,
         fresh_life_id: Ulid,
     ) -> Result<Self, ConversionError> {
-        Ok(Self::next_for(existing, version_id)?.with_life(Some(fresh_life_id)))
+        let pointer = Self::next_for(existing, version_id)?.at(fresh_life_id.timestamp_ms());
+        Ok(pointer.with_life(Some(fresh_life_id)))
     }
 
     /// A delete marker successor, which ends the live object's identity.
@@ -1215,7 +1222,25 @@ impl CurrentVersionPointer {
         existing: Option<&Self>,
         version_id: Ulid,
     ) -> Result<Self, ConversionError> {
-        Self::next_for(existing, version_id)
+        Ok(Self::next_for(existing, version_id)?.at(version_id.timestamp_ms()))
+    }
+
+    /// A step without new content: storage rules, a refreshed link or a version put back. It counts
+    /// on by one, so an upload that is still on its way stays newer. A marker passes no life.
+    pub fn next_step(
+        existing: Option<&Self>,
+        version_id: Ulid,
+        fresh_life_id: Option<Ulid>,
+    ) -> Result<Self, ConversionError> {
+        let life_id = existing.and_then(|pointer| pointer.life_id);
+        let life_id = fresh_life_id.map(|fresh| life_id.unwrap_or(fresh));
+        Ok(Self::next_for(existing, version_id)?.with_life(life_id))
+    }
+
+    /// Lifts the count to the time of the commit, so the newest upload is the highest on all nodes.
+    pub fn at(mut self, now_ms: u64) -> Self {
+        self.generation = self.generation.max(now_ms);
+        self
     }
 
     /// Checked local advancement at the existing epoch, so a successor always supersedes.
@@ -1234,10 +1259,14 @@ impl CurrentVersionPointer {
         Ok(Self::new_with_generation(version_id, generation).with_epoch(epoch))
     }
 
-    /// True for an identical replay or a strictly greater (original epoch, generation).
-    /// A different version of equal order keeps the existing head.
+    /// True for an identical replay or a strictly greater (original epoch, generation). A different
+    /// version of equal order keeps the existing head, but of one time the higher id wins anywhere.
     pub fn supersedes(&self, current: Option<&Self>) -> bool {
-        current.is_none_or(|current| self == current || self.order() > current.order())
+        let timed = self.generation >= TIME_COUNT;
+        current.is_none_or(|current| match self.order().cmp(&current.order()) {
+            Ordering::Equal => self == current || (timed && self.version_id > current.version_id),
+            order => order.is_gt(),
+        })
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
@@ -1266,7 +1295,8 @@ pub struct BlobVersion {
     /// The coordinator epoch this version was written under; 0 in an ordinary bucket.
     pub original_epoch: OriginalEpoch,
     /// The key's head generation this version was written as, so history keeps its commit order;
-    /// 0 in an ordinary bucket for one from before it was recorded or a replica never current here.
+    /// 0 in an ordinary bucket for one from before it was recorded, or for a replica that was never
+    /// current here and came with a count below [`TIME_COUNT`].
     pub generation: u64,
     /// The logical content identity a distributed bucket fixed when it minted the version; it
     /// stays when the bytes change form, as a reference materialized on another member.
@@ -1397,7 +1427,13 @@ impl BlobVersion {
     /// Where the version `version_id` stands in its key's history, the newest commit highest.
     /// Versions of one generation, as those without a recorded one, order by their id.
     pub fn commit_order(&self, version_id: Ulid) -> (OriginalEpoch, u64, Ulid) {
-        (self.original_epoch, self.generation, version_id)
+        // A distributed bucket has no epoch 0 and takes in no bucket with files, so a commit
+        // without an epoch came after the bucket had left one.
+        let epoch = match (self.original_epoch, self.generation) {
+            (OriginalEpoch(0), 1..) => OriginalEpoch(u64::MAX),
+            (epoch, _) => epoch,
+        };
+        (epoch, self.generation, version_id)
     }
 
     pub fn with_generation(mut self, generation: u64) -> Self {

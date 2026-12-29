@@ -2095,7 +2095,7 @@ impl AdvanceReference {
         let successor_key = VersionKey::new(&self.input.bucket, &self.input.key, new_version_id);
         let life_id = self.ids.mint(self.now_ms);
         let next_pointer =
-            CurrentVersionPointer::next_live_inherit(Some(&pointer), new_version_id, life_id)?;
+            CurrentVersionPointer::next_step(Some(&pointer), new_version_id, Some(life_id))?;
         let successor = successor.with_generation(next_pointer.generation);
         let reference_advance = ReferenceAdvance {
             generation: next_pointer.generation,

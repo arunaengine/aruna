@@ -221,6 +221,9 @@ pub struct IncomingVersionOperation {
     advance_version_exists: bool,
     received_blob: Option<ReceivedBlob>,
     existing_current_pointer: Option<CurrentVersionPointer>,
+    /// The ordinary destination has a head of a distributed bucket that it left. Beside its
+    /// versions a time would sort a kept version above all of them.
+    left_set: bool,
     object_delta: i128,
     replaced_logical_bytes: u64,
     /// The missing archive of a replaced pending version, released unless another version owns it.
@@ -479,6 +482,7 @@ impl IncomingVersionOperation {
             advance_version_exists: false,
             received_blob: None,
             existing_current_pointer: None,
+            left_set: false,
             object_delta: 0,
             replaced_logical_bytes: 0,
             missing_archive: None,
@@ -936,8 +940,12 @@ impl IncomingVersionOperation {
     /// The version as this destination stores it: epoch, generation and, in a distributed
     /// bucket, the identity the set fixed, so a retry compares equal to what it applied.
     fn stamped(&self, version: BlobVersion) -> BlobVersion {
+        // A repaired version keeps its place, also one of a distributed bucket this one has left.
+        let kept = (self.replaced_version.as_ref())
+            .filter(|_| !self.destination_bound && self.installed_head.is_none());
+        let epoch = kept.map_or_else(|| self.original_epoch(), |kept| kept.original_epoch);
         let version = version
-            .with_epoch(self.original_epoch())
+            .with_epoch(epoch)
             .with_generation(self.version_generation())
             .with_origin(self.manifest.version_origin.clone())
             .with_hop(self.hop());
