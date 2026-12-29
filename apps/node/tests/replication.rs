@@ -15,11 +15,12 @@ use aruna_clock::unix_timestamp_millis;
 use aruna_core::compute::SecretBytes;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
+use aruna_core::id::NodeId;
 use aruna_core::key_seal::{SealedSecret, open_sealed};
 use aruna_core::keyspaces::{
-    BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, MIRROR_REPAIR_KEYSPACE,
+    BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, MIRROR_REPAIR_KEYSPACE,
     RELATIONSHIP_IN_KEYSPACE, RELATIONSHIP_OUT_KEYSPACE, REPLICATION_JOB_KEYSPACE,
-    REPLICATION_OBLIGATION_KEYSPACE, USAGE_STATS_KEYSPACE,
+    REPLICATION_OBLIGATION_KEYSPACE, S3_BUCKET_KEYSPACE, USAGE_STATS_KEYSPACE,
 };
 use aruna_core::metadata::protocol::mirror_created_answer;
 use aruna_core::request_policy::PolicyRequestExtras;
@@ -29,40 +30,48 @@ use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permissi
 use aruna_core::structs::storage::abe::GRANT_PURPOSE;
 use aruna_core::structs::storage::abe_access::KeyGrant;
 use aruna_core::structs::storage::blob::{
-    BackendRef, BlobLocationKey, BlobVersion, BlobVersionState, VersionKey, bucket_permission_path,
-    group_permission_path,
+    BackendRef, BlobHeadKey, BlobLocationKey, BlobVersion, BlobVersionState, BucketInfo,
+    CurrentVersionPointer, VersionKey, bucket_permission_path, group_permission_path,
 };
 use aruna_core::structs::storage::encryption::public_key_of;
 use aruna_core::structs::storage::format::EncodingClass;
 use aruna_core::structs::storage::mirror_repair::{
     RECONCILE_GRACE, SyncMirrorIntent, SyncMirrorRecord, repair_entry,
 };
-use aruna_core::structs::storage::replication_queue::{LiveObligationRecord, live_obligation_key};
+use aruna_core::structs::storage::replication_queue::{
+    LiveObligationRecord, ReplicateScopeInput, ReplicateScopeTarget, ReplicationMode,
+    live_obligation_key,
+};
 use aruna_core::structs::storage::usage::UsageCounters;
 use aruna_core::structs::sync_relationship::{SyncRelationship, SyncState, sync_relationship_key};
 use aruna_core::user::id::UserId;
 use aruna_kpabe::envelope::Envelope;
 use aruna_kpabe::scheme::UserKey;
 use aruna_ops_data::replication::mirror_repair::drain::RestoreTimerOperation;
+use aruna_ops_data::replication::source_rules::SourceAuthOperation;
+use aruna_ops_data::replication::version_replication::ReplicateScopeOperation;
+use aruna_ops_data::transfer::sharding::maintain_ranges;
 use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
-use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{
-    DeleteMarkerReplication, DeleteMarkerReplicationStatus, Destination, ReplicationConfiguration,
-    ReplicationRule, ReplicationRuleStatus,
+    CompletedMultipartUpload, CompletedPart, DeleteMarkerReplication,
+    DeleteMarkerReplicationStatus, Destination, ReplicationConfiguration, ReplicationRule,
+    ReplicationRuleStatus,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::StatusCode;
-use serde_json::json;
+use serde_json::{Value, json};
 use shared::{
     JoinerNode, SeedNode, TestResult, bucket_arn, create_bearer_token, create_group_http,
     create_onboarding_secret, create_restricted_credentials, create_s3_credentials, s3_client,
     shutdown_pair, spawn_complete_joiner, spawn_complete_seed, wait_group_member, wait_realm_nodes,
     wait_until,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use ulid::Ulid;
 
 fn error_code<T, E>(result: &Result<T, aws_sdk_s3::error::SdkError<E>>) -> Option<String>
@@ -488,9 +497,283 @@ impl ReplicationHarness {
         .await
     }
 
+    /// Keeps `target` on a node in step with `source` on the node behind `base_url`.
+    async fn sync_buckets(
+        &self,
+        (base_url, source): (&str, &str),
+        (node_id, target): (NodeId, &str),
+        mode: ApiSyncMode,
+    ) -> TestResult<SyncRelationshipResponse> {
+        let request = CreateSyncRequest {
+            source: SyncSourceRequest {
+                bucket: source.to_string(),
+                prefix: None,
+            },
+            target: SyncTargetRequest {
+                node_id: node_id.to_string(),
+                bucket: target.to_string(),
+                prefix: None,
+            },
+            mode,
+            reference_handling: ApiReferenceHandling::Materialize,
+            replicate_deletes: false,
+            plaintext: false,
+        };
+        self.post_sync(base_url, &self.seed_token, request).await
+    }
+
+    /// Creates `bucket` on both nodes and keeps the joiner's in step with the seed's.
+    async fn sync_pair(&self, bucket: &str) -> TestResult<SyncRelationshipResponse> {
+        self.create_buckets(bucket, true).await?;
+        let source = (self.seed.base_url.as_str(), bucket);
+        let target = (self.joiner.config.node_id, bucket);
+        self.sync_buckets(source, target, ApiSyncMode::Continuous)
+            .await
+    }
+
+    /// Sends a JSON request to a node and answers the status with the body.
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        url: String,
+        body: Option<Value>,
+    ) -> TestResult<(StatusCode, Value)> {
+        let request = reqwest::Client::new()
+            .request(method, url)
+            .bearer_auth(&self.seed_token);
+        let request = match &body {
+            Some(body) => request.json(body),
+            None => request,
+        };
+        let response = request.send().await?;
+        let status = response.status();
+        let text = response.text().await?;
+        let body = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        Ok((status, body))
+    }
+
+    /// Makes a continuous sync and delivers what its source holds already, which only a run does.
+    async fn sync_existing(&self, source: (&str, &str), target: (NodeId, &str)) -> TestResult<()> {
+        let sync = self
+            .sync_buckets(source, target, ApiSyncMode::Continuous)
+            .await?;
+        let url = format!(
+            "{}/api/v1/data/sync/relationships/{}/run",
+            source.0, sync.id
+        );
+        let (status, answer) = self.call(reqwest::Method::POST, url, None).await?;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        self.wait_replication_drained().await
+    }
+
+    /// Ends a sync from the seed to the joiner, so nothing is delivered until it is made again.
+    async fn end_sync(&self, sync: &SyncRelationshipResponse, target: &str) -> TestResult<()> {
+        let base_url = &self.seed.base_url;
+        let url = format!("{base_url}/api/v1/data/sync/relationships/{}", sync.id);
+        let (status, answer) = self.call(reqwest::Method::DELETE, url, None).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+        let context = self.joiner.context.as_ref();
+        let mirror = sync_relationship_key(target, sync.id.parse()?);
+        wait_until("incoming mirror removal", shared::WAIT_CAP, || async {
+            let row = stored_row(context, RELATIONSHIP_IN_KEYSPACE, mirror.clone()).await;
+            row.is_none()
+        })
+        .await
+    }
+
+    /// Joins a third node and answers it with a client of its S3 server. Only the seed knows the
+    /// addresses of both joined nodes, so it is the one in the middle.
+    async fn add_node(&self) -> TestResult<(JoinerNode, S3Client)> {
+        let mode = aruna_core::onboarding::OnboardingMode::Server;
+        let secret = create_onboarding_secret(&self.seed, mode).await?;
+        let node = spawn_complete_joiner(&self.seed, secret).await?;
+        wait_realm_nodes(&self.contexts(&node), &self.seed.realm_id, 3).await?;
+        wait_group_member(&node.base_url, &self.seed_token, &self.group_id).await?;
+        let credentials =
+            create_s3_credentials(&node.base_url, &self.seed_token, &self.group_id).await?;
+        let endpoint = node.s3.as_ref();
+        let endpoint = endpoint.ok_or_else(|| std::io::Error::other("no S3 server"))?;
+        let client = s3_client(endpoint, &credentials);
+        Ok((node, client))
+    }
+
+    fn contexts<'a>(&'a self, node: &'a JoinerNode) -> [&'a DriverContext; 3] {
+        [&self.seed.context, &self.joiner.context, &node.context].map(|context| context.as_ref())
+    }
+
+    /// Sets the storage rules of one file on the node behind `base_url`.
+    async fn set_rules(&self, base_url: &str, (bucket, key): (&str, &str)) -> TestResult<()> {
+        let url = format!("{base_url}/api/v1/data/buckets/{bucket}/placement/objects");
+        let read = format!("{url}?key={key}");
+        let (status, head) = self.call(reqwest::Method::GET, read, None).await?;
+        assert_eq!(status, StatusCode::OK, "{head}");
+        let body = json!({
+            "key": key,
+            "mutation_id": Ulid::generate().to_string(),
+            "expected_version_id": head["version_id"],
+            "expected_generation": head["generation"],
+            "policies": [],
+        });
+        let (status, answer) = self.call(reqwest::Method::POST, url, Some(body)).await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["outcome"], "minted", "{answer}");
+        Ok(())
+    }
+
     async fn shutdown(self) {
         shutdown_pair(self.joiner, self.seed).await;
     }
+}
+
+/// Uploads `text` and answers the id of its version.
+async fn put_text(client: &S3Client, bucket: &str, key: &str, text: &str) -> TestResult<String> {
+    let put = client
+        .put_object()
+        .bucket(bucket)
+        .key(key)
+        .body(ByteStream::from(text.as_bytes().to_vec()))
+        .send()
+        .await?;
+    let version_id = put.version_id().map(ToOwned::to_owned);
+    Ok(version_id.ok_or_else(|| std::io::Error::other("put did not return a version id"))?)
+}
+
+/// What a reader gets for the key, or for one of its versions.
+async fn read_text(
+    client: &S3Client,
+    bucket: &str,
+    key: &str,
+    version_id: Option<String>,
+) -> TestResult<String> {
+    let object = client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .set_version_id(version_id)
+        .send()
+        .await?;
+    let bytes = object.body.collect().await?.into_bytes();
+    Ok(String::from_utf8(bytes.to_vec())?)
+}
+
+async fn version_ids(client: &S3Client, bucket: &str, key: &str) -> TestResult<Vec<String>> {
+    let listed = client
+        .list_object_versions()
+        .bucket(bucket)
+        .prefix(key)
+        .send()
+        .await?;
+    let versions = listed.versions().iter();
+    let versions = versions.filter(|version| version.key() == Some(key));
+    Ok(versions
+        .filter_map(|version| version.version_id().map(ToOwned::to_owned))
+        .collect())
+}
+
+/// Removes every version of the key, so nothing of it is left on the node.
+async fn remove_versions(client: &S3Client, bucket: &str, key: &str) -> TestResult<()> {
+    for version_id in version_ids(client, bucket, key).await? {
+        let delete = client.delete_object().bucket(bucket).key(key);
+        delete.version_id(version_id).send().await?;
+    }
+    assert!(version_ids(client, bucket, key).await?.is_empty());
+    Ok(())
+}
+
+/// Checks what the key shows and that exactly the texts `kept` can be read as its versions.
+async fn assert_versions(
+    client: &S3Client,
+    (bucket, key): (&str, &str),
+    shown: &str,
+    kept: &[&str],
+) -> TestResult<()> {
+    let mut texts = BTreeSet::new();
+    for version_id in version_ids(client, bucket, key).await? {
+        texts.insert(read_text(client, bucket, key, Some(version_id)).await?);
+    }
+    let kept: BTreeSet<String> = kept.iter().map(|text| text.to_string()).collect();
+    assert_eq!(texts, kept, "versions of {bucket}/{key}");
+    let current = read_text(client, bucket, key, None).await?;
+    assert_eq!(current, shown, "current version of {bucket}/{key}");
+    Ok(())
+}
+
+async fn stored_row(
+    context: &DriverContext,
+    key_space: &'static str,
+    key: Vec<u8>,
+) -> Option<Vec<u8>> {
+    let read = StorageEffect::Read {
+        key_space,
+        key: key.into(),
+        txn_id: None,
+    };
+    match context.storage_handle.send_storage_effect(read).await {
+        Event::Storage(StorageEvent::ReadResult { value, .. }) => value.map(|value| value.to_vec()),
+        _ => None,
+    }
+}
+
+async fn store_row(context: &DriverContext, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
+    let write = StorageEffect::Write {
+        key_space,
+        key: key.into(),
+        value: value.into(),
+        txn_id: None,
+    };
+    let written = context.storage_handle.send_storage_effect(write).await;
+    assert!(matches!(
+        written,
+        Event::Storage(StorageEvent::WriteResult { .. })
+    ));
+}
+
+/// Gives the head and its version the form of rows from before the update: `count` writes of the
+/// head and no count in the version. A migration keeps the sender, other old rows have none.
+async fn age_copy(
+    context: &DriverContext,
+    (bucket, key): (&str, &str),
+    count: u64,
+    sender: bool,
+) -> TestResult<()> {
+    let missing = || std::io::Error::other("the copy is not stored");
+    let head_key = BlobHeadKey::new(bucket, key).to_bytes()?;
+    let head = stored_row(context, BLOB_HEAD_KEYSPACE, head_key.clone()).await;
+    let head = CurrentVersionPointer::from_bytes(&head.ok_or_else(missing)?)?;
+    let version_key = VersionKey::new(bucket, key, head.version_id).to_bytes()?;
+    let version = stored_row(context, BLOB_VERSIONS_KEYSPACE, version_key.clone()).await;
+    let mut version = BlobVersion::from_bytes(&version.ok_or_else(missing)?)?;
+    version.published_by = version.published_by.filter(|_| sender);
+    version.hop = None;
+    let version = version.with_generation(0).to_bytes()?;
+    let aged = CurrentVersionPointer::new_with_generation(head.version_id, count);
+    let aged = aged.with_life(head.life_id).to_bytes()?;
+    store_row(context, BLOB_HEAD_KEYSPACE, head_key, aged).await;
+    store_row(context, BLOB_VERSIONS_KEYSPACE, version_key, version).await;
+    Ok(())
+}
+
+async fn wait_versions(client: &S3Client, bucket: &str, key: &str, count: usize) -> TestResult<()> {
+    wait_until("versions of the key", shared::WAIT_CAP, || async {
+        let ids = version_ids(client, bucket, key).await;
+        ids.is_ok_and(|ids| ids.len() == count)
+    })
+    .await
+}
+
+/// Waits until none of the nodes owes another one a version.
+async fn wait_queues_empty(contexts: &[&DriverContext]) -> TestResult<()> {
+    wait_until("replication queue drain", shared::WAIT_CAP, || async {
+        for context in contexts {
+            for space in [REPLICATION_OBLIGATION_KEYSPACE, REPLICATION_JOB_KEYSPACE] {
+                if !keyspace_empty(context, space).await {
+                    return false;
+                }
+            }
+        }
+        true
+    })
+    .await
 }
 
 async fn wait_for_body(
@@ -1739,6 +2022,184 @@ async fn live_put_replicates() -> TestResult<()> {
 
         harness.wait_for_object(bucket, key).await?;
         harness.assert_object_matches(bucket, key, &body).await
+    }
+    .await;
+
+    harness.shutdown().await;
+    result
+}
+
+/// A file removed with all its versions and uploaded again replaces its old copy at the target.
+#[tokio::test(flavor = "multi_thread")]
+async fn replaced_file_syncs() -> TestResult<()> {
+    let harness = ReplicationHarness::new("replaced-file-group").await?;
+
+    let result = async {
+        let place = ("replaced-file", "data.csv");
+        let (bucket, key) = place;
+        let (seed, joiner) = (&harness.seed_client, &harness.joiner_client);
+        harness.sync_pair(bucket).await?;
+
+        put_text(seed, bucket, key, "old").await?;
+        harness.wait_replication_drained().await?;
+        assert_versions(joiner, place, "old", &["old"]).await?;
+
+        remove_versions(seed, bucket, key).await?;
+        put_text(seed, bucket, key, "corrected").await?;
+        harness.wait_replication_drained().await?;
+        assert_versions(joiner, place, "corrected", &["old", "corrected"]).await?;
+
+        // The next upload of the new file goes on from it.
+        put_text(seed, bucket, key, "extended").await?;
+        harness.wait_replication_drained().await?;
+        assert_versions(joiner, place, "extended", &["old", "corrected", "extended"]).await
+    }
+    .await;
+
+    harness.shutdown().await;
+    result
+}
+
+/// The newest upload is shown at the target, whoever made it, and each other version stays readable.
+#[tokio::test(flavor = "multi_thread")]
+async fn newest_upload_shown() -> TestResult<()> {
+    let harness = ReplicationHarness::new("newest-upload-group").await?;
+
+    let result = async {
+        let place = ("newest-upload", "data.csv");
+        let (bucket, key) = place;
+        let (seed, joiner) = (&harness.seed_client, &harness.joiner_client);
+        harness.sync_pair(bucket).await?;
+
+        let mut kept = Vec::new();
+        for (writer, text) in [
+            (seed, "first"),
+            (joiner, "edited"),
+            (joiner, "edited twice"),
+            (seed, "second"),
+            (joiner, "edited again"),
+        ] {
+            put_text(writer, bucket, key, text).await?;
+            harness.wait_replication_drained().await?;
+            kept.push(text);
+            assert_versions(joiner, place, text, &kept).await?;
+        }
+        remove_versions(seed, bucket, key).await?;
+        put_text(seed, bucket, key, "anew").await?;
+        harness.wait_replication_drained().await?;
+        kept.push("anew");
+        assert_versions(joiner, place, "anew", &kept).await
+    }
+    .await;
+
+    harness.shutdown().await;
+    result
+}
+
+/// A copy from before the update names no sender or no count, and its head has a small count. The
+/// next upload of its source is shown, a new edit on top of it as well, and then the source again.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_copy_follows() -> TestResult<()> {
+    let harness = ReplicationHarness::new("old-copy-group").await?;
+
+    let result = async {
+        let (bucket, context) = ("old-copy", harness.joiner.context.as_ref());
+        let (seed, joiner) = (&harness.seed_client, &harness.joiner_client);
+        harness.sync_pair(bucket).await?;
+        for (key, sender) in [("with-sender.csv", true), ("without-sender.csv", false)] {
+            let place = (bucket, key);
+            put_text(seed, bucket, key, "first").await?;
+            harness.wait_replication_drained().await?;
+            age_copy(context, place, 1, sender).await?;
+            put_text(seed, bucket, key, "second").await?;
+            harness.wait_replication_drained().await?;
+            assert_versions(joiner, place, "second", &["first", "second"]).await?;
+
+            age_copy(context, place, 2, sender).await?;
+            put_text(joiner, bucket, key, "edited").await?;
+            let kept = ["first", "second", "edited"];
+            assert_versions(joiner, place, "edited", &kept).await?;
+            put_text(seed, bucket, key, "third").await?;
+            harness.wait_replication_drained().await?;
+            let kept = ["first", "second", "edited", "third"];
+            assert_versions(joiner, place, "third", &kept).await?;
+        }
+        Ok(())
+    }
+    .await;
+
+    harness.shutdown().await;
+    result
+}
+
+/// An edit from before the update moves into the version list when the source uploads the file anew.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_edit_moves() -> TestResult<()> {
+    let harness = ReplicationHarness::new("old-edit-group").await?;
+
+    let result = async {
+        let place = ("old-edit", "data.csv");
+        let (bucket, key) = place;
+        let (seed, joiner) = (&harness.seed_client, &harness.joiner_client);
+        harness.sync_pair(bucket).await?;
+        put_text(seed, bucket, key, "first").await?;
+        harness.wait_replication_drained().await?;
+        put_text(joiner, bucket, key, "edited").await?;
+        put_text(joiner, bucket, key, "edited twice").await?;
+        age_copy(harness.joiner.context.as_ref(), place, 3, false).await?;
+
+        remove_versions(seed, bucket, key).await?;
+        put_text(seed, bucket, key, "anew").await?;
+        harness.wait_replication_drained().await?;
+        let kept = ["first", "edited", "edited twice", "anew"];
+        assert_versions(joiner, place, "anew", &kept).await
+    }
+    .await;
+
+    harness.shutdown().await;
+    result
+}
+
+/// With a sync in each direction a file that one node removes for good and writes anew is shown on
+/// the other node again, also where that node wrote the first or the last version itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_way_restarts() -> TestResult<()> {
+    let harness = ReplicationHarness::new("two-way-restart-group").await?;
+
+    let result = async {
+        let (bucket, plain, edited) = ("two-way-restart", "plain.csv", "edited.csv");
+        let (seed, joiner) = (&harness.seed_client, &harness.joiner_client);
+        harness.sync_pair(bucket).await?;
+        let source = (harness.joiner.base_url.as_str(), bucket);
+        let target = (harness.seed.net.node_id(), bucket);
+        harness
+            .sync_buckets(source, target, ApiSyncMode::Continuous)
+            .await?;
+        for key in [plain, edited] {
+            put_text(seed, bucket, key, "first").await?;
+        }
+        harness.wait_replication_drained().await?;
+
+        // The seed wrote the file, the joiner begins it anew.
+        remove_versions(joiner, bucket, plain).await?;
+        for text in ["anew", "anew twice"] {
+            put_text(joiner, bucket, plain, text).await?;
+            harness.wait_replication_drained().await?;
+        }
+        let kept = ["first", "anew", "anew twice"];
+        assert_versions(seed, (bucket, plain), "anew twice", &kept).await?;
+
+        // The joiner wrote the version that both show, the seed begins it anew.
+        put_text(joiner, bucket, edited, "edit").await?;
+        harness.wait_replication_drained().await?;
+        assert_eq!(read_text(seed, bucket, edited, None).await?, "edit");
+        remove_versions(seed, bucket, edited).await?;
+        for text in ["anew", "anew twice", "anew thrice"] {
+            put_text(seed, bucket, edited, text).await?;
+            harness.wait_replication_drained().await?;
+        }
+        let kept = ["first", "edit", "anew", "anew twice", "anew thrice"];
+        assert_versions(joiner, (bucket, edited), "anew thrice", &kept).await
     }
     .await;
 
