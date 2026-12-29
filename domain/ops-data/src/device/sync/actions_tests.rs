@@ -172,6 +172,36 @@ fn keep_names_version() {
     upload.remote_version = Some(seen);
     let published = upload_entry(&upload).unwrap();
     assert!(format!("{written:?}").contains(&format!("{:?}", published.2)));
+
+    // The owner saw the version before that one, so the decision is a newer one.
+    let mut keep = entry(None, input(ActionKind::KeepLocal));
+    keep.input.expected = Some(expected());
+    keep.first().unwrap();
+    keep.next(row(&conflict)).unwrap();
+    let Ok(Next::Done(record)) = keep.next(IoResult::Done) else {
+        panic!("the action ends with its audit row");
+    };
+    assert_eq!(record.outcome, ActionOutcome::Stale);
+
+    // A repeated request finds no decision that waits and names the version synced last.
+    let kept = SyncBase {
+        entry: EntryState::LocalChanged,
+        pending_at: None,
+        synced: Some(SyncedBytes {
+            fingerprint: "3-1".to_string(),
+            blake3: [6; 32],
+            size: 3,
+            remote_version_id: Ulid::from_bytes([2; 16]),
+        }),
+        ..conflict
+    };
+    let mut keep = entry(None, input(ActionKind::KeepLocal));
+    keep.first().unwrap();
+    let written = keep.next(row(&kept));
+    let mut upload = queued_upload(folder().folder_id, "a.txt", &kept, 0).unwrap();
+    upload.remote_version = Some(Ulid::from_bytes([2; 16]));
+    let published = upload_entry(&upload).unwrap();
+    assert!(format!("{written:?}").contains(&format!("{:?}", published.2)));
 }
 
 // The kept bytes go out as a new version: the realm answers one it took before with the receipt

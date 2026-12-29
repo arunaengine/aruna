@@ -494,6 +494,12 @@ impl EntryActionOperation {
         if base.entry == EntryState::LocalChanged && !waits {
             return self.refuse();
         }
+        // The owner saw another version than the one that waits for a decision now.
+        let shown = (self.input.expected.as_ref()).and_then(|expected| expected.remote_version);
+        let waiting = pending_version(&base.entry);
+        if shown.is_some() && waiting.is_some() && shown != waiting {
+            return self.refuse();
+        }
         // A download-only folder keeps the owner's bytes without publishing them.
         let publishes = self.folder.mode != FolderMode::DownloadOnly && base.local.is_some();
         let Some(node) = self.node.filter(|_| publishes) else {
@@ -513,8 +519,10 @@ impl EntryActionOperation {
         // the base goes too, so that another person's new file never replaces the kept one.
         let deleted = matches!(base.entry, EntryState::RemoteDeleted { .. });
         let head = (base.pending_at.as_ref()).and_then(|mark| mark.remote_version);
+        let synced = (base.synced.as_ref()).map(|synced| synced.remote_version_id);
         let guard = head
             .or(deleted.then(Ulid::nil))
+            .or(synced)
             .filter(|_| self.folder.mode == FolderMode::TwoWay);
         let cleared = SyncBase {
             entry: EntryState::LocalChanged,
