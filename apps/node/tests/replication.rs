@@ -2832,14 +2832,29 @@ async fn left_bucket_syncs() -> TestResult<()> {
                 "strategy": "copy",
                 "ranges": [set["ranges"][0]["range_id"]],
             });
-            let url = format!("{url}/members");
+            let (admission, url) = (format!("{url}/admission"), format!("{url}/members"));
             let (status, answer) = harness.call(post.clone(), url.clone(), Some(body)).await?;
             assert_eq!(status, StatusCode::CREATED, "{answer}");
-            let members = answer["members"].as_array().cloned().unwrap_or_default();
             let joined = joiner_node.to_string();
-            let mut members = members.into_iter();
-            let member = members.find(|member| member["node_id"] == joined.as_str());
-            Ok((url, member.unwrap_or(answer)))
+            let of_joiner = |answer: Value| {
+                let mut members = answer["members"].as_array().into_iter().flatten();
+                let member = members.find(|member| member["node_id"] == joined.as_str());
+                member.cloned().unwrap_or(answer)
+            };
+            let member = std::sync::Mutex::new(of_joiner(answer));
+            // A node that says it is busy has not decided yet, so it is asked again.
+            wait_until("answer of the joiner", shared::WAIT_CAP, || async {
+                let busy = || member.lock().unwrap()["error"].to_string().contains("busy");
+                let again = harness.call(post.clone(), admission.clone(), None);
+                if busy()
+                    && let Ok((StatusCode::OK, answer)) = again.await
+                {
+                    *member.lock().unwrap() = of_joiner(answer);
+                }
+                !busy()
+            })
+            .await?;
+            Ok((url, member.into_inner()?))
         };
 
         joiner.create_bucket().bucket("set-refused").send().await?;
