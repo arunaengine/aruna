@@ -10,7 +10,7 @@ use crate::routes::access::credentials::{
     CreatePathRestriction, build_credential_restrictions, serialize_restrictions,
 };
 use crate::server::state::ServerState;
-use aruna_api_core::routes::management_relay::relay_management;
+use aruna_api_core::routes::management_relay::{RELAY_HOP_HEADER, relay_management};
 use aruna_clock::unix_timestamp_secs;
 use aruna_core::structs::identity::auth::{Actor, AuthContext, PathRestriction, SessionKind};
 use aruna_core::structs::identity::user::session::UserSession;
@@ -18,6 +18,7 @@ use aruna_ops_identity::session::create::{CreateSessionConfig, bound_session_exp
 use aruna_ops_identity::session::limit::MakeRoomOperation;
 use aruna_ops_identity::session::list::ListSessionOperation;
 use aruna_ops_identity::session::revoke::RevokeSessionOperation;
+use aruna_ops_work::relay::targets::PeerTargetsOperation;
 use aruna_runner::driver::drive;
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
@@ -267,7 +268,8 @@ pub async fn list_sessions(
 - Every token bound to the session is refused from here on, including the one the request itself
   was made with.
 - A management node issues the sessions of `POST /access/sessions` and `GET /access/token`. Any
-  other node ends a session it issued itself and relays every other call to a management node.
+  other node ends a session it issued itself and relays every other call to a management node. A
+  management node asks the others for a session it did not issue.
 - Revoking an already revoked session, or an id that is not a ULID, still answers 204. The next
   session creation prunes a revoked session, which then answers 404.
 - The revocation reaches the other nodes with the realm configuration."#,
@@ -306,10 +308,22 @@ pub async fn delete_session(
     .map_err(ServerError::from)?;
     match ended {
         Some(_) => Ok(StatusCode::NO_CONTENT.into_response()),
-        // The management node that issued a relayed session holds its row.
-        None if !state.is_management_node() => Ok(relay_management(&state, SESSION, request).await),
-        None => Err(ServerError::NotFound),
+        // The management node that issued a session holds its row. The node that passed a call on
+        // asks each of them itself, and the only one of a realm has nobody to ask.
+        None if state.is_management_node()
+            && (request.headers().contains_key(RELAY_HOP_HEADER) || is_alone(&state).await) =>
+        {
+            Err(ServerError::NotFound)
+        }
+        None => Ok(relay_management(&state, SESSION, request).await),
     }
+}
+
+/// Whether the realm names no other management node.
+async fn is_alone(state: &ServerState) -> bool {
+    let peers = PeerTargetsOperation::new(state.get_realm_id(), state.get_node_id());
+    let peers = drive(peers, &state.get_ctx()).await;
+    peers.is_ok_and(|(_, named)| named == 0)
 }
 
 #[cfg(test)]
@@ -317,9 +331,13 @@ mod tests {
     use super::*;
     use crate::auth::handle_token;
     use crate::error::TokenError;
+    use crate::tests::distributed::{PEER, mock_peer, node_id, publish_api, write};
     use crate::tests::realms::member_state;
+    use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
     use aruna_core::structs::identity::auth::{Permission, SessionRef};
+    use aruna_core::structs::identity::realm::RealmNodeKind;
     use aruna_core::user::id::UserId;
+    use aruna_ops_identity::document_repository::GetConfigOperation;
     use axum::response::IntoResponse;
     use tempfile::TempDir;
 
@@ -578,6 +596,43 @@ mod tests {
             handle_token(&state, &created.token).await,
             Err(TokenError::TokenBlacklisted)
         ));
+    }
+
+    // Only the management node that issued a session holds it, so a miss asks the others. A call
+    // that another node passed on is answered here, as that node asks each of them itself.
+    #[tokio::test]
+    async fn miss_asks_managers() {
+        let (_dir, state, auth) = member_state().await;
+        let peer = mock_peer(StatusCode::NO_CONTENT, "").await;
+        let ctx = state.get_ctx();
+        let read = drive(GetConfigOperation::new(auth.realm_id), &ctx).await;
+        let mut config = read.unwrap();
+        config.ensure_node(node_id(PEER), RealmNodeKind::Management);
+        let actor = Actor {
+            node_id: state.get_node_id(),
+            user_id: auth.user_id,
+            realm_id: auth.realm_id,
+        };
+        let (key, row) = (auth.realm_id.as_bytes().to_vec(), config.to_bytes(&actor));
+        write(&state, REALM_CONFIG_KEYSPACE, key, row.unwrap()).await;
+        publish_api(&state, node_id(PEER), &peer.url).await;
+
+        let session_id = Ulid::generate().to_string();
+        let path = format!("/api/v1/access/sessions/{session_id}");
+        let end = |request: axum::http::request::Builder| {
+            delete_session(
+                State(state.clone()),
+                UnrestrictedAuth(auth.clone()),
+                Path(session_id.clone()),
+                request.uri(&path).body(Default::default()).unwrap(),
+            )
+        };
+        let relayed = Request::delete("/").header(RELAY_HOP_HEADER, node_id(PEER).to_string());
+        assert!(matches!(end(relayed).await, Err(ServerError::NotFound)));
+        assert!(peer.paths.lock().unwrap().is_empty());
+        let ended = end(Request::delete("/")).await.unwrap();
+        assert_eq!(ended.status(), StatusCode::NO_CONTENT);
+        assert_eq!(*peer.paths.lock().unwrap(), [path]);
     }
 
     #[tokio::test]
