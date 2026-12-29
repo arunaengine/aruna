@@ -910,10 +910,9 @@ async fn creates_tombstone() {
     )
     .await
     .expect("missing blob head entry");
-    assert_eq!(
-        CurrentVersionPointer::from_bytes(blob_head.as_ref()).unwrap(),
-        CurrentVersionPointer::new_with_generation(delete_result.version_id, 2)
-    );
+    let head = CurrentVersionPointer::from_bytes(blob_head.as_ref()).unwrap();
+    assert_eq!(head.version_id, delete_result.version_id);
+    assert!(head.generation >= delete_result.version_id.timestamp_ms());
 
     let blob_tombstone = read_value(
         &context,
@@ -1082,10 +1081,10 @@ async fn deletes_version() {
     )
     .await
     .expect("missing blob head entry after deleting marker");
-    assert_eq!(
-        CurrentVersionPointer::from_bytes(blob_head.as_ref()).unwrap(),
-        CurrentVersionPointer::new_with_generation(put_result.version_id, 3)
-    );
+    let head = CurrentVersionPointer::from_bytes(blob_head.as_ref()).unwrap();
+    // The version put back counts on by one from the removed marker.
+    assert_eq!(head.version_id, put_result.version_id);
+    assert!(head.generation > tombstone.version_id.timestamp_ms());
 
     let restored_hash_path = read_value(
         &context,

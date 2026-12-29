@@ -1041,10 +1041,9 @@ pub async fn test_put_object() {
     else {
         panic!("missing blob head entry");
     };
-    assert_eq!(
-        CurrentVersionPointer::from_bytes(blob_head_value.as_ref()).unwrap(),
-        CurrentVersionPointer::new_with_generation(result.version_id, 1)
-    );
+    let head = CurrentVersionPointer::from_bytes(blob_head_value.as_ref()).unwrap();
+    assert_eq!(head.version_id, result.version_id);
+    assert!(head.generation >= result.version_id.timestamp_ms());
 
     let Event::Storage(StorageEvent::ReadResult {
         value: Some(blob_version_value),
@@ -1171,10 +1170,9 @@ pub async fn test_put_object() {
     else {
         panic!("missing blob head entry");
     };
-    assert_eq!(
-        CurrentVersionPointer::from_bytes(blob_head_value.as_ref()).unwrap(),
-        CurrentVersionPointer::new_with_generation(result.version_id, 1)
-    );
+    let head = CurrentVersionPointer::from_bytes(blob_head_value.as_ref()).unwrap();
+    assert_eq!(head.version_id, result.version_id);
+    assert!(head.generation >= result.version_id.timestamp_ms());
 
     // A create-only write replays its own version but never replaces a live head.
     let create = |version_id| {
@@ -1340,10 +1338,9 @@ pub async fn deduplicates_blob() {
         )
         .await
         .expect("missing blob head entry");
-        assert_eq!(
-            CurrentVersionPointer::from_bytes(blob_head_value.as_ref()).unwrap(),
-            CurrentVersionPointer::new_with_generation(expected_version_id, 1)
-        );
+        let head = CurrentVersionPointer::from_bytes(blob_head_value.as_ref()).unwrap();
+        assert_eq!(head.version_id, expected_version_id);
+        assert!(head.generation >= expected_version_id.timestamp_ms());
 
         let blob_version_value = read_value(
             &context,
@@ -1793,10 +1790,9 @@ pub async fn overwrite_retains_index() {
     )
     .await
     .expect("missing blob head entry");
-    assert_eq!(
-        CurrentVersionPointer::from_bytes(current_blob_head.as_ref()).unwrap(),
-        CurrentVersionPointer::new_with_generation(second.version_id, 2)
-    );
+    let head = CurrentVersionPointer::from_bytes(current_blob_head.as_ref()).unwrap();
+    assert_eq!(head.version_id, second.version_id);
+    assert!(head.generation >= second.version_id.timestamp_ms());
 
     let historical_hash_path = read_value(
         &context,

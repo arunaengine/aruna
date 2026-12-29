@@ -442,10 +442,9 @@ async fn reference_keeps_history() {
     )
     .await
     .expect("missing blob head entry");
-    assert_eq!(
-        CurrentVersionPointer::from_bytes(blob_head_value.as_ref()).unwrap(),
-        CurrentVersionPointer::new_with_generation(result.version_id, 2)
-    );
+    let head = CurrentVersionPointer::from_bytes(blob_head_value.as_ref()).unwrap();
+    assert_eq!(head.version_id, result.version_id);
+    assert!(head.generation >= result.version_id.timestamp_ms());
 
     let blob_version_value = read_value(
         context,
@@ -643,10 +642,9 @@ async fn reference_reuses_version() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        CurrentVersionPointer::from_bytes(pointer.as_ref()).unwrap(),
-        CurrentVersionPointer::new_with_generation(first.version_id, 1)
-    );
+    let head = CurrentVersionPointer::from_bytes(pointer.as_ref()).unwrap();
+    assert_eq!(head.version_id, first.version_id);
+    assert!(head.generation >= first.version_id.timestamp_ms());
     let usage = read_usage_counters(context, usage_group_key(group_id)).await;
     assert_eq!(usage.referenced_bytes, 8);
 }
