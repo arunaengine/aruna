@@ -103,7 +103,8 @@ struct LegacyConfig {
     portal_features: BTreeMap<String, bool>,
 }
 
-/// Without a contact or login providers, the signature over the older layout still verifies.
+/// The signature over the older layout does not verify any more, so it goes, and the realm signs the
+/// descriptor again when its nodes meet.
 impl From<LegacySigned> for Signed<RealmDescriptor> {
     fn from(old: LegacySigned) -> Self {
         Self {
@@ -118,7 +119,7 @@ impl From<LegacySigned> for Signed<RealmDescriptor> {
                 issued_at: old.payload.issued_at,
             },
             signer: old.signer,
-            signature: old.signature,
+            signature: String::new(),
         }
     }
 }

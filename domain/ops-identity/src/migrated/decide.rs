@@ -155,7 +155,7 @@ impl RealmDecision {
             .map(sum)
             .collect::<Result<_, DecisionError>>()?;
         let mut decision = Decision::of(&parts, gone, decider, &mut new_id)?;
-        decision.renew_descriptor(key, &realm_id)?;
+        decision.renew_descriptor(key)?;
         let events = decision.sign(key, realm_id, &mut new_id)?;
         let config = decision
             .states
@@ -384,20 +384,14 @@ impl Decision {
         })
     }
 
-    /// Signs the public description of the realm again if its signature covers an earlier form of
-    /// it, which no registry and no other realm accepts any more.
-    fn renew_descriptor(
-        &mut self,
-        key: &NodeCapabilities,
-        realm_id: &RealmId,
-    ) -> Result<(), DecisionError> {
+    /// Signs the public description of the realm if the migration took its signature away, which
+    /// covered an earlier form of it.
+    fn renew_descriptor(&mut self, key: &NodeCapabilities) -> Result<(), DecisionError> {
         for state in &mut self.states {
             let Some(mut settings) = state.materialized_realm_federation() else {
                 continue;
             };
-            let facts = &settings.descriptor.payload;
-            let is_earlier = facts.contact.is_none() && facts.login_providers.is_empty();
-            if !is_earlier || settings.descriptor.verify(realm_id).is_ok() {
+            if !settings.descriptor.signature.is_empty() {
                 continue;
             }
             let signed = Signed::sign(settings.descriptor.payload, key);
