@@ -147,13 +147,17 @@ impl Operation for AccountDeactivatedOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<bool>, ArunaBearerError> {
-        let user = result
-            .value()?
-            .map(|bytes| User::from_bytes(&bytes))
-            .transpose()
-            .map_err(|_| ArunaBearerError::RevocationUnavailable)?;
-        Ok(Next::Done(user.is_some_and(|user| user.is_deactivated())))
+        Ok(Next::Done(is_off(result.value()?)?))
     }
+}
+
+/// Whether the account of this row is deactivated; one without a row here is not.
+fn is_off(row: Option<Value>) -> Result<bool, ArunaBearerError> {
+    let user = row
+        .map(|bytes| User::from_bytes(&bytes))
+        .transpose()
+        .map_err(|_| ArunaBearerError::RevocationUnavailable)?;
+    Ok(user.is_some_and(|user| user.is_deactivated()))
 }
 
 /// The local account `via` is linked to: exactly one claim, by an active account that still
@@ -353,7 +357,7 @@ enum DecodeStage {
     Trust,
     /// Waits for the net handle's answer on this issuer key of a trusted realm.
     Key([u8; 32], RealmId),
-    /// Waits for the issuing realm's config.
+    /// Waits for the issuing realm's config and the account of the token's user.
     Config(RealmId),
     /// Waits for the owner of the linked login, which must be this user.
     Link(UserId),
@@ -395,7 +399,15 @@ impl Operation for DecodeTokenOperation {
                 };
                 self.check_signed(&key, Ok(realm))
             }
-            DecodeStage::Config(realm) => self.config_read(realm, read_config(result.value()?)?),
+            DecodeStage::Config(realm) => {
+                let [config, account] = aruna_core::rows::values(result)?;
+                let claims = self.config_read(realm, read_config(config)?)?;
+                // A node that missed a ban issues logins after its cutoff; the status ends them.
+                match is_off(account)? {
+                    true => Err(ArunaBearerError::TokenRevoked),
+                    false => Ok(claims),
+                }
+            }
             DecodeStage::Link(user) => {
                 let owner = linked_owner(result)?;
                 let claims = self.claims.take().ok_or(ArunaBearerError::TokenRevoked)?;
@@ -465,9 +477,10 @@ impl DecodeTokenOperation {
         }
         match &self.checks.revocation {
             RevocationCheck::Realm => {
+                let (user, _) = token_users(&claims)?;
                 self.claims = Some(claims);
                 self.stage = DecodeStage::Config(realm);
-                Ok(Next::Call(config_call(realm)))
+                Ok(Next::Call(account_call(realm, &user)))
             }
             RevocationCheck::Listed(hashes) if hashes.contains(&bearer_token_hash(&self.token)) => {
                 Err(ArunaBearerError::TokenRevoked)
@@ -534,6 +547,12 @@ fn token_users(claims: &TokenClaims) -> Result<(UserId, Option<UserId>), ArunaBe
 
 fn config_call(realm_id: RealmId) -> IoCall {
     IoCall::Read(vec![read_row(&DocumentTarget::RealmConfig { realm_id })])
+}
+
+/// The realm config and the row of `user` in one call, as every request makes it.
+fn account_call(realm_id: RealmId, user: &UserId) -> IoCall {
+    let config = read_row(&DocumentTarget::RealmConfig { realm_id });
+    IoCall::Read(vec![config, (USER_KEYSPACE, user.to_bytes().into())])
 }
 
 /// The realm config of a read; `None` when the realm has none here.
