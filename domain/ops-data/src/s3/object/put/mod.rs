@@ -395,6 +395,8 @@ pub struct PutObjectOperation {
     /// The location row named a copy nobody confirmed, so it is rewritten to the written bytes.
     replaced: bool,
     was_live: bool,
+    /// The epoch of the stored head version; a bucket that left a distributed one keeps those.
+    head_epoch: OriginalEpoch,
     /// Offered directory bytes the replaced head stops charging.
     released_bytes: u64,
     /// Refuses the write when the key has a live head; a replayed preassigned version passes.
@@ -773,6 +775,7 @@ impl PutObjectOperation {
             stored_copy: None,
             replaced: false,
             was_live: false,
+            head_epoch: OriginalEpoch::default(),
             released_bytes: 0,
             create_only: false,
             if_match: None,

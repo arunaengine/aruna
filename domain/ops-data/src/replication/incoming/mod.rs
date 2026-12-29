@@ -936,8 +936,12 @@ impl IncomingVersionOperation {
     /// The version as this destination stores it: epoch, generation and, in a distributed
     /// bucket, the identity the set fixed, so a retry compares equal to what it applied.
     fn stamped(&self, version: BlobVersion) -> BlobVersion {
+        // A repaired version keeps its place, also one of a distributed bucket this one has left.
+        let kept = (self.replaced_version.as_ref())
+            .filter(|_| !self.destination_bound && self.installed_head.is_none());
+        let epoch = kept.map_or_else(|| self.original_epoch(), |kept| kept.original_epoch);
         let version = version
-            .with_epoch(self.original_epoch())
+            .with_epoch(epoch)
             .with_generation(self.version_generation())
             .with_origin(self.manifest.version_origin.clone())
             .with_hop(self.hop());

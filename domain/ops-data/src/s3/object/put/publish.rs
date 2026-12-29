@@ -322,6 +322,7 @@ impl PutObjectOperation {
     pub(super) fn liveness_read(&mut self, value: Option<Value>) -> Turn {
         let head = value.and_then(|value| BlobVersion::from_bytes(value.as_ref()).ok());
         self.was_live = head.as_ref().is_some_and(|version| !version.is_deleted());
+        self.head_epoch = (head.as_ref()).map_or_else(Default::default, |head| head.original_epoch);
         // A write that names an ETag to match gets its own answer, never the replay of a head.
         if self.create_only
             && self.was_live
@@ -553,6 +554,10 @@ impl PutObjectOperation {
             generation,
             self.version_epoch,
         );
+        let version = match self.head_pointer.is_none() && beside.is_some() {
+            true => version.with_epoch(self.head_epoch),
+            false => version,
+        };
         self.stored_policies = version.placement_policies.clone();
         self.version_epoch = version.original_epoch;
         let mut rows = vec![(

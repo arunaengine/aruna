@@ -1237,8 +1237,12 @@ fn history_keeps_generation() {
     assert_eq!(stored(true, None, None).generation, 5);
     assert_eq!(stored(true, Some(8), Some(8)).generation, 5);
     // The repair of a version that was the head here keeps its place.
-    repaired.set(Some(head));
+    repaired.set(Some(head.clone()));
     assert_eq!(stored(false, None, None).generation, 8);
+    // So does one of a distributed bucket that this bucket has left.
+    repaired.set(Some(head.with_epoch(OriginalEpoch(3))));
+    let kept = stored(false, None, None);
+    assert_eq!((kept.original_epoch.0, kept.generation), (3, 8));
 }
 
 // Two nodes may order the same ordinary version differently; it still is the same version.

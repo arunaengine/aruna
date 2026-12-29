@@ -2123,7 +2123,8 @@ fn history_keeps_head() {
         std::time::SystemTime::UNIX_EPOCH,
         user_id,
         None,
-    );
+    )
+    .with_epoch(OriginalEpoch(3));
     // The head is not written; the version itself is read inside the transaction.
     let turn = child.liveness_read(Some(live.to_bytes().unwrap().into()));
     assert_eq!(read_spaces(&turn), [BLOB_VERSIONS_KEYSPACE]);
@@ -2131,8 +2132,10 @@ fn history_keeps_head() {
     let turn = child.history_read(None);
     let spaces: Vec<_> = written(&turn).iter().map(|(space, ..)| *space).collect();
     assert_eq!(spaces, [BLOB_LOCATIONS_KEYSPACE, PATHS_INDEX_KEYSPACE]);
-    // It joins the history of the head it lies below, where its older id sorts it.
-    assert_eq!(written_generation(&child.write_version()), 4);
+    // It joins the history of the head it lies below, where its older id sorts it, also below a
+    // version of a distributed bucket that this bucket has left.
+    let version = written_version(&child.write_version());
+    assert_eq!((version.original_epoch.0, version.generation), (3, 4));
 
     // No replication obligation, no new live object and the head keeps its charge.
     child.config.quota_ceiling = None;
@@ -2159,12 +2162,16 @@ fn history_keeps_head() {
 
 /// The generation of the version row a turn writes.
 fn written_generation(turn: &Turn) -> u64 {
+    written_version(turn).generation
+}
+
+fn written_version(turn: &Turn) -> BlobVersion {
     let rows = written(turn);
     let row = rows
         .iter()
         .find(|(space, ..)| *space == BLOB_VERSIONS_KEYSPACE);
     let (_, _, value) = row.expect("version row");
-    BlobVersion::from_bytes(value.as_ref()).unwrap().generation
+    BlobVersion::from_bytes(value.as_ref()).unwrap()
 }
 
 // A version of an ordinary bucket records the generation its head commits with.
