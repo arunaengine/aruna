@@ -1397,7 +1397,13 @@ impl BlobVersion {
     /// Where the version `version_id` stands in its key's history, the newest commit highest.
     /// Versions of one generation, as those without a recorded one, order by their id.
     pub fn commit_order(&self, version_id: Ulid) -> (OriginalEpoch, u64, Ulid) {
-        (self.original_epoch, self.generation, version_id)
+        // A distributed bucket has no epoch 0 and takes in no bucket with files, so a commit
+        // without an epoch came after the bucket had left one.
+        let epoch = match (self.original_epoch, self.generation) {
+            (OriginalEpoch(0), 1..) => OriginalEpoch(u64::MAX),
+            (epoch, _) => epoch,
+        };
+        (epoch, self.generation, version_id)
     }
 
     pub fn with_generation(mut self, generation: u64) -> Self {

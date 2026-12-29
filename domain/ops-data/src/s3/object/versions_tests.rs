@@ -293,6 +293,36 @@ async fn follows_commit_order() {
     assert_eq!(listed(&result.items), expected[2..4]);
 }
 
+// The own versions of a bucket that left a distributed bucket stand before those of the set.
+#[tokio::test]
+async fn lists_left_set() {
+    let storage_handle = storage::memory::MemoryStorage::open();
+    let driver_ctx = test_context(storage_handle.clone());
+    let ids = ordered_ulids(4);
+    let rows = [
+        (ids[3], 0, 19),
+        (ids[2], 0, 18),
+        (ids[1], 2, 17),
+        (ids[0], 1, 30),
+    ];
+    for (version_id, epoch, generation) in rows {
+        let version = BlobVersion::deleted(UNIX_EPOCH, created_by());
+        let version = version.with_epoch(
+            aruna_core::structs::storage::distribution::OriginalEpoch(epoch),
+        );
+        let version = version.with_generation(generation);
+        seed_version(&storage_handle, "obj", version_id, version).await;
+    }
+    seed_head(&storage_handle, "obj", ids[3]).await;
+    let list = ListVersionsOperation::new(input(ListVersionsOperation::DEFAULT_MAX_KEYS));
+    let result = drive(list, &driver_ctx).await.unwrap();
+    let listed = result.items.iter().map(|item| match item {
+        ListVersionsItem::DeleteMarker { version_id, .. } => *version_id,
+        other => panic!("expected a marker, got {other:?}"),
+    });
+    assert_eq!(listed.collect::<Vec<_>>(), rows.map(|row| row.0));
+}
+
 #[tokio::test]
 async fn delete_markers_included() {
     let storage_handle = storage::memory::MemoryStorage::open();

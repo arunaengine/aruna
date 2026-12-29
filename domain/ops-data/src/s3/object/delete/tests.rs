@@ -608,6 +608,37 @@ fn undelete_follows_commits() {
     assert_eq!(head, CurrentVersionPointer::new_with_generation(early, 21));
 }
 
+// A bucket that left a distributed bucket goes back to its own last version, not to one of the set,
+// whose epochs decide only among themselves.
+#[test]
+fn left_set_order() {
+    let user_id = test_user_id();
+    let ids: Vec<_> = (1..=4u8).map(|id| Ulid::from_bytes([id; 16])).collect();
+    let row = |version_id: Ulid, epoch: u64, generation: u64| {
+        let version = BlobVersion::deleted(SystemTime::UNIX_EPOCH, user_id)
+            .with_epoch(OriginalEpoch(epoch))
+            .with_generation(generation);
+        let key = VersionKey::new("bucket", "key", version_id);
+        let value = version.to_bytes().unwrap().into();
+        (key.to_bytes().unwrap().into(), value)
+    };
+    let set = [row(ids[0], 1, 30), row(ids[1], 2, 17)];
+    let own = [row(ids[2], 0, 18), row(ids[3], 0, 19)];
+    let next_head = |removed: Ulid, rows: &[_]| {
+        let mut op = delete_until_lookup(removed, user_id);
+        op.next(head_answer(removed)).unwrap();
+        let rows = rows.to_vec();
+        let written = call(op.next(IoResult::Page { rows, next: None }));
+        let IoCall::Write(rows) = written else {
+            panic!("expected blob head write, got {written:?}");
+        };
+        let head = CurrentVersionPointer::from_bytes(rows[0].2.as_ref());
+        head.unwrap().version_id
+    };
+    assert_eq!(next_head(ids[3], &[&set[..], &own[..]].concat()), ids[2]);
+    assert_eq!(next_head(ids[2], &[&set[..], &own[..1]].concat()), ids[1]);
+}
+
 // Removing the marker brings back the version it covered, also when that one was stored without
 // its order, or restored before an older version with a later order was imported.
 #[tokio::test]
