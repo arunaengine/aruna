@@ -949,6 +949,31 @@ async fn refuses_unreadable_source() {
 }
 
 #[tokio::test]
+async fn refuses_unwritable_target() {
+    // The caller could write the bucket when the session started, but may not any more.
+    let owner = user(2);
+    let (_dir, state, job_id, _helper) = build_node(owner).await;
+    let own_group = seed_group(&state, owner, true).await;
+    let left_group = seed_group(&state, owner, false).await;
+    seed_bucket(&state, "source", own_group, owner).await;
+    seed_bucket(&state, "lab-data", left_group, owner).await;
+    seed_reference(&state, "source", owner, Vec::new()).await;
+
+    let response = stage_inputs(
+        State(state.clone()),
+        UnrestrictedAuth(auth_for(owner).expect("a signed-in caller")),
+        Path(job_id.to_string()),
+        JsonBody(SessionInputsRequest {
+            items: vec![input("source", "data/ref.fna")],
+        }),
+    )
+    .await;
+    assert!(matches!(response, Err(ServerError::Forbidden)));
+    let session = registry_session(&state, job_id).expect("session is live");
+    assert!(session.pending().is_empty());
+}
+
+#[tokio::test]
 async fn keeps_refusal_reason() {
     // Nothing landed, so the caller keeps the coded refusal instead of a
     // 202 that claims a partial result, and the session is not kept alive.

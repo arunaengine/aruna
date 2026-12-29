@@ -545,6 +545,44 @@ async fn password_opens_once() {
     assert_eq!(log.entries[0].client.as_deref(), Some("192.0.2.0/24"));
 }
 
+// A link does not open while sharing is turned off, so it asks no password and names nothing.
+#[tokio::test]
+async fn disabled_sharing_closed() {
+    use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::identity::features::{Feature, FeatureMode};
+    use aruna_core::structs::identity::realm::RealmConfigDocument;
+    let node = node_state().await;
+    let mut request = folder_request("shared/", ShareModeBody::Read);
+    request.password = Some("correct horse".into());
+    let link = create(&node, &node.owner, request).await.unwrap();
+    let realm_id = node.owner.realm_id;
+    let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+    let off = FeatureMode::Scoped {
+        default: false,
+        groups: Default::default(),
+    };
+    config.features.insert(Feature::Shares, off);
+    let actor = Actor {
+        node_id: node.state.get_node_id(),
+        user_id: node.owner.user_id,
+        realm_id,
+    };
+    let key = (*realm_id.as_bytes()).into();
+    let value = config.to_bytes(&actor).unwrap().into();
+    crate::tests::routes::write_doc(&node.state.get_ctx(), REALM_CONFIG_KEYSPACE, key, value).await;
+    for password in [None, Some("correct horse")] {
+        let error = open(&node, &link.token, password).await.unwrap_err();
+        assert_eq!(code(error), "sharing_disabled");
+    }
+    // A mistyped link answers as it does while sharing is on.
+    let (id, secret) = link.token.split_once('.').unwrap();
+    let first = if secret.starts_with('A') { 'B' } else { 'A' };
+    let mistyped = format!("{id}.{first}{}", &secret[1..]);
+    let error = open(&node, &mistyped, None).await.unwrap_err();
+    assert_eq!(code(error), "share_unavailable");
+}
+
 #[tokio::test]
 async fn upload_never_overwrites() {
     let node = node_state().await;
