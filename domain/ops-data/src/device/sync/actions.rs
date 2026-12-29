@@ -537,10 +537,16 @@ impl EntryActionOperation {
     /// Accepts the current state: the entry stops being reported and the automatic sync
     /// decides it again on the next pass.
     fn settle(&mut self, base: &SyncBase) -> EntryTurn {
+        let synced = self.seen(base);
+        let entry = match synced {
+            _ if synced == base.synced => EntryState::InSync,
+            Some(_) => EntryState::LocalChanged,
+            None => EntryState::LocalNew,
+        };
         let cleared = SyncBase {
-            entry: EntryState::InSync,
+            entry,
             pending_at: None,
-            synced: self.seen(base),
+            synced,
             ..base.clone()
         };
         let rows = self.cleared_rows(&cleared)?;

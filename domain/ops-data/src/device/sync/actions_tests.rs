@@ -301,6 +301,7 @@ fn answer_settles_download() {
             };
             assert_eq!(next(seen), SyncAction::Nothing);
             assert!(matches!(next(newer), SyncAction::ConflictCopy { .. }));
+            assert_eq!(answered.entry, EntryState::LocalChanged);
         }
     }
 }
