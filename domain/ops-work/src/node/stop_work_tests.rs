@@ -19,7 +19,7 @@ use super::*;
 use crate::jobs::job::reads::tests::probe;
 use crate::jobs::store::job_calls::{ClaimOutcome, claim_job};
 use crate::jobs::store::row_calls::read_job_record;
-use crate::tests::records::{REALM, account_row, node, store_config};
+use crate::tests::records::{REALM, account_row, node, payload, store_config};
 
 const OFF: (&str, &str) = (DEACTIVATED_ATTRIBUTE, "true");
 
@@ -159,6 +159,23 @@ async fn parked_job_ends() {
     pass(&context).await;
     for (job_id, state) in jobs {
         assert_eq!(stored(&context, job_id).await.state, state);
+    }
+}
+
+// A container job waits in a queue of its own; that of a person who is active stays there.
+#[tokio::test]
+async fn queued_container_ends() {
+    let context = memory_context();
+    let accounts = [
+        (person(1), vec![OFF], JobState::Cancelled),
+        (person(2), Vec::new(), JobState::Queued),
+    ];
+    for (seed, (user_id, marks, state)) in (1..).zip(accounts) {
+        write_account(&context, user_id, account_row(user_id, &marks)).await;
+        let container = JobPayload::Execution(payload());
+        let job_id = queue(&context, seed, user_id, container).await;
+        pass(&context).await;
+        assert_eq!(stored(&context, job_id).await.state, state, "{marks:?}");
     }
 }
 
