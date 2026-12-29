@@ -13,7 +13,7 @@ use aruna_core::structs::execution::job::input::{
 use aruna_core::structs::execution::job::local::JobError;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::data::identity::{DataIdentity, ObjectLocation, content_id};
-use aruna_core::structs::storage::replication::ARUNA_DATA_PREFIX;
+use aruna_core::structs::storage::replication::{ARUNA_DATA_PREFIX, W3idIdentifier};
 use oxrdf::{NamedOrBlankNode, Term};
 use oxttl::NQuadsParser;
 use serde_json::{Value as JsonValue, json};
@@ -224,9 +224,9 @@ pub fn recognize_entities(
             continue;
         }
         let urls = content_urls.get(&subject).map_or(&[][..], Vec::as_slice);
-        // An Aruna address is read with its host in lower case, so it keeps the version it names.
+        // An Aruna address keeps the version it names, also with other letters or an upper-case host.
         let aruna =
-            subject.starts_with(ARUNA_DATA_PREFIX) && !entity_id.starts_with(ARUNA_DATA_PREFIX);
+            subject.starts_with(ARUNA_DATA_PREFIX) && W3idIdentifier::parse(&entity_id).is_err();
         let identity = DataIdentity::read(if aruna { &subject } else { &entity_id }, urls);
         // Its content is in the description, such as the rules of a Profile.
         if texts.contains(&subject) && !identity.is_aruna() {

@@ -170,14 +170,17 @@ fn address_spellings_kept() {
     assert!(recognized_entities(&twice, realm).is_err());
 
     let version = Ulid::from_bytes([7; 16]);
-    let exact = VersionedObjectArn::new(realm, node, "fixture", "a.csv", version).unwrap();
-    let upper = exact
-        .to_w3id()
-        .replace("https://w3id.org", "https://W3ID.org");
-    let one = document(json!({}), &upper, "https://lab.example/b.csv");
-    let found = recognized_entities(&one, realm).unwrap();
-    assert_eq!(found[0].entity_id, upper);
-    assert_eq!(found[0].exact.as_ref(), Some(&exact));
+    let exact = VersionedObjectArn::new(realm, node, "fixture", "ü.csv", version).unwrap();
+    let id = exact.to_w3id();
+    let upper = id.replace("https://w3id.org", "https://W3ID.org");
+    let letter = id.replace("%C3%BC", "ü");
+    assert!(letter != id && upper != id);
+    for written in [id, upper, letter] {
+        let one = document(json!({}), &written, "https://lab.example/b.csv");
+        let found = recognized_entities(&one, realm).unwrap();
+        assert_eq!(found[0].entity_id, written);
+        assert_eq!(found[0].exact.as_ref(), Some(&exact), "{written}");
+    }
 }
 
 #[test]
