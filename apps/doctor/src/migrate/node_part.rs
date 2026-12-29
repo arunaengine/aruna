@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::first::federation::renewed_text;
 use super::rows::{RowError, decode};
 use crate::bundle::node_id;
 use crate::migrate::refused;
@@ -15,7 +16,8 @@ use aruna_core::keyspaces::{
     REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE, USER_KEYSPACE,
     VAULT_RETIRED_KEYSPACE, VAULT_REVISION_KEYSPACE,
 };
-use aruna_core::reducer::decode_reducer_state;
+use aruna_core::reducer::paths::CONFIG_FEDERATION_PATH;
+use aruna_core::reducer::{AdminDocumentState, decode_reducer_state};
 use aruna_core::structs::execution::notification_watch::parse_watch_key;
 use aruna_core::structs::identity::auth::Role;
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
@@ -115,7 +117,9 @@ fn read_part(
     let node_id = NodeId::from_bytes(&node_id(node)?).map_err(std::io::Error::other)?;
     let mut states = Vec::new();
     for (_, value) in rows(DOCUMENT_STATE_KEYSPACE)? {
-        states.push(decode_reducer_state(&value).map_err(unreadable)?);
+        let mut state = decode_reducer_state(&value).map_err(unreadable)?;
+        renew_federation(&mut state);
+        states.push(state);
     }
     let mut roles = Vec::new();
     for (key, value) in rows(AUTH_KEYSPACE)? {
@@ -150,6 +154,20 @@ fn read_part(
     part.check_whole(&documents)
         .map_err(std::io::Error::other)?;
     Ok(part)
+}
+
+/// The realm settings are built from the shared state alone, which drops a text it cannot read.
+fn renew_federation(state: &mut AdminDocumentState) {
+    let set = state.user_subject_ids.get_mut(CONFIG_FEDERATION_PATH);
+    let open = state.conflicts.get_mut(CONFIG_FEDERATION_PATH);
+    let open = open.into_iter().flat_map(|conflict| &mut conflict.values);
+    let texts = (set.into_iter().map(|version| &mut version.value))
+        .chain(open.map(|version| &mut version.value));
+    for text in texts.flatten() {
+        if let Some(renewed) = renewed_text(text) {
+            *text = renewed;
+        }
+    }
 }
 
 fn read_writes(node: &Database, realm_id: RealmId) -> Result<Vec<RegisterWrite>, BackupError> {

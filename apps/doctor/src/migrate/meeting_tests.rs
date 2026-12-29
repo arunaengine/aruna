@@ -2,18 +2,20 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::first::federation::tests::old_federation;
 use super::node_part::{leave_out, store_part};
 use super::peer_tests::CAP;
 use super::tests::OldFolder;
+use crate::copy::tests::node_rows;
 use crate::migrate::refused;
 use crate::repair::node_layout::open_stopped;
 use crate::repair::node_state;
-use crate::tests::fixtures::named_kind;
+use crate::tests::fixtures::{named_kind, open_database};
 use aruna::startup::meeting::{MeetingHandler, meet_realm};
 use aruna_api::monitoring::{Readiness, StartWait};
 use aruna_clock::testing::poll_until;
 use aruna_core::admin_documents::AdminDocumentTarget;
-use aruna_core::federation::Signed;
+use aruna_core::federation::{AcceptedRealms, Signed};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE,
@@ -21,13 +23,15 @@ use aruna_core::keyspaces::{
 use aruna_core::node::state::hold_row;
 use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
 use aruna_core::placement::resolve_shard_holders;
-use aruna_core::reducer::AdminDocumentState;
+use aruna_core::reducer::paths::CONFIG_FEDERATION_PATH;
+use aruna_core::reducer::{AdminDocumentState, decode_reducer_state};
 use aruna_core::row_plan::PlanOperation;
 use aruna_core::state_event::verify_state;
 use aruna_core::storage_entries::{reducer_state_entry, reducer_state_key};
 use aruna_core::structs::identity::auth::NodeCapabilities;
 use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, MigratedValue};
 use aruna_core::structs::identity::node_state::PersistedNodeIdentity;
+use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::types::{Key, KeySpace};
 use aruna_ops_identity::migrated::DecisionError;
@@ -43,7 +47,7 @@ use aruna_runner::testing::scan_prefix;
 use aruna_storage::storage::memory::MemoryStorage;
 use aruna_storage::storage::worker::FjallStorage;
 use commonstorage::backup::BackupError;
-use commonstorage::{Database, KeyspaceOptions, OpenOptions};
+use commonstorage::{Database, KeyspaceOptions, OpenOptions, Readable};
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::DecodePrivateKey;
 use std::collections::BTreeSet;
@@ -177,6 +181,50 @@ fn decides_packed_realm() {
             .iter()
             .any(|line| line.contains("which gets it"))
     );
+}
+
+// The shared state keeps federation settings as a text, whose older layout lacks two fields.
+#[tokio::test]
+async fn old_federation_stays() {
+    for numbers in [[1, 2, 3], [7, 8, 9]] {
+        let nodes = numbers.map(|number| {
+            let folder = OldFolder::new(named_kind(), number);
+            let main = open_database(&folder.from);
+            let states = main.keyspace(DOCUMENT_STATE_KEYSPACE, KeyspaceOptions::default());
+            let states = states.unwrap();
+            let rows = main.snapshot().iter(&states).map(|row| row.into_inner());
+            let rows = rows.map(|row| row.unwrap());
+            let rows = rows.map(|(key, value)| (key, decode_reducer_state(&value).unwrap()));
+            for (key, mut state) in rows.collect::<Vec<_>>() {
+                let AdminDocumentTarget::RealmConfig { realm_id } = state.target else {
+                    continue;
+                };
+                let settings = old_federation(&SigningKey::from_bytes(&[9; 32]), realm_id);
+                let mut version = state.user_subject_ids.values().next().unwrap().clone();
+                version.value = Some(serde_json::to_string(&settings).unwrap());
+                let path = CONFIG_FEDERATION_PATH.to_string();
+                state.user_subject_ids.insert(path, version);
+                states
+                    .insert(key, postcard::to_allocvec(&state).unwrap())
+                    .unwrap();
+            }
+            drop((states, main));
+            assert!(folder.run(false).unwrap().problems.is_empty());
+            folder
+        });
+        let (nodes, decision) = decided_by(nodes);
+        for node in &nodes {
+            take(&node.to, &decision).await.unwrap();
+            let mut rows = node_rows(&node.to).into_iter();
+            let (_, config) = rows
+                .find(|((name, _), _)| name == REALM_CONFIG_KEYSPACE)
+                .unwrap();
+            let config = RealmConfigDocument::from_bytes(&config).unwrap();
+            let settings = config.federation.expect("the settings are gone");
+            assert_eq!(settings.description, "Production realm");
+            assert_eq!(settings.accepted_realms, AcceptedRealms::Any);
+        }
+    }
 }
 
 // Only a node that has the whole realm behind it goes on, and it keeps the decision for others.
