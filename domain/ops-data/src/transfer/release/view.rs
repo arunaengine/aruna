@@ -156,12 +156,12 @@ fn version_of(id: &str) -> Option<Ulid> {
 }
 
 /// The key and version that a file of a release crate pins. An id of one node holds the key; one of
-/// the whole realm does not, so its entity names it.
-pub(super) fn pin_of(entity: &Value) -> Option<(String, Ulid)> {
+/// the whole realm does not, so its entity names it, or the version counts under every key.
+pub(super) fn pin_of(entity: &Value) -> Option<(Option<String>, Ulid)> {
     let id = entity["@id"].as_str()?;
     let key = match W3idIdentifier::parse(id).ok()? {
-        W3idIdentifier::VersionedObject(arn) => arn.key,
-        _ => entity["name"].as_str()?.to_string(),
+        W3idIdentifier::VersionedObject(arn) => Some(arn.key),
+        _ => entity["name"].as_str().map(str::to_string),
     };
     Some((key, version_of(id)?))
 }

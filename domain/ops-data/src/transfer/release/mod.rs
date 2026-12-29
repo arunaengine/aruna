@@ -429,13 +429,14 @@ impl ReleaseMembersOperation {
             .filter_map(|entity| entity["@id"].as_str())
             .collect();
         // The ids are of another kind when the bucket joined or left a distributed bucket since.
-        let pinned: BTreeSet<(String, Ulid)> = files().filter_map(view::pin_of).collect();
+        let pinned: BTreeSet<(Option<String>, Ulid)> = files().filter_map(view::pin_of).collect();
         for (index, query) in config.queries.iter().enumerate() {
             let (key, version) = (&query.key, query.version_id);
             let id = exact_id(config.realm_id, config.node_id, scope, key, version);
             let member = key.starts_with(&pointer.prefix)
                 && (id.is_some_and(|id| ids.contains(id.to_id().as_str()))
-                    || pinned.contains(&(key.clone(), version)));
+                    || pinned.contains(&(Some(key.clone()), version))
+                    || pinned.contains(&(None, version)));
             if member {
                 self.output.answers[index].releases.push(release.clone());
             }

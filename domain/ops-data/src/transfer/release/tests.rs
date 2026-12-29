@@ -283,6 +283,32 @@ async fn pins_after_leaving() {
     assert!(output.answers[2].releases.is_empty(), "a copy of it");
 }
 
+// A crate written by hand can leave out the name of a file whose id is of the whole realm. The key is
+// not known then, so the version stays protected.
+#[tokio::test]
+async fn pins_nameless_version() {
+    let fixture = fixture().await;
+    let id = GlobalId::Version {
+        realm_id: fixture.realm_id,
+        version_id: Ulid::from_bytes([10; 16]),
+    };
+    let entity = json!({"@id": OriginVersion::Global(id).to_id(), "@type": "File"});
+    let version = Ulid::from_bytes([10; 16]);
+    assert_eq!(view::pin_of(&entity), Some((None, version)));
+    let queries = vec![query("db/a.fasta", 10), query("db/a.fasta", 11)];
+    let info = info(fixture.group_id);
+    let mut op = operation(&fixture, (&fixture.owner, info), queries, None).await;
+    op.first().unwrap();
+    op.next(rows(&[(Ulid::from_bytes([20; 16]), "db/release.json")]))
+        .unwrap();
+    let bytes = serde_json::to_vec(&json!({"@graph": [entity]})).unwrap();
+    let metadata = HashMap::from([(RELEASE_TAG.to_string(), "6.0".to_string())]);
+    let read = crate_answer(Ok(CrateBytes { metadata, bytes }));
+    let output = output(op.next(read));
+    assert_eq!(output.answers[0].releases.len(), 1);
+    assert!(output.answers[1].releases.is_empty());
+}
+
 // An id of one node holds the key itself, so it counts under any name for readers, and also from
 // before the bucket got another kind of id.
 #[tokio::test]
