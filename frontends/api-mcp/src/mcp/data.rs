@@ -20,6 +20,7 @@ use crate::routes::storage::writes::{
 };
 use crate::server::state::ServerState;
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
+use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::checksum::HASH_MD5;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{
@@ -31,7 +32,7 @@ use aruna_ops_data::metadata::api::search_types::BucketSearchRequest;
 use aruna_ops_data::s3::bucket::write_guard::BucketGuardOperation;
 use aruna_ops_data::s3::object::get::{GetObjectError, GetObjectInput};
 use aruna_ops_data::s3::object::head::{HeadObjectError, HeadObjectInput, HeadObjectOperation};
-use aruna_ops_data::s3::object::pages::ListRequest;
+use aruna_ops_data::s3::object::pages::{ListRequest, listing_path};
 use aruna_ops_data::staging::offered_directory::OfferedDirectoryError;
 use aruna_ops_data::transfer::read::GetRoutedOperation;
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
@@ -435,8 +436,8 @@ impl McpServer {
         }
         let extras = tool_extras("list_objects", &input)?;
         let bucket_info = self.bucket_info(&input.bucket).await?;
-        let path = listing_path(&self.state, &bucket_info, &input.bucket, &input.prefix);
-        authorize_tool(&self.state, &auth, path, Permission::READ, extras)
+        let listed = (input.bucket.as_str(), input.prefix.as_deref());
+        authorize_listing(&self.state, &auth, &bucket_info, listed, extras)
             .await
             .map_err(|error| object_error(error, "read"))?;
         let limit = input.limit.unwrap_or(100).clamp(1, 200);
@@ -646,8 +647,8 @@ impl McpServer {
             .unwrap_or(DEFAULT_BUCKETS)
             .clamp(1, MAX_BUCKETS);
         let bucket_info = self.bucket_info(&input.bucket).await?;
-        let path = listing_path(&self.state, &bucket_info, &input.bucket, &input.prefix);
-        authorize_tool(&self.state, &auth, path, Permission::READ, extras)
+        let listed = (input.bucket.as_str(), input.prefix.as_deref());
+        authorize_listing(&self.state, &auth, &bucket_info, listed, extras)
             .await
             .map_err(|error| object_error(error, "read"))?;
         // Only what the caller may read counts, as in the REST listing, across every key range.
@@ -1014,18 +1015,22 @@ fn fold_buckets(samples: &[ObjectSample], unit: BucketUnit, max_buckets: usize) 
     }
 }
 
-/// The path a listing needs READ on: the listed prefix, as for the REST listing, or the bucket.
-fn listing_path(
+/// A listing needs READ on the listed prefix, as for the REST listing, or on the bucket.
+async fn authorize_listing(
     state: &ServerState,
+    auth: &AuthContext,
     info: &BucketInfo,
-    bucket: &str,
-    prefix: &Option<String>,
-) -> String {
-    let (realm_id, node_id) = (state.get_realm_id(), state.get_node_id());
-    match prefix.as_deref().filter(|prefix| !prefix.is_empty()) {
-        Some(prefix) => object_permission_path(realm_id, info.group_id, node_id, bucket, prefix),
-        None => bucket_permission_path(realm_id, info.group_id, node_id, bucket),
-    }
+    (bucket, prefix): (&str, Option<&str>),
+    extras: PolicyRequestExtras,
+) -> Result<(), ServerError> {
+    let realm_id = state.get_realm_id();
+    let ids = (realm_id, info.group_id, state.get_node_id());
+    let path = listing_path(ids, bucket, prefix);
+    let check = AuthorizeOperation::new(realm_id, auth, &path, &Permission::READ, extras)
+        .or_below(prefix.is_none_or(str::is_empty));
+    drive(check, &state.get_ctx())
+        .await
+        .map_err(ServerError::from)
 }
 
 /// Bucket names are node-local, so a caller needs to be told which node holds a listed bucket.

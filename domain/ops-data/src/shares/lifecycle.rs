@@ -10,7 +10,9 @@ use aruna_core::keyspaces::SHARE_LINK_KEYSPACE;
 use aruna_core::operation::{Operation, TransactionMode, boxed_retry, boxed_suboperation};
 use aruna_core::rows;
 use aruna_core::structs::identity::auth::AuthContext;
-use aruna_core::structs::storage::share::{ShareAction, ShareEvent, ShareLink, ShareToken};
+use aruna_core::structs::storage::share::{
+    ShareAction, ShareEvent, ShareLink, ShareTarget, ShareToken,
+};
 use aruna_core::types::Value;
 use aruna_core::user::id::UserId;
 use thiserror::Error;
@@ -121,6 +123,27 @@ impl CreateShareOperation {
     }
 }
 
+impl CreateShareOperation {
+    fn check(&self) -> IoCall {
+        let config = &self.config;
+        let check = CheckPermissionsConfig {
+            auth_context: config.auth.clone(),
+            path: config.path.clone(),
+            required_permission: required_permission(config.link.mode),
+        };
+        IoCall::Child(boxed_suboperation(
+            CheckPermissionsOperation::new(check),
+            |allowed| Event::SubOperation(SubOperationEvent::AuthorizationResult { allowed }),
+        ))
+    }
+
+    /// Whether the path still names a whole bucket, and nothing below it.
+    fn whole_bucket(&self) -> bool {
+        let bucket = matches!(self.config.link.target, ShareTarget::Bucket { .. });
+        bucket && !self.config.path.ends_with('/')
+    }
+}
+
 impl Operation for CreateShareOperation {
     type Output = ShareLink;
     type Error = ShareError;
@@ -136,15 +159,7 @@ impl Operation for CreateShareOperation {
             return Err(ShareError::Denied);
         }
         validate_link(&config.link, config.now)?;
-        let check = CheckPermissionsConfig {
-            auth_context: config.auth.clone(),
-            path: config.path.clone(),
-            required_permission: required_permission(config.link.mode),
-        };
-        Ok(Next::Call(IoCall::Child(boxed_suboperation(
-            CheckPermissionsOperation::new(check),
-            |allowed| Event::SubOperation(SubOperationEvent::AuthorizationResult { allowed }),
-        ))))
+        Ok(Next::Call(self.check()))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<ShareLink>, ShareError> {
@@ -161,6 +176,11 @@ impl Operation for CreateShareOperation {
             Ok(true) => {
                 self.saving = true;
                 Ok(Next::Call(IoCall::Write(save_rows(&self.config.link)?)))
+            }
+            // A role on `bucket/**` does not name the bucket itself, but covers all a link opens.
+            Ok(false) if self.whole_bucket() => {
+                self.config.path.push('/');
+                Ok(Next::Call(self.check()))
             }
             Ok(false) => Err(ShareError::Denied),
             Err(error) => match check_error(error) {

@@ -16,6 +16,7 @@ use aruna_ops_data::s3::object::pages::{
     listing_path,
 };
 use aruna_ops_data::s3::object::range_list::MemberAccess;
+use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::auth::request_authorization::{BucketAccess, BucketAccessOperation};
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
@@ -161,10 +162,16 @@ pub async fn list_objects(
     .await
     .map_err(ServerError::from)
     .map_err(hidden)?;
-    loaded
-        .enforce(&path, &Permission::READ)
-        .map_err(ServerError::from)
-        .map_err(hidden)?;
+    let whole = query.prefix.as_deref().is_none_or(str::is_empty);
+    match loaded.enforce(&path, &Permission::READ) {
+        // A role on `bucket/**` does not name the bucket itself, but its holder may list it.
+        Err(AuthorizeError::PermissionDenied) if whole => {
+            loaded.enforce(&format!("{path}/"), &Permission::READ)
+        }
+        checked => checked,
+    }
+    .map_err(ServerError::from)
+    .map_err(hidden)?;
     aruna_core::telemetry::record_stage("permission", started.elapsed());
     let loaded = Arc::new(loaded);
     // A start key resumes like a cursor after that key, past the whole common prefix it names.

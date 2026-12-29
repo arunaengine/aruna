@@ -809,7 +809,8 @@ impl Operation for ObjectFilesOperation {
                         &Permission::READ,
                         PolicyRequestExtras::rest(),
                     )
-                    .for_tool(self.tool.clone());
+                    .for_tool(self.tool.clone())
+                    .or_below(self.input.prefix.as_deref().is_none_or(str::is_empty));
                     return Ok(Next::Call(IoCall::child(check)));
                 }
                 if self.input.keys.len() > MAX_GIT_FILES {

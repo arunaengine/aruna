@@ -700,6 +700,26 @@ async fn grant(node: &Node, user: aruna_core::user::id::UserId, rules: &[(&str, 
 }
 
 #[tokio::test]
+async fn bucket_role_shares() {
+    // A role on everything below the bucket may share it whole; one on a folder may not.
+    let node = node_state().await;
+    put_text(&node, "open/a.txt", "a").await;
+    let user = node.stranger.clone();
+    for (rule, shares) in [("open/**", false), ("**", true)] {
+        grant(&node, user.user_id, &[(rule, Permission::READ)]).await;
+        let link = create(&node, &user, bucket_request(ShareModeBody::Read)).await;
+        assert_eq!(link.is_ok(), shares, "{rule}");
+        if let Ok(link) = link {
+            let visit = open(&node, &link.token, None).await.unwrap();
+            assert_eq!(list(&node, &visit, "open/").await.unwrap(), ["open/a.txt"]);
+        }
+        // Reading never makes a link that uploads.
+        let upload = bucket_request(ShareModeBody::ReadUpload);
+        assert!(create(&node, &user, upload).await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn upload_authorizes_name() {
     // The creator may write `report.txt` only; a renamed upload must not slip past that.
     let node = node_state().await;
