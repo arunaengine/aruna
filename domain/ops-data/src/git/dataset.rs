@@ -20,7 +20,7 @@ use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
 use aruna_core::structs::storage::data::identity::{
-    CONTENT_URL, LOCAL_PATH, ObjectLocation, text_values,
+    CONTENT_URL, DataIdentity, LOCAL_PATH, ObjectLocation, text_values,
 };
 use aruna_core::structs::storage::dataset_location::DatasetLocation;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
@@ -289,15 +289,29 @@ impl StoreFilesOperation {
 /// Writes the `localPath` of changed files whose path only their storage place names, as that of
 /// files that were added in the bucket.
 fn add_paths(document: &mut Value, target: &PushTarget) {
-    let entities = document["@graph"].as_array_mut().into_iter().flatten();
-    for entity in entities.filter(|entity| is_file(entity) && entity_path(entity).is_none()) {
-        let path = text_values(entity.get(CONTENT_URL)).iter().find_map(|url| {
-            let place = ObjectLocation::parse(url)?;
-            let (key, _) = split_version(&place.key)?;
-            target.location.path(&place.bucket, key).map(str::to_owned)
-        });
-        if let Some(path) = path.filter(|path| target.changed.contains(path)) {
-            entity[LOCAL_PATH] = path.into();
+    let Some(graph) = document["@graph"].as_array_mut() else {
+        return;
+    };
+    let mut taken: BTreeSet<String> = graph.iter().filter_map(entity_path).collect();
+    // As in the Git copy, a named version takes the path only while no other file has it.
+    for named in [false, true] {
+        for entity in graph.iter_mut() {
+            if !is_file(entity) || entity_path(entity).is_some() {
+                continue;
+            }
+            let urls = text_values(entity.get(CONTENT_URL));
+            let id = entity["@id"].as_str().unwrap_or_default();
+            let path = DataIdentity::read(id, &urls).location.and_then(|place| {
+                let (key, version) = split_version(&place.key)?;
+                let path = target.location.path(&place.bucket, key)?;
+                (version.is_some() == named).then(|| path.to_string())
+            });
+            let Some(path) = path.filter(|path| target.changed.contains(path)) else {
+                continue;
+            };
+            if taken.insert(path.clone()) || !named {
+                entity[LOCAL_PATH] = path.into();
+            }
         }
     }
 }

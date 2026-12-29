@@ -176,6 +176,10 @@ fn bucketless_renames_changed() {
     assert_eq!(graph["@graph"][2], before, "an unchanged file stays stored");
 }
 
+fn place_url(place: &DatasetLocation) -> String {
+    format!("s3://{}/{}", place.bucket, place.key("data/a.csv"))
+}
+
 // A file that was added in the bucket names its path only by its storage place there.
 #[test]
 fn bucket_files_change() {
@@ -184,7 +188,13 @@ fn bucket_files_change() {
         let url = format!("s3://{}/{}", place.bucket, place.key(path));
         serde_json::json!({"@id": url, "@type": "File", "contentUrl": url})
     };
-    let graph = serde_json::json!({"@graph": [entity("data/a.csv"), entity("data/b.csv")]});
+    // A pinned older version keeps its entry, and an id alone names the place too.
+    let mut pinned = entity("data/a.csv");
+    let version = format!("{}?versionId={}", place_url(&place), ulid::Ulid::from(7));
+    pinned["@id"] = version.clone().into();
+    pinned["contentUrl"] = version.into();
+    let graph = serde_json::json!({"@graph": [
+        pinned, {"@id": place_url(&place), "@type": "File"}, entity("data/b.csv")]});
     let mut store = store_files(
         &git_node(),
         &dataset(),
@@ -196,8 +206,10 @@ fn bucket_files_change() {
         panic!("the changed file is named again");
     };
     let named: Value = serde_json::from_str(&named).unwrap();
-    assert_eq!(named["@graph"][0]["@id"], "data/a.csv");
-    assert_eq!(named["@graph"][1], graph["@graph"][1]);
+    assert_eq!(named["@graph"][1]["@id"], "data/a.csv");
+    for kept in [0, 2] {
+        assert_eq!(named["@graph"][kept], graph["@graph"][kept]);
+    }
     let target = push_target(Some(bucket()));
     let mut store = store_files(
         &git_node(),
