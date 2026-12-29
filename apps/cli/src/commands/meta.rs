@@ -311,17 +311,33 @@ async fn edit(
     if after == before {
         return report(context, &summary, "No change.");
     }
-    let edited: Value = serde_json::from_str(&after)
-        .map_err(|error| CliError::usage(format!("the edited crate is not JSON: {error}")))?;
-    let body = json!({
-        "rocrate": edited,
-        "expected_revision": summary["revision"],
-        "message": message,
-    });
-    let answer: Value = api
-        .send(Method::PUT, &format!("metadata/{id}/rocrate"), &body)
-        .await?;
+    let head = json!({ "expected_revision": summary["revision"], "message": message });
+    let answer = save_edit(api, id, (file, &after), head).await?;
     report(context, &answer, &format!("Saved {id}."))
+}
+
+/// Saves the edited crate. When that fails, its file stays, so that no edit is lost.
+async fn save_edit(
+    api: &Api,
+    id: &str,
+    (file, edited): (tempfile::NamedTempFile, &str),
+    mut body: Value,
+) -> Result<Value, CliError> {
+    let saved = match serde_json::from_str(edited) {
+        Ok(rocrate) => {
+            body["rocrate"] = rocrate;
+            api.send(Method::PUT, &format!("metadata/{id}/rocrate"), &body)
+                .await
+        }
+        Err(error) => Err(CliError::usage(format!(
+            "the edited crate is not JSON: {error}"
+        ))),
+    };
+    if saved.is_err() {
+        let (_, path) = file.keep().map_err(|error| error.error)?;
+        eprintln!("Your edit was not saved. It is kept in {}", path.display());
+    }
+    saved
 }
 
 /// The bare RO-Crate document, which the node sends for an `application/ld+json` request.
@@ -448,5 +464,28 @@ fn text(value: &Value) -> String {
         Value::String(text) => text.clone(),
         Value::Null => String::new(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A comma too much or a node that does not answer must not cost the edit.
+    #[tokio::test]
+    async fn failed_save_keeps() {
+        let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", unused.local_addr().unwrap());
+        drop(unused);
+        let api = Api::new(&base, None).unwrap();
+        for edited in ["{\"@graph\": [],}", "{\"@graph\": []}"] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), edited).unwrap();
+            let path = file.path().to_path_buf();
+            let saved = save_edit(&api, "01", (file, edited), json!({})).await;
+            assert!(saved.is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+            std::fs::remove_file(path).unwrap();
+        }
     }
 }
