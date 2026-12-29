@@ -112,7 +112,7 @@ impl HolderSearchOperation {
             auth: route.auth.clone(),
             bearer_token: route.bearer.clone(),
             query: route.bucket.clone(),
-            key: (!route.key.is_empty()).then(|| route.key.clone()),
+            key: Some(route.key.clone()),
             extras: None,
             limit: SEARCH_PAGE,
             group_id: None,
