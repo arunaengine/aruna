@@ -63,6 +63,8 @@ pub struct ReconcilePlan {
     /// Rows this pass newly queued for upload. A row that was already queued is
     /// not counted, so a waiting backoff never keeps the timer hot.
     pub uploads: usize,
+    /// A refused upload was queued for a later try, which the outbox must be woken for.
+    pub postponed: bool,
     pub pending: usize,
     /// The realm listing was cut short; the next pass resumes where it stopped.
     pub truncated: bool,
@@ -72,6 +74,7 @@ impl ReconcilePlan {
     pub fn absorb(&mut self, other: ReconcilePlan) {
         self.downloads.extend(other.downloads);
         self.uploads += other.uploads;
+        self.postponed |= other.postponed;
         self.pending += other.pending;
         self.truncated |= other.truncated;
     }
@@ -671,24 +674,31 @@ impl ReconcileFolderOperation {
         }
         // The realm refused this upload for good, for example without the right to write there. That
         // can end, but not at once.
-        let refused = self.queued.get(index).and_then(Option::as_ref);
-        let refused = refused.is_some_and(|queued| {
-            matches!(
-                queued.state,
+        let refused = (self.queued.get(index).and_then(Option::as_ref))
+            .filter(|queued| {
+                queued.deleted == upload.deleted
+                    && queued.local_version == upload.local_version
+                    && queued.remote_version == upload.remote_version
+            })
+            .and_then(|queued| match &queued.state {
                 UploadState::Failed {
                     retryable: false,
-                    ..
-                }
-            ) && queued.deleted == upload.deleted
-                && queued.local_version == upload.local_version
-                && queued.remote_version == upload.remote_version
-        });
+                    reason,
+                } => Some(reason.clone()),
+                _ => None,
+            });
         let mut upload = upload;
-        if refused && let UploadState::Pending { due_at_ms, .. } = &mut upload.state {
-            *due_at_ms = due_at_ms.saturating_add(RECONCILE_IDLE_AFTER.as_millis() as u64);
+        if refused.is_some() {
+            let later = RECONCILE_IDLE_AFTER.as_millis() as u64;
+            upload.state = UploadState::Pending {
+                due_at_ms: self.input.now_ms.saturating_add(later),
+                attempts: 1,
+                last_error: refused.clone(),
+            };
+            self.plan.postponed = true;
         }
         self.writes.push(upload_entry(&upload)?);
-        Ok(Some(!refused))
+        Ok(Some(refused.is_none()))
     }
 }
 
@@ -1340,6 +1350,9 @@ pub(super) mod pure_tests {
             let waits = pass.input.now_ms + RECONCILE_IDLE_AFTER.as_millis() as u64;
             assert_eq!(row.is_due(waits - 1), uploads == 1);
             assert!(row.is_due(waits));
+            // Only the refused one still says why it waits.
+            let refused = format!("{:?}", row.state).contains("NotFound");
+            assert_eq!(refused, uploads == 0);
             let (pass, base) = operation(Some(local.clone()), None, None);
             assert_eq!(run_queued(pass, base, Some(queued)).uploads, uploads);
         }

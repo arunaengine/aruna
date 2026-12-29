@@ -224,7 +224,7 @@ impl Operation for FolderPassOperation {
             PassStep::Store => {
                 let stored = result.child::<SyncedFolder, FolderError>()?;
                 stored.map_err(|_| ReconcileFolderError::Unavailable)?;
-                if self.plan.uploads == 0 {
+                if self.plan.uploads == 0 && !self.plan.postponed {
                     return self.finish();
                 }
                 self.step = PassStep::Arm;
@@ -679,6 +679,25 @@ mod pure_tests {
             .collect();
         decided.extend(pass.pages.iter().flatten().cloned());
         decided
+    }
+
+    // A refused upload is tried again later, also when no other file wakes the queue.
+    #[test]
+    fn refused_upload_wakes() {
+        use aruna_core::calls::ChildOutcome;
+
+        let folder = reconcile::pure_tests::folder();
+        for (plan, step) in [
+            (reconcile::pure_tests::refused_plan(), PassStep::Arm),
+            (ReconcilePlan::default(), PassStep::Store),
+        ] {
+            let mut pass = folder_pass(None, folder.clone());
+            pass.step = PassStep::Store;
+            pass.plan = plan;
+            let stored = ChildOutcome::new(Ok::<_, FolderError>(folder.clone()));
+            pass.next(IoResult::Child(stored)).unwrap();
+            assert_eq!(pass.step, step);
+        }
     }
 
     // A complete walk that no longer sees a synced path decides it, on any page of the folder.
