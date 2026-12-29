@@ -179,7 +179,9 @@ pub fn recognize_entities(
         let NamedOrBlankNode::NamedNode(subject) = quad.subject else {
             continue;
         };
-        let subject = subject.as_str().to_string();
+        // The raw ids are compared as URLs, where a letter like `ü` is encoded.
+        let subject = Url::parse(subject.as_str())
+            .map_or_else(|_| subject.as_str().to_string(), String::from);
         match quad.predicate.as_str() {
             RDF_TYPE_IRI
                 if matches!(

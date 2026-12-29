@@ -119,6 +119,34 @@ fn byte_stream(bytes: &'static [u8]) -> BackendStream<Result<Bytes, StreamError>
     )]))
 }
 
+// A file whose address has other letters or an upper-case host is exported like any other.
+#[test]
+fn unencoded_ids_found() {
+    let ids = [
+        "s3://fixture/daten/übung.csv",
+        "https://Example.org/Größe.pdf",
+    ];
+    let document = json!({
+        "@context": "https://w3id.org/ro/crate/1.2/context",
+        "@graph": [
+            {"@id": "ro-crate-metadata.json", "@type": "CreativeWork", "about": {"@id": "./"},
+             "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"}},
+            {"@id": "./", "@type": "Dataset", "name": "Übungen",
+             "hasPart": [{"@id": ids[0]}, {"@id": ids[1]}]},
+            {"@id": ids[0], "@type": "File", "localPath": "daten/übung.csv"},
+            {"@id": ids[1], "@type": "File", "name": "Größe"},
+        ]
+    });
+    let found = recognized_entities(&document, RealmId::from_bytes([96; 32])).unwrap();
+    let named: Vec<_> = (found.iter())
+        .map(|entity| (entity.entity_id.as_str(), entity.omission))
+        .collect();
+    assert_eq!(
+        named,
+        [(ids[0], None), (ids[1], Some(ReasonCode::External))]
+    );
+}
+
 #[test]
 fn versions_roundtrip() {
     let realm_id = RealmId::from_bytes([96; 32]);
