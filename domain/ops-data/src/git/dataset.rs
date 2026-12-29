@@ -23,6 +23,7 @@ use aruna_core::structs::storage::data::identity::{
     CONTENT_URL, DataIdentity, LOCAL_PATH, ObjectLocation, text_values,
 };
 use aruna_core::structs::storage::dataset_location::DatasetLocation;
+use aruna_core::structs::storage::global_id::GlobalId;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::GroupId;
 use bytes::Bytes;
@@ -299,7 +300,11 @@ fn add_paths(document: &mut Value, target: &PushTarget) {
         }
         let urls = text_values(entity.get(CONTENT_URL));
         let id = entity["@id"].as_str().unwrap_or_default();
-        let path = DataIdentity::read(id, &urls).location.and_then(|place| {
+        let named = DataIdentity::read(id, &urls);
+        if named.exact.is_some() || matches!(named.global, Some(GlobalId::Version { .. })) {
+            continue;
+        }
+        let path = named.location.and_then(|place| {
             let (key, version) = split_version(&place.key)?;
             let path = target.location.path(&place.bucket, key)?;
             version.is_none().then(|| path.to_string())

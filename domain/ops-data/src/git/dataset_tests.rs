@@ -6,6 +6,7 @@ use std::time::SystemTime;
 
 use aruna_core::git::FileChange;
 use aruna_core::structs::storage::format::Compression;
+use aruna_core::structs::storage::replication::VersionedObjectArn;
 
 use super::super::testing::{
     asks_child, asks_store, auth, child, dataset, git_node, node, object, ran,
@@ -219,8 +220,22 @@ fn bucket_files_change() {
         &graph.to_string(),
     );
     assert!(asks_child(&store.first()), "the changed file is stored");
-    // Another entry that has the path already keeps it for itself.
+    // The files of a run have their address and the exact version side by side.
     let mut graph = graph;
+    let realm = aruna_core::structs::identity::realm::RealmId([1; 32]);
+    let (key, version) = (place.key("data/a.csv"), ulid::Ulid::from(7));
+    let exact = VersionedObjectArn::new(realm, node(1), &place.bucket, &key, version).unwrap();
+    graph["@graph"][1]["contentUrl"] = serde_json::json!([place_url(&place), exact.to_w3id()]);
+    let mut store = store_files(
+        &git_node(),
+        &dataset(),
+        &merge(),
+        push_target(None),
+        &graph.to_string(),
+    );
+    assert!(matches!(store.first(), Ok(Next::Done((_, None)))));
+    graph["@graph"][1]["contentUrl"] = Value::Null;
+    // Another entry that has the path already keeps it for itself.
     graph["@graph"][2] = serde_json::json!({"@id": "data/a.csv", "@type": "File"});
     let mut store = store_files(
         &git_node(),
