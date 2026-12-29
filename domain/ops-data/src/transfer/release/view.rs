@@ -147,12 +147,23 @@ impl Operation for ReleaseViewOperation {
 }
 
 /// The version an id names, on one node or in the whole realm.
-pub(super) fn version_of(id: &str) -> Option<Ulid> {
+fn version_of(id: &str) -> Option<Ulid> {
     match W3idIdentifier::parse(id).ok()? {
         W3idIdentifier::VersionedObject(arn) => Some(arn.version),
         W3idIdentifier::Global(GlobalId::Version { version_id, .. }) => Some(version_id),
         _ => None,
     }
+}
+
+/// The key and version that a file of a release crate pins. An id of one node holds the key; one of
+/// the whole realm does not, so its entity names it.
+pub(super) fn pin_of(entity: &Value) -> Option<(String, Ulid)> {
+    let id = entity["@id"].as_str()?;
+    let key = match W3idIdentifier::parse(id).ok()? {
+        W3idIdentifier::VersionedObject(arn) => arn.key,
+        _ => entity["name"].as_str()?.to_string(),
+    };
+    Some((key, version_of(id)?))
 }
 
 /// The files a release crate pins, in key order; entities without a key or version are left out.

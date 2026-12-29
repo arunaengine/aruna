@@ -424,17 +424,18 @@ impl ReleaseMembersOperation {
             label: pointer.label.clone(),
             upstream: upstream_of(&crate_json),
         };
-        // The ids are of another kind when the bucket joined or left a distributed bucket since.
-        let pinned: BTreeSet<(&str, Ulid)> = graph(&crate_json)
-            .filter(|entity| entity["@type"] == "File")
-            .filter_map(|entity| {
-                let version = view::version_of(entity["@id"].as_str()?)?;
-                Some((entity["name"].as_str()?, version))
-            })
+        let files = || graph(&crate_json).filter(|entity| entity["@type"] == "File");
+        let ids: BTreeSet<&str> = files()
+            .filter_map(|entity| entity["@id"].as_str())
             .collect();
+        // The ids are of another kind when the bucket joined or left a distributed bucket since.
+        let pinned: BTreeSet<(String, Ulid)> = files().filter_map(view::pin_of).collect();
         for (index, query) in config.queries.iter().enumerate() {
-            let member = query.key.starts_with(&pointer.prefix)
-                && pinned.contains(&(query.key.as_str(), query.version_id));
+            let (key, version) = (&query.key, query.version_id);
+            let id = exact_id(config.realm_id, config.node_id, scope, key, version);
+            let member = key.starts_with(&pointer.prefix)
+                && (id.is_some_and(|id| ids.contains(id.to_id().as_str()))
+                    || pinned.contains(&(key.clone(), version)));
             if member {
                 self.output.answers[index].releases.push(release.clone());
             }

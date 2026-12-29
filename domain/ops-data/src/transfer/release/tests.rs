@@ -283,6 +283,26 @@ async fn pins_after_leaving() {
     assert!(output.answers[2].releases.is_empty(), "a copy of it");
 }
 
+// An id of one node holds the key itself, so it counts under any name for readers, and also from
+// before the bucket got another kind of id.
+#[tokio::test]
+async fn pins_key_in_id() {
+    let fixture = fixture().await;
+    let info = info(fixture.group_id);
+    let version = Ulid::from_bytes([10; 16]);
+    let (realm, node) = (fixture.realm_id, fixture.node_id);
+    let pinned = VersionedObjectArn::new(realm, node, "older-db", "db/b.fasta", version);
+    let pinned = pinned.unwrap().to_w3id();
+    let queries = vec![query("db/b.fasta", 10), query("db/a.fasta", 10)];
+    let mut op = operation(&fixture, (&fixture.owner, info), queries, None).await;
+    op.first().unwrap();
+    op.next(rows(&[(Ulid::from_bytes([20; 16]), "db/release.json")]))
+        .unwrap();
+    let output = output(op.next(crate_read("6.0", &[pinned])));
+    assert_eq!(output.answers[0].releases.len(), 1);
+    assert!(output.answers[1].releases.is_empty());
+}
+
 // The listed version is read, also when the file was deleted or changed since the listing.
 #[tokio::test]
 async fn pins_listed_version() {
