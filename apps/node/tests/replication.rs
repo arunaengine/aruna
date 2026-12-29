@@ -2636,6 +2636,280 @@ async fn two_way_follows() -> TestResult<()> {
     result
 }
 
+/// In a chain of three nodes an edit on the last one is shown there until the first one uploads
+/// again, and a file that was uploaded anew gets through.
+#[tokio::test(flavor = "multi_thread")]
+async fn chain_shows_newest() -> TestResult<()> {
+    let harness = ReplicationHarness::new("chain-newest-group").await?;
+    let (last, end) = harness.add_node().await?;
+
+    let result = async {
+        let (bucket, first) = ("chain-newest", &harness.joiner_client);
+        let contexts = harness.contexts(&last);
+        harness.create_buckets(bucket, true).await?;
+        end.create_bucket().bucket(bucket).send().await?;
+        for (base_url, target) in [
+            (&harness.joiner.base_url, harness.seed.net.node_id()),
+            (&harness.seed.base_url, last.config.node_id),
+        ] {
+            let (source, target) = ((base_url.as_str(), bucket), (target, bucket));
+            harness
+                .sync_buckets(source, target, ApiSyncMode::Continuous)
+                .await?;
+        }
+
+        let (edited, plain) = ("edited.csv", "plain.csv");
+        for key in [edited, plain] {
+            put_text(first, bucket, key, "first").await?;
+        }
+        wait_queues_empty(&contexts).await?;
+        put_text(&end, bucket, edited, "edit").await?;
+        assert_versions(&end, (bucket, edited), "edit", &["first", "edit"]).await?;
+        put_text(first, bucket, edited, "second").await?;
+        wait_queues_empty(&contexts).await?;
+        assert_versions(
+            &end,
+            (bucket, edited),
+            "second",
+            &["first", "edit", "second"],
+        )
+        .await?;
+
+        for key in [edited, plain] {
+            remove_versions(first, bucket, key).await?;
+            put_text(first, bucket, key, "anew").await?;
+        }
+        wait_queues_empty(&contexts).await?;
+        let kept = ["first", "edit", "second", "anew"];
+        assert_versions(&end, (bucket, edited), "anew", &kept).await?;
+        assert_versions(&end, (bucket, plain), "anew", &["first", "anew"]).await
+    }
+    .await;
+
+    last.shutdown().await;
+    harness.shutdown().await;
+    result
+}
+
+/// Three people write one file on three nodes before anything is delivered. All nodes end with the
+/// newest of the three and keep the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn three_writers_agree() -> TestResult<()> {
+    let harness = ReplicationHarness::new("three-writers-group").await?;
+    let (last, end) = harness.add_node().await?;
+
+    let result = async {
+        let (bucket, key) = ("three-writers", "data.csv");
+        let contexts = harness.contexts(&last);
+        harness.create_buckets(bucket, true).await?;
+        end.create_bucket().bucket(bucket).send().await?;
+        let (seed_node, seed_url) = (harness.seed.net.node_id(), &harness.seed.base_url);
+        for (base_url, target) in [
+            (&harness.joiner.base_url, seed_node),
+            (&last.base_url, seed_node),
+            (seed_url, harness.joiner.config.node_id),
+            (seed_url, last.config.node_id),
+        ] {
+            let (source, target) = ((base_url.as_str(), bucket), (target, bucket));
+            harness
+                .sync_buckets(source, target, ApiSyncMode::Continuous)
+                .await?;
+        }
+
+        let clients = [&harness.joiner_client, &harness.seed_client, &end];
+        let mut kept = Vec::new();
+        for round in [["a", "b", "c"], ["d", "e", "f"]] {
+            for (client, text) in clients.into_iter().zip(round) {
+                put_text(client, bucket, key, text).await?;
+            }
+            wait_queues_empty(&contexts).await?;
+            kept.extend(round);
+            for client in clients {
+                assert_versions(client, (bucket, key), round[2], &kept).await?;
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    last.shutdown().await;
+    harness.shutdown().await;
+    result
+}
+
+/// A link to a file of the source follows when that file is removed and uploaded again.
+#[tokio::test(flavor = "multi_thread")]
+async fn replaced_link_follows() -> TestResult<()> {
+    let harness = ReplicationHarness::new("replaced-link-group").await?;
+
+    let result = async {
+        let (bucket, key) = ("replaced-link", "data.csv");
+        let (seed, joiner) = (&harness.seed_client, &harness.joiner_client);
+        harness.create_buckets(bucket, true).await?;
+        let source = (harness.seed.base_url.as_str(), bucket);
+        let target = (harness.joiner.config.node_id, bucket);
+        harness
+            .sync_buckets(source, target, ApiSyncMode::Reference)
+            .await?;
+
+        put_text(seed, bucket, key, "old").await?;
+        harness.wait_replication_drained().await?;
+        assert_eq!(read_text(joiner, bucket, key, None).await?, "old");
+
+        // The old link has no bytes of its own, so only the new one can be read afterwards.
+        remove_versions(seed, bucket, key).await?;
+        put_text(seed, bucket, key, "corrected").await?;
+        harness.wait_replication_drained().await?;
+        assert_eq!(version_ids(joiner, bucket, key).await?.len(), 2);
+        assert_eq!(read_text(joiner, bucket, key, None).await?, "corrected");
+        Ok(())
+    }
+    .await;
+
+    harness.shutdown().await;
+    result
+}
+
+/// Setting the storage rules of one file works on a new file and on a received copy, and it is no
+/// edit: the copy still follows its source.
+#[tokio::test(flavor = "multi_thread")]
+async fn ruled_copy_syncs() -> TestResult<()> {
+    let harness = ReplicationHarness::new("ruled-copy-group").await?;
+
+    let result = async {
+        let place = ("ruled-copy", "data.csv");
+        let (bucket, key) = place;
+        let (seed, joiner) = (&harness.seed_client, &harness.joiner_client);
+        harness.sync_pair(bucket).await?;
+        put_text(seed, bucket, key, "old").await?;
+        harness.wait_replication_drained().await?;
+
+        for base_url in [&harness.joiner.base_url, &harness.seed.base_url] {
+            harness.set_rules(base_url, place).await?;
+        }
+        harness.wait_replication_drained().await?;
+        assert_versions(joiner, place, "old", &["old"]).await?;
+
+        remove_versions(seed, bucket, key).await?;
+        put_text(seed, bucket, key, "corrected").await?;
+        harness.wait_replication_drained().await?;
+        assert_versions(joiner, place, "corrected", &["old", "corrected"]).await
+    }
+    .await;
+
+    harness.shutdown().await;
+    result
+}
+
+/// A bucket with files never joins a distributed bucket. One that leaves goes on as an ordinary
+/// bucket: its later writes come after those of the set, and it syncs like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn left_bucket_syncs() -> TestResult<()> {
+    let harness = ReplicationHarness::new("left-bucket-group").await?;
+
+    let result = async {
+        let (seed, joiner) = (&harness.seed_client, &harness.joiner_client);
+        let (seed_node, joiner_node) = (harness.seed.net.node_id(), harness.joiner.config.node_id);
+        let (post, key) = (reqwest::Method::POST, "data.csv");
+        let sets = format!(
+            "{}/api/v1/data/groups/{}/distributed-buckets",
+            harness.seed.base_url, harness.group_id
+        );
+        // The seed coordinates the only range of a set, then the joiner asks for a copy of it.
+        let join = async |bucket: &str| -> TestResult<(String, Value)> {
+            let nodes = [seed_node.to_string()];
+            let body = json!({ "bucket": bucket, "layout": "sharding", "nodes": nodes });
+            let (status, set) = harness.call(post.clone(), sets.clone(), Some(body)).await?;
+            assert_eq!(status, StatusCode::CREATED, "{set}");
+            assert_eq!(set["active"], true, "{set}");
+            let url = format!("{sets}/{}", set["set_id"].as_str().unwrap_or_default());
+            let (_, set) = harness
+                .call(reqwest::Method::GET, url.clone(), None)
+                .await?;
+            let body = json!({
+                "node_id": joiner_node.to_string(),
+                "coverage": "assigned",
+                "strategy": "copy",
+                "ranges": [set["ranges"][0]["range_id"]],
+            });
+            let url = format!("{url}/members");
+            let (status, answer) = harness.call(post.clone(), url.clone(), Some(body)).await?;
+            assert_eq!(status, StatusCode::CREATED, "{answer}");
+            let members = answer["members"].as_array().cloned().unwrap_or_default();
+            let joined = joiner_node.to_string();
+            let mut members = members.into_iter();
+            let member = members.find(|member| member["node_id"] == joined.as_str());
+            Ok((url, member.unwrap_or(answer)))
+        };
+
+        joiner.create_bucket().bucket("set-refused").send().await?;
+        put_text(joiner, "set-refused", key, "own").await?;
+        let (_, refused) = join("set-refused").await?;
+        assert_eq!(refused["admitted"], false, "{refused}");
+        assert!(refused["error"].to_string().contains("exists"), "{refused}");
+        assert_versions(joiner, ("set-refused", key), "own", &["own"]).await?;
+
+        let bucket = "set-left";
+        let (members, member) = join(bucket).await?;
+        assert_eq!(member["admitted"], true, "{member}");
+        let version_id = put_text(seed, bucket, key, "of the set").await?;
+        let version = VersionKey::new(bucket, key, Ulid::from_string(&version_id)?).to_bytes()?;
+        let context = harness.joiner.context.as_ref();
+        let maintain = async || {
+            for (node_id, context) in [
+                (seed_node, harness.seed.context.as_ref()),
+                (joiner_node, context),
+            ] {
+                let ids = Some((node_id, harness.seed.realm_id));
+                let pass = maintain_ranges(ids, &BTreeMap::new(), None, Default::default());
+                let _ = drive(pass, context).await;
+            }
+        };
+        wait_until("copy of the member", shared::WAIT_CAP, || async {
+            maintain().await;
+            let row = stored_row(context, BLOB_VERSIONS_KEYSPACE, version.clone()).await;
+            let version = row.and_then(|row| BlobVersion::from_bytes(&row).ok());
+            version.is_some_and(|version| version.is_materialized())
+        })
+        .await?;
+        harness.wait_replication_drained().await?;
+
+        let member_id = member["member_id"].as_str().unwrap_or_default();
+        let leave = format!("{members}/{member_id}");
+        let (status, answer) = harness.call(reqwest::Method::DELETE, leave, None).await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        wait_until("release of the member bucket", shared::WAIT_CAP, || async {
+            maintain().await;
+            let row = stored_row(context, S3_BUCKET_KEYSPACE, bucket.as_bytes().to_vec()).await;
+            let info = row.and_then(|row| BucketInfo::from_bytes(&row).ok());
+            info.is_some_and(|info| info.distribution.is_none())
+        })
+        .await?;
+
+        put_text(joiner, bucket, key, "own second").await?;
+        let third = put_text(joiner, bucket, key, "own third").await?;
+        let delete = joiner.delete_object().bucket(bucket).key(key);
+        delete.version_id(third).send().await?;
+        let kept = ["of the set", "own second"];
+        assert_versions(joiner, (bucket, key), "own second", &kept).await?;
+
+        let copy = ("set-left-copy", key);
+        seed.create_bucket().bucket(copy.0).send().await?;
+        let source = (harness.joiner.base_url.as_str(), bucket);
+        harness.sync_existing(source, (seed_node, copy.0)).await?;
+        assert_eq!(read_text(seed, copy.0, key, None).await?, "own second");
+        remove_versions(joiner, bucket, key).await?;
+        put_text(joiner, bucket, key, "own again").await?;
+        harness.wait_replication_drained().await?;
+        let kept = ["of the set", "own second", "own again"];
+        assert_versions(seed, copy, "own again", &kept).await
+    }
+    .await;
+
+    harness.shutdown().await;
+    result
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn delete_marker_replicates() -> TestResult<()> {
     let harness = ReplicationHarness::new("replication-delete-marker-e2e-group").await?;

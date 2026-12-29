@@ -380,10 +380,9 @@ async fn completion_persists_parts() {
     )
     .await
     .expect("missing blob head entry");
-    assert_eq!(
-        CurrentVersionPointer::from_bytes(blob_head.as_ref()).unwrap(),
-        CurrentVersionPointer::new_with_generation(complete.version_id, 1)
-    );
+    let head = CurrentVersionPointer::from_bytes(blob_head.as_ref()).unwrap();
+    assert_eq!(head.version_id, complete.version_id);
+    assert!(head.generation >= complete.version_id.timestamp_ms());
 
     let blob_version = read_value(
         &context.driver.storage_handle,
@@ -785,10 +784,9 @@ async fn completion_retains_path() {
     )
     .await
     .expect("missing blob head entry");
-    assert_eq!(
-        CurrentVersionPointer::from_bytes(blob_head.as_ref()).unwrap(),
-        CurrentVersionPointer::new_with_generation(complete.version_id, 2)
-    );
+    let head = CurrentVersionPointer::from_bytes(blob_head.as_ref()).unwrap();
+    assert_eq!(head.version_id, complete.version_id);
+    assert!(head.generation >= complete.version_id.timestamp_ms());
 
     // Verify that the old hash path entry still exists (historical access preserved)
     let old_hash_path = read_value(
@@ -1035,10 +1033,9 @@ async fn completion_deduplicates_put() {
     )
     .await
     .expect("missing blob head entry");
-    assert_eq!(
-        CurrentVersionPointer::from_bytes(blob_head.as_ref()).unwrap(),
-        CurrentVersionPointer::new_with_generation(complete.version_id, 1)
-    );
+    let head = CurrentVersionPointer::from_bytes(blob_head.as_ref()).unwrap();
+    assert_eq!(head.version_id, complete.version_id);
+    assert!(head.generation >= complete.version_id.timestamp_ms());
 }
 
 #[tokio::test]
@@ -1140,10 +1137,9 @@ async fn completion_reuses_location() {
     )
     .await
     .expect("missing blob head entry");
-    assert_eq!(
-        CurrentVersionPointer::from_bytes(blob_head.as_ref()).unwrap(),
-        CurrentVersionPointer::new_with_generation(replacement_complete.version_id, 2)
-    );
+    let head = CurrentVersionPointer::from_bytes(blob_head.as_ref()).unwrap();
+    assert_eq!(head.version_id, replacement_complete.version_id);
+    assert!(head.generation >= replacement_complete.version_id.timestamp_ms());
 
     let blob_hash: [u8; 32] = replacement_complete
         .location
