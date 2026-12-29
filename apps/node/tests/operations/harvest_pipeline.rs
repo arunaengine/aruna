@@ -1369,7 +1369,10 @@ fn unsized_body(length: usize, chunked: bool) -> Vec<u8> {
     } else {
         answer.extend_from_slice(b"\r\n");
     }
-    answer.resize(answer.len() + length, b'x');
+    let (open, close) = (b"<OAI-PMH>", b"</OAI-PMH>");
+    answer.extend_from_slice(open);
+    answer.resize(answer.len() + length - open.len() - close.len(), b'x');
+    answer.extend_from_slice(close);
     if chunked {
         answer.extend_from_slice(b"\r\n0\r\n\r\n");
     }
@@ -1386,7 +1389,7 @@ async fn stream_cap_bounds() -> Result<(), BoxError> {
             let (address, server) = serve_raw(unsized_body(length, chunked)).await?;
             let source = seed_source(&fixture, &format!("http://{address}/oai")).await?;
             let outcome = run(&fixture, &source).await;
-            // A body without records is an empty listing, so reading it in full succeeds.
+            // A complete page without records is an empty listing, so reading it in full succeeds.
             match (&outcome, capped) {
                 (JobRunOutcome::Succeeded(_), false) => {}
                 (JobRunOutcome::Failed(error), true) => {
