@@ -322,7 +322,9 @@ impl PutObjectOperation {
     pub(super) fn liveness_read(&mut self, value: Option<Value>) -> Turn {
         let head = value.and_then(|value| BlobVersion::from_bytes(value.as_ref()).ok());
         self.was_live = head.as_ref().is_some_and(|version| !version.is_deleted());
-        self.head_epoch = (head.as_ref()).map_or_else(Default::default, |head| head.original_epoch);
+        self.head_place = (head.as_ref())
+            .map(|head| (head.original_epoch, head.generation))
+            .unwrap_or_default();
         // A write that names an ETag to match gets its own answer, never the replay of a head.
         if self.create_only
             && self.was_live
@@ -543,19 +545,17 @@ impl PutObjectOperation {
         )));
         let version = version.with_policies(self.effective_policies())?;
         let version_key = self.version_key(version_id);
-        // History joins an ordinary bucket beside the head it lies below; its older id sorts it.
-        let beside = self.existing_pointer.as_ref();
-        let beside = beside.filter(|_| self.keep_head && self.binding.is_none());
-        let head = self.head_pointer.as_ref().or(beside);
-        let generation = head.map_or(0, |head| head.generation);
+        let generation = (self.head_pointer.as_ref()).map_or(0, |head| head.generation);
         let version = stamp_version(
             version,
             self.binding.as_ref(),
             generation,
             self.version_epoch,
         );
-        let version = match self.head_pointer.is_none() && beside.is_some() {
-            true => version.with_epoch(self.head_epoch),
+        // History joins an ordinary bucket at the place of the stored head version, where its
+        // older id sorts it below.
+        let version = match self.keep_head && self.binding.is_none() {
+            true => (version.with_epoch(self.head_place.0)).with_generation(self.head_place.1),
             false => version,
         };
         self.stored_policies = version.placement_policies.clone();
