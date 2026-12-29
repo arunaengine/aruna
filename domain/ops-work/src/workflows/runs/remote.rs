@@ -22,10 +22,11 @@ use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::checksum::HASH_SHA256;
 use aruna_core::structs::execution::job::input::{CapturedInput, InputContent, InputSource};
 use aruna_core::structs::execution::workflow_run::WorkflowRunRecord;
-use aruna_core::structs::identity::auth::{AuthContext, Permission, SessionRef};
+use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::distribution::DistributionBinding;
+use aruna_core::structs::storage::distribution::delegation::session_credential;
 use aruna_core::structs::storage::distribution::route::ReadRoute;
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
@@ -992,13 +993,6 @@ impl ListFolderOperation {
         self.copied = copied;
         self
     }
-}
-
-/// The credential id of a person who acts without a key: the other node judges the account itself
-/// and learns the session from this id.
-pub(super) fn session_credential(session: Option<&SessionRef>) -> String {
-    let session = session.map(|session| format!(":{}:{}", session.kind, session.sid));
-    session.unwrap_or_default()
 }
 
 /// A refused read of a file that is there: one that its node no longer has may only be moving.

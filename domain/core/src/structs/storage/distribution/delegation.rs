@@ -123,6 +123,13 @@ pub fn credential_id(access: &UserAccess) -> String {
     }
 }
 
+/// The credential id of a person who acts without a key: the other node judges the account itself
+/// and learns the session from this id.
+pub fn session_credential(session: Option<&SessionRef>) -> String {
+    let session = session.map(|session| format!(":{}:{}", session.kind, session.sid));
+    session.unwrap_or_default()
+}
+
 impl Delegation {
     /// The access key and session that [`credential_id`] joined. A session that does not read is
     /// an error, never a key without one; a share link's id is no key and stays whole.
