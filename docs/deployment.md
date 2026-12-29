@@ -953,12 +953,13 @@ release. All nodes of a realm migrate together, and the settings stay as they ar
 If something cannot be brought along, the command names it and changes nothing, and the old release
 can start again. That is so while a workflow run, a job on an outside executor or a change of the
 data placement has not ended, and while an access rule takes a text, a list or an empty value for
-yes or no. The new release refuses every request that such a rule applies to, so compare the value:
-write `user == ''` and not `!user`, and `body != null && body.public == true` and not
-`body && body.public == true`. The command finds most such rules, but not one whose wrong part needs
-a certain value. `aruna-doctor migrate --dry-run` tells it beforehand on a stopped node. The command
-also stops if the disk has too little free space, up to three times the size of the old databases.
-After a kill, run it again. For SQLite, set `ARUNA_DATABASE=sqlite` before you run it.
+yes or no and would refuse the change of the rules too. The new release refuses every request that
+such a rule applies to, so compare the value: write `user == ''` and not `!user`, and
+`body != null && body.public == true` and not `body && body.public == true`. If such a rule only
+applies to other requests, the report names it. The command does not find a rule whose wrong part
+needs a certain value. `aruna-doctor migrate --dry-run` tells it beforehand on a stopped node. The
+command also stops if the disk has too little free space, up to three times the size of the old
+databases. After a kill, run it again. For SQLite, set `ARUNA_DATABASE=sqlite` before you run it.
 
 The nodes serve nobody until all of them have met once and agreed on their rights, users and
 settings. Meanwhile `/readyz` fails with the reason, and the log names the missing nodes. What was
@@ -985,8 +986,10 @@ The old node stays in the folder `before-migration` below `DATABASE_DIR`, with a
 when you are satisfied. The file `way-back.txt` in it says how to go back to the old release, which
 all nodes have to do together and which loses what was written since. Go back within
 `reclaim_after_secs` (24 hours by default): later the new release has deleted contents of files that
-were deleted or stored in another form since, and the old release would miss them. Setting back only
-the image is not enough: the old release then stops with an error.
+were deleted or stored in another form since, and the old release would miss them. In a linked
+bucket a changed write pattern, a merge of equal files or a deletion for good removes files at the
+provider sooner. Setting back only the image is not enough: the old release then stops with an
+error.
 
 #### Storage layout number
 

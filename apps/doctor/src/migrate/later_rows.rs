@@ -75,7 +75,12 @@ pub(super) const NAMED_SYNCS: &str = "syncs name their source without a slash at
      that name now, and no other names that begin with it";
 pub(super) const ODD_SCHEDULES: &str = "imports of linked storage have a schedule that the new release cannot read. They do not start by \
      themselves until somebody corrects it";
+pub(super) const DOUBTED_RULES: &str = "access rules seem to take a text, a list or an empty value for yes or no. The new release refuses the \
+     requests for which that is so. Compare the value, as in `user == ''`";
 pub(super) const LEFT_ROWS: &str = "rows about the old history or a stopped download are left out";
+
+/// What somebody has to correct, so the report names all of them.
+const TO_CORRECT: [&str; 3] = [NAMED_SYNCS, ODD_SCHEDULES, DOUBTED_RULES];
 
 /// The keyspaces whose rows the first steps delete or change after they told something.
 const FIRST_TOLD: [&str; 4] = [
@@ -171,8 +176,12 @@ pub(super) fn tell_row(
         }
         (names::DOCUMENT_STATE_KEYSPACE, _) => {
             let state: AdminDocumentState = decode(value)?;
-            let rules = strict_rules(&state).into_iter();
-            let mut told: Vec<_> = rules.map(|rule| stops(STRICT_RULES, &rule)).collect();
+            let rules = strict_rules(&state, old.realm).into_iter();
+            let rules = rules.map(|(locks_out, rule)| match locks_out {
+                true => stops(STRICT_RULES, &rule),
+                false => tells(DOUBTED_RULES, &rule),
+            });
+            let mut told: Vec<_> = rules.collect();
             if old.release == Release::Alpha232 {
                 let early = revoked_ends(&state)
                     .filter(|end| end.is_early && end.hash == user_cutoff_hash(&end.owner));
@@ -246,37 +255,43 @@ pub(super) fn tell_row(
     Ok(told.into_iter().collect())
 }
 
-/// The enabled rules of a realm or group that cannot be read in this release, or take another value
-/// for yes or no. Each text is tried alone, with a request that has no user, body or parameters.
-fn strict_rules(state: &AdminDocumentState) -> Vec<String> {
+/// The rules in `state` that this release answers with an error, which refuses the request, and
+/// whether that hits the request that changes them. Each text is also tried without its guard.
+fn strict_rules(state: &AdminDocumentState, realm: RealmId) -> Vec<(bool, String)> {
     let rules =
         (state.materialized_realm_policies()).or_else(|| state.materialized_group_policies());
-    let fails = |rule: &RequestPolicy, text: &String| {
-        let alone = RequestPolicy {
-            when: None,
-            expression: text.clone(),
-            ..rule.clone()
-        };
-        let Ok(set) = CompiledPolicySet::compile(&[alone]) else {
+    let (place, path) = match &state.target {
+        AdminDocumentTarget::Group { group_id } => (
+            format!("group {group_id}"),
+            format!("/{realm}/g/{group_id}/admin/config"),
+        ),
+        _ => ("the realm".to_string(), format!("/{realm}/admin/config")),
+    };
+    let fails = |rule: &RequestPolicy| {
+        // A rule that cannot be read refuses every request, even if it is switched off.
+        let Ok(set) = CompiledPolicySet::compile(std::slice::from_ref(rule)) else {
             return true;
         };
         ["read", "write"].iter().any(|permission| {
-            let request =
-                PolicyRequest::basic(String::new(), permission.to_string(), String::new());
+            let request = PolicyRequest::basic(path.clone(), permission.to_string(), String::new());
             let trace = set.evaluate_traced(&request).trace;
             let mut details = trace.iter().filter_map(|entry| entry.detail.as_ref());
             details.any(|detail| detail.ends_with("No such overload"))
         })
     };
-    let place = match &state.target {
-        AdminDocumentTarget::Group { group_id } => format!("group {group_id}"),
-        _ => "the realm".to_string(),
-    };
-    (rules.into_iter().flatten())
-        .filter(|rule| rule.enabled)
-        .filter(|rule| (rule.when.iter().chain([&rule.expression])).any(|text| fails(rule, text)))
-        .map(|rule| format!("`{}` of {place}", rule.name))
-        .collect()
+    let tried = rules.into_iter().flatten().filter_map(|rule| {
+        let mut texts = rule.when.iter().chain([&rule.expression]);
+        let is_strict = texts.any(|text| {
+            fails(&RequestPolicy {
+                when: None,
+                expression: text.clone(),
+                ..rule.clone()
+            })
+        });
+        let name = format!("`{}` of {place}", rule.name);
+        is_strict.then(|| (fails(&rule), name))
+    });
+    tried.collect()
 }
 
 /// What the rows tell that the first steps delete or change. Of a row that cannot be read these
@@ -310,6 +325,8 @@ pub(super) fn report_told(run: &mut Run<'_>) {
                 "{number} {what}: {}. Only the old release can solve this",
                 ids.join(", ")
             ));
+        } else if TO_CORRECT.contains(&what) {
+            (run.notes).push(format!("{number} {what}: {}", ids.join(", ")));
         } else if let Some(first) = ids.first() {
             run.notes
                 .push(format!("{number} {what}. The first one is {first}"));

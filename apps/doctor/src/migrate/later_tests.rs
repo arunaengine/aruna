@@ -509,15 +509,38 @@ fn named_syncs_told() {
 #[test]
 fn strict_rules_stop() {
     let write = "permission == 'write'";
+    let upload = "operation == 's3.PutObject'";
     let rules = [
-        (None, "user == '' || anonymous", false),
-        (Some("operation == 'rest'"), write, false),
-        (None, "params['versionId'] == 'x' && !(user == '')", false),
-        (None, "user ==", true),
-        (None, "!user", true),
-        (None, "body && body.public == true", true),
-        (None, "permission == 'write' && !params['versionId']", true),
-        (Some("headers['x-test'] || anonymous"), write, true),
+        (None, "user == '' || anonymous", None),
+        (Some("operation == 'rest'"), write, None),
+        (None, "params['versionId'] == 'x' && !(user == '')", None),
+        (None, "user ==", Some((STRICT_RULES, true))),
+        (None, "!user", Some((STRICT_RULES, true))),
+        (
+            None,
+            "body && body.public == true",
+            Some((STRICT_RULES, true)),
+        ),
+        (
+            None,
+            "path.endsWith('/admin/config') && !user",
+            Some((STRICT_RULES, true)),
+        ),
+        (
+            Some("headers['x-test'] || anonymous"),
+            write,
+            Some((STRICT_RULES, true)),
+        ),
+        (
+            Some(upload),
+            "!params['versionId']",
+            Some((DOUBTED_RULES, false)),
+        ),
+        (
+            Some(upload),
+            "!{'s3.PutObject': true}[operation]",
+            Some((DOUBTED_RULES, false)),
+        ),
     ];
     let name = names::DOCUMENT_STATE_KEYSPACE;
     for number in [1, 7] {
@@ -553,11 +576,14 @@ fn strict_rules_stop() {
                 postcard::to_allocvec(&state).unwrap()
             };
             let old = folder.open();
-            for (when, expression, stops) in rules {
+            for (when, expression, expected) in rules {
                 for enabled in [true, false] {
                     let told = told(&old, name, &key, &with_rule(when, expression, enabled));
-                    let is_told = told.contains(&(STRICT_RULES, true));
-                    assert_eq!(is_told, stops && enabled, "{expression}");
+                    let mut told = told.into_iter();
+                    let told = told.find(|(what, _)| [STRICT_RULES, DOUBTED_RULES].contains(what));
+                    // Of a rule that is switched off only the form counts.
+                    let expected = expected.filter(|_| enabled || expression == "user ==");
+                    assert_eq!(told, expected, "{expression}");
                 }
             }
             drop(old);
@@ -576,7 +602,22 @@ fn strict_rules_stop() {
                     .any(|problem| problem.contains(STRICT_RULES) && problem.contains(place)),
                 "{problems:?}"
             );
+            let main = open_database(&folder.from);
+            let doubted = with_rule(Some(upload), "!params['versionId']", true);
+            insert(&main, name, &key, &doubted);
         }
+        // The report names both, the rule of the group and that of the realm.
+        let output = folder.run(true).unwrap();
+        assert_eq!(output.problems, Vec::<String>::new());
+        let mut notes = output
+            .notes
+            .iter()
+            .filter(|note| note.contains(DOUBTED_RULES));
+        let note = notes.next().unwrap();
+        assert!(
+            note.contains("` of group ") && note.contains("` of the realm"),
+            "{note}"
+        );
     }
 }
 
