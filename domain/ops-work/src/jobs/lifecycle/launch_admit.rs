@@ -27,7 +27,9 @@ use aruna_core::structs::execution::job::family::{
     JobRecordEnvelope, JobRecordKind, LaunchIntent, LogicalJobSpec, PhysicalExecutionState,
 };
 use aruna_core::structs::execution::job::identity::JobId;
-use aruna_core::structs::execution::job::input::{InputSource, JobPayload, tagged};
+use aruna_core::structs::execution::job::input::{
+    InputSource, JobPayload, WORKFLOW_RUN_TAG, tagged,
+};
 use aruna_core::structs::execution::job::local::{JobRecord, WorkspaceMode};
 use aruna_core::structs::execution::job::membership::{Membership, membership};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
@@ -490,8 +492,14 @@ impl AdmitLaunchOperation {
         let declined = |reason| Ok(Next::Done(Err(reason)));
         let subject = node.execution_id.to_bytes();
         let mut ids = self.ids;
-        let minted =
-            mint_configured_job(self.config()?, node.local, &subject, &mut ids, node.now_ms);
+        // A cutoff of the creator is judged by the time in this id, so work that started before it
+        // never gets a younger one: a job keeps the time of its submission, a step that of its run.
+        let run = spec.payload.tags.get(WORKFLOW_RUN_TAG);
+        let run_ms = run.and_then(|run| Some(run.parse::<Ulid>().ok()?.timestamp_ms()));
+        let began_ms = (run_ms.unwrap_or(node.now_ms))
+            .min(spec.created_at_ms)
+            .min(node.now_ms);
+        let minted = mint_configured_job(self.config()?, node.local, &subject, &mut ids, began_ms);
         let Ok(job_id) = minted else {
             return declined(LaunchDecline::Draining);
         };
@@ -1317,6 +1325,25 @@ mod tests {
         assert_eq!(receipt.membership_generation, 7);
         assert_eq!(receipt.execution_id, Ulid::from_parts(9, 9));
         assert_eq!(receipt.accepted_at_ms, 4_000);
+    }
+
+    // The physical id tells when the work began: a late step keeps the time of its run, and
+    // neither the wait for a launch nor a tag of the future makes a job younger.
+    #[test]
+    fn id_dates_start() {
+        let family = Family::new([8; 32]);
+        for (run_ms, began_ms) in [(None, 1_000), (Some(500), 500), (Some(9_000), 1_000)] {
+            let mut operation = prepared(&family, Some(limits()));
+            let spec = operation.spec.as_mut().expect("spec");
+            let run = run_ms.map(|run_ms| Ulid::from_parts(run_ms, 1).to_string());
+            let tag = run.map(|run| (WORKFLOW_RUN_TAG.to_string(), run));
+            spec.payload.tags.extend(tag);
+            operation.sign(&capability(&family), 0).expect("signed");
+            let AdmitStep::Sign(prepared) = operation.step else {
+                panic!("the step waits for the signature");
+            };
+            assert_eq!(prepared.job_id.timestamp_ms(), began_ms);
+        }
     }
 
     // A node without a job control binding cannot admit and answers as draining.

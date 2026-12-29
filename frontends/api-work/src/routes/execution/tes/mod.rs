@@ -28,6 +28,7 @@ use crate::routes::routes_at;
 use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::job::local::JobRecord;
 use aruna_core::structs::identity::auth::AuthContext;
+use aruna_ops_data::s3::access::admit::issued_secs;
 use aruna_ops_data::s3::access::get::{GetAccessError, GetAccessOperation};
 use aruna_ops_data::s3::access::revoke::{RevokeUserError, RevokeUserOperation};
 use aruna_ops_work::jobs::route::JobRouteError;
@@ -307,7 +308,7 @@ async fn authenticate_tes(
         return Err(TesError::unauthorized());
     }
     // A user deactivated in this realm loses every credential issued before the cutoff.
-    let issued = Ulid::from_string(&access.access_key).map_or(0, |id| id.timestamp_ms() / 1000);
+    let issued = issued_secs(&access.access_key).unwrap_or(0);
     let unavailable = |_| {
         TesError::coded(
             StatusCode::SERVICE_UNAVAILABLE,

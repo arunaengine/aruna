@@ -505,4 +505,16 @@ async fn token_after_cutoff() {
     .unwrap();
     let created = token(&fixture, &account.id, None).await.unwrap();
     assert!(handle_token(&fixture.state, &created.token).await.is_ok());
+
+    // A lifted ban leaves the cutoff further ahead, and an S3 key is not older than it either.
+    let ahead = owner_cutoff(actor(&fixture), account_id, now + 200, now);
+    drive(RevokeTokenOperation::new(ahead), &context)
+        .await
+        .unwrap();
+    assign_role(&fixture, &account.id, "user").await;
+    let key = credential(&fixture, &fixture.admin, &account.id, lifetime(600)).await;
+    let made = Ulid::from_string(&key.unwrap().access_key_id).unwrap();
+    let cutoff = UserCutoffOperation::new(fixture.admin.realm_id, &account_id);
+    let cutoff = drive(cutoff, &context).await.unwrap();
+    assert!(cutoff.is_some_and(|cutoff| made.timestamp_ms() / 1000 >= cutoff));
 }

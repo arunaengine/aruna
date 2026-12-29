@@ -5,9 +5,13 @@
 use super::*;
 use crate::auth::create_token::{CreateTokenConfig, mint_token};
 use aruna_core::calls::ChildOutcome;
+use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
 use aruna_core::operation::boxed_suboperation;
 use aruna_core::structs::identity::auth::{Actor, NodeCapabilities, SessionKind, SessionRef};
 use aruna_core::structs::identity::realm::TokenRevocation;
+use aruna_core::user::validation::DEACTIVATED_ATTRIBUTE;
+use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::testing::{memory_context, write_value};
 use ed25519_dalek::SigningKey;
 
 const FIXED_NOW: u64 = 1_800_000_000;
@@ -23,6 +27,12 @@ fn actor(realm_id: RealmId) -> Actor {
 fn config_row(config: &RealmConfigDocument) -> IoResult {
     let bytes = config.to_bytes(&actor(config.realm_id)).unwrap();
     IoResult::Values(vec![Some(bytes.into())])
+}
+
+/// The rows of a token check: the config, and none for the account.
+fn account_rows(config: &RealmConfigDocument) -> IoResult {
+    let bytes = config.to_bytes(&actor(config.realm_id)).unwrap();
+    IoResult::Values(vec![Some(bytes.into()), None])
 }
 
 fn absent() -> IoResult {
@@ -373,9 +383,54 @@ fn cutoff_denies_ids() {
         let mut operation = decoding(&minted, RevocationCheck::Realm);
         assert!(matches!(operation.first(), Ok(Next::Call(IoCall::Read(_)))));
         assert!(matches!(
-            operation.next(config_row(&config)),
+            operation.next(account_rows(&config)),
             Err(ArunaBearerError::TokenRevoked)
         ));
+    }
+}
+
+/// Stores the row of `user_id`, switched off when `off`.
+async fn store_account(context: &DriverContext, user_id: UserId, via: Option<UserId>, off: bool) {
+    let mark = off.then(|| (DEACTIVATED_ATTRIBUTE.to_string(), "true".to_string()));
+    let user = User {
+        user_id,
+        name: "member".to_string(),
+        subject_ids: Vec::new(),
+        alias_user_ids: via.into_iter().collect(),
+        attributes: mark.into_iter().collect(),
+    };
+    let row = user.to_bytes(&actor(user_id.realm_id)).unwrap();
+    let key = user_id.to_bytes().to_vec();
+    write_value(&context.storage_handle, USER_KEYSPACE, key, row).await;
+}
+
+// A node that missed a ban can issue a login after its cutoff. The status of the account refuses
+// that login, and an account without a row here passes.
+#[tokio::test]
+async fn banned_login_refused() {
+    let context = memory_context();
+    let minted = minted_at(aruna_core::time::unix_timestamp_millis() / 1000);
+    let config = RealmConfigDocument::new(minted.realm_id, Vec::new(), 2);
+    let row = config.to_bytes(&actor(minted.realm_id)).unwrap();
+    let key = minted.realm_id.as_bytes().to_vec();
+    write_value(&context.storage_handle, REALM_CONFIG_KEYSPACE, key, row).await;
+    let plain = token_at(minted.now, 13, minted.local, None);
+    let decode = |token: &str| {
+        let mut decode = decoding(&minted, RevocationCheck::Realm);
+        decode.token = token.to_string();
+        drive(decode, &context)
+    };
+    assert!(decode(&plain).await.is_ok(), "an account not known here");
+
+    let claims = BTreeSet::from([minted.local]);
+    let row = postcard::to_allocvec(&claims).unwrap();
+    let key = alias_claims_key(&minted.via);
+    write_value(&context.storage_handle, FEDERATION_KEYSPACE, key, row).await;
+    for (off, refused) in [(false, None), (true, Some(ArunaBearerError::TokenRevoked))] {
+        store_account(&context, minted.local, Some(minted.via), off).await;
+        for token in [&plain, &minted.token] {
+            assert_eq!(decode(token).await.err(), refused);
+        }
     }
 }
 
@@ -409,6 +464,10 @@ fn realm_of(seed: u8) -> RealmId {
 
 /// A token the realm of `seed` signed for `user_id`, with a session of `kind` when given.
 fn realm_token(seed: u8, user_id: UserId, kind: Option<SessionKind>) -> String {
+    token_at(FIXED_NOW, seed, user_id, kind)
+}
+
+fn token_at(now: u64, seed: u8, user_id: UserId, kind: Option<SessionKind>) -> String {
     let key = SigningKey::from_bytes(&[seed; 32]);
     let session = kind.map(|kind| SessionRef {
         sid: ulid::Ulid::from_bytes([3; 16]).to_string(),
@@ -417,8 +476,8 @@ fn realm_token(seed: u8, user_id: UserId, kind: Option<SessionKind>) -> String {
         via: None,
     });
     let config = CreateTokenConfig {
-        time: FIXED_NOW,
-        expiry: Some(FIXED_NOW + 600),
+        time: now,
+        expiry: Some(now + 600),
         user_id,
         realm_id: realm_of(seed),
         node_capabilities: NodeCapabilities::management_node(key).unwrap(),
@@ -458,9 +517,12 @@ fn local_federation_decodes() {
     let foreign = UserId::new(ulid::Ulid::from_bytes([1; 16]), other);
     let token = realm_token(13, foreign, Some(SessionKind::Federated));
     let mut operation = decode_on(&token, local, other);
-    assert_eq!(operation.first(), Ok(Next::Call(config_call(local))));
+    assert_eq!(
+        operation.first(),
+        Ok(Next::Call(account_call(local, &foreign)))
+    );
     let config = RealmConfigDocument::new(local, Vec::new(), 2);
-    let Ok(Next::Done(claims)) = operation.next(config_row(&config)) else {
+    let Ok(Next::Done(claims)) = operation.next(account_rows(&config)) else {
         panic!("expected the claims");
     };
     assert_eq!(claims.sub, foreign.to_string());
@@ -475,9 +537,12 @@ fn foreign_token_accepted() {
     for kind in [None, Some(SessionKind::Portal)] {
         let token = realm_token(15, user, kind);
         let mut operation = decode_on(&token, local, other);
-        assert_eq!(operation.first(), Ok(Next::Call(config_call(other))));
+        assert_eq!(
+            operation.first(),
+            Ok(Next::Call(account_call(other, &user)))
+        );
         let config = RealmConfigDocument::new(other, Vec::new(), 2);
-        let Ok(Next::Done(claims)) = operation.next(config_row(&config)) else {
+        let Ok(Next::Done(claims)) = operation.next(account_rows(&config)) else {
             panic!("expected the claims");
         };
         assert_eq!(claims.sub, user.to_string());

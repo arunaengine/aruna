@@ -8,6 +8,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::credential_encryption::EncryptedS3Secret;
 use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
+use aruna_core::structs::execution::job::local::credential_job_id;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::identity::s3_session::{S3Session, SESSION_ACCESS_PREFIX};
@@ -74,12 +75,17 @@ pub fn is_local_access(access: &UserAccess) -> bool {
         && !access.user_identity.is_nil()
 }
 
-/// The Unix second a credential's ULID key id was minted, or 0 for a key id without one.
-fn issued_secs(access_key: &str) -> u64 {
+/// The Unix second a credential's key id names: when it was minted, or for the key of a run when
+/// the run was started. `None` for a key id without a time.
+pub fn issued_secs(access_key: &str) -> Option<u64> {
+    if let Some(job_id) = credential_job_id(access_key) {
+        return Some(job_id.timestamp_ms() / 1000);
+    }
     let key_id = access_key
         .strip_prefix(SESSION_ACCESS_PREFIX)
         .unwrap_or(access_key);
-    ulid::Ulid::from_string(key_id).map_or(0, |id| id.timestamp_ms() / 1000)
+    let key_id = ulid::Ulid::from_string(key_id).ok()?;
+    Some(key_id.timestamp_ms() / 1000)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -166,7 +172,8 @@ impl AdmitOwnerOperation {
     fn cutoff_read(&mut self, result: IoResult) -> AdmitTurn {
         let cutoff = (result.child::<Option<u64>, ArunaBearerError>()?)
             .map_err(|_| AdmitOwnerError::RevocationUnavailable)?;
-        if cutoff.is_some_and(|cutoff| issued_secs(&self.config.access_key) < cutoff) {
+        let issued = issued_secs(&self.config.access_key).unwrap_or(0);
+        if cutoff.is_some_and(|cutoff| issued < cutoff) {
             return self.refuse(AdmitOwnerError::Revoked);
         }
         self.stage = Stage::Status;

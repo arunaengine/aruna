@@ -9,6 +9,7 @@ use aruna_core::admin_documents::{
 };
 use aruna_core::calls::ChildOutcome;
 use aruna_core::structs::identity::realm::RealmNodeKind;
+use aruna_core::user::id::UserId;
 use ed25519_dalek::SigningKey;
 
 fn node(seed: u8) -> NodeId {
@@ -83,6 +84,21 @@ fn foreign_realm_refused() {
     let local = Some((node(1), RealmId::from_bytes([9; 32])));
     let mut operation = DeleteGroupOperation::new(local, auth(), None, group_id(), request());
     assert_eq!(operation.first(), Err(GroupDeletionError::Unauthorized));
+}
+
+#[test]
+fn guest_refused_first() {
+    // The plan of a guest never verifies, so no attempt starts; an account of this realm goes on.
+    let start = |auth: AuthContext| {
+        let local = Some((node(1), realm()));
+        DeleteGroupOperation::new(local, auth, None, group_id(), request()).first()
+    };
+    let guest = AuthContext {
+        user_id: UserId::new(Ulid::from_bytes([4; 16]), RealmId::from_bytes([9; 32])),
+        ..auth()
+    };
+    assert_eq!(start(guest), Err(GroupDeletionError::Unauthorized));
+    assert_eq!(start(auth()), Ok(Next::Call(config_call(realm()))));
 }
 
 #[test]

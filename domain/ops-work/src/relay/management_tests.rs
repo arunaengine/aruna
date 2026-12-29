@@ -230,6 +230,18 @@ fn session_asks_all() {
         let silent = matches!(&answer, Ok(Next::Done(outcome)) if outcome.end == RelayEnd::NoNode);
         assert_eq!((silent, is_read(answer)), (unsure, !unsure), "{route}");
     }
+
+    // The proxy before a stopped node answers for it. The next node is asked, and only one that
+    // ended the session answers for good.
+    for (last, unsure) in [(204, false), (404, true)] {
+        let mut relay = call(MemberMethod::Delete, ended, &targets[..2]);
+        sent(relay.first());
+        let second = sent(relay.next(reply_of(502))).url;
+        assert!(second.starts_with("http://b/"), "{second}");
+        let answer = relay.next(reply_of(last));
+        let silent = matches!(&answer, Ok(Next::Done(outcome)) if outcome.end == RelayEnd::NoNode);
+        assert_eq!((silent, is_read(answer)), (unsure, !unsure), "{last}");
+    }
 }
 
 #[test]

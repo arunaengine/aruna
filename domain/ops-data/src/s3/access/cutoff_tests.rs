@@ -8,13 +8,16 @@ use aruna_core::auth::{user_cutoff_expiry, user_cutoff_hash};
 use aruna_core::calls::ChildOutcome;
 use aruna_core::credential_encryption::EncryptedS3Secret;
 use aruna_core::effects::StorageEffect;
+use aruna_core::structs::execution::job::local::workspace_credential_id;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::structs::identity::realm::TokenRevocation;
 use aruna_core::structs::storage::blob::never_expiry;
 use aruna_core::structs::storage::share::{ShareLink, ShareMode, ShareTarget};
+use aruna_core::testing::job_at;
 use aruna_core::types::{Key, Value};
 use aruna_core::user::id::UserId;
 use aruna_runner::driver::drive;
+use ulid::Ulid;
 
 const CUTOFF: u64 = 1_000_000;
 
@@ -28,6 +31,14 @@ fn realm() -> RealmId {
 
 fn user(seed: u8) -> UserId {
     UserId::new(Ulid::from_bytes([seed; 16]), realm())
+}
+
+/// The key of a run of `owner` on this node that was started at unix second `started`.
+fn run_key(owner: UserId, started: u64) -> UserAccess {
+    UserAccess {
+        access_key: workspace_credential_id(job_at(started * 1000, 5)),
+        ..credential(owner, started, node(1), 5)
+    }
 }
 
 /// A never-expiring credential of `owner` issued at unix second `issued` by `issuer`.
@@ -121,6 +132,14 @@ fn deletes_cut_off() {
     let next = operation.next(empty());
     assert!(matches!(next, Ok(Next::Call(IoCall::Page { .. }))));
     assert_eq!(operation.next(empty()), Ok(Next::Done(1)));
+}
+
+#[test]
+fn judges_run_keys() {
+    let mut operation = sweep(CUTOFF + 60);
+    operation.cutoffs = Some(cutoffs(user(2)));
+    assert!(!operation.cut_off(&run_key(user(2), CUTOFF)));
+    assert!(operation.cut_off(&run_key(user(2), CUTOFF - 1)));
 }
 
 #[test]

@@ -80,7 +80,8 @@ impl Operation for DeleteGroupOperation {
 
     fn first(&mut self) -> DeleteTurn {
         let (_, realm_id) = self.local.ok_or_else(network_missing)?;
-        if self.auth.realm_id != realm_id {
+        // Every node refuses a plan that an account of another realm requested.
+        if self.auth.realm_id != realm_id || self.auth.user_id.realm_id != realm_id {
             return Err(GroupDeletionError::Unauthorized);
         }
         Ok(Next::Call(config_call(realm_id)))

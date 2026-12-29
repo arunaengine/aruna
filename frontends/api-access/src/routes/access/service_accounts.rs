@@ -7,7 +7,7 @@ use crate::auth::parse_group_id;
 use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::routes::access::credentials::{
     CreatePathRestriction, CreateS3Response, authorize_credential_issuance,
-    build_credential_restrictions, credential_expiry, retry_seed, serialize_restrictions,
+    build_credential_restrictions, credential_expiry, mint_key, retry_seed, serialize_restrictions,
     token_refusal,
 };
 use crate::routes::access::sessions::{CreateSessionResponse, session_restrictions, unix_rfc3339};
@@ -406,7 +406,7 @@ async fn create_credential(
         return Err(ServerError::BadRequest);
     }
     let expiry = credential_expiry(SystemTime::now(), request.expires_in_seconds, None)?;
-    let operation = CreateUserOperation::new(
+    let operation = CreateUserOperation::new_with_key(
         CreateUserConfig {
             user_identity: account_id,
             group_id,
@@ -415,6 +415,7 @@ async fn create_credential(
             issued_by: *state.get_node_id().as_bytes(),
             session: auth.session.as_ref().map(SessionRef::id_and_kind),
         },
+        mint_key(&state, &account_id).await?,
         state.credential_encryption_key().clone(),
     )
     .with_issuer(auth.user_id);

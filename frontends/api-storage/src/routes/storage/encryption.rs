@@ -5,7 +5,7 @@
 
 use super::abe::records::ScopeView;
 use super::routing::ensure_group_admin;
-use crate::auth::RealmAuth;
+use crate::auth::{RealmAuth, UnrestrictedAuth};
 use crate::error::{ErrorResponse, JsonBody, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::routes::storage::bucket::keys::activate_and_wake;
@@ -298,8 +298,8 @@ pub struct TokenListView {
     summary = "List a bucket's token credentials",
     description = r#"Lists the scoped key grants of the token credentials of a bucket on this node.
 
-**Authentication**: realm bearer token of a current key holder of the bucket, or WRITE on the
-owning group's admin path.
+**Authentication**: realm bearer token without path restrictions of a current key holder of the
+bucket, or with WRITE on the owning group's admin path.
 
 **Behavior**
 - One entry per issued grant: a credential gets one grant per scope and key generation. Open
@@ -327,7 +327,7 @@ owning group's admin path.
                 }]
             })
         ),
-        (status = 403, description = "Token from another realm, or neither key holder nor group admin", body = ErrorResponse),
+        (status = 403, description = "Token is path-restricted or from another realm, or neither key holder nor group admin", body = ErrorResponse),
         (status = 404, description = "Bucket not found on this node", body = ErrorResponse),
         (status = 503, description = "An authorization document of the bucket is missing", body = ErrorResponse)
     ),
@@ -335,7 +335,7 @@ owning group's admin path.
 )]
 pub async fn list_bucket_tokens(
     State(state): State<Arc<ServerState>>,
-    RealmAuth(auth): RealmAuth,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(bucket): Path<String>,
 ) -> ServerResult<Json<TokenListView>> {
     let group_id = bucket_info(&state, &bucket).await?.group_id;
@@ -1446,6 +1446,42 @@ mod tests {
             "session_mismatch".to_string()
         );
         assert_eq!(code(BucketKeyError::Capacity).1, "unlock_capacity");
+    }
+
+    // The list names folders of the whole bucket, so a token for one folder does not open it, also
+    // when its owner holds the key.
+    #[tokio::test]
+    async fn token_list_unrestricted() {
+        use crate::tests::distributed::{BUCKET, node_state};
+        use aruna_core::structs::identity::auth::PathRestriction;
+        use axum::Extension;
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let node = node_state().await;
+        let (realm_id, group_id) = (node.owner.realm_id, node.group_id);
+        let path = bucket_permission_path(realm_id, group_id, node.state.get_node_id(), BUCKET);
+        let folder = PathRestriction {
+            pattern: format!("{path}/one/**"),
+            permission: Permission::READ,
+        };
+        for (path_restrictions, status) in [
+            (None, StatusCode::OK),
+            (Some(vec![folder]), StatusCode::FORBIDDEN),
+        ] {
+            let auth = AuthContext {
+                path_restrictions,
+                ..node.owner.clone()
+            };
+            let (router, _) = router().split_for_parts();
+            let router = router
+                .layer(Extension(Some(auth)))
+                .with_state(node.state.clone());
+            let uri = format!("/data/buckets/{BUCKET}/storage/encryption/tokens");
+            let request = Request::get(uri).body(Body::empty()).unwrap();
+            assert_eq!(router.oneshot(request).await.unwrap().status(), status);
+        }
     }
 
     #[tokio::test]

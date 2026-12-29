@@ -7,10 +7,12 @@ use super::*;
 use aruna_core::calls::ChildOutcome;
 use aruna_core::credential_encryption::CredentialEncryptionKey;
 use aruna_core::errors::StorageError;
+use aruna_core::structs::execution::job::local::workspace_credential_id;
 use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::share::SHARE_CREDENTIAL_PREFIX;
+use aruna_core::testing::job_at;
 use std::time::Duration;
 use ulid::Ulid;
 
@@ -195,6 +197,24 @@ fn cutoff_revokes_credential() {
     // A session is refused without a deletion.
     let mut operation = admit(false);
     let refused = past_cutoff(&mut operation, Some(ISSUED + 1));
+    assert_eq!(refused, Err(AdmitOwnerError::Revoked));
+}
+
+#[test]
+fn run_cutoff_judged() {
+    // A run's key is as old as its run: one started at the cutoff serves, an earlier one does not.
+    let key = |started: u64| workspace_credential_id(job_at(started * 1000, 7));
+    let mut operation = admit(true);
+    operation.config.access_key = key(ISSUED);
+    assert!(is_child(&past_cutoff(&mut operation, Some(ISSUED))));
+    let active = child(Ok::<_, ArunaBearerError>(false));
+    assert_eq!(operation.next(active), Ok(Next::Done(())));
+
+    let mut operation = admit(true);
+    operation.config.access_key = key(ISSUED - 1);
+    assert!(is_child(&past_cutoff(&mut operation, Some(ISSUED))));
+    let deleted: Result<_, RevokeUserError> = Ok(local_access());
+    let refused = operation.next(child(deleted));
     assert_eq!(refused, Err(AdmitOwnerError::Revoked));
 }
 

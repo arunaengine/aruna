@@ -788,7 +788,7 @@ administrative path or on the realm group-administration path.
     responses(
         (status = 204, description = "Empty group deleted, or its deletion was already committed"),
         (status = 400, description = "Invalid group identifier", body = ErrorResponse),
-        (status = 403, description = "Caller may not administer this group", body = ErrorResponse),
+        (status = 403, description = "Caller may not administer this group, or is an account of another realm; code `guest_refused`", body = ErrorResponse),
         (status = 404, description = "Group not found", body = ErrorResponse),
         (status = 409, description = "Group still owns resources, or deletion must be retried", body = ErrorResponse),
         (status = 503, description = "A realm node is unavailable; retry to resume the durable decision", body = ErrorResponse)
@@ -805,6 +805,7 @@ pub async fn delete_group(
     let token = forwarded_bearer(bearer.as_ref().map(|bearer| bearer.as_str()))
         .map_err(ServerError::from)?;
     let ctx = state.get_ctx();
+    let is_guest = auth.user_id.realm_id != auth.realm_id;
     let delete = aruna_ops_identity::groups::deletion::coordinator::DeleteGroupOperation::new(
         ctx.node_and_realm(),
         auth,
@@ -817,6 +818,11 @@ pub async fn delete_group(
         .map_err(|error| {
             use aruna_core::structs::identity::group_delete::GroupDeletionError;
             match error {
+                GroupDeletionError::Unauthorized if is_guest => ServerError::Refused(
+                    StatusCode::FORBIDDEN,
+                    "guest_refused",
+                    "an account of another realm cannot delete a group; ask an administrator of this realm".to_string(),
+                ),
                 GroupDeletionError::Unauthorized => ServerError::Forbidden,
                 GroupDeletionError::NotFound => ServerError::NotFound,
                 error @ GroupDeletionError::NotEmpty { .. } => {

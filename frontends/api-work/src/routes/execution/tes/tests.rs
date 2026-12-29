@@ -44,7 +44,7 @@ use aruna_core::structs::execution::job::family::{
     JobFamilyId, MAX_DECLARED_OUTPUTS, PhysicalExecutionResult, ResultMessage, SubmissionId,
 };
 use aruna_core::structs::execution::job::local::{
-    JobError, JobRecord, JobResultPayload, OutputObject, WorkspaceMode,
+    JobError, JobRecord, JobResultPayload, OutputObject, WorkspaceMode, workspace_credential_id,
 };
 use aruna_core::structs::execution::job::prune::FamilyTombstone;
 use aruna_core::structs::execution::job::record_keys::{alias_key, family_prefix};
@@ -55,6 +55,7 @@ use aruna_core::structs::identity::realm::{
     RealmAuthorizationDocument, RealmConfigDocument, RealmId,
 };
 use aruna_core::structs::storage::blob::UserAccess;
+use aruna_core::testing::job_at;
 use aruna_core::user::id::UserId;
 use aruna_test_harness::jobs::insert_job;
 
@@ -1734,6 +1735,25 @@ async fn basic_foreign_owner() {
             }
             false => assert_eq!(result.unwrap_err().status, StatusCode::UNAUTHORIZED),
         }
+    }
+}
+
+#[tokio::test]
+async fn run_key_cutoff() {
+    // The key of a run started after its owner's cutoff signs in, that of an earlier run does not.
+    let (_dir, state) = build_state().await;
+    deactivate(&state, user(2)).await;
+    let now_ms = aruna_clock::unix_timestamp_secs() * 1000;
+    for (started_ms, accepted) in [(now_ms, true), (now_ms - 3_600_000, false)] {
+        let mut access = credential(Ulid::from_bytes([5u8; 16]));
+        access.access_key = workspace_credential_id(job_at(started_ms, 7));
+        access
+            .encrypt_secret(state.credential_encryption_key(), TES_SECRET, [3; 24])
+            .unwrap();
+        write_credential(&state, &access).await;
+        let headers = basic_headers(&access, TES_SECRET);
+        let result = authenticate_tes(&state, None, &headers, false).await;
+        assert_eq!(result.is_ok(), accepted);
     }
 }
 

@@ -3,21 +3,28 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use crate::auth::{TokenAuth, UnrestrictedAuth};
+use crate::auth::{RealmAuth, TokenAuth, UnrestrictedAuth};
 use crate::error::ServerError;
 use crate::tests::routes::{
     seed_group_docs, seed_realm_auth, seed_realm_config, test_state as build_state, test_storage,
 };
+use aruna_core::auth::{REVOCATION_GRACE_SECS, user_cutoff_expiry, user_cutoff_hash};
 use aruna_core::effects::StorageEffect;
-use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE, REALM_CONFIG_KEYSPACE};
+use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE, REALM_CONFIG_KEYSPACE, USER_KEYSPACE};
 use aruna_core::structs::identity::auth::NodeCapabilities;
 use aruna_core::structs::identity::auth::{Actor, AuthContext, PathRestriction, Permission};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmConfigDocument};
+use aruna_core::structs::identity::realm::{
+    RealmAuthorizationDocument, RealmConfigDocument, RealmNodeKind, TokenRevocation,
+};
+use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::blob::group_permission_path;
 use aruna_core::user::id::UserId;
-use aruna_runner::testing::test_context;
+use aruna_core::user::validation::DEACTIVATED_ATTRIBUTE;
+use aruna_ops_data::s3::access::admit::{AdmitOwnerConfig, AdmitOwnerError, AdmitOwnerOperation};
+use aruna_runner::testing::{test_context, write_value};
+use aruna_wire::session::S3SessionRequest;
 use std::sync::Arc;
 use tempfile::TempDir;
 use ulid::Ulid;
@@ -302,6 +309,75 @@ async fn parallel_keys_stored() {
             assert_eq!(created.unwrap().0, StatusCode::CREATED);
         }
         assert_eq!(access_rows(&state).await.len(), 4 * round);
+    }
+}
+
+// A lifted ban leaves the cutoff of the account some minutes ahead. A key or an S3 session made
+// then works, and neither works once the account is banned again.
+#[tokio::test]
+async fn keys_after_ban() {
+    use super::sessions::create_s3_session;
+    let group_id = Ulid::from_bytes([7u8; 16]);
+    let path = format!("/{}/g/{group_id}/data/**", RealmId::from_bytes([1u8; 32]));
+    let (_dir, state, auth, group_id) = scoped_state(vec![(path, Permission::READ)]).await;
+    let (realm_id, node_id, ctx) = (auth.realm_id, state.get_node_id(), state.get_ctx());
+    let actor = Actor {
+        node_id,
+        user_id: auth.user_id,
+        realm_id,
+    };
+    let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+    config.ensure_node(node_id, RealmNodeKind::Server);
+    let ahead = unix_timestamp_millis() / 1000 + REVOCATION_GRACE_SECS;
+    config.revoked_tokens.push(TokenRevocation {
+        token_hash: user_cutoff_hash(&auth.user_id),
+        expires_at: user_cutoff_expiry(ahead),
+    });
+    let row = config.to_bytes(&actor).unwrap();
+    let key = realm_id.as_bytes().to_vec();
+    write_value(&ctx.storage_handle, REALM_CONFIG_KEYSPACE, key, row).await;
+
+    let (_, Json(key)) = create_credential(&state, &auth, group_id, None)
+        .await
+        .unwrap();
+    let (_, Json(session)) = create_s3_session(
+        State(state.clone()),
+        RealmAuth(auth.clone()),
+        Extension(Some(crate::auth::ValidatedBearer::new_for_test("bearer"))),
+        JsonBody(S3SessionRequest {
+            group_id: group_id.to_string(),
+        }),
+    )
+    .await
+    .unwrap();
+    let banned = User {
+        user_id: auth.user_id,
+        name: "member".to_string(),
+        subject_ids: Vec::new(),
+        alias_user_ids: Default::default(),
+        attributes: [(DEACTIVATED_ATTRIBUTE.to_string(), "true".to_string())].into(),
+    };
+    for access_key in [key.access_key_id, session.access_key_id] {
+        let admit = || {
+            let config = AdmitOwnerConfig {
+                realm_id,
+                access_key: access_key.clone(),
+                user_id: auth.user_id,
+                issued_by: *node_id.as_bytes(),
+                revoke: false,
+            };
+            drive(AdmitOwnerOperation::new(config), &ctx)
+        };
+        assert_eq!(admit().await, Ok(()));
+        let (user, row) = (auth.user_id.to_bytes(), banned.to_bytes(&actor).unwrap());
+        write_value(&ctx.storage_handle, USER_KEYSPACE, user.to_vec(), row).await;
+        assert_eq!(admit().await, Err(AdmitOwnerError::Deactivated));
+        let gone = StorageEffect::Delete {
+            key_space: USER_KEYSPACE,
+            key: user.to_vec().into(),
+            txn_id: None,
+        };
+        ctx.storage_handle.send_storage_effect(gone).await;
     }
 }
 

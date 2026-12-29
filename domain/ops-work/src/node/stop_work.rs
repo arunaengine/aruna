@@ -12,7 +12,9 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::family::CLOCK_MARGIN_MS;
-use aruna_core::structs::execution::job::identity::{DUE_INDEX_PREFIX, JobId, LEASE_INDEX_PREFIX};
+use aruna_core::structs::execution::job::identity::{
+    DUE_INDEX_PREFIX, EXTERNAL_DUE_PREFIX, JobId, LEASE_INDEX_PREFIX,
+};
 use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::job::key_wait::{JOB_WAITS, waiting_job};
 use aruna_core::structs::execution::job::local::{JobRecord, job_record_key, parse_schedule_key};
@@ -156,6 +158,7 @@ impl StopWorkOperation {
             indexes: vec![
                 (SCHEDULE_INDEX_KEYSPACE, LEASE_INDEX_PREFIX),
                 (SCHEDULE_INDEX_KEYSPACE, DUE_INDEX_PREFIX),
+                (SCHEDULE_INDEX_KEYSPACE, EXTERNAL_DUE_PREFIX),
                 (KEY_WAIT_KEYSPACE, JOB_WAITS),
             ],
             after: None,
