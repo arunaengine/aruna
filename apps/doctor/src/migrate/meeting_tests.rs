@@ -23,7 +23,7 @@ use aruna_core::keyspaces::{
 use aruna_core::node::state::hold_row;
 use aruna_core::persistence::{CACHE_BYTES, FjallPersistPolicy, SLOW_CALL};
 use aruna_core::placement::resolve_shard_holders;
-use aruna_core::reducer::paths::CONFIG_FEDERATION_PATH;
+use aruna_core::reducer::paths::{CONFIG_COMPUTE_PATH, CONFIG_FEDERATION_PATH};
 use aruna_core::reducer::{AdminDocumentState, decode_reducer_state};
 use aruna_core::row_plan::PlanOperation;
 use aruna_core::state_event::verify_state;
@@ -32,6 +32,7 @@ use aruna_core::structs::identity::auth::NodeCapabilities;
 use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, MigratedValue};
 use aruna_core::structs::identity::node_state::PersistedNodeIdentity;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_core::structs::placement::compute_config::RealmComputeConfig;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::types::{Key, KeySpace};
 use aruna_ops_identity::migrated::DecisionError;
@@ -184,9 +185,12 @@ fn decides_packed_realm() {
 }
 
 // The shared state keeps federation settings as a text, whose older layout lacks two fields. The
-// realm signs its description again, since the old signature does not cover them.
+// realm signs its description again, since the old signature does not cover them. Compute settings
+// of an older layout lack two waiting times.
 #[tokio::test]
-async fn old_federation_stays() {
+async fn older_settings_stay() {
+    let mut limited = RealmComputeConfig::default();
+    limited.default_group_quota.max_jobs = Some(4);
     for numbers in [[1, 2, 3], [7, 8, 9]] {
         let nodes = numbers.map(|number| {
             let folder = OldFolder::new(named_kind(), number);
@@ -204,6 +208,13 @@ async fn old_federation_stays() {
                 let mut version = state.user_subject_ids.values().next().unwrap().clone();
                 version.value = Some(serde_json::to_string(&settings).unwrap());
                 let path = CONFIG_FEDERATION_PATH.to_string();
+                state.user_subject_ids.insert(path, version.clone());
+                let mut compute = serde_json::to_value(&limited).unwrap();
+                for later in ["catch_up_after_ms", "session_idle_after_ms"] {
+                    compute.as_object_mut().unwrap().remove(later).unwrap();
+                }
+                version.value = Some(compute.to_string());
+                let path = CONFIG_COMPUTE_PATH.to_string();
                 state.user_subject_ids.insert(path, version);
                 states
                     .insert(key, postcard::to_allocvec(&state).unwrap())
@@ -225,6 +236,7 @@ async fn old_federation_stays() {
             assert_eq!(settings.description, "Production realm");
             assert_eq!(settings.accepted_realms, AcceptedRealms::Any);
             assert_eq!(settings.validate(&config.realm_id), Ok(()));
+            assert_eq!(config.compute, limited);
         }
     }
 }

@@ -16,7 +16,7 @@ use aruna_core::keyspaces::{
     REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE, USER_KEYSPACE,
     VAULT_RETIRED_KEYSPACE, VAULT_REVISION_KEYSPACE,
 };
-use aruna_core::reducer::paths::CONFIG_FEDERATION_PATH;
+use aruna_core::reducer::paths::{CONFIG_COMPUTE_PATH, CONFIG_FEDERATION_PATH};
 use aruna_core::reducer::{AdminDocumentState, decode_reducer_state};
 use aruna_core::structs::execution::notification_watch::parse_watch_key;
 use aruna_core::structs::identity::auth::Role;
@@ -25,6 +25,7 @@ use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, MigratedValue};
 use aruna_core::structs::identity::realm::{
     RealmAuthorizationDocument, RealmConfigDocument, RealmId,
 };
+use aruna_core::structs::placement::compute_config::RealmComputeConfig;
 use aruna_core::sync_checks::check_vault_record;
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
@@ -118,7 +119,8 @@ fn read_part(
     let mut states = Vec::new();
     for (_, value) in rows(DOCUMENT_STATE_KEYSPACE)? {
         let mut state = decode_reducer_state(&value).map_err(unreadable)?;
-        renew_federation(&mut state);
+        renew_settings(&mut state, CONFIG_FEDERATION_PATH, renewed_text);
+        renew_settings(&mut state, CONFIG_COMPUTE_PATH, compute_text);
         states.push(state);
     }
     let mut roles = Vec::new();
@@ -156,18 +158,32 @@ fn read_part(
     Ok(part)
 }
 
-/// The realm settings are built from the shared state alone, which drops a text it cannot read.
-fn renew_federation(state: &mut AdminDocumentState) {
-    let set = state.user_subject_ids.get_mut(CONFIG_FEDERATION_PATH);
-    let open = state.conflicts.get_mut(CONFIG_FEDERATION_PATH);
+/// The realm settings are built from the shared state alone, which drops a text it cannot read. So
+/// `renew` gives the texts at `path` the present form.
+fn renew_settings(state: &mut AdminDocumentState, path: &str, renew: fn(&str) -> Option<String>) {
+    let set = state.user_subject_ids.get_mut(path);
+    let open = state.conflicts.get_mut(path);
     let open = open.into_iter().flat_map(|conflict| &mut conflict.values);
     let texts = (set.into_iter().map(|version| &mut version.value))
         .chain(open.map(|version| &mut version.value));
     for text in texts.flatten() {
-        if let Some(renewed) = renewed_text(text) {
+        if let Some(renewed) = renew(text) {
             *text = renewed;
         }
     }
+/// Compute settings from before 8 September 2026 lack one or two waiting times, which get their
+/// defaults. `None` for a text that needs no change.
+fn compute_text(text: &str) -> Option<String> {
+    if serde_json::from_str::<RealmComputeConfig>(text).is_ok() {
+        return None;
+    }
+    let mut whole = serde_json::to_value(RealmComputeConfig::default()).ok()?;
+    let stored = serde_json::from_str::<serde_json::Map<_, _>>(text).ok()?;
+    whole.as_object_mut()?.extend(stored);
+    let settings: RealmComputeConfig = serde_json::from_value(whole).ok()?;
+    serde_json::to_string(&settings).ok()
+}
+
 }
 
 fn read_writes(node: &Database, realm_id: RealmId) -> Result<Vec<RegisterWrite>, BackupError> {
