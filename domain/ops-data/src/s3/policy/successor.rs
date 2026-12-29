@@ -47,8 +47,8 @@ use aruna_core::structs::storage::blob::{
     ArchiveKey, BackendLocation, BlobLocationKey, BlobVersion, BlobVersionState, BucketIdentity,
     CopyOwner, CurrentVersionPointer, ManagedCopyKey, ManagedCopyRecord, VersionKey,
 };
-use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::hint::SetHint;
+use aruna_core::structs::storage::distribution::{DistributionBinding, OriginalEpoch};
 use aruna_core::structs::storage::format::EncodingClass;
 use aruna_core::structs::storage::replication_queue::{
     LiveObligationRecord, live_obligation_entry,
@@ -346,6 +346,7 @@ pub struct SuccessorMint {
     predecessor: Option<BlobVersion>,
     /// The local life of the stored head; the planned expected head never carries one.
     head_life: Option<Ulid>,
+    head_epoch: OriginalEpoch,
     effective_refs: Vec<PlacementPolicyRef>,
     outcome: Option<SuccessorOutcome>,
     /// Owner read from the bucket record inside this transaction.
@@ -353,7 +354,7 @@ pub struct SuccessorMint {
     /// The bucket's distribution binding, whose inventory the mint maintains.
     binding: Option<DistributionBinding>,
     /// The coordinator epoch the successor carries in a distributed bucket.
-    epoch: aruna_core::structs::storage::distribution::OriginalEpoch,
+    epoch: OriginalEpoch,
     /// The successor's counter change, committed with its records.
     usage: Option<UsageCounterUpdate>,
     /// New logical bytes the successor books; only these need the quota gate.
@@ -407,6 +408,7 @@ impl SuccessorMint {
             state: MintState::ReadMutation,
             predecessor: None,
             head_life: None,
+            head_epoch: OriginalEpoch::default(),
             effective_refs: Vec::new(),
             outcome: None,
             group_id: None,
@@ -530,14 +532,20 @@ impl SuccessorMint {
             return Err(SuccessorError::HeadConflict { current: None });
         };
         let current = CurrentVersionPointer::from_bytes(value.as_ref())?;
-        // Exact pointer, not just the version id: a concurrent write that landed
-        // and was rolled back must not look like the observed head.
-        if current != self.plan.expected_head {
+        // Exact pointer, not just the version id: a concurrent write that landed and was rolled
+        // back must not look like the observed head. A request for one file knows no epoch.
+        let expected = &self.plan.expected_head;
+        let named = match expected.epoch == OriginalEpoch::default() {
+            true => current.clone().with_epoch(expected.epoch),
+            false => current.clone(),
+        };
+        if named != *expected {
             return Err(SuccessorError::HeadConflict {
                 current: Some(current),
             });
         }
         self.head_life = current.life_id;
+        self.head_epoch = current.epoch;
         self.state = MintState::ReadBucket;
         // The destination bucket and the local subject, so the commit re-checks both.
         let bucket = self.plan.context.bucket.as_bytes();
@@ -824,7 +832,9 @@ impl SuccessorMint {
         )
         .with_policies(self.effective_refs.clone())?;
         // The successor continues the stored head's life, or stays a marker after one.
-        let head = self.plan.expected_head.clone().with_life(self.head_life);
+        let head = (self.plan.expected_head.clone())
+            .with_life(self.head_life)
+            .with_epoch(self.head_epoch);
         let life_id = (!predecessor.is_deleted()).then(|| self.ids.mint(self.now_ms));
         let next = CurrentVersionPointer::next_step(Some(&head), version_id, life_id)?;
         let next = stamp_head(next, self.binding.as_ref(), self.epoch);

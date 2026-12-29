@@ -38,6 +38,7 @@ use aruna_core::structs::storage::blob::{
     ArchiveKey, BackendLocation, BackendRef, BlobVersion, BucketInfo, CopyOwner,
     CurrentVersionPointer, ManagedCopyRecord, ManagedCopyState, VersionKey,
 };
+use aruna_core::structs::storage::distribution::OriginalEpoch;
 use aruna_core::structs::storage::encryption::{BucketKeyRef, public_key_of};
 use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::format::EncodingClass;
@@ -396,6 +397,23 @@ fn rejects_stale_head() {
             current: Some(moved)
         })
     );
+}
+
+// A request for one file names no epoch, so it fits a head of a distributed bucket too; a run names
+// the whole head.
+#[test]
+fn epoch_left_open() {
+    let stored = head().with_epoch(OriginalEpoch(3));
+    for (named, fits) in [(0, true), (3, true), (2, false)] {
+        let mut plan = plan(Vec::new(), PolicyRefMode::Replace);
+        plan.expected_head = head().with_epoch(OriginalEpoch(named));
+        let mut mint = SuccessorMint::new(plan);
+        mint.start_calls().expect("start builds");
+        mint.step_calls(read(None)).expect("mutation absent");
+        let step = mint.step_calls(head_read(Some(stored.to_bytes().unwrap())));
+        assert_eq!(step.is_ok(), fits, "{named}");
+        assert_eq!(mint.head_epoch.0, if fits { 3 } else { 0 });
+    }
 }
 
 #[test]
