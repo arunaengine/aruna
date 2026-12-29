@@ -31,7 +31,13 @@ fn main() -> ExitCode {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
         .init();
-    let folder = std::env::temp_dir().join(format!("aruna-coordinator-{}", std::process::id()));
+    // A killed coordinator leaves its folder behind, and its process number comes back.
+    let since = std::time::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_nanos();
+    let name = format!("aruna-coordinator-{}-{since}", std::process::id());
+    let folder = std::env::temp_dir().join(name);
     if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(&folder) {
         tracing::error!(%error, "cannot create the private folder");
         return ExitCode::FAILURE;
