@@ -141,14 +141,24 @@ pub(super) fn merge_pages(
         let node = |hit: &BucketSearchHit| *hit.node_id.as_bytes();
         (&left.bucket, node(left)).cmp(&(&right.bucket, node(right)))
     });
-    // Members of one distributed bucket answer alike, so the first one stands for the set.
+    // One member stands for a distributed bucket: the first on which the caller reads the bucket
+    // itself, which its metadata shows, else the first.
+    let mut stands = std::collections::HashMap::new();
+    for told in [true, false] {
+        for hit in hits.iter().filter(|hit| hit.metadata.is_some() == told) {
+            if let Some(set_id) = hit.set_id {
+                stands.entry(set_id).or_insert(hit.node_id);
+            }
+        }
+    }
     let mut sets: std::collections::HashSet<_> = shown.iter().map(|set| set.set_id).collect();
     let mut page = Vec::with_capacity(limit);
     let mut given_hits = Vec::new();
     // A node gives only a prefix of its page: after its first hit left out, nothing more.
     let mut cut = std::collections::HashSet::new();
     for hit in hits {
-        let repeat = hit.set_id.is_some_and(|set_id| sets.contains(&set_id));
+        let repeat = (hit.set_id)
+            .is_some_and(|set_id| sets.contains(&set_id) || stands[&set_id] != hit.node_id);
         if cut.contains(&hit.node_id) {
             continue;
         }
@@ -217,6 +227,7 @@ pub(super) fn merge_pages(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aruna_core::structs::storage::bucket_metadata::BucketMetadata;
     use aruna_core::types::GroupId;
     use std::time::SystemTime;
 
@@ -322,6 +333,45 @@ mod tests {
         assert_eq!(names.iter().filter(|name| **name == "refseq").count(), 1);
         assert_eq!(hits.len(), 3);
         assert!(positions.positions.iter().all(|entry| entry.done));
+    }
+
+    // One node lets the caller read only the files, the other one the bucket: the second is shown.
+    #[test]
+    fn keeps_richer_member() {
+        let member = |node_id, metadata: Option<BucketMetadata>| BucketSearchHit {
+            set_id: Some(ulid::Ulid::from_bytes([7; 16])),
+            metadata,
+            ..hit("refseq", node_id)
+        };
+        let mut nodes = [node(1), node(2), node(3)];
+        nodes.sort_by_key(|node_id| *node_id.as_bytes());
+        let known = Some(BucketMetadata::default());
+        // The node in between has a bucket of its own with the same name.
+        let found = [
+            member(nodes[0], None),
+            hit("refseq", nodes[1]),
+            member(nodes[2], known),
+        ];
+        let parts = found.map(|hit| {
+            let page = BucketPage {
+                hits: vec![hit.clone()],
+                ..BucketPage::default()
+            };
+            (hit.node_id, page)
+        });
+
+        let (hits, cursor) = merge_pages(parts.to_vec(), (&[], &[]), Default::default(), 10);
+
+        let shown: Vec<_> = hits.iter().map(|hit| hit.node_id).collect();
+        assert_eq!(shown, nodes[1..]);
+        assert!(hits[1].metadata.is_some());
+        assert!(cursor.positions.iter().all(|entry| entry.done));
+        // Also when a page ends between them, and the first page has nothing of the third node yet.
+        let (first, cursor) = merge_pages(parts.to_vec(), (&[], &[]), Default::default(), 1);
+        assert_eq!(first[0].node_id, nodes[1]);
+        let rest = [parts[2].clone()];
+        let (second, _) = merge_pages(rest.to_vec(), (&[], &[]), cursor, 1);
+        assert_eq!(second[0].node_id, nodes[2]);
     }
 
     // A remembered member hit after a left-out hit of the same node is not given, so the

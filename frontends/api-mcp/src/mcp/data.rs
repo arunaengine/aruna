@@ -379,7 +379,7 @@ impl McpServer {
                     auth: auth.clone(),
                     bearer_token: bearer,
                     query: String::new(),
-                    key: None,
+                    key: Some(String::new()),
                     // The tool's policies apply on each node, before members of a bucket merge.
                     extras: Some(extras.clone()),
                     limit: BUCKET_PAGE,

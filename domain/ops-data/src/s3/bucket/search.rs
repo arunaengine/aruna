@@ -114,6 +114,8 @@ enum SearchBucketsState {
 struct BucketCandidate {
     bucket: String,
     info: BucketInfo,
+    /// Found by READ on the files below it only, so nothing but its name and place is shown.
+    files_only: bool,
 }
 
 type SearchTurn = Result<Next<SearchBucketsOutput>, SearchBucketsError>;
@@ -207,7 +209,11 @@ impl SearchBucketsOperation {
             {
                 continue;
             }
-            self.candidates.push_back(BucketCandidate { bucket, info });
+            self.candidates.push_back(BucketCandidate {
+                bucket,
+                info,
+                files_only: false,
+            });
         }
         Ok(())
     }
@@ -245,15 +251,20 @@ impl SearchBucketsOperation {
 
     fn handle_permission(&mut self, allowed: Result<bool, AuthorizationError>) -> SearchTurn {
         if !matches!(allowed, Ok(true)) {
-            let root = self.input.key.as_deref() == Some("");
-            if root && self.state == SearchBucketsState::CheckPermission {
+            // Whoever may read the files of a bucket finds it, when the caller asks for that. A visitor
+            // without an account and a search for databases still need READ on the bucket itself.
+            let input = &self.input;
+            let below =
+                input.key.as_deref() == Some("") && !input.database && !input.auth.user_id.is_nil();
+            if below && self.state == SearchBucketsState::CheckPermission {
                 self.state = SearchBucketsState::CheckBelow;
                 return self.emit_permission_check();
             }
             self.current = None;
             return self.continue_search();
         }
-        let candidate = self.current.as_ref().ok_or(IoError::Unfinished)?;
+        let candidate = self.current.as_mut().ok_or(IoError::Unfinished)?;
+        candidate.files_only = self.state == SearchBucketsState::CheckBelow;
         let key = candidate.info.group_id.to_bytes().to_vec();
         self.state = SearchBucketsState::ReadGroup;
         Ok(Next::Call(read_row(GROUP_KEYSPACE, key)))
@@ -279,6 +290,10 @@ impl SearchBucketsOperation {
             metadata: None,
             public: false,
         };
+        if candidate.files_only {
+            self.hits.push(hit);
+            return self.continue_search();
+        }
         self.state = SearchBucketsState::ReadMetadata;
         let key: Key = hit.bucket.as_bytes().to_vec().into();
         let reads = match set_id {

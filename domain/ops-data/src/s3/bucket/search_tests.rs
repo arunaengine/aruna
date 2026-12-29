@@ -166,14 +166,27 @@ fn cursor_after_hit() {
     assert_eq!(output.scanned_rows, 2);
 }
 
-// A lookup by the empty prefix also finds a bucket whose files alone are granted.
+// A role on the files of a whole bucket finds it by name, without a word of its metadata. A folder
+// inside it, a search for databases, a visitor without an account and a call that needs the bucket
+// itself do not.
 #[test]
-fn empty_prefix_below() {
+fn files_role_finds() {
     let refused = || IoResult::Child(ChildOutcome::new(Ok::<bool, AuthorizationError>(false)));
     let group = Ulid::from_bytes([11u8; 16]);
-    for (key, found) in [(Some(""), 1), (Some("a/"), 0), (None, 0)] {
+    let realm = RealmId::from_bytes([9u8; 32]);
+    let user = UserId::local(Ulid::from_bytes([12u8; 16]), realm);
+    let cases = [
+        (Some(""), user, false, 1),
+        (None, user, false, 0),
+        (Some("a/"), user, false, 0),
+        (Some(""), user, true, 0),
+        (Some(""), UserId::nil(realm), false, 0),
+    ];
+    for (key, user_id, database, found) in cases {
         let mut input = scan_input("alpha", 10);
         input.key = key.map(str::to_string);
+        input.auth.user_id = user_id;
+        input.database = database;
         let mut operation = searching(input);
         operation.first().unwrap();
         let mut output = None;
@@ -182,11 +195,12 @@ fn empty_prefix_below() {
         feed(&mut operation, refused(), &mut output);
         if found == 1 {
             feed(&mut operation, allowed(), &mut output);
+            // The group's row is the last read: no metadata is asked for.
             feed(&mut operation, row(None), &mut output);
-            feed(&mut operation, no_metadata(), &mut output);
         }
         let output = output.expect("the search finished");
-        assert_eq!(output.hits.len(), found, "{key:?}");
+        assert_eq!(output.hits.len(), found, "{key:?} {user_id} {database}");
+        assert!(output.hits.iter().all(|hit| hit.metadata.is_none()));
     }
 }
 

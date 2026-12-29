@@ -1172,6 +1172,59 @@ async fn signed_out_buckets() {
     assert_eq!(hits, vec!["open-bucket"]);
 }
 
+// A bucket whose files everybody may read is found by its name, by every account of the realm. Its
+// metadata stays hidden, a folder is not enough, and a visitor without an account finds neither.
+#[tokio::test]
+async fn readable_files_found() {
+    use aruna_core::keyspaces::BUCKET_METADATA_KEYSPACE;
+    use aruna_core::structs::storage::blob::bucket_permission_path;
+    use aruna_core::structs::storage::bucket_metadata::{BucketMetadata, StoredMetadata};
+    let fx = setup().await;
+    let node_id = fx.state.get_node_id();
+    let path = |bucket: &str| bucket_permission_path(fx.realm_id, fx.groups[0], node_id, bucket);
+    let mut open = Vec::new();
+    for (bucket, below) in [("files-bucket", "/**"), ("folder-bucket", "/open/**")] {
+        seed_bucket(&fx.state, &fx.actor, bucket, fx.groups[0]).await;
+        open.push(format!("{}{below}", path(bucket)));
+        let stored = StoredMetadata {
+            incarnation: 0,
+            metadata: BucketMetadata {
+                dataset: Some(Ulid::from_bytes([9; 16])),
+                ..BucketMetadata::default()
+            },
+        };
+        let key = bucket.as_bytes().to_vec();
+        let value = stored.to_bytes().unwrap().to_vec();
+        write_bytes(&fx.state, BUCKET_METADATA_KEYSPACE, key, value).await;
+    }
+    let context = fx.state.get_ctx();
+    crate::tests::routes::open_paths(&context, &fx.actor, fx.groups[0], &open).await;
+    let find = |auth: Option<AuthContext>| {
+        let params = BucketSearchParams {
+            q: "bucket".to_string(),
+            ..Default::default()
+        };
+        let state = State(fx.state.clone());
+        async move {
+            let found = bucket_search(state, Extension(auth), Extension(None), Query(params));
+            let (_, Json(section)) = found.await.unwrap();
+            section.hits
+        }
+    };
+    let stranger = AuthContext {
+        user_id: fx.users[1],
+        ..fx.auth.clone()
+    };
+    let hits = find(Some(stranger)).await;
+    let names: Vec<_> = hits.iter().map(|hit| hit.bucket.as_str()).collect();
+    assert_eq!(names, ["files-bucket"]);
+    assert!(hits[0].metadata.is_none() && hits[0].description.is_none());
+    let own = find(Some(fx.auth.clone())).await;
+    let own = own.iter().find(|hit| hit.bucket == "files-bucket").unwrap();
+    assert!(own.metadata.is_some(), "READ on the bucket shows it");
+    assert!(find(None).await.is_empty());
+}
+
 #[tokio::test]
 async fn unread_rules_truncate() {
     // A group whose rules cannot be read may be a match, so the page does not say it is whole.
