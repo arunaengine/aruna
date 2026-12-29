@@ -510,8 +510,10 @@ pub(super) async fn upload_part_copy(
         (copy.source_bucket, copy.source_key) = (target.arn.bucket, target.arn.key);
         copy.source_version_id = Some(target.arn.version);
         (copy.source_group_id, copy.source_auth_context) = (target.group_id, auth);
+        let named = copy.conditions.if_match.is_some_and(|tag| tag != "*");
         copy.conditions = Default::default();
-        result = drive(PartCopyOperation::new(copy, token), &adapter.state).await;
+        let part = PartCopyOperation::new(copy, token).require_bound(named);
+        result = drive(part, &adapter.state).await;
         if let Ok(part) = &mut result {
             part.source_version_id = Some(version);
         }

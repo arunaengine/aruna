@@ -242,6 +242,11 @@ impl ArunaS3Service {
         let (restrictions, held) = (auth.path_restrictions, Default::default());
         let read = ReadCopyOperation::new(input, dest_bucket, restrictions, &held, token);
         let mut read = (drive(read, &self.state).await).map_err(IntoS3Error::into_s3_error)?;
+        // As for a GET of the link, one ETag needs proof that every read gives the same bytes.
+        let named = conditions.if_match.as_deref().is_some_and(|tag| tag != "*");
+        if named && !read.reference_byte_bound() {
+            return Err(CopyObjectError::PreconditionFailed.into_s3_error());
+        }
         read.holder_encrypted |= encrypted;
         read.resolved_version_id = Some(linked.version_id);
         read.metadata.extend(linked.metadata);

@@ -2542,3 +2542,86 @@ async fn copies_linked_parts() {
         assert!(downgrade_refused(sealed), "{key}");
     }
 }
+
+/// Links `src` of the new ordinary bucket `outside` on node 0 to a file of a web server that
+/// names its date but no ETag; the answered switch takes the file away.
+async fn outside_file(members: &Members) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    use aruna_core::structs::execution::source_connector::SourceConnectorKind;
+    use aruna_ops_data::connectors::create_connector::{
+        SourceConnectorInput, SourceConnectorOperation,
+    };
+    use aruna_ops_data::s3::object::reference::{
+        MaterializeReferenceInput, MaterializeReferenceOperation,
+    };
+    use aruna_runner::driver::drive;
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let gone = std::sync::Arc::new(AtomicBool::new(false));
+    let taken = gone.clone();
+    let answer = move |headers: HeaderMap| {
+        let date = ("last-modified", "Thu, 01 Jan 2026 00:00:00 GMT");
+        let answer = match (taken.load(Ordering::SeqCst), headers.get("range")) {
+            (true, _) => http::StatusCode::NOT_FOUND.into_response(),
+            (false, None) => ([date], "0123456789").into_response(),
+            (false, Some(_)) => {
+                let range = ("content-range", "bytes 2-5/10");
+                let status = http::StatusCode::PARTIAL_CONTENT;
+                (status, [date, range], "2345").into_response()
+            }
+        };
+        async move { answer }
+    };
+    let app = axum::Router::new().route("/file.txt", axum::routing::get(answer));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let node = &members.nodes[0];
+    let input = SourceConnectorInput {
+        group_id: members.group_id,
+        created_by: members.user.user_identity,
+        name: "web".to_string(),
+        kind: SourceConnectorKind::Http,
+        public_config: std::collections::HashMap::from([("endpoint".to_string(), endpoint)]),
+        secret_config: Default::default(),
+    };
+    let connector = drive(SourceConnectorOperation::new(input), &node.context).await;
+    plain_bucket(members, 0, "outside").await;
+    let bucket = aruna_core::bucket_read::GetBucketOperation::new("outside".to_string());
+    let input = MaterializeReferenceInput {
+        job_id: None,
+        group_id: members.group_id,
+        user_id: members.user.user_identity,
+        realm_id: members.realm_id,
+        node_id: node.node_id(),
+        connector_id: connector.unwrap().connector.connector_id,
+        source_path: "file.txt".to_string(),
+        bucket: "outside".to_string(),
+        key: "src".to_string(),
+        expected_bucket: drive(bucket, &node.context).await.unwrap(),
+        inherited_policies: Vec::new(),
+        restrictions: None,
+        mirrors: Vec::new(),
+    };
+    let (now, fresh) = (std::time::SystemTime::now(), ulid::Ulid::generate());
+    let write = MaterializeReferenceOperation::new(input, now, fresh);
+    drive(write, &node.context).await.unwrap();
+    gone
+}
+
+// Nothing proves that a file of a web server stays the same between two parts, so a copy that
+// asks for one ETag is refused, as a GET of the link is. Without the condition it is copied.
+#[tokio::test]
+async fn unproven_parts_refused() {
+    let members = members(2, &["h"], 0).await;
+    plain_bucket(&members, 0, "work").await;
+    outside_file(&members).await;
+    let tag = link(&members, 0, "web", ("outside", "src", None)).await;
+    for key in ["a/parts", "k/parts"] {
+        let web = ("work", "web", None);
+        copy_range(&members, key, web, None).await.unwrap();
+        assert_eq!(read(&members, 0, key).await.0, b"2345", "{key}");
+        let refused = copy_range(&members, key, web, Some(tag.clone())).await;
+        let refused = refused.unwrap_err();
+        assert_eq!(*refused.code(), s3s::S3ErrorCode::PreconditionFailed);
+    }
+}

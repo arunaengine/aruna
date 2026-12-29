@@ -89,6 +89,7 @@ type CopyTurn<T> = Result<Next<T>, PartCopyError>;
 pub struct PartCopyOperation {
     input: PartCopyInput,
     token: Option<TokenRead>,
+    require_bound: bool,
     upload: Option<MultipartUpload>,
     source: Option<GetObjectResult>,
     modified: Option<SystemTime>,
@@ -168,12 +169,19 @@ impl PartCopyOperation {
         Self {
             input,
             token,
+            require_bound: false,
             upload: None,
             source: None,
             modified: None,
             source_version_id: None,
             step: PartCopyStep::Fence,
         }
+    }
+
+    /// Requires proof that every read of the source gives the same bytes, as a GET of a link does.
+    pub fn require_bound(mut self, required: bool) -> Self {
+        self.require_bound = required;
+        self
     }
 
     fn read_source(&mut self) -> CopyTurn<PartCopyResult> {
@@ -204,6 +212,9 @@ impl PartCopyOperation {
         let etag = source_etag(location, metadata).or_else(|| source.info.etag.clone());
         evaluate_source_conditions(&self.input.conditions, etag.as_deref(), self.modified, true)
             .map_err(|_| PartCopyError::PreconditionFailed)?;
+        if self.require_bound && !source.reference_byte_bound() {
+            return Err(PartCopyError::PreconditionFailed);
+        }
         let upload = self.upload.as_ref().ok_or(IoError::Unfinished)?;
         if source.holder_encrypted && upload.encryption.is_none() {
             return Err(PartCopyError::EncryptionDowngrade);
