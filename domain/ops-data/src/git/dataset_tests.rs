@@ -188,7 +188,7 @@ fn bucket_files_change() {
         let url = format!("s3://{}/{}", place.bucket, place.key(path));
         serde_json::json!({"@id": url, "@type": "File", "contentUrl": url})
     };
-    // A pinned older version keeps its entry, and an id alone names the place too.
+    // A pinned version keeps its entry, and an id alone names the place too.
     let mut pinned = entity("data/a.csv");
     let version = format!("{}?versionId={}", place_url(&place), ulid::Ulid::from(7));
     pinned["@id"] = version.clone().into();
@@ -219,6 +219,17 @@ fn bucket_files_change() {
         &graph.to_string(),
     );
     assert!(asks_child(&store.first()), "the changed file is stored");
+    // Another entry that has the path already keeps it for itself.
+    let mut graph = graph;
+    graph["@graph"][2] = serde_json::json!({"@id": "data/a.csv", "@type": "File"});
+    let mut store = store_files(
+        &git_node(),
+        &dataset(),
+        &merge(),
+        push_target(None),
+        &graph.to_string(),
+    );
+    assert!(matches!(store.first(), Ok(Next::Done((_, None)))));
 }
 
 #[test]

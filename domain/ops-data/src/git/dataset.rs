@@ -287,31 +287,27 @@ impl StoreFilesOperation {
 }
 
 /// Writes the `localPath` of changed files whose path only their storage place names, as that of
-/// files that were added in the bucket.
+/// files that were added in the bucket. A named version and a path of another entity stay as is.
 fn add_paths(document: &mut Value, target: &PushTarget) {
     let Some(graph) = document["@graph"].as_array_mut() else {
         return;
     };
     let mut taken: BTreeSet<String> = graph.iter().filter_map(entity_path).collect();
-    // As in the Git copy, a named version takes the path only while no other file has it.
-    for named in [false, true] {
-        for entity in graph.iter_mut() {
-            if !is_file(entity) || entity_path(entity).is_some() {
-                continue;
-            }
-            let urls = text_values(entity.get(CONTENT_URL));
-            let id = entity["@id"].as_str().unwrap_or_default();
-            let path = DataIdentity::read(id, &urls).location.and_then(|place| {
-                let (key, version) = split_version(&place.key)?;
-                let path = target.location.path(&place.bucket, key)?;
-                (version.is_some() == named).then(|| path.to_string())
-            });
-            let Some(path) = path.filter(|path| target.changed.contains(path)) else {
-                continue;
-            };
-            if taken.insert(path.clone()) || !named {
-                entity[LOCAL_PATH] = path.into();
-            }
+    for entity in graph.iter_mut() {
+        if !is_file(entity) || entity_path(entity).is_some() {
+            continue;
+        }
+        let urls = text_values(entity.get(CONTENT_URL));
+        let id = entity["@id"].as_str().unwrap_or_default();
+        let path = DataIdentity::read(id, &urls).location.and_then(|place| {
+            let (key, version) = split_version(&place.key)?;
+            let path = target.location.path(&place.bucket, key)?;
+            version.is_none().then(|| path.to_string())
+        });
+        if let Some(path) = path.filter(|path| target.changed.contains(path))
+            && taken.insert(path.clone())
+        {
+            entity[LOCAL_PATH] = path.into();
         }
     }
 }
