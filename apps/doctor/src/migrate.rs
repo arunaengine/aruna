@@ -184,7 +184,10 @@ async fn tell_gone(request: &MigrateRequest) -> Result<(), CliError> {
         return Ok(());
     }
     let leave = tokio::task::spawn_blocking(move || leave_out(&main, &without));
-    leave.await??;
+    if !leave.await?? {
+        println!("This node does not wait for others any more, so it leaves nobody out.");
+        return Ok(());
+    }
     println!(
         "This node now goes on without these servers if they do not answer. What only they knew \
          cannot be compared, and they can only join again as new servers with an empty folder. Start \

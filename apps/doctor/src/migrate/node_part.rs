@@ -73,15 +73,13 @@ pub(super) fn store_part(
     }
 }
 
-/// Adds `gone` to the nodes that the migrated node in `main` leaves out, unless its realm has decided
-/// already.
-pub(super) fn leave_out(main: &Path, gone: &BTreeSet<NodeId>) -> Result<(), BackupError> {
+/// Adds `gone` to the nodes that the migrated node in `main` leaves out. `false` if its realm has
+/// decided already, which is no error: an init container may name them before each start.
+pub(super) fn leave_out(main: &Path, gone: &BTreeSet<NodeId>) -> Result<bool, BackupError> {
     let node = open_stopped(main, OpenOptions::new())?;
     let rows = node.keyspace(NODE_STATE_KEYSPACE, KeyspaceOptions::default())?;
     let Some(row) = rows.get(MIGRATION_ROW)? else {
-        return Err(refused(
-            "this node does not wait for others any more, so it leaves nobody out".to_string(),
-        ));
+        return Ok(false);
     };
     let node_id = NodeId::from_bytes(&node_id(&node)?).map_err(std::io::Error::other)?;
     check_gone(node_id, gone)?;
@@ -89,7 +87,7 @@ pub(super) fn leave_out(main: &Path, gone: &BTreeSet<NodeId>) -> Result<(), Back
     all.extend(gone);
     rows.insert(MIGRATION_ROW, gone_row(&all))?;
     node.sync(Durability::SyncAll)?;
-    Ok(())
+    Ok(true)
 }
 
 /// Refuses to leave out the node itself. Any other name can be right, since the settings of this node
@@ -171,6 +169,8 @@ fn renew_settings(state: &mut AdminDocumentState, path: &str, renew: fn(&str) ->
             *text = renewed;
         }
     }
+}
+
 /// Compute settings from before 8 September 2026 lack one or two waiting times, which get their
 /// defaults. `None` for a text that needs no change.
 fn compute_text(text: &str) -> Option<String> {
@@ -182,8 +182,6 @@ fn compute_text(text: &str) -> Option<String> {
     whole.as_object_mut()?.extend(stored);
     let settings: RealmComputeConfig = serde_json::from_value(whole).ok()?;
     serde_json::to_string(&settings).ok()
-}
-
 }
 
 fn read_writes(node: &Database, realm_id: RealmId) -> Result<Vec<RegisterWrite>, BackupError> {

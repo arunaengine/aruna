@@ -500,8 +500,7 @@ async fn gone_server_ends() {
     first.stop().await;
     second.stop().await;
     let ended = poll_until(CAP, async || {
-        let refused = leave(ids[gone]).unwrap_err().to_string();
-        refused.contains("does not wait for others").then_some(())
+        (leave(ids[gone]).ok() == Some(false)).then_some(())
     });
     assert!(ended.await.is_some(), "nobody is waited for any more");
 }
