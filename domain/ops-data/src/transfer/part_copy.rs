@@ -216,8 +216,8 @@ impl PartCopyOperation {
             return Err(PartCopyError::PreconditionFailed);
         }
         // A source that became shorter must not leave a shorter part than was asked for.
-        if let Some(ObjectRangeRequest::StartEnd { end, .. }) = self.input.range
-            && (source.resolved_range.as_ref()).is_some_and(|given| given.range.end <= end)
+        if let (Some(asked), Some(given)) = (&self.input.range, &source.resolved_range)
+            && asked.is_cut(given.range.end - given.range.start)
         {
             return Err(GetObjectError::InvalidRange.into());
         }

@@ -2468,6 +2468,40 @@ async fn link_answers_target() {
     assert_eq!(*gone.code(), s3s::S3ErrorCode::NoSuchKey);
 }
 
+// A range that ends behind the source is refused on each copy path, not stored as a shorter part.
+#[tokio::test]
+async fn cut_part_refused() {
+    let members = members(3, &["h", "p"], 0).await;
+    let key = "k/copied";
+    let upload_id = create_upload(&members, 0, key).await;
+    let node = &members.nodes[0];
+    for source in ["a/src", "q/src", "k/src"] {
+        put(&members, 0, source, b"short").await;
+        let input = s3s::dto::UploadPartCopyInput::builder()
+            .bucket(BUCKET.to_string())
+            .key(key.to_string())
+            .copy_source(copy_source((BUCKET, source, None)))
+            .copy_source_range(Some("bytes=1-9".to_string()))
+            .part_number(1)
+            .upload_id(upload_id.clone())
+            .build()
+            .unwrap();
+        let query = format!("partNumber=1&{}", upload_query(&upload_id));
+        let copy = request(input, Method::PUT, members.user_on(0), node.bucket().await);
+        let mut copy = at(copy, key, &query);
+        for (name, value) in [
+            ("x-amz-copy-source", format!("{BUCKET}/{source}")),
+            ("x-amz-copy-source-range", "bytes=1-9".to_string()),
+        ] {
+            copy.headers.insert(name, value.parse().unwrap());
+        }
+        let refused = node.service.upload_part_copy(copy).await.map(drop);
+        let refused = refused.expect_err(source);
+        assert_eq!(*refused.code(), s3s::S3ErrorCode::InvalidRange, "{source}");
+    }
+    assert!(listed(&members, 0, key, &upload_id).await.is_empty());
+}
+
 /// Copies bytes 2 to 5 of `source` through node 0 into a new upload of `key`, if its ETag is
 /// `tag`, and completes the upload.
 async fn copy_range(

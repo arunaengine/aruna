@@ -45,6 +45,11 @@ pub struct ResolvedObjectRange {
 }
 
 impl ObjectRangeRequest {
+    /// Whether `length` answered bytes are fewer than an explicit range asked for.
+    pub fn is_cut(&self, length: u64) -> bool {
+        matches!(self, Self::StartEnd { start, end } if end.saturating_sub(*start) >= length)
+    }
+
     pub fn resolve(&self, full_length: u64) -> Result<ResolvedObjectRange, InvalidRange> {
         if full_length == 0 {
             return Err(InvalidRange);

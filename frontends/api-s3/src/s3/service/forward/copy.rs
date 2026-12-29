@@ -84,6 +84,17 @@ fn holder_context(response: &MemberBody) -> S3Result<CopyContext> {
         .ok_or_else(|| s3_error!(ServiceUnavailable, "The holder named unreadable placement"))
 }
 
+/// A source shorter than the asked range must not become a shorter part.
+fn check_length(range: Option<&ObjectRangeRequest>, length: u64) -> S3Result<()> {
+    match range.is_some_and(|range| range.is_cut(length)) {
+        true => Err(s3_error!(
+            InvalidRange,
+            "The requested range is not satisfiable."
+        )),
+        false => Ok(()),
+    }
+}
+
 fn copied_at(text: Option<String>) -> Timestamp {
     text.and_then(|text| Timestamp::parse(TimestampFormat::DateTime, &text).ok())
         .unwrap_or_else(|| SystemTime::now().into())
@@ -189,11 +200,12 @@ impl ArunaS3Service {
         user: &UserAccess,
         forward: &Forward,
         target: (String, String, String),
-        read: MemberBody,
+        (read, range): (MemberBody, Option<ObjectRangeRequest>),
     ) -> S3Result<S3Response<UploadPartCopyOutput>> {
         let version = header(&read, "x-amz-version-id");
         let length = header(&read, "content-length")
             .ok_or_else(|| s3s::s3_error!(ServiceUnavailable, "The holder named no length"))?;
+        check_length(range.as_ref(), length.parse().unwrap_or_default())?;
         let context = holder_context(&read)?;
         let mut headers = vec![("content-length".to_string(), length)];
         headers.extend(context_header(&context)?);
@@ -336,10 +348,12 @@ impl ArunaS3Service {
         token: Option<&aruna_ops_data::transfer::read::TokenRead>,
     ) -> S3Result<S3Response<UploadPartCopyOutput>> {
         let encrypted = self.bucket_encrypted(&source.name).await?;
+        let range = source.range.clone();
         let read = self.read_copy(user, source, &bucket, token).await?;
         let version = read.resolved_version_id.or(read.version_id);
         let length = (read.resolved_range.as_ref())
             .map_or(read.info.size, |range| range.range.end - range.range.start);
+        check_length(range.as_ref(), length)?;
         let mut headers = vec![("content-length".to_string(), length.to_string())];
         let context = CopyContext {
             policies: read.source_policies.clone(),
