@@ -61,7 +61,7 @@ pub(super) fn rewrite_events(run: &mut Run<'_>, name: &str) -> Result<(), Backup
             }
         }
         let document_id = Some(event.record.document_id);
-        if renewed != document_id && is_overtaken(old, &event)? {
+        if renewed != document_id && renews_text(old, &event)? {
             let job = MetadataMaterializationRecord::new(&event, event.occurred_at_ms);
             new.write_entry(materialization_job_entry(&job)?)?;
             new.write_entry(document_job_entry(&job)?)?;
@@ -87,10 +87,10 @@ pub(super) fn rewrite_events(run: &mut Run<'_>, name: &str) -> Result<(), Backup
     Ok(())
 }
 
-/// Whether a newer event was merged already, so that the old release may have left this edit out of
-/// the text of its document. A job of the edit makes the text anew from the graph. It sets the
+/// Whether a job of this merged edit makes the text of its document anew from the graph. The old
+/// release left late edits out of such a text, and entities that nothing names. The job sets the
 /// readers of its event, so these have to be those of the document.
-fn is_overtaken(old: &OldNode, event: &MetadataEventRecord) -> Result<bool, RowError> {
+fn renews_text(old: &OldNode, event: &MetadataEventRecord) -> Result<bool, RowError> {
     if !matches!(event.payload, MetadataEventPayload::ApplyBatch { .. }) {
         return Ok(false);
     }
@@ -106,7 +106,7 @@ fn is_overtaken(old: &OldNode, event: &MetadataEventRecord) -> Result<bool, RowE
     };
     let record: MetadataRegistryRecord = decode(&record)?;
     let status: MaterializationStatusRecord = decode(&status)?;
-    Ok(status.event_id > event.event_id
+    Ok(status.event_id >= event.event_id
         && record.public == edit.public
         && record.permission_path == edit.permission_path)
 }
@@ -408,17 +408,23 @@ pub(super) mod tests {
         jobs
     }
 
-    // One document got several edits, and the second node merged one of them after a newer one.
+    // Two documents got merged edits, one of them several, and each needs one job.
     #[test]
-    fn overtaken_edits_run() {
+    fn merged_texts_renew() {
         for number in 1..=3 {
             let old = OldFolder::new(named_kind(), number);
             let found = jobs(&old);
-            let [job] = &found[..] else {
-                panic!("node {number}: {found:?}");
-            };
-            assert_eq!(job.document_id.to_string(), "01MAKP56QT000109KMQ4MTZ5ED");
+            let documents: Vec<_> = found
+                .iter()
+                .map(|job| job.document_id.to_string())
+                .collect();
+            assert_eq!(
+                documents,
+                ["01MAKP56QT000109KMQ4MTZ5ED", "01MAKP57BW00010D65A130E7A5"],
+                "node {number}"
+            );
             // The node has this work already.
+            let job = &found[0];
             let (space, key, value) = document_job_entry(job).unwrap();
             insert(&open_database(&old.from), space, &key, &value);
             assert!(
@@ -431,9 +437,10 @@ pub(super) mod tests {
 
     // A document that everybody could read before must not open again.
     #[test]
-    fn overtaken_readers_stay() {
+    fn renewed_readers_stay() {
         let old = OldFolder::new(named_kind(), 2);
-        let key = metadata_document_key(jobs(&old)[0].document_id);
+        let document_id = jobs(&old)[0].document_id;
+        let key = metadata_document_key(document_id);
         let row = (DOCUMENT_INDEX_KEYSPACE.to_string(), key.to_vec());
         let mut record: MetadataRegistryRecord = decode(&node_rows(&old.from)[&row]).unwrap();
         record.public = !record.public;
@@ -444,7 +451,7 @@ pub(super) mod tests {
             &key,
             &value,
         );
-        assert_eq!(jobs(&old), []);
+        assert!(jobs(&old).iter().all(|job| job.document_id != document_id));
     }
 
     #[test]
