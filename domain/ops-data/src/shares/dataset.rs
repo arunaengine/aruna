@@ -5,6 +5,7 @@
 
 use aruna_core::id::NodeId;
 use aruna_core::repo_layout::root_id;
+use aruna_core::rocrate_jsonld::has_type;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::data::identity::{DataIdentity, ObjectLocation, text_values};
 use aruna_core::structs::storage::data::link::DataLink;
@@ -240,12 +241,7 @@ pub fn dataset_files(
 
 /// A `Dataset` (folder or bucket) or a file entity.
 fn is_part(kind: &JsonValue) -> bool {
-    let dataset = |value: &JsonValue| value.as_str() == Some("Dataset");
-    is_file(kind)
-        || dataset(kind)
-        || kind
-            .as_array()
-            .is_some_and(|kinds| kinds.iter().any(dataset))
+    is_file(kind) || has_type(kind, "Dataset")
 }
 
 #[cfg(test)]

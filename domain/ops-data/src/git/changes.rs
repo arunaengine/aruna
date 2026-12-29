@@ -1,6 +1,7 @@
 //! Compares RO-Crate documents by entity and property and finds conflicting changes.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
+use aruna_core::rocrate_jsonld::plain_text;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -92,8 +93,7 @@ pub fn entity_changes(before: &Value, after: &Value) -> Vec<EntityChange> {
             let named = if new.is_empty() { old } else { new };
             let label = named
                 .get("name")
-                .and_then(|values| values.iter().find_map(Value::as_str))
-                .map(str::to_owned);
+                .and_then(|values| values.iter().find_map(plain_text));
             (!properties.is_empty()).then(|| EntityChange {
                 id: id.clone(),
                 label,
@@ -182,8 +182,8 @@ fn root_name(value: &Value) -> String {
         .into_iter()
         .flatten()
         .find(|entity| entity["@id"] == "./")
-        .and_then(|root| root["name"].as_str())
-        .map_or_else(|| "dataset".to_string(), shortened)
+        .and_then(|root| plain_text(&root["name"]))
+        .map_or_else(|| "dataset".to_string(), |name| shortened(&name))
 }
 
 fn shortened(text: &str) -> String {
@@ -216,6 +216,9 @@ mod tests {
     fn describes_snapshots() {
         let first = crate_with(json!([{"@id": "./", "name": "Heat study"}]));
         assert_eq!(summary(None, &first), "Create Heat study");
+        let names = json!([{"@value": "Hitze", "@language": "de"}, "Heat study"]);
+        let translated = crate_with(json!([{"@id": "./", "name": names}]));
+        assert_eq!(summary(None, &translated), "Create Hitze");
         let person = |id: &str, name: &str| json!({"@id": id, "@type": "Person", "name": name});
         let edited = crate_with(json!([
             {"@id": "./", "name": "Heat study", "description": "New"},

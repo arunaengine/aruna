@@ -11,6 +11,7 @@ use aruna_core::events::{Event, GroupEvent, GroupResult};
 use aruna_core::id::NodeId;
 use aruna_core::metadata::MetadataError;
 use aruna_core::operation::{Operation, boxed_suboperation};
+use aruna_core::rocrate_jsonld::has_type;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::blob::{HashIndex, object_permission_path};
@@ -29,12 +30,6 @@ use aruna_ops_identity::auth::error::PolicyEnforcementError;
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 
-const FILE_TYPES: [&str; 4] = [
-    "File",
-    "MediaObject",
-    "http://schema.org/MediaObject",
-    "https://schema.org/MediaObject",
-];
 /// A draft past these bounds reports what was resolved rather than fanning out
 /// further; the preview is an advisory warning, not an authorization decision.
 const MAX_DRAFT_FILES: usize = 256;
@@ -488,11 +483,7 @@ fn draft_files(rocrate: &JsonValue) -> Vec<(String, Vec<String>)> {
 }
 
 pub fn is_file(value: &JsonValue) -> bool {
-    match value {
-        JsonValue::String(value) => FILE_TYPES.contains(&value.as_str()),
-        JsonValue::Array(values) => values.iter().any(is_file),
-        _ => false,
-    }
+    has_type(value, "File") || has_type(value, "MediaObject")
 }
 
 /// One deadline-bounded call: a member that does not finish in `remaining` is unfinished.

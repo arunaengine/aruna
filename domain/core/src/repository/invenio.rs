@@ -8,6 +8,7 @@ use super::fields::{
 };
 use super::rules::{Convert, field_value, finding, rules};
 use super::{ExportIdentity, RepositoryError};
+use crate::catalog::rocrate_jsonld::plain_text;
 use crate::metadata::{INVENIO_PROFILE_IRI, ProfileValidationFinding, ZENODO_PROFILE_IRI};
 use crate::structs::execution::harvest::RepositoryConnectorKind;
 use crate::structs::secondary_id::{IdentifierOrigin, SecondaryIdKind, SecondaryIdentifier};
@@ -421,7 +422,7 @@ fn convert(
     identity: &ExportIdentity,
 ) -> Option<Value> {
     match convert {
-        Convert::Text => value.as_str().map(|text| json!(text)),
+        Convert::Text => plain_text(value).map(|text| json!(text)),
         // A publisher entity or reference maps to its name.
         Convert::Publisher => values(value)
             .first()

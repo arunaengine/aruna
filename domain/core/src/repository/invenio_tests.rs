@@ -369,6 +369,10 @@ fn maps_publisher_entity() {
     ]});
     let fields = export_fields(&document, &Value::Null, &ExportIdentity::default()).unwrap();
     assert_eq!(fields["metadata"]["publisher"], "JLU Giessen");
+    let mut translated = document.clone();
+    translated["@graph"][0]["name"] = json!([{"@value": "Titel", "@language": "de"}, "Title"]);
+    let fields = export_fields(&translated, &Value::Null, &ExportIdentity::default()).unwrap();
+    assert_eq!(fields["metadata"]["title"], "Titel");
     let mut text = document.clone();
     text["@graph"][0]["publisher"] = json!("Example Press");
     let fields = export_fields(&text, &Value::Null, &ExportIdentity::default()).unwrap();

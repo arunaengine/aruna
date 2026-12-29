@@ -15,6 +15,8 @@ use std::collections::BTreeMap;
 use self::workspace::Workspace;
 use self::workspace::{ENTITY, LABEL, PART, QUEUE, decode_hop, encode_hop};
 
+use crate::metadata::public_preview;
+use aruna_core::rocrate_jsonld::has_type;
 use aruna_core::structs::storage::data::identity::text_values;
 use aruna_core::structs::storage::global_id::GlobalId;
 use aruna_core::structs::storage::release::{RELEASE_INCOMPLETE, RELEASE_MEMBERSHIP};
@@ -673,9 +675,7 @@ fn graph(document: &Value) -> impl Iterator<Item = &Value> {
 
 /// A stored crate names files `MediaObject`, the term `File` stands for.
 fn is_file(node: &Value) -> bool {
-    text_values(node.get("@type"))
-        .iter()
-        .any(|kind| kind == "File" || kind == "MediaObject")
+    node.get("@type").is_some_and(public_preview::is_file)
 }
 
 fn exact_version(value: &str) -> Option<String> {
@@ -703,11 +703,7 @@ fn inputs(run_crate: &Value) -> Vec<(String, Option<String>)> {
     let nodes: BTreeMap<String, &Value> = graph(run_crate)
         .map(|node| (text(&node["@id"]), node))
         .collect();
-    let actions = graph(run_crate).filter(|node| {
-        text_values(node.get("@type"))
-            .iter()
-            .any(|kind| kind == "CreateAction")
-    });
+    let actions = graph(run_crate).filter(|node| has_type(&node["@type"], "CreateAction"));
     let mut found = Vec::new();
     for action in actions {
         for id in text_values(action.get("object")) {
