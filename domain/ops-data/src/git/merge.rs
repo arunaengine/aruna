@@ -589,8 +589,8 @@ impl MergeIntoOperation {
             let known = |known: &PropertyConflict| {
                 known.entity == found.entity && known.property == found.property
             };
-            // The parts of a full graph only list its files, which the merge joins.
-            let listing = self.full && found.property == "hasPart";
+            // The parts only list files, which the merge joins.
+            let listing = found.property == "hasPart";
             if !listing && !self.properties.iter().any(known) {
                 self.properties.push(found);
             }

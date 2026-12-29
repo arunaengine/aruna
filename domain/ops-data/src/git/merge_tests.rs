@@ -325,15 +325,17 @@ fn unreadable_crate_merges() {
     assert_eq!(run.step, IntoStep::Merge);
 }
 
-// Both sides may add files to the full graph, since the merge joins its list of parts.
+// Both sides may add files, since the merge joins the list of parts. A plain RO-Crate holds them
+// in the first graph already.
 #[test]
 fn added_parts_merge() {
     let mut run = into(&[("refs/heads/main", "target")], "main", None);
     run.first().unwrap();
     run.next(ran(GitEvent::Resolved(Some("base".to_string()))))
         .unwrap();
-    let none = child(Ok::<Option<Value>, GitError>(None));
-    assert!(asks_child(&run.next(none)));
+    for value in ["base", "ours", "theirs"] {
+        assert!(asks_child(&run.next(side("hasPart", value))));
+    }
     run.next(side("hasPart", "base")).unwrap();
     run.next(side("hasPart", "ours")).unwrap();
     assert!(asks_store(&run.next(side("hasPart", "theirs"))));
