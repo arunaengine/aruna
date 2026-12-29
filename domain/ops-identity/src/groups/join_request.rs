@@ -359,7 +359,7 @@ impl JoinWrite {
                     JoinDecisionKind::Denied
                 };
                 let role_ids = if *approve {
-                    let roles = if role_ids.is_empty() {
+                    if role_ids.is_empty() {
                         let roles: BTreeSet<_> = auth
                             .roles
                             .iter()
@@ -371,11 +371,7 @@ impl JoinWrite {
                         roles
                     } else {
                         role_ids.clone()
-                    };
-                    if roles.iter().any(|id| !auth.roles.contains_key(id)) {
-                        return Err(GroupJoinError::InvalidRoles);
                     }
-                    roles
                 } else {
                     BTreeSet::new()
                 };
@@ -384,6 +380,9 @@ impl JoinWrite {
                         return Err(GroupJoinError::Conflict);
                     }
                     return Ok(Next::Done(existing.clone()));
+                }
+                if role_ids.iter().any(|id| !auth.roles.contains_key(id)) {
+                    return Err(GroupJoinError::InvalidRoles);
                 }
                 let reason = if *approve { None } else { normalized(reason) };
                 if !valid_message(&reason) {
@@ -824,6 +823,13 @@ mod pure_tests {
                     other => panic!("unexpected answer: {other:?}"),
                 }
             }
+            // The same decision stays fine once its role was deleted.
+            let row = decided[1].as_ref().unwrap();
+            let mut later = GroupAuthorizationDocument::from_bytes(row).unwrap();
+            later.roles.remove(&saved);
+            decided[1] = Some(later.to_bytes(&actor).unwrap().into());
+            let again = approve(Some(saved), decided);
+            assert!(matches!(again, Ok(Next::Done(_))));
         }
     }
 
