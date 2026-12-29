@@ -20,7 +20,7 @@ mod tests {
     use aruna_core::structs::identity::realm::{
         RealmAuthorizationDocument, RealmConfigDocument, RealmNodeKind,
     };
-    use aruna_core::structs::storage::blob::{bucket_permission_path, object_permission_path};
+    use aruna_core::structs::storage::blob::object_permission_path;
     use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
     use aruna_runner::driver::{DriverContext, drive};
     use aruna_storage::storage::handle::StorageHandle;
@@ -409,8 +409,8 @@ mod tests {
         };
         assert_eq!(
             event_permission_path(&sync),
-            Some(bucket_permission_path(
-                realm_id, group_id, node_id, "bucket"
+            Some(object_permission_path(
+                realm_id, group_id, node_id, "bucket", ""
             ))
         );
 
