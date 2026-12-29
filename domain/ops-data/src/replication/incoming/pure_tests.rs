@@ -2581,6 +2581,29 @@ fn higher_ulid_skips() {
     ));
 }
 
+// The epoch in the head of a bucket that left a distributed one holds back no newer upload; inside
+// a distributed bucket it decides.
+#[test]
+fn left_head_yields() {
+    for (bound, count, shown) in [(false, 8, true), (false, 6, false), (true, 8, false)] {
+        let mut manifest = make_manifest(ReplicationItemKind::DeleteMarker);
+        manifest.version_id = Ulid::from_bytes([9u8; 16]);
+        manifest.current_version_generation = Some(count);
+        let mut op = IncomingVersionOperation::new(
+            Ulid::from_parts(50, 50),
+            iroh::SecretKey::from_bytes(&[91; 32]).public(),
+            RealmId::from_bytes([7u8; 32]),
+            manifest,
+        );
+        start_apply_transaction(&mut op);
+        op.destination_bound = bound;
+        let head = CurrentVersionPointer::new_with_generation(Ulid::from_bytes([1u8; 16]), 7);
+        let head = head.with_epoch(OriginalEpoch(3)).to_bytes().unwrap();
+        op.next(head_row(Some(head.into()))).unwrap();
+        assert_eq!(op.pending_head.is_some(), shown, "{bound} {count}");
+    }
+}
+
 #[test]
 fn lower_ulid_skips() {
     let existing_version_id = Ulid::from_bytes([9u8; 16]);

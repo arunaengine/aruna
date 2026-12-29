@@ -338,6 +338,11 @@ impl IncomingVersionOperation {
         };
 
         let existing_pointer = match existing.map(CurrentVersionPointer::from_bytes).transpose() {
+            // A bucket that left a distributed one keeps the epoch in its heads; here only the
+            // count speaks.
+            Ok(pointer) if !self.destination_bound => {
+                pointer.map(|pointer| pointer.with_epoch(OriginalEpoch::default()))
+            }
             Ok(pointer) => pointer,
             Err(err) => return self.fail(err.into()),
         };
