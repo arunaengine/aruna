@@ -899,6 +899,9 @@ async fn releases_pin_snapshots(seed: &SeedNode, tenant: &Tenant) -> TestResult<
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
+    let again = Some(json!({ "label": "v1" }));
+    let (status, error) = call(seed, &tenant.token, (Method::POST, &releases), again).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
     let pinned = format!("{base}/inspect?release=v1");
     let (status, inspected) = call(seed, &tenant.token, (Method::GET, &pinned), None).await?;
     assert_eq!(status, StatusCode::OK, "{inspected}");

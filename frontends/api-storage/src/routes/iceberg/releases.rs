@@ -64,6 +64,17 @@ pub(crate) async fn publish(
         return Err(IcebergError::missing("NoSuchTableException", "no such table").into());
     };
     let current = TablePointer::from_json(&bytes).map_err(internal)?;
+    // A label names one state for good, and only that state is released under it again.
+    match released(&warehouse, namespace, table, &spec.label).await {
+        Ok((pinned, _)) if pinned.metadata_location != current.metadata_location => {
+            return Err(ServerError::Conflict(format!(
+                "release {} exists already with another state of the table; choose another label",
+                spec.label
+            )));
+        }
+        Err(error) if error.status != http::StatusCode::NOT_FOUND => return Err(error.into()),
+        _ => {}
+    }
     // The release pins the pointer at the version read and the files its snapshot reaches.
     let mut exact = BTreeMap::from([(pointer_file, Some(head))]);
     let root = table_root(namespace, table, &current.table_uuid);
