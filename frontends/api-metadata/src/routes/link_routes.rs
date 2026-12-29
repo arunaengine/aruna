@@ -467,11 +467,14 @@ pub async fn pull_link(
     .await
     .map_err(link_error)?
     .ok_or(ServerError::NotFound)?;
-    // Only a check that the repository answered lets a link start again after a failure.
-    let last_check = |link: &RepositoryLink| link.pull().and_then(|pull| pull.last_checked_at);
+    // A refusal leaves the notes of the pull as they were. An answered check lets a link start
+    // again after a failure.
+    let noted = |link: &RepositoryLink| {
+        let pull = link.pull();
+        pull.map(|pull| (pull.last_checked_at, pull.failures))
+    };
     if let LinkStatus::Failed { reason } = &checked.status
-        && last_check(&checked) == last_check(&link)
-        && !checked.pull().is_some_and(|pull| pull.failures > 0)
+        && noted(&checked) == noted(&link)
     {
         return Err(ServerError::Conflict(format!(
             "the repository refused the check ({})",
