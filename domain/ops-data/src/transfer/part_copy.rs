@@ -215,6 +215,12 @@ impl PartCopyOperation {
         if self.require_bound && !source.reference_byte_bound() {
             return Err(PartCopyError::PreconditionFailed);
         }
+        // A source that became shorter must not leave a shorter part than was asked for.
+        if let Some(ObjectRangeRequest::StartEnd { end, .. }) = self.input.range
+            && (source.resolved_range.as_ref()).is_some_and(|given| given.range.end <= end)
+        {
+            return Err(GetObjectError::InvalidRange.into());
+        }
         let upload = self.upload.as_ref().ok_or(IoError::Unfinished)?;
         if source.holder_encrypted && upload.encryption.is_none() {
             return Err(PartCopyError::EncryptionDowngrade);

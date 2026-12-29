@@ -635,34 +635,34 @@ async fn unsatisfiable_range_errors() {
     .await;
     seed_multipart_upload(&context, upload_id, "bucket", "dest.txt", group_id, user_id).await;
 
-    let error = upload_part_copy(
-        &context,
-        PartCopyInput {
-            source_bucket: "bucket".to_string(),
-            source_key: "source.txt".to_string(),
-            source_version_id: None,
-            source_group_id: group_id,
-            dest_bucket: "bucket".to_string(),
-            dest_key: "dest.txt".to_string(),
-            upload_id,
-            part_number: 1,
-            range: Some(ObjectRangeRequest::StartEnd {
-                start: 100,
-                end: 200,
-            }),
-            user_id,
-            node_id: test_node_id(),
-            source_auth_context: AuthContext {
+    // Behind the end, and over the end: a shorter part than asked for is refused too.
+    for start in [100, 5] {
+        let error = upload_part_copy(
+            &context,
+            PartCopyInput {
+                source_bucket: "bucket".to_string(),
+                source_key: "source.txt".to_string(),
+                source_version_id: None,
+                source_group_id: group_id,
+                dest_bucket: "bucket".to_string(),
+                dest_key: "dest.txt".to_string(),
+                upload_id,
+                part_number: 1,
+                range: Some(ObjectRangeRequest::StartEnd { start, end: 200 }),
                 user_id,
-                realm_id,
-                path_restrictions: None,
-                session: None,
+                node_id: test_node_id(),
+                source_auth_context: AuthContext {
+                    user_id,
+                    realm_id,
+                    path_restrictions: None,
+                    session: None,
+                },
+                conditions: CopySourceConditions::default(),
             },
-            conditions: CopySourceConditions::default(),
-        },
-    )
-    .await
-    .unwrap_err();
+        )
+        .await
+        .unwrap_err();
 
-    assert_eq!(error, PartCopyError::Get(GetObjectError::InvalidRange));
+        assert_eq!(error, PartCopyError::Get(GetObjectError::InvalidRange));
+    }
 }
