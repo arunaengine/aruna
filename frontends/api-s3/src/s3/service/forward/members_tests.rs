@@ -2626,6 +2626,19 @@ async fn unproven_parts_refused() {
     }
 }
 
+// A link to a file that a web server no longer has answers as missing, like the file itself.
+#[tokio::test]
+async fn lost_source_missing() {
+    let members = members(2, &["h"], 0).await;
+    plain_bucket(&members, 0, "work").await;
+    let gone = outside_file(&members).await;
+    link(&members, 0, "web", ("outside", "src", None)).await;
+    assert_eq!(follow(&members, 0, "web").await.unwrap(), b"0123456789");
+    gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    let lost = follow(&members, 0, "web").await.unwrap_err();
+    assert_eq!(*lost.code(), s3s::S3ErrorCode::NoSuchKey);
+}
+
 // A link copied to another member's key keeps what a GET of the link shows: its own fields and
 // the recorded content type, never a field of the target that the link left out.
 #[tokio::test]

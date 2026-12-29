@@ -680,7 +680,9 @@ fn read_error(error: GetObjectError) -> LinkError {
     match error {
         GetObjectError::NoSuchKey
         | GetObjectError::NoSuchVersion
-        | GetObjectError::DeleteMarker => LinkError::NotFound,
+        | GetObjectError::DeleteMarker
+        | GetObjectError::HistoricalReferenceUnavailable
+        | GetObjectError::StagingSourceError(StagingSourceError::NotFound) => LinkError::NotFound,
         GetObjectError::ConversionError(ConversionError::BucketKey(BucketKeyError::Locked(_)))
         | GetObjectError::PendingContent(_)
         | GetObjectError::Abe(AbeError::Pending | AbeError::Required) => LinkError::Locked,
@@ -922,6 +924,8 @@ mod tests {
             GetObjectError::NoSuchKey,
             GetObjectError::NoSuchVersion,
             GetObjectError::DeleteMarker,
+            GetObjectError::HistoricalReferenceUnavailable,
+            GetObjectError::StagingSourceError(StagingSourceError::NotFound),
         ] {
             assert_eq!(answer(gone), LinkError::NotFound);
         }
