@@ -908,8 +908,12 @@ the file. Add `--database sqlite` for a node with `ARUNA_DATABASE=sqlite`.
 ### Upgrading to a new pinned release
 
 Before the first beta no release promises to read the data of an earlier release. Before you
-upgrade a node whose data you cannot lose, restore its latest backup into a new folder on another
-host and start the new release on that copy, so a failure shows first there.
+upgrade a node whose data you cannot lose, restore its latest backup into a new folder with
+`aruna-doctor restore` of the new release. Then run its `aruna-doctor info` with `DATABASE_DIR` set to
+that folder and `SOCKET_ADDRESS` set to an address where no node answers, such as `127.0.0.1:9`, and
+compare the two storage layout numbers (see "Storage layout number"). The command ends with an error,
+since no node answers. Never start this copy beside the node: two copies of one node must not run at
+the same time.
 
 1. Check the release notes for any new or changed environment variables.
 2. Take a live backup:
