@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -425,11 +425,16 @@ impl ReleaseMembersOperation {
             upstream: upstream_of(&crate_json),
         };
         // The ids are of another kind when the bucket joined or left a distributed bucket since.
-        let pinned = view::pinned_files(&crate_json);
+        let pinned: BTreeSet<(&str, Ulid)> = graph(&crate_json)
+            .filter(|entity| entity["@type"] == "File")
+            .filter_map(|entity| {
+                let version = view::version_of(entity["@id"].as_str()?)?;
+                Some((entity["name"].as_str()?, version))
+            })
+            .collect();
         for (index, query) in config.queries.iter().enumerate() {
             let member = query.key.starts_with(&pointer.prefix)
-                && (pinned.iter())
-                    .any(|file| (&file.key, file.version_id) == (&query.key, query.version_id));
+                && pinned.contains(&(query.key.as_str(), query.version_id));
             if member {
                 self.output.answers[index].releases.push(release.clone());
             }
