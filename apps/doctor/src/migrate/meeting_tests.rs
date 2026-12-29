@@ -183,7 +183,8 @@ fn decides_packed_realm() {
     );
 }
 
-// The shared state keeps federation settings as a text, whose older layout lacks two fields.
+// The shared state keeps federation settings as a text, whose older layout lacks two fields. The
+// realm signs its description again, since the old signature does not cover them.
 #[tokio::test]
 async fn old_federation_stays() {
     for numbers in [[1, 2, 3], [7, 8, 9]] {
@@ -223,6 +224,7 @@ async fn old_federation_stays() {
             let settings = config.federation.expect("the settings are gone");
             assert_eq!(settings.description, "Production realm");
             assert_eq!(settings.accepted_realms, AcceptedRealms::Any);
+            assert_eq!(settings.validate(&config.realm_id), Ok(()));
         }
     }
 }
