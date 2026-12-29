@@ -433,6 +433,7 @@ impl ReconcileFolderOperation {
                 }
                 let current = base.unwrap_or_else(|| unsynced(local, self.input.now_ms));
                 let next = SyncBase {
+                    entry: self.kept_state(local, &current),
                     local: local.map(EntrySide::from_local),
                     remote: remote.map(EntrySide::from_remote),
                     ..settled(current.clone())
@@ -535,6 +536,17 @@ impl ReconcileFolderOperation {
                 .push((SYNC_BASE_KEYSPACE, base_key(folder_id, relative))),
         }
         Ok(())
+    }
+
+    /// What an entry reads as that nothing is done for. A folder that only downloads keeps an edited
+    /// or a new file to itself, so that one is not in sync with the realm.
+    fn kept_state(&self, local: Option<&Observed>, base: &SyncBase) -> EntryState {
+        let downloads = self.input.folder.mode == FolderMode::DownloadOnly;
+        match (local.filter(|_| downloads), &base.synced) {
+            (Some(_), None) => EntryState::LocalNew,
+            (Some(local), Some(synced)) if !synced.matches(local) => EntryState::LocalChanged,
+            _ => EntryState::InSync,
+        }
     }
 
     fn push_base(
@@ -1330,6 +1342,53 @@ pub(super) mod pure_tests {
             assert!(row.is_due(waits));
             let (pass, base) = operation(Some(local.clone()), None, None);
             assert_eq!(run_queued(pass, base, Some(queued)).uploads, uploads);
+        }
+    }
+
+    /// What a pass plans for a file whose upload the realm refused for good.
+    pub(crate) fn refused_plan() -> ReconcilePlan {
+        let local = observed("5-1-1-1");
+        let queued = failed_upload(&local, "Forbidden", false);
+        let (pass, base) = operation(Some(local), None, None);
+        run_queued(pass, base, Some(queued))
+    }
+
+    #[test]
+    fn local_change_named() {
+        // Nothing leaves a folder that only downloads, so an edited or a new file there never reads
+        // as in sync with the realm.
+        let synced = Ulid::from_bytes([3u8; 16]);
+        let remote = || Some(head(synced, false));
+        for (local, base, remote, entry) in [
+            (
+                "5-2-2-2",
+                Some(base("5-1-1-1", Some(synced))),
+                remote(),
+                EntryState::LocalChanged,
+            ),
+            ("5-2-2-2", None, None, EntryState::LocalNew),
+            (
+                "5-1-1-1",
+                Some(base("5-1-1-1", Some(synced))),
+                remote(),
+                EntryState::InSync,
+            ),
+        ] {
+            let (mut pass, _) = operation(None, None, None);
+            pass.input.folder.mode = FolderMode::DownloadOnly;
+            let mut local = observed(local);
+            local.blake3 = (entry == EntryState::InSync).then_some([9u8; 32]);
+            pass.record(
+                0,
+                "paper.txt",
+                SyncAction::Nothing,
+                Some(&local),
+                base,
+                remote.as_ref(),
+            )
+            .unwrap();
+            let row = SyncBase::from_bytes(&pass.writes[0].2).unwrap();
+            assert_eq!(row.entry, entry);
         }
     }
 
