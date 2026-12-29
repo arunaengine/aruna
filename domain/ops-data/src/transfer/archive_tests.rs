@@ -269,6 +269,27 @@ async fn denied_folder_row() {
 }
 
 #[tokio::test]
+async fn bucket_grant_archives() {
+    use aruna_core::structs::identity::auth::PathRestriction;
+    // A right on everything below the bucket packs the whole bucket; one on a folder does not.
+    let mut fixture = Fixture::new().await;
+    fixture.put("open/a", b"a").await;
+    for (below, packed) in [("**", 1), ("open/**", 0)] {
+        let (realm_id, group_id) = (fixture.realm_id, fixture.group_id);
+        let node_id = fixture.node_id;
+        fixture.auth.path_restrictions = Some(vec![PathRestriction {
+            pattern: object_permission_path(realm_id, group_id, node_id, BUCKET, below),
+            permission: Permission::READ,
+        }]);
+        let (files, report) = fixture.unzip(vec![folder("")]).await;
+        assert_eq!(
+            (files.len(), report.totals.denied),
+            (packed, 1 - packed as u64)
+        );
+    }
+}
+
+#[tokio::test]
 async fn versions_and_duplicates() {
     let fixture = Fixture::new().await;
     let old = fixture.put("a.csv", b"first").await;

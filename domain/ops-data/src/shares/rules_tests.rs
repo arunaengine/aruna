@@ -96,6 +96,10 @@ fn scope_confines_visit() {
     assert!(permission_pattern_matches(&pattern, &path("in [1]/a.txt")));
     assert!(!permission_pattern_matches(&pattern, &path("in 1/a.txt")));
     assert!(!permission_pattern_matches(&pattern, &path("other/a.txt")));
+    let slashed = link(folder("a\\b/"), ShareMode::Read);
+    let slashed = scope_pattern(&slashed, realm(), NodeScope::Node(node())).unwrap();
+    assert!(permission_pattern_matches(&slashed, &path("a\\b/c.txt")));
+    assert!(!permission_pattern_matches(&slashed, &path("ab/c.txt")));
     let context = visit_context(&share, realm(), pattern);
     assert_eq!(context.user_id, share.created_by);
     assert_eq!(context.session.unwrap().kind, SessionKind::Share);

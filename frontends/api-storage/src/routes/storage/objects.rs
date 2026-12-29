@@ -161,10 +161,12 @@ pub async fn list_objects(
     .await
     .map_err(ServerError::from)
     .map_err(hidden)?;
-    loaded
-        .enforce(&path, &Permission::READ)
-        .map_err(ServerError::from)
-        .map_err(hidden)?;
+    match query.prefix.as_deref().is_none_or(str::is_empty) {
+        true => loaded.enforce_root(),
+        false => loaded.enforce(&path, &Permission::READ),
+    }
+    .map_err(ServerError::from)
+    .map_err(hidden)?;
     aruna_core::telemetry::record_stage("permission", started.elapsed());
     let loaded = Arc::new(loaded);
     // A start key resumes like a cursor after that key, past the whole common prefix it names.

@@ -12,7 +12,7 @@ use aruna_core::structs::execution::notification_watch::{
     watch_resource_path,
 };
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::structs::storage::blob::{bucket_permission_path, object_permission_path};
+use aruna_core::structs::storage::blob::object_permission_path;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use ulid::Ulid;
 
@@ -262,15 +262,12 @@ fn sync_permission_path(
     {
         return None;
     }
-    if resource.key_prefix.is_empty() {
-        Some(bucket_permission_path(realm_id, group_id, node_id, bucket))
-    } else {
-        Some(object_permission_path(
-            realm_id,
-            group_id,
-            node_id,
-            bucket,
-            resource.key_prefix,
-        ))
-    }
+    // The path the watch on the bucket was created with, which a role on `bucket/**` covers.
+    Some(object_permission_path(
+        realm_id,
+        group_id,
+        node_id,
+        bucket,
+        resource.key_prefix,
+    ))
 }
