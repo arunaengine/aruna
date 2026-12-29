@@ -30,6 +30,7 @@ use aruna_core::structs::storage::transition::{EncryptionTransition, TransitionS
 use aruna_core::structs::storage::vfs::{CLOSE_TAG, PendingCloseRecord, VfsRecord};
 use aruna_core::structs::sync_relationship::SyncRelationship;
 use aruna_core::types::GroupId;
+use aruna_core::user::id::UserId;
 use aruna_core::user::validation::MERGED_INTO_ATTRIBUTE;
 use aruna_ops_data::s3::imports::cron::parse_schedule;
 use aruna_ops_work::plugins::replay::{REPLAY_ROW, ReplayRow};
@@ -267,13 +268,16 @@ fn strict_rules(state: &AdminDocumentState, realm: RealmId) -> Vec<(bool, String
         ),
         _ => ("the realm".to_string(), format!("/{realm}/admin/config")),
     };
-    let fails = |rule: &RequestPolicy| {
+    // Whoever changes the rules is signed in.
+    let signed_in = UserId::nil(realm).to_string();
+    let fails = |rule: &RequestPolicy, user: &str| {
         // A rule that cannot be read refuses every request, even if it is switched off.
         let Ok(set) = CompiledPolicySet::compile(std::slice::from_ref(rule)) else {
             return true;
         };
         ["read", "write"].iter().any(|permission| {
-            let request = PolicyRequest::basic(path.clone(), permission.to_string(), String::new());
+            let request =
+                PolicyRequest::basic(path.clone(), permission.to_string(), user.to_string());
             let trace = set.evaluate_traced(&request).trace;
             let mut details = trace.iter().filter_map(|entry| entry.detail.as_ref());
             details.any(|detail| detail.ends_with("No such overload"))
@@ -282,14 +286,15 @@ fn strict_rules(state: &AdminDocumentState, realm: RealmId) -> Vec<(bool, String
     let tried = rules.into_iter().flatten().filter_map(|rule| {
         let mut texts = rule.when.iter().chain([&rule.expression]);
         let is_strict = texts.any(|text| {
-            fails(&RequestPolicy {
+            let alone = RequestPolicy {
                 when: None,
                 expression: text.clone(),
                 ..rule.clone()
-            })
+            };
+            fails(&alone, "") || fails(&alone, &signed_in)
         });
         let name = format!("`{}` of {place}", rule.name);
-        is_strict.then(|| (fails(&rule), name))
+        is_strict.then(|| (fails(&rule, &signed_in), name))
     });
     tried.collect()
 }

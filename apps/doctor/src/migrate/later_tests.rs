@@ -510,6 +510,7 @@ fn named_syncs_told() {
 fn strict_rules_stop() {
     let write = "permission == 'write'";
     let upload = "operation == 's3.PutObject'";
+    let public = "body && body.public == true";
     let rules = [
         (None, "user == '' || anonymous", None),
         (Some("operation == 'rest'"), write, None),
@@ -531,6 +532,8 @@ fn strict_rules_stop() {
             write,
             Some((STRICT_RULES, true)),
         ),
+        (Some("!anonymous"), public, Some((STRICT_RULES, true))),
+        (Some("anonymous"), public, Some((DOUBTED_RULES, false))),
         (
             Some(upload),
             "!params['versionId']",
