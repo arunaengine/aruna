@@ -552,8 +552,9 @@ pub async fn bucket_search(
                 auth: auth.clone(),
                 bearer_token: bearer.clone(),
                 query: query.to_string(),
-                // The empty prefix also finds a bucket by READ on its files.
-                key: Some(String::new()),
+                // The empty prefix also finds a bucket by READ on its files. A visitor without an
+                // account and a search for databases never ask that, of no node.
+                key: (!params.database && !auth.user_id.is_nil()).then(String::new),
                 extras: None,
                 limit: params
                     .limit

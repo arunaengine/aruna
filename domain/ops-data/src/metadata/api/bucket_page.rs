@@ -137,10 +137,11 @@ pub(super) fn merge_pages(
     let mut hits: Vec<_> = (parts.iter())
         .flat_map(|(_, page)| page.hits.clone())
         .collect();
-    hits.sort_by(|left, right| {
+    let order = |left: &BucketSearchHit, right: &BucketSearchHit| {
         let node = |hit: &BucketSearchHit| *hit.node_id.as_bytes();
         (&left.bucket, node(left)).cmp(&(&right.bucket, node(right)))
-    });
+    };
+    hits.sort_by(order);
     // Members of one distributed bucket answer alike, so the first one stands for the set.
     let mut sets: std::collections::HashSet<_> = shown.iter().map(|set| set.set_id).collect();
     let mut page = Vec::with_capacity(limit);
@@ -172,6 +173,8 @@ pub(super) fn merge_pages(
         }
         given_hits.push(hit);
     }
+    // A member that replaced another one can belong behind a bucket of the same name.
+    page.sort_by(order);
     let nodes: Vec<NodeId> = parts
         .iter()
         .map(|(node, _)| *node)
@@ -343,22 +346,28 @@ mod tests {
             metadata,
             ..hit("refseq", node_id)
         };
-        let mut nodes = [node(1), node(2)];
+        let mut nodes = [node(1), node(2), node(3)];
         nodes.sort_by_key(|node_id| *node_id.as_bytes());
         let known = Some(BucketMetadata::default());
-        let parts = [(nodes[0], None), (nodes[1], known)].map(|(node_id, metadata)| {
+        // The node in between has a bucket of its own with the same name.
+        let found = [
+            member(nodes[0], None),
+            hit("refseq", nodes[1]),
+            member(nodes[2], known),
+        ];
+        let parts = found.map(|hit| {
             let page = BucketPage {
-                hits: vec![member(node_id, metadata)],
+                hits: vec![hit.clone()],
                 ..BucketPage::default()
             };
-            (node_id, page)
+            (hit.node_id, page)
         });
 
         let (hits, cursor) = merge_pages(parts.to_vec(), (&[], &[]), Default::default(), 10);
 
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].node_id, nodes[1]);
-        assert!(hits[0].metadata.is_some());
+        let shown: Vec<_> = hits.iter().map(|hit| hit.node_id).collect();
+        assert_eq!(shown, nodes[1..]);
+        assert!(hits[1].metadata.is_some());
         assert!(cursor.positions.iter().all(|entry| entry.done));
     }
 
