@@ -127,6 +127,11 @@ fn rejects_unmounted_content() {
             "/blobs".into(),
             true,
         ),
+        (
+            "CONTENT_DIR=/blobs\nCONTENT_DIR=/new",
+            "/blobs".into(),
+            true,
+        ),
     ] {
         std::fs::write(&sources.env_file, settings).unwrap();
         let location = BackendLocation {

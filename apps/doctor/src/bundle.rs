@@ -156,8 +156,14 @@ fn check_content(sources: &BundleSources, main: &Database) -> Result<(), BackupE
     if std::fs::read_dir(&sources.content_dir)?.next().is_some() {
         return Ok(());
     }
-    let vars = dotenvy::from_path_iter(&sources.env_file).map_err(std::io::Error::other)?;
-    let vars: HashMap<_, _> = vars.flatten().collect();
+    let mut vars = HashMap::new();
+    for (name, value) in (dotenvy::from_path_iter(&sources.env_file))
+        .map_err(std::io::Error::other)?
+        .flatten()
+    {
+        // The node keeps the first of a repeated setting.
+        vars.entry(name).or_insert(value);
+    }
     // The names of a setting, the present one first, as the node reads them.
     let set = |names: [&str; 2]| {
         let mut values = names.iter().filter_map(|name| vars.get(*name));
