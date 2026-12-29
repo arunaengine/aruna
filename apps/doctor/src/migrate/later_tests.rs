@@ -580,6 +580,42 @@ fn strict_rules_stop() {
     }
 }
 
+/// The old release skipped an empty entry of a schedule. This one never starts such an import.
+#[test]
+fn odd_schedules_told() {
+    let mut import = BackendImport {
+        import_id: Ulid::from_parts(5, 5),
+        group_id: GROUP,
+        backend_id: Ulid::from_parts(6, 6),
+        backend_prefix: "runs/".to_string(),
+        bucket: "reads".to_string(),
+        key_prefix: String::new(),
+        schedule: None,
+        created_by: user(),
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        updated_at: std::time::SystemTime::UNIX_EPOCH,
+        last_job: None,
+        last_started_ms: None,
+        write_backend_id: None,
+        write_prefix: None,
+        write_pattern: String::new(),
+    };
+    for number in [1, 7] {
+        let folder = OldFolder::new(named_kind(), number);
+        let old = folder.open();
+        for (schedule, expected) in [
+            (None, vec![]),
+            (Some("0 3,15 * * MON-FRI"), vec![]),
+            (Some("0 3,15, * * *"), vec![(ODD_SCHEDULES, false)]),
+        ] {
+            import.schedule = schedule.map(str::to_string);
+            let value = postcard::to_allocvec(&import).unwrap();
+            let name = names::BACKEND_IMPORT_KEYSPACE;
+            assert_eq!(told(&old, name, &import.key(), &value), expected);
+        }
+    }
+}
+
 /// The first row of the keyspace `name` on the packed node.
 fn first_row(folder: &OldFolder, name: &str) -> (Vec<u8>, Vec<u8>) {
     let rows = node_rows(&folder.from).into_iter();

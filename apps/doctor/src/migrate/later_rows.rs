@@ -25,11 +25,13 @@ use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::workflow_run::{CacheScope, RunState, WorkflowRunRecord};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::identity::user::User;
+use aruna_core::structs::storage::backend_import::BackendImport;
 use aruna_core::structs::storage::transition::{EncryptionTransition, TransitionState};
 use aruna_core::structs::storage::vfs::{CLOSE_TAG, PendingCloseRecord, VfsRecord};
 use aruna_core::structs::sync_relationship::SyncRelationship;
 use aruna_core::types::GroupId;
 use aruna_core::user::validation::MERGED_INTO_ATTRIBUTE;
+use aruna_ops_data::s3::imports::cron::parse_schedule;
 use aruna_ops_work::plugins::replay::{REPLAY_ROW, ReplayRow};
 use commonstorage::backup::BackupError;
 use ulid::Ulid;
@@ -71,6 +73,8 @@ pub(super) const OLD_RESULTS: &str = "saved results of workflow steps are left o
      they come from. Such steps run once more";
 pub(super) const NAMED_SYNCS: &str = "syncs name their source without a slash at its end. They take only the file or folder of exactly \
      that name now, and no other names that begin with it";
+pub(super) const ODD_SCHEDULES: &str = "imports of linked storage have a schedule that the new release cannot read. They do not start by \
+     themselves until somebody corrects it";
 pub(super) const LEFT_ROWS: &str = "rows about the old history or a stopped download are left out";
 
 /// The keyspaces whose rows the first steps delete or change after they told something.
@@ -102,7 +106,9 @@ pub(super) fn tell_row(
     let is_told = old.told_first.is_some() && FIRST_TOLD.contains(&name);
     let is_any_release = matches!(
         name,
-        names::RELATIONSHIP_OUT_KEYSPACE | names::DOCUMENT_STATE_KEYSPACE
+        names::RELATIONSHIP_OUT_KEYSPACE
+            | names::DOCUMENT_STATE_KEYSPACE
+            | names::BACKEND_IMPORT_KEYSPACE
     );
     if !is_any_release && (old.release != Release::Alpha232 || is_told) {
         return Ok(Vec::new());
@@ -122,6 +128,12 @@ pub(super) fn tell_row(
             let source = sync.source.key_prefix().unwrap_or_default();
             let is_open = !source.is_empty() && !source.ends_with('/');
             is_open.then(|| tells(NAMED_SYNCS, &sync.id))
+        }
+        (names::BACKEND_IMPORT_KEYSPACE, _) => {
+            let import: BackendImport = decode(value)?;
+            let is_odd = |schedule: String| parse_schedule(&schedule).is_err();
+            let is_odd = import.schedule.is_some_and(is_odd);
+            is_odd.then(|| tells(ODD_SCHEDULES, &import.import_id))
         }
         (names::WORKFLOW_RUN_KEYSPACE, _) => {
             type Head = (
