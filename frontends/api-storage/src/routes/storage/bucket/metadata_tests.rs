@@ -79,6 +79,9 @@ async fn expected_state_compared() {
     )
     .await;
     assert!(matches!(stale, Err(ServerError::Conflict(_))), "{stale:?}");
+    // What a read of an empty bucket answers can be sent back as it is.
+    let stale = put(&node, json!({"metadata": null, "expected": null})).await;
+    assert!(matches!(stale, Err(ServerError::Conflict(_))), "{stale:?}");
     assert!(stored(&node).await.unwrap().parser.is_some());
     put(
         &node,

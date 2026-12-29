@@ -26,7 +26,7 @@ use aruna_runner::driver::{drive, drive_retry};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::{Extension, Json};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use ulid::Ulid;
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
@@ -151,9 +151,21 @@ pub struct PutMetadataRequest {
     /// Required; `null` clears the metadata.
     #[serde(deserialize_with = "Option::deserialize")]
     pub metadata: Option<BucketMetadataBody>,
-    /// The metadata this change began from; a bucket without any has `{"database": false}`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The metadata this change began from, as a read answers it; `null` means a bucket without any.
+    #[serde(
+        default,
+        deserialize_with = "expected_body",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub expected: Option<BucketMetadataBody>,
+}
+
+/// Keeps an `expected` of `null` apart from a missing one, which asks for no comparison.
+fn expected_body<'de, D: Deserializer<'de>>(
+    source: D,
+) -> Result<Option<BucketMetadataBody>, D::Error> {
+    let body = Option::<BucketMetadataBody>::deserialize(source)?;
+    Ok(Some(body.unwrap_or_default()))
 }
 
 #[utoipa::path(
