@@ -10,7 +10,10 @@ use aruna_core::git::{
 };
 use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
-use aruna_core::repo_layout::{Layout, StoredFile, name_planned, name_stored, unstored_paths};
+use aruna_core::repo_layout::{
+    Layout, StoredFile, data_path, entity_path, git_copy, is_file, name_planned, name_stored,
+    unstored_paths,
+};
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::checksum::Hasher;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
@@ -275,17 +278,36 @@ impl StoreFilesOperation {
     }
 }
 
+/// The ids of the stored files among `changed`, with their paths in the repository.
+fn stale_ids(document: &Value, changed: &BTreeSet<String>) -> BTreeMap<String, String> {
+    let entities = document["@graph"].as_array().into_iter().flatten();
+    (entities.filter(|entity| is_file(entity)))
+        .filter_map(|entity| {
+            let id = entity["@id"]
+                .as_str()
+                .filter(|id| data_path(id).is_none())?;
+            let path = entity_path(entity).filter(|path| changed.contains(path))?;
+            Some((id.to_string(), path))
+        })
+        .collect()
+}
+
 impl Operation for StoreFilesOperation {
     type Output = StoredFiles;
     type Error = GitError;
 
     fn first(&mut self) -> FilesTurn {
+        let mut value: Value = serde_json::from_str(&self.jsonld).map_err(|_| GitError::Invalid)?;
         let target = self.target()?;
         if target.bucket.is_none() {
             let target = self.target.take().ok_or(IoError::Unfinished)?;
-            return Ok(Next::Done((target, None)));
+            // A stored file that changed is named as a new one again. Its old bytes are then not
+            // shown for the pushed ones, and a later push stores it.
+            let stale = stale_ids(&value, &target.changed);
+            git_copy(&mut value, &stale);
+            let graph = (!stale.is_empty()).then(|| value.to_string());
+            return Ok(Next::Done((target, graph)));
         }
-        let value: Value = serde_json::from_str(&self.jsonld).map_err(|_| GitError::Invalid)?;
         self.paths = unstored_paths(&value, &target.changed)
             .into_iter()
             .collect();

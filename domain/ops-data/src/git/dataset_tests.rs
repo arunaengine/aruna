@@ -141,6 +141,41 @@ fn bucketless_skips_files() {
     assert_eq!(store.first(), Ok(Next::Done((push_target(None), None))));
 }
 
+// A stored file that the push changed must not go on showing its old bytes, so it is named as a
+// new file, which a later push stores.
+#[test]
+fn bucketless_renames_changed() {
+    let mut graph = serde_json::json!({"@graph": [
+        {"@id": "./", "@type": "Dataset", "hasPart": [{"@id": "data/a.csv"}, {"@id": "data/b.csv"}]},
+        {"@id": "data/a.csv", "@type": "File"},
+        {"@id": "data/b.csv", "@type": "File"},
+    ]});
+    let stored = ["data/a.csv", "data/b.csv"].map(|path| {
+        let file = StoredFile {
+            hash: *blake3::hash(path.as_bytes()).as_bytes(),
+            location: ObjectLocation {
+                bucket: "lab".to_string(),
+                key: path.to_string(),
+            },
+            size: 1,
+        };
+        (path.to_string(), file)
+    });
+    name_stored(&mut graph, &BTreeMap::from(stored));
+    let before = graph["@graph"][2].clone();
+    let graph = graph.to_string();
+    let target = push_target(None);
+    let mut store = store_files(&git_node(), &dataset(), &merge(), target, &graph);
+    let Ok(Next::Done((_, Some(graph)))) = store.first() else {
+        panic!("the changed file is named again");
+    };
+    let graph: Value = serde_json::from_str(&graph).unwrap();
+    assert_eq!(graph["@graph"][1]["@id"], "data/a.csv");
+    assert!(graph["@graph"][1]["contentUrl"].is_null());
+    assert_eq!(graph["@graph"][0]["hasPart"][0]["@id"], "data/a.csv");
+    assert_eq!(graph["@graph"][2], before, "an unchanged file stays stored");
+}
+
 #[test]
 fn invalid_graph_refused() {
     let target = push_target(Some(bucket()));
