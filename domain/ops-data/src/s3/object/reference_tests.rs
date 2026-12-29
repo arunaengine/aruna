@@ -10,7 +10,8 @@ use aruna_core::effects::StorageEffect;
 use aruna_core::handle::Handle;
 use aruna_core::keyspaces::{
     BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE, PATHS_INDEX_KEYSPACE, PURGE_FENCE_KEYSPACE,
-    REPLICATION_OBLIGATION_KEYSPACE, SOURCE_INDEX_KEYSPACE, USAGE_STATS_KEYSPACE,
+    REPLICATION_OBLIGATION_KEYSPACE, SOURCE_INDEX_KEYSPACE, TABLE_BUCKET_KEYSPACE,
+    USAGE_STATS_KEYSPACE,
 };
 use aruna_core::node::vault::NodeVaultKey;
 use aruna_core::stream::BackendStream;
@@ -574,6 +575,33 @@ async fn reference_obeys_fence() {
 }
 
 #[tokio::test]
+async fn reference_spares_tables() {
+    // Nobody could delete a linked file from a table bucket again, so none is written there.
+    use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
+    let (_tempdir, context) = test_context();
+    let group_id = connector().group_id;
+    seed_bucket(&context, group_id).await;
+    assert_eq!(guarded(&context, group_id, None, None).await, Ok(()));
+    let table = TableBucket {
+        incarnation: 1,
+        created_at_ms: 0,
+        created_by: seeded_bucket(group_id).created_by,
+    };
+    let (key, row) = (bucket_key("bucket-a"), table.to_bytes().unwrap());
+    let storage = &context.storage_handle;
+    aruna_runner::testing::write_value(storage, TABLE_BUCKET_KEYSPACE, key, row).await;
+
+    let result = guarded(&context, group_id, None, None).await;
+
+    assert_eq!(
+        result,
+        Err(MaterializeReferenceError::Purge(
+            PurgeFenceError::TableBucket
+        ))
+    );
+}
+
+#[tokio::test]
 async fn reference_reuses_version() {
     let test_context = setup_driver_context().await;
     let context = &test_context.driver_context;
@@ -922,17 +950,18 @@ fn pure_write() -> WriteReferenceOperation {
     WriteReferenceOperation::new(write, SystemTime::UNIX_EPOCH, Ulid::from_bytes([5; 16]))
 }
 
-// The write reads the purge fence, then the bucket, in its transaction; a missing bucket
+// The write reads the bucket's fences, then the bucket, in its transaction; a missing bucket
 // is a conflict.
 #[test]
 fn missing_bucket_conflicts() {
     let mut operation = pure_write();
     assert_eq!(operation.transaction(), TransactionMode::Write);
-    let fence = read_row(PURGE_FENCE_KEYSPACE, fence_key("bucket-a"));
+    let fence = IoCall::Read(fence_rows("bucket-a"));
     assert_eq!(operation.first(), Ok(Next::Call(fence)));
     let bucket = read_row(S3_BUCKET_KEYSPACE, b"bucket-a".to_vec());
     let absent = || IoResult::Values(vec![None]);
-    assert_eq!(operation.next(absent()), Ok(Next::Call(bucket)));
+    let free = IoResult::Values(vec![None, None]);
+    assert_eq!(operation.next(free), Ok(Next::Call(bucket)));
     assert_conflict(operation.next(absent()).map(|_| ()));
 }
 

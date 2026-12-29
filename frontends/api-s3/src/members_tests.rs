@@ -11,6 +11,7 @@ use aruna_blob::blob::BlobHandler;
 use aruna_core::alpn::Alpn;
 use aruna_core::bucket_read::GetBucketOperation;
 use aruna_core::credential_encryption::{CredentialEncryptionKey, EncryptedS3Secret};
+use aruna_core::egress::EgressPolicy;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{BLOB_VERSIONS_KEYSPACE, DISTRIBUTION_KEYSPACE, NODE_INFO_KEYSPACE};
 use aruna_core::metrics::NodeMetrics;
@@ -311,7 +312,8 @@ async fn start(realm_id: RealmId, seed: u8) -> Started {
         multipart_bucket: Some("multipart".to_string()),
         timeouts: Default::default(),
     };
-    let blob = BlobHandler::new(backend, storage.clone(), net.clone())
+    let egress = EgressPolicy::loopback();
+    let blob = BlobHandler::with_egress(backend, storage.clone(), net.clone(), egress)
         .await
         .unwrap();
     let context = Arc::new(DriverContext {

@@ -14,7 +14,7 @@ use aruna_ops_data::distribution::routing::route_read;
 use aruna_ops_data::s3::object::list::{
     ListBucketInput, ListBucketOperation, ListContinuationToken,
 };
-use aruna_ops_identity::auth::request_authorization::rules_operation;
+use aruna_ops_identity::auth::request_authorization::BucketAccessOperation;
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::{Query, State};
@@ -135,11 +135,17 @@ pub async fn list_references(
         state.get_node_id(),
         &query.bucket,
     );
-    ensure_permission(&state, &auth, bucket_path.clone(), Permission::READ).await?;
-    // Denies and path restrictions below the bucket hide single keys from the page.
-    let rules = drive(rules_operation(&auth, &bucket_path), &state.get_ctx())
+    ensure_permission(&state, &auth, bucket_path, Permission::READ).await?;
+    // Denies, path restrictions and request rules below the bucket hide single keys.
+    let ids = (
+        state.get_realm_id(),
+        bucket_info.group_id,
+        state.get_node_id(),
+    );
+    let load = BucketAccessOperation::new(&auth, ids, &query.bucket);
+    let access = drive(load, &state.get_ctx())
         .await
-        .map_err(|error| ServerError::InternalError(error.into()))?;
+        .map_err(ServerError::from)?;
 
     let continuation_token = decode_reference_cursor(query.cursor.as_deref())?;
     let limit = query
@@ -174,12 +180,7 @@ pub async fn list_references(
     let entries = result
         .objects
         .into_iter()
-        .filter(|object| {
-            rules.allows(
-                &format!("{bucket_path}/{}", object.head.key),
-                &Permission::READ,
-            )
-        })
+        .filter(|object| access.allows(Some(&object.head.key), &Permission::READ))
         .map(|object| ReferenceListEntry {
             size: object
                 .location

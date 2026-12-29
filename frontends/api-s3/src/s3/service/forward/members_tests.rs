@@ -2379,3 +2379,296 @@ async fn replication_refused() {
     assert_eq!(several, [refused.clone(), refused.clone()]);
     assert_eq!(rule_errors(1, &[]).await, [None, refused]);
 }
+
+/// Seeds the ordinary bucket `name` of the members' group on node `on`.
+async fn plain_bucket(members: &Members, on: usize, name: &str) {
+    let (context, owner) = (&members.nodes[on].context, members.user.user_identity);
+    aruna_runner::testing::seed_bucket(context, name, members.group_id, owner, vec![]).await;
+}
+
+/// A request of the members' user on the ordinary bucket `name` of node `on`.
+async fn plain_request<T>(
+    members: &Members,
+    (on, name): (usize, &str),
+    method: Method,
+    input: T,
+) -> S3Request<T> {
+    let info = aruna_core::bucket_read::GetBucketOperation::new(name.to_string());
+    let info = aruna_runner::driver::drive(info, &members.nodes[on].context).await;
+    request(input, method, members.user_on(on), info.unwrap())
+}
+
+/// Puts `body` as `src` into the ordinary bucket `name` of node `on`.
+async fn plain_put(members: &Members, (on, name): (usize, &str), body: &[u8]) -> String {
+    let input = PutObjectInput {
+        bucket: name.to_string(),
+        key: "src".to_string(),
+        content_length: Some(body.len() as i64),
+        body: Some(StreamingBlob::from(bytes::Bytes::copy_from_slice(body))),
+        ..Default::default()
+    };
+    let put = plain_request(members, (on, name), Method::PUT, input).await;
+    let output = members.nodes[on].service.put_object(put).await.unwrap();
+    output.output.version_id.expect("a version id")
+}
+
+/// Links `at` in the ordinary bucket `work` of node `on` to `source`; returns its ETag.
+async fn link(members: &Members, on: usize, at: &str, source: Source<'_>) -> ETag {
+    let copy = s3s::dto::CopyObjectInput::builder()
+        .bucket("work".to_string())
+        .key(at.to_string())
+        .copy_source(copy_source(source))
+        .build()
+        .unwrap();
+    let mut copy = plain_request(members, (on, "work"), Method::PUT, copy).await;
+    copy.headers
+        .insert("x-aruna-copy-mode", "link".parse().unwrap());
+    members.nodes[on].service.copy_object(copy).await.unwrap();
+    let head = s3s::dto::HeadObjectInput {
+        bucket: "work".to_string(),
+        key: at.to_string(),
+        ..Default::default()
+    };
+    let head = plain_request(members, (on, "work"), Method::HEAD, head).await;
+    let output = members.nodes[on].service.head_object(head).await.unwrap();
+    output.output.e_tag.expect("the ETag of the link")
+}
+
+/// Reads the link `at` in `work` through node `on`.
+async fn follow(members: &Members, on: usize, at: &str) -> s3s::S3Result<Vec<u8>> {
+    let input = GetObjectInput {
+        bucket: "work".to_string(),
+        key: at.to_string(),
+        ..Default::default()
+    };
+    let get = plain_request(members, (on, "work"), Method::GET, input).await;
+    let output = members.nodes[on].service.get_object(get).await?;
+    Ok(body_of(output.output.body).await)
+}
+
+// A link answers with the bytes of its target, and as missing once that was deleted for good.
+#[tokio::test]
+async fn link_answers_target() {
+    let members = members(2, &["h"], 0).await;
+    plain_bucket(&members, 0, "work").await;
+    plain_bucket(&members, 0, "plain").await;
+    let version = plain_put(&members, (0, "plain"), b"doomed").await;
+    link(&members, 0, "gone", ("plain", "src", None)).await;
+    assert_eq!(follow(&members, 0, "gone").await.unwrap(), b"doomed");
+    let input = s3s::dto::DeleteObjectInput {
+        bucket: "plain".to_string(),
+        key: "src".to_string(),
+        version_id: Some(version),
+        ..Default::default()
+    };
+    let delete = plain_request(&members, (0, "plain"), Method::DELETE, input).await;
+    let node = &members.nodes[0];
+    node.service.delete_object(delete).await.unwrap();
+    let gone = follow(&members, 0, "gone").await.unwrap_err();
+    assert_eq!(*gone.code(), s3s::S3ErrorCode::NoSuchKey);
+}
+
+/// Copies bytes 2 to 5 of `source` through node 0 into a new upload of `key`, if its ETag is
+/// `tag`, and completes the upload.
+async fn copy_range(
+    members: &Members,
+    key: &str,
+    source: Source<'_>,
+    tag: Option<ETag>,
+) -> s3s::S3Result<()> {
+    use s3s::dto::{CompleteMultipartUploadInput, CompletedMultipartUpload, CompletedPart};
+    let (node, user) = (&members.nodes[0], members.user_on(0));
+    let upload_id = create_upload(members, 0, key).await;
+    let mut part = s3s::dto::UploadPartCopyInput::builder()
+        .bucket(BUCKET.to_string())
+        .key(key.to_string())
+        .copy_source(copy_source(source))
+        .copy_source_range(Some("bytes=2-5".to_string()))
+        .part_number(1)
+        .upload_id(upload_id.clone())
+        .build()
+        .unwrap();
+    part.copy_source_if_match = tag.map(ETagCondition::ETag);
+    let query = format!("partNumber=1&{}", upload_query(&upload_id));
+    let part = request(part, Method::PUT, user.clone(), node.bucket().await);
+    let part = node.service.upload_part_copy(at(part, key, &query)).await?;
+    let e_tag = part.output.copy_part_result.unwrap().e_tag;
+    let input = CompleteMultipartUploadInput {
+        bucket: BUCKET.to_string(),
+        key: key.to_string(),
+        upload_id: upload_id.clone(),
+        multipart_upload: Some(CompletedMultipartUpload {
+            parts: Some(vec![CompletedPart {
+                part_number: Some(1),
+                e_tag,
+                ..Default::default()
+            }]),
+        }),
+        ..Default::default()
+    };
+    let complete = request(input, Method::POST, user, node.bucket().await);
+    let complete = at(complete, key, &upload_query(&upload_id));
+    node.service.complete_multipart_upload(complete).await?;
+    Ok(())
+}
+
+// A copy in parts reads a link at its target, whether this member or another one writes the
+// part, and only for a caller who may read the target.
+#[tokio::test]
+async fn copies_linked_parts() {
+    let members = members(2, &["h"], 0).await;
+    for bucket in ["work", "plain", "sealed"] {
+        plain_bucket(&members, 0, bucket).await;
+    }
+    seal_bucket(&members, 0, "sealed").await;
+    plain_put(&members, (0, "plain"), b"0123456789").await;
+    plain_put(&members, (0, "sealed"), b"0123456789").await;
+    let tag = link(&members, 0, "open", ("plain", "src", None)).await;
+    link(&members, 0, "sealed", ("sealed", "src", None)).await;
+    hidden_link(&members, 0, "b/hidden").await;
+    for key in ["a/parts", "k/parts"] {
+        let open = ("work", "open", None);
+        let copied = copy_range(&members, key, open, Some(tag.clone())).await;
+        copied.unwrap();
+        assert_eq!(read(&members, 0, key).await.0, b"2345", "{key}");
+        let other = ETag::Strong("other".to_string());
+        let changed = copy_range(&members, key, open, Some(other)).await;
+        let changed = changed.unwrap_err();
+        assert_eq!(*changed.code(), s3s::S3ErrorCode::PreconditionFailed);
+        let hidden = copy_range(&members, key, (BUCKET, "b/hidden", None), None).await;
+        let hidden = hidden.unwrap_err();
+        assert_eq!(*hidden.code(), s3s::S3ErrorCode::AccessDenied, "{key}");
+        let sealed = copy_range(&members, key, ("work", "sealed", None), None).await;
+        assert!(downgrade_refused(sealed), "{key}");
+    }
+}
+
+/// Links `src` of the new ordinary bucket `outside` on node 0 to a file of a web server that
+/// names its date but no ETag; the answered switch takes the file away.
+async fn outside_file(members: &Members) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    use aruna_core::structs::execution::source_connector::SourceConnectorKind;
+    use aruna_ops_data::connectors::create_connector::{
+        SourceConnectorInput, SourceConnectorOperation,
+    };
+    use aruna_ops_data::s3::object::reference::{
+        MaterializeReferenceInput, MaterializeReferenceOperation,
+    };
+    use aruna_runner::driver::drive;
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let gone = std::sync::Arc::new(AtomicBool::new(false));
+    let taken = gone.clone();
+    let answer = move |headers: HeaderMap| {
+        let date = ("last-modified", "Thu, 01 Jan 2026 00:00:00 GMT");
+        let answer = match (taken.load(Ordering::SeqCst), headers.get("range")) {
+            (true, _) => http::StatusCode::NOT_FOUND.into_response(),
+            (false, None) => ([date], "0123456789").into_response(),
+            (false, Some(_)) => {
+                let range = ("content-range", "bytes 2-5/10");
+                let status = http::StatusCode::PARTIAL_CONTENT;
+                (status, [date, range], "2345").into_response()
+            }
+        };
+        async move { answer }
+    };
+    let app = axum::Router::new().route("/file.txt", axum::routing::get(answer));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let node = &members.nodes[0];
+    let input = SourceConnectorInput {
+        group_id: members.group_id,
+        created_by: members.user.user_identity,
+        name: "web".to_string(),
+        kind: SourceConnectorKind::Http,
+        public_config: std::collections::HashMap::from([("endpoint".to_string(), endpoint)]),
+        secret_config: Default::default(),
+    };
+    let connector = drive(SourceConnectorOperation::new(input), &node.context).await;
+    plain_bucket(members, 0, "outside").await;
+    let bucket = aruna_core::bucket_read::GetBucketOperation::new("outside".to_string());
+    let input = MaterializeReferenceInput {
+        job_id: None,
+        group_id: members.group_id,
+        user_id: members.user.user_identity,
+        realm_id: members.realm_id,
+        node_id: node.node_id(),
+        connector_id: connector.unwrap().connector.connector_id,
+        source_path: "file.txt".to_string(),
+        bucket: "outside".to_string(),
+        key: "src".to_string(),
+        expected_bucket: drive(bucket, &node.context).await.unwrap(),
+        inherited_policies: Vec::new(),
+        restrictions: None,
+        mirrors: Vec::new(),
+    };
+    let (now, fresh) = (std::time::SystemTime::now(), ulid::Ulid::generate());
+    let write = MaterializeReferenceOperation::new(input, now, fresh);
+    drive(write, &node.context).await.unwrap();
+    gone
+}
+
+// Nothing proves that a file of a web server stays the same between two parts, so a copy that
+// asks for one ETag is refused, as a GET of the link is. Without the condition it is copied.
+#[tokio::test]
+async fn unproven_parts_refused() {
+    let members = members(2, &["h"], 0).await;
+    plain_bucket(&members, 0, "work").await;
+    outside_file(&members).await;
+    let tag = link(&members, 0, "web", ("outside", "src", None)).await;
+    for key in ["a/parts", "k/parts"] {
+        let web = ("work", "web", None);
+        copy_range(&members, key, web, None).await.unwrap();
+        assert_eq!(read(&members, 0, key).await.0, b"2345", "{key}");
+        let refused = copy_range(&members, key, web, Some(tag.clone())).await;
+        let refused = refused.unwrap_err();
+        assert_eq!(*refused.code(), s3s::S3ErrorCode::PreconditionFailed);
+    }
+}
+
+// A link to a file that a web server no longer has answers as missing, like the file itself.
+#[tokio::test]
+async fn lost_source_missing() {
+    let members = members(2, &["h"], 0).await;
+    plain_bucket(&members, 0, "work").await;
+    let gone = outside_file(&members).await;
+    link(&members, 0, "web", ("outside", "src", None)).await;
+    assert_eq!(follow(&members, 0, "web").await.unwrap(), b"0123456789");
+    gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    let lost = follow(&members, 0, "web").await.unwrap_err();
+    assert_eq!(*lost.code(), s3s::S3ErrorCode::NoSuchKey);
+}
+
+// A link copied to another member's key keeps what a GET of the link shows: its own fields and
+// the recorded content type, never a field of the target that the link left out.
+#[tokio::test]
+async fn copy_shows_link() {
+    let members = members(2, &["h"], 0).await;
+    plain_bucket(&members, 0, "work").await;
+    plain_bucket(&members, 0, "plain").await;
+    let node = &members.nodes[0];
+    let input = PutObjectInput {
+        bucket: "plain".to_string(),
+        key: "src".to_string(),
+        content_length: Some(4),
+        content_type: Some("text/csv".to_string()),
+        metadata: Some([("internal".to_string(), "yes".to_string())].into()),
+        body: Some(StreamingBlob::from(bytes::Bytes::from_static(b"1,2\n"))),
+        ..Default::default()
+    };
+    let put = plain_request(&members, (0, "plain"), Method::PUT, input).await;
+    node.service.put_object(put).await.unwrap();
+    link(&members, 0, "table", ("plain", "src", None)).await;
+    let copy = s3s::dto::CopyObjectInput::builder()
+        .bucket(BUCKET.to_string())
+        .key("k/table".to_string())
+        .copy_source(copy_source(("work", "table", None)))
+        .build()
+        .unwrap();
+    let copy = request(copy, Method::PUT, members.user_on(0), node.bucket().await);
+    node.service.copy_object(copy).await.unwrap();
+    let (body, copied) = read(&members, 0, "k/table").await;
+    assert_eq!(body, b"1,2\n");
+    assert_eq!(copied.content_type.as_deref(), Some("text/csv"));
+    assert_eq!(copied.metadata.unwrap_or_default(), Default::default());
+}

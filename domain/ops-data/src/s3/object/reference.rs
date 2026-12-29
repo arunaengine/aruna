@@ -19,7 +19,7 @@ use crate::s3::object::head::{HeadMatch, match_head, match_location};
 use crate::s3::object::head_source::{
     HeadSourceError, HeadSourceInput, HeadSourceOperation, HeadSourceResult,
 };
-use crate::s3::purge_fence::{PurgeFenceError, check_fence_row, fence_key};
+use crate::s3::purge_fence::{PurgeFenceError, check_fences, fence_rows};
 use crate::s3::usage::{
     RowChange, UsageCounterUpdate, UsageUpdateError, schedule_snapshot_publish,
 };
@@ -30,8 +30,8 @@ use aruna_core::errors::{ConversionError, StorageError, StorageReadError};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE, PURGE_FENCE_KEYSPACE, ROOT_RECORD_KEYSPACE,
-    S3_BUCKET_KEYSPACE, SOURCE_INDEX_KEYSPACE,
+    BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE, ROOT_RECORD_KEYSPACE, S3_BUCKET_KEYSPACE,
+    SOURCE_INDEX_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::SourceEvent;
@@ -299,15 +299,15 @@ impl Operation for WriteReferenceOperation {
     type Error = MaterializeReferenceError;
 
     fn first(&mut self) -> WriteNext {
-        let fence = read_row(PURGE_FENCE_KEYSPACE, fence_key(&self.write.bucket));
-        Ok(Next::Call(fence))
+        Ok(Next::Call(IoCall::Read(fence_rows(&self.write.bucket))))
     }
 
     fn next(&mut self, result: IoResult) -> WriteNext {
         let (bucket, key) = (self.write.bucket.clone(), self.write.key.clone());
         match self.state {
             WriteState::Fence => {
-                check_fence_row(result.value()?.as_deref(), &bucket, &key)?;
+                let [purge, table] = values::<2>(result)?;
+                check_fences(purge.as_deref(), table.as_deref(), (&bucket, &key), None)?;
                 self.read(WriteState::Bucket, S3_BUCKET_KEYSPACE, bucket.into_bytes())
             }
             WriteState::Bucket => self.bucket_read(result.value()?),

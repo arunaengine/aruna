@@ -1958,6 +1958,70 @@ fn behind_member_refuses() {
     assert!(refuse_behind(false, false, Some(&info)).is_ok());
 }
 
+// A copy weighs the date a HEAD of the link shows, also when its target recorded none.
+#[tokio::test]
+async fn copy_dates_link() {
+    use aruna_ops_data::s3::object::get::LinkedVersion;
+    use aruna_ops_data::transfer::copy::CopySourceConditions;
+    let (_storage_dir, service, user_access, group_id) = subpath_node().await;
+    grant_group_owner(&service, &user_access, group_id).await;
+    let target = aruna_core::structs::storage::link::LinkTarget {
+        arn: aruna_core::structs::storage::replication::VersionedObjectArn {
+            realm_id: service.realm_id,
+            node_id: service.node_id,
+            bucket: "study".to_string(),
+            key: "imaging/scan-a".to_string(),
+            version: Ulid::from_parts(3, 3),
+        },
+        group_id,
+    };
+    let after = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+    let linked = LinkedVersion {
+        version_id: Ulid::from_parts(4, 4),
+        source: target.binding(),
+        recorded: SourceMetadata {
+            last_modified: None,
+            ..source_metadata(4, "v1")
+        },
+        last_refresh: after(60),
+        metadata: HashMap::new(),
+        source_policies: Vec::new(),
+    };
+    let head = service.link_fields(&linked).last_modified;
+    assert_eq!(head, Some(after(60).into()));
+    let auth = AuthContext {
+        user_id: user_access.user_identity,
+        realm_id: service.realm_id,
+        path_restrictions: None,
+        session: None,
+    };
+    for (since, copied) in [(30, true), (90, false)] {
+        let conditions = CopySourceConditions {
+            if_modified_since: Some(after(since)),
+            ..Default::default()
+        };
+        let reader = (&user_access, &auth);
+        let answer = service.copy_target(reader, "study", &linked, &conditions);
+        assert_eq!(answer.await.is_ok(), copied, "since {since}");
+    }
+}
+
+// A link into a locked bucket answers as a read of the file itself does.
+#[test]
+fn locked_link_named() {
+    use aruna_core::errors::ConversionError;
+    use aruna_core::structs::storage::encryption::BucketKeyError;
+    use aruna_ops_data::s3::object::get::GetObjectError;
+    use aruna_ops_data::s3::object::link::LinkError;
+    let locked = BucketKeyError::Locked(Ulid::from_parts(4, 4));
+    let direct = GetObjectError::ConversionError(ConversionError::BucketKey(locked));
+    let direct = crate::s3::error::IntoS3Error::into_s3_error(direct);
+    let linked = super::link::link_error(LinkError::Locked);
+    assert_eq!(linked.code(), direct.code());
+    assert_eq!(linked.status_code(), direct.status_code());
+    assert_eq!(linked.headers(), direct.headers());
+}
+
 #[tokio::test]
 async fn link_copy_asks() {
     // A copied link answers the ETag it records, which names the version of its target.

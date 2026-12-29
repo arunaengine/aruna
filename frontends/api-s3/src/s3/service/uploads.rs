@@ -41,10 +41,13 @@ use aruna_ops_data::s3::multipart::create::{CreateMultipartInput, CreateMultipar
 use aruna_ops_data::s3::multipart::part_upload::UploadPartOperation;
 use aruna_ops_data::s3::multipart::parts::ListPartsOperation;
 use aruna_ops_data::s3::multipart::uploads::{ListUploadsInput, ListUploadsOperation};
+use aruna_ops_data::s3::object::get::GetObjectError;
 use aruna_ops_data::s3::object::member::read::{MemberPayload, MemberRequest};
 use aruna_ops_data::s3::object::member::write::CopyPath;
 use aruna_ops_data::transfer::part_copy::PartCopyInput as UploadPartCopyData;
-use aruna_ops_data::transfer::part_copy::{KeepPoliciesOperation, PartCopyOperation};
+use aruna_ops_data::transfer::part_copy::{
+    KeepPoliciesOperation, PartCopyError, PartCopyOperation,
+};
 use aruna_ops_identity::groups::routing::{BucketRules, SnapshotOperation};
 use aruna_ops_identity::placement::policy::gate::GateOperation;
 use aruna_runner::driver::{drive, drive_until, node_routing};
@@ -483,29 +486,39 @@ pub(super) async fn upload_part_copy(
     let upload_id = adapter
         .upload_id(dest_info.as_ref(), &req.input.key, &req.input.upload_id)
         .await?;
-    let result = drive(
-        PartCopyOperation::new(
-            UploadPartCopyData {
-                source_bucket: source_bucket.clone(),
-                source_key: source_key.clone(),
-                source_version_id,
-                source_group_id: source_bucket_info.group_id,
-                dest_bucket: req.input.bucket,
-                dest_key: req.input.key,
-                upload_id,
-                part_number,
-                range,
-                user_id: user_access.user_identity,
-                node_id: adapter.node_id,
-                conditions,
-                source_auth_context,
-            },
-            token,
-        ),
-        &adapter.state,
-    )
-    .await
-    .map_err(IntoS3Error::into_s3_error)?;
+    let mut copy = UploadPartCopyData {
+        source_bucket: source_bucket.clone(),
+        source_key: source_key.clone(),
+        source_version_id,
+        source_group_id: source_bucket_info.group_id,
+        dest_bucket: req.input.bucket,
+        dest_key: req.input.key,
+        upload_id,
+        part_number,
+        range,
+        user_id: user_access.user_identity,
+        node_id: adapter.node_id,
+        conditions,
+        source_auth_context,
+    };
+    let part = PartCopyOperation::new(copy.clone(), token.clone());
+    let mut result = drive(part, &adapter.state).await;
+    if let Err(PartCopyError::Get(GetObjectError::Link(linked))) = &result {
+        let reader = (&user_access, &copy.source_auth_context);
+        let followed = adapter.copy_target(reader, &source_bucket, linked, &copy.conditions);
+        let ((target, auth), version) = (followed.await?, linked.version_id);
+        (copy.source_bucket, copy.source_key) = (target.arn.bucket, target.arn.key);
+        copy.source_version_id = Some(target.arn.version);
+        (copy.source_group_id, copy.source_auth_context) = (target.group_id, auth);
+        let named = copy.conditions.if_match.is_some_and(|tag| tag != "*");
+        copy.conditions = Default::default();
+        let part = PartCopyOperation::new(copy, token).require_bound(named);
+        result = drive(part, &adapter.state).await;
+        if let Ok(part) = &mut result {
+            part.source_version_id = Some(version);
+        }
+    }
+    let result = result.map_err(IntoS3Error::into_s3_error)?;
 
     adapter
         .record_touch(&user_access.access_key, &source_bucket, &source_key, "read")

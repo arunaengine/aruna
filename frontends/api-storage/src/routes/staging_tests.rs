@@ -21,6 +21,7 @@ use aruna_core::keyspaces::{
     AUTH_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
     GROUP_KEYSPACE, REPLICATION_OBLIGATION_KEYSPACE, S3_BUCKET_KEYSPACE,
 };
+use aruna_core::request_policy::{PolicyKind, RequestPolicy};
 use aruna_core::structs::execution::job::identity::JobState;
 use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::source_access::{SourceEntry, SourceEntryKind, SourceMetadata};
@@ -143,6 +144,51 @@ async fn references_hide_denied() {
     let keys: Vec<&str> = page
         .entries
         .iter()
+        .map(|entry| entry.key.as_str())
+        .collect();
+    assert_eq!(keys, ["data/a-materialized", "data/c-native"]);
+}
+
+#[tokio::test]
+async fn references_hide_ruled() {
+    // A request rule of the group hides a name here as in every other listing.
+    let test = setup_state().await;
+    seed_reference_objects(&test).await;
+    let (realm_id, node_id) = (test.state.get_realm_id(), test.state.get_node_id());
+    let user_id = test.auth_bucket_read.user_id;
+    let bucket = bucket_permission_path(realm_id, test.bucket_group_id, node_id, &test.bucket);
+    let mut document =
+        GroupAuthorizationDocument::default_group_doc(user_id, realm_id, test.bucket_group_id);
+    document.policies.push(RequestPolicy {
+        policy_id: Ulid::from_bytes([7; 16]),
+        name: "hidden-name".to_string(),
+        kind: PolicyKind::Deny,
+        when: None,
+        expression: format!("path == '{bucket}/data/b-external'"),
+        enabled: true,
+    });
+    let actor = Actor {
+        node_id,
+        user_id,
+        realm_id,
+    };
+    let key = test.bucket_group_id.to_bytes().into();
+    let value = document.to_bytes(&actor).unwrap().into();
+    write_doc(&test.state.get_ctx(), AUTH_KEYSPACE, key, value).await;
+
+    let (_, Json(page)) = list_references(
+        State(test.state.clone()),
+        RealmAuth(test.auth_bucket_read.clone()),
+        Query(ReferenceListQuery {
+            bucket: test.bucket.clone(),
+            prefix: Some("data/".to_string()),
+            limit: Some(10),
+            cursor: None,
+        }),
+    )
+    .await
+    .unwrap();
+    let keys: Vec<&str> = (page.entries.iter())
         .map(|entry| entry.key.as_str())
         .collect();
     assert_eq!(keys, ["data/a-materialized", "data/c-native"]);

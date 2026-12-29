@@ -844,11 +844,18 @@ impl MigrateVersionOperation {
         self.call(MigrateState::WriteBlob, effect.into())
     }
 
-    /// A rename keeps one attempt id per old file, apart from the old file's own id, so a
-    /// retry stores the same intents and names the same copy.
+    /// A rename keeps one attempt id per old file and new name, so a retry stores the same
+    /// intents and names the same copy, and a file renamed twice never gets its first id again.
     fn attempt(&mut self) -> Ulid {
         match (self.renaming, self.old.as_ref(), self.plain_path.as_ref()) {
-            (true, Some(old), _) => Ulid::from(u128::from(old.ulid) ^ 1),
+            (true, Some(old), _) => {
+                let path = self.plain.as_ref().map_or("", |plain| plain.path.as_str());
+                let name = [&old.ulid.to_bytes()[..], path.as_bytes()].concat();
+                let digest = blake3::hash(&name);
+                let random = digest.as_bytes()[..10].iter();
+                let random = random.fold(0, |id, byte| (id << 8) | u128::from(*byte));
+                Ulid::from_parts(old.ulid.timestamp_ms(), random)
+            }
             (_, _, Some(path)) => path.ulid,
             _ => self.ids.mint(self.now_ms),
         }
@@ -1203,7 +1210,11 @@ impl MigrateVersionOperation {
     }
 
     fn read_target(&mut self) -> Turn {
-        let key = self.target_key()?;
+        // A renamed file never gives way to an ordinary copy of the same content.
+        let key = match self.new.as_ref().filter(|_| self.renaming) {
+            Some(new) => new.location_key()?,
+            None => self.target_key()?,
+        };
         let claim = (self.adopt_claim.clone()).map(|claim| (DELETE_CLAIM_KEYSPACE, claim));
         let target = (BLOB_LOCATIONS_KEYSPACE, key.to_bytes().into());
         let reads = std::iter::once(target)

@@ -18,6 +18,7 @@ use aruna_ops_data::s3::object::link::{
 };
 use aruna_ops_data::s3::object::versions::{ListVersionsInput, ListVersionsOperation};
 use aruna_ops_data::s3::object::visible::SCAN_BUDGET;
+use aruna_ops_data::transfer::copy::{CopySourceConditions, evaluate_source_conditions};
 use aruna_runner::driver::drive;
 use aruna_runner::position::seal_cursor;
 use s3s::dto::{ETag, ETagCondition, GetObjectOutput, StreamingBlob};
@@ -28,12 +29,13 @@ use super::ArunaS3Service;
 use super::object::object_range_request;
 use super::reads::ReadConditions;
 use super::response::{ApplyKept, ObjectResponseFields};
-use crate::s3::error::IntoS3Error;
+use crate::s3::error::{IntoS3Error, bucket_locked_error};
 
 pub(in crate::s3::service) fn link_error(error: LinkError) -> s3s::S3Error {
     match error {
         LinkError::Denied => s3_error!(AccessDenied, "The link target may not be read"),
         LinkError::NotFound => s3_error!(NoSuchKey, "The link target does not exist."),
+        LinkError::Locked => bucket_locked_error(),
         LinkError::PreconditionFailed => {
             s3_error!(PreconditionFailed, "The ETag does not match")
         }
@@ -183,6 +185,35 @@ impl ArunaS3Service {
 }
 
 impl ArunaS3Service {
+    /// What a copy of `linked` reads, once its caller passed the check a GET of the link makes: a
+    /// file on this node. The conditions hold against what the link recorded, as its HEAD shows.
+    pub(super) async fn copy_target(
+        &self,
+        (access, auth): (&UserAccess, &AuthContext),
+        bucket: &str,
+        linked: &LinkedVersion,
+        conditions: &CopySourceConditions,
+    ) -> S3Result<(LinkTarget, AuthContext)> {
+        let target = LinkTarget::of(&linked.source, self.realm_id)
+            .ok_or_else(|| s3_error!(InternalError, "The link record is malformed"))?;
+        // A read from another node names neither its placement rules nor its encryption.
+        if target.arn.node_id != self.node_id || !linked.source_policies.is_empty() {
+            return Err(s3_error!(
+                NotImplemented,
+                "This copy does not follow the link"
+            ));
+        }
+        let caller = self.link_caller(access, bucket, Some(auth)).await;
+        let extras = caller.extras(READ_OPERATION);
+        let check = AuthorizeTargetOperation::new(&caller.auth, &target, extras);
+        drive(check, &self.state).await.map_err(link_error)?;
+        let etag = linked.recorded.etag.as_deref();
+        let modified = (linked.recorded.last_modified).or(Some(linked.last_refresh));
+        evaluate_source_conditions(conditions, etag, modified, true)
+            .map_err(IntoS3Error::into_s3_error)?;
+        Ok((target, caller.auth))
+    }
+
     /// CopyObject with the link mode: a link at the destination to the source's exact version,
     /// on this node or on the node `x-aruna-copy-source-node` names.
     pub(super) async fn copy_link(

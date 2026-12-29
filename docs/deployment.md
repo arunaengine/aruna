@@ -1251,9 +1251,10 @@ Open writes stream into `ARUNA_VFS_STAGE_DIR` (`<DATABASE_DIR>/vfs-stage`, bound
 `ARUNA_VFS_NODE_STAGE_BYTES` defaulting to 4 GiB and `ARUNA_VFS_GROUP_STAGE_BYTES` defaulting to 1
 GiB) and publish as normal object versions once the last writer closes the file. Keep
 `ARUNA_VFS_STAGE_DIR` on persistent local disk rather than `tmpfs`: if publishing fails because of a
-full group quota or a permission change while open, the node keeps the staged checkpoint for
-`ARUNA_VFS_STAGE_RETENTION_SECS` (default 7 days; stale tombstones
-`ARUNA_VFS_TOMBSTONE_RETENTION_SECS`, default 24 hours) and retries in the background.
+full group quota, the node retries in the background. After a permission change while open it does
+not retry: it keeps the staged checkpoint for `ARUNA_VFS_STAGE_RETENTION_SECS` (default 7 days; stale
+tombstones `ARUNA_VFS_TOMBSTONE_RETENTION_SECS`, default 24 hours), and a bucket admin can publish it
+with `POST /api/v1/data/buckets/{bucket}/nfs/stages/{stage_id}/publish`.
 
 Permissions are checked live against the S3 key, user account, group roles, and bucket lock state, so
 revoking an S3 key or locking a `vault_locked` bucket cuts off active mounts immediately.

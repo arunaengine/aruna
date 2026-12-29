@@ -213,6 +213,13 @@ impl From<MaterializeReferenceError> for ServerError {
             // A policy error names the ids it conflicts on, which a client must
             // never learn: the refusal is reported without them.
             MaterializeReferenceError::Policy(_) => ServerError::Forbidden,
+            MaterializeReferenceError::Purge(error @ PurgeFenceError::TableBucket) => {
+                ServerError::Refused(
+                    http::StatusCode::CONFLICT,
+                    "table_bucket",
+                    error.to_string(),
+                )
+            }
             MaterializeReferenceError::Purge(_) => ServerError::ServiceUnavailable,
             MaterializeReferenceError::Distribution(error) => ServerError::from(error),
             MaterializeReferenceError::PreconditionFailed => {
@@ -551,6 +558,22 @@ pub fn foreign_policy() -> ServerError {
 mod tests {
     use super::*;
     use aruna_ops_data::distribution::guard::GuardError;
+
+    // A link into a table bucket is refused with the code of the other routes.
+    #[test]
+    fn names_table_bucket() {
+        let refused = MaterializeReferenceError::Purge(PurgeFenceError::TableBucket);
+        let answer = ServerError::from(refused);
+        assert!(
+            matches!(
+                answer,
+                ServerError::Refused(http::StatusCode::CONFLICT, "table_bucket", _)
+            ),
+            "{answer:?}"
+        );
+        let suspended = MaterializeReferenceError::Purge(PurgeFenceError::Suspended);
+        assert_eq!(ServerError::from(suspended).status_code(), 503);
+    }
 
     // A full quota is not a changed file: portals answer a 409 here with "reopen and choose again".
     #[test]

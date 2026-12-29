@@ -12,12 +12,17 @@ use super::super::{VfsError, head_key, state_key, vfs_call};
 use super::*;
 use crate::s3::object::put::{PutObjectConfig, PutObjectInput, PutObjectResult};
 use aruna_core::calls::{ChildOutcome, Next};
-use aruna_core::events::{BlobEvent, Event};
+use aruna_core::effects::{BlobEffect, Effect, StorageEffect};
+use aruna_core::errors::BlobError;
+use aruna_core::events::{BlobEvent, Event, StorageEvent};
 use aruna_core::operation::Operation;
 use aruna_core::stream::BackendStream;
+use aruna_core::structs::storage::backend_import::{BackendImport, PLAIN_PATTERN};
 use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
 use aruna_core::structs::storage::format::StoredFormat;
-use aruna_core::structs::storage::routing::RoutingSnapshot;
+use aruna_core::structs::storage::routing::{
+    BackendCatalog, GroupRoutingInputs, RoutingSnapshot, RoutingTarget,
+};
 use aruna_core::structs::storage::vfs::{
     NfsStageRecord, StageDisposition, StageOwner, StageScope, VfsRecord, encode_handle_id,
     encode_token,
@@ -604,6 +609,131 @@ fn denied_marker_skipped() {
     assert!(matches!(turn, Ok(Next::Call(IoCall::Read(ref reads))) if reads.len() == 1));
     let turn = operation.next(IoResult::Values(vec![Some(head(1, Some(3)))]));
     assert!(matches!(turn, Ok(Next::Call(IoCall::Read(ref reads))) if reads.len() > 1));
+}
+
+/// An empty write of `key`, whose bucket stores its files as they are at a provider.
+fn linked(key: &str) -> PutObjectConfig {
+    let rule = BackendImport {
+        import_id: id(50),
+        group_id: id(3),
+        backend_id: id(51),
+        backend_prefix: "in/".to_string(),
+        bucket: "bucket".to_string(),
+        key_prefix: String::new(),
+        schedule: None,
+        created_by: user(),
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        updated_at: std::time::SystemTime::UNIX_EPOCH,
+        last_job: None,
+        last_started_ms: None,
+        write_backend_id: Some(id(52)),
+        write_prefix: Some("raw/".to_string()),
+        write_pattern: PLAIN_PATTERN.to_string(),
+    };
+    let inputs = GroupRoutingInputs {
+        default_target: Some(RoutingTarget::Backend(BackendRef::Group(id(52)))),
+        backend_ids: [id(51), id(52)].into(),
+        imports: vec![rule],
+        ..GroupRoutingInputs::default()
+    };
+    let mut put = prepared(key);
+    put.request.body = Some(BackendStream::empty());
+    put.routing = RoutingSnapshot::new(id(3), BackendCatalog::new("default"));
+    put.routing = put.routing.with_group_inputs(inputs);
+    put
+}
+
+/// The first effect on a backend that a child asks for, while every row it reads is absent.
+fn first_blob(turn: Result<Next<()>, VfsError>) -> BlobEffect {
+    let Ok(Next::Call(IoCall::Child(mut child))) = turn else {
+        panic!("expected a child, got {turn:?}");
+    };
+    let mut effects = child.start();
+    loop {
+        match effects.pop() {
+            Some(Effect::Storage(StorageEffect::BatchRead { reads, .. })) => {
+                let values = reads.into_iter().map(|(_, key)| (key, None)).collect();
+                let event = StorageEvent::BatchReadResult { values };
+                effects = child.step(Event::Storage(event));
+            }
+            Some(Effect::Blob(effect)) => return *effect,
+            other => panic!("expected a backend effect, got {other:?}"),
+        }
+    }
+}
+
+/// A move out of a linked folder, whose old parent has the head `parent`, up to its write.
+fn left_folder(parent: Option<Value>) -> (VfsRenameOperation, Result<Next<()>, VfsError>) {
+    let mut operation = admitted(HandleKind::File).with_destination_put(linked("q/b"));
+    operation.marker = Some(linked("p/"));
+    let turn = reread(&mut operation, parent);
+    (operation, turn)
+}
+
+/// Answers the rows of a move with `parent` as the head of the old folder's marker.
+fn reread(operation: &mut VfsRenameOperation, parent: Option<Value>) -> Result<Next<()>, VfsError> {
+    let mut read = rows(HandleKind::File);
+    read.push(parent);
+    operation.next(IoResult::Values(read)).unwrap();
+    operation.next(staged_none())
+}
+
+fn plain_path(effect: BlobEffect) -> String {
+    match effect {
+        BlobEffect::WritePlain { plain, .. } => plain.path,
+        BlobEffect::StatPlain { path, .. } => path,
+        other => panic!("expected a linked file, got {other:?}"),
+    }
+}
+
+#[test]
+fn linked_marker_first() {
+    // The marker of a linked folder is an ordinary linked file, written before the move.
+    let (mut operation, turn) = left_folder(None);
+    assert_eq!(plain_path(first_blob(turn)), "raw/p/");
+    let turn = operation.next(put_done(Ok(stored())));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))), "{turn:?}");
+    // The move then finds the marker and commits without one of its own.
+    let turn = reread(&mut operation, Some(head(6, Some(7))));
+    assert_eq!(operation.marker, None);
+    assert_eq!(plain_path(first_blob(turn)), "raw/q/b");
+    // A folder that has its marker already gets no other file.
+    let (operation, turn) = left_folder(Some(head(6, Some(7))));
+    assert_eq!(operation.marker, None);
+    assert_eq!(plain_path(first_blob(turn)), "raw/q/b");
+}
+
+#[test]
+fn marker_precedes_copy() {
+    // The marker of a linked folder is written before any byte of the file is copied, and the
+    // folder is looked at again after the copy.
+    let mut operation = admitted(HandleKind::File).with_destination_put(sized("q/b"));
+    operation.marker = Some(linked("p/"));
+    let turn = reread(&mut operation, None);
+    assert_eq!(plain_path(first_blob(turn)), "raw/p/");
+    operation.next(put_done(Ok(stored()))).unwrap();
+    let turn = reread(&mut operation, Some(head(6, Some(7))));
+    assert_eq!(asked(&turn), VfsEffect::ReleasePermit { permit_id: id(9) });
+    let turn = operation.next(vfs(VfsEvent::Done));
+    let turn = store_bytes(turn, |result| operation.next(result));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))), "{turn:?}");
+    operation.next(granted()).unwrap();
+    let turn = permit_taken(&mut operation);
+    shared(&mut operation, turn);
+    // Somebody deleted the marker during the copy, so the folder gets it again.
+    let turn = reread(&mut operation, None);
+    assert_eq!(plain_path(first_blob(turn)), "raw/p/");
+}
+
+#[test]
+fn failed_marker_stays() {
+    // Without its marker the folder keeps the file: no move was asked for.
+    let (mut operation, _) = left_folder(None);
+    let full = PutObjectError::BlobWriteFailed(BlobError::WriteError("refused".to_string()));
+    let turn = operation.next(put_done(Err(full)));
+    assert!(matches!(turn, Err(VfsError::Storage(_))), "{turn:?}");
+    let release = vfs_call(VfsEffect::ReleasePermit { permit_id: id(9) });
+    assert_eq!(operation.abort(), vec![release]);
 }
 
 #[test]

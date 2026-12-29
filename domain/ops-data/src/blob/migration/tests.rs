@@ -2165,6 +2165,67 @@ mod moving {
         );
     }
 
+    #[test]
+    fn rename_ignores_copy() {
+        // An ordinary copy of the same content on the storage does not stand in for the new
+        // file, which would then belong to no version.
+        let (version, old) = prefixed();
+        let (mut operation, plain) = renaming(&version, &old, (Some(b"v1"), Some("e1")));
+        operation.next(plain_written(&plain)).unwrap();
+        enter_publish(&mut operation).unwrap();
+        published(&mut operation, Some(rule()));
+        let effects = operation.next(read_result(Some(version.to_bytes().unwrap())));
+        let Ok(Next::Call(IoCall::Read(reads))) = &effects else {
+            panic!("expected the target read, got {effects:?}")
+        };
+        let ordinary = on_storage(location(false));
+        let key = Key::from(ordinary.location_key().unwrap().to_bytes());
+        let found = (reads[0].1 == key).then(|| ordinary.to_bytes().unwrap());
+        let effects = answer_target(&mut operation, effects, found);
+        let writes = batch(&effects);
+        let find = |space: &str| writes.iter().find(|(found, ..)| *found == space);
+        let moved = find(BLOB_VERSIONS_KEYSPACE).unwrap();
+        let moved = BlobVersion::from_bytes(&moved.2).unwrap();
+        let encoding = EncodingClass::Plain {
+            location: plain.ulid,
+        };
+        assert_eq!(moved.location_key().unwrap().encoding, encoding);
+        let row = find(BLOB_LOCATIONS_KEYSPACE).expect("the row of the new file");
+        let stored = BackendLocation::from_bytes(&row.2).unwrap();
+        assert_eq!(stored.backend_path, plain.path);
+    }
+
+    #[test]
+    fn repeated_rename_kept() {
+        // The second rename of a file never takes the row of its first place, which stays while
+        // the provider keeps that file.
+        let (mut version, first) = prefixed();
+        let (_, once) = renaming(&version, &first, (Some(b"v1"), Some("e1")));
+        let (_, again) = renaming(&version, &first, (Some(b"v1"), Some("e1")));
+        assert_eq!(once.ulid, again.ulid, "a retry names the same copy");
+        let mut second = first.clone();
+        second.ulid = once.ulid;
+        second.format.layout = StoredLayout::Plain(once.ulid);
+        if let BlobVersionState::Materialized { encoding, .. } = &mut version.state {
+            *encoding = second.format.encoding();
+        }
+        let (mut operation, plain) = renaming(&version, &second, (Some(b"v1"), Some("e1")));
+        operation.next(plain_written(&plain)).unwrap();
+        enter_publish(&mut operation).unwrap();
+        published(&mut operation, Some(rule()));
+        let effects = operation.next(read_result(Some(version.to_bytes().unwrap())));
+        let Ok(Next::Call(IoCall::Read(reads))) = &effects else {
+            panic!("expected the target read, got {effects:?}")
+        };
+        let key = Key::from(first.location_key().unwrap().to_bytes());
+        let found = (reads[0].1 == key).then(|| first.to_bytes().unwrap());
+        let effects = answer_target(&mut operation, effects, found);
+        let row = (batch(&effects).iter()).find(|(space, ..)| *space == BLOB_LOCATIONS_KEYSPACE);
+        let row = row.expect("the row of the new file");
+        let stored = BackendLocation::from_bytes(&row.2).unwrap();
+        assert_eq!(stored.backend_path, plain.path);
+    }
+
     /// The old file of `prefixed` with a known MD5, and the provider file `size` and `etag`
     /// found at the name a refused rename wanted.
     fn taken_name(
@@ -2217,7 +2278,7 @@ mod moving {
             let (mut operation, _, old, effects) = taken_name(size, etag);
             if adopted {
                 // The upload the earlier attempt recorded is settled before the adoption.
-                let attempt = Ulid::from(u128::from(old.ulid) ^ 1);
+                let attempt = operation.attempt();
                 let settle = BlobEffect::SettleCopy {
                     attempt,
                     upload: None,
