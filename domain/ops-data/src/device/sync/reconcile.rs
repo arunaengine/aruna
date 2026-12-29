@@ -344,7 +344,14 @@ impl ReconcileFolderOperation {
                     let reason = "a folder cannot hold a file of this name".to_string();
                     SyncAction::Report(EntryState::Error { reason })
                 }
-                remote => decide(policy, local.as_ref(), base.as_ref(), remote),
+                remote => match decide(policy, local.as_ref(), base.as_ref(), remote) {
+                    SyncAction::ConflictCopy { .. }
+                        if self.refused_answer(index, local.as_ref(), remote) =>
+                    {
+                        SyncAction::Upload { deleted: false }
+                    }
+                    action => action,
+                },
             };
             if self.awaits_answer(index, &action) {
                 continue;
@@ -736,6 +743,24 @@ impl ReconcileFolderOperation {
                 ) && !queued.deleted
                     && queued.local_version == Some(version)
             })
+    }
+
+    /// Whether the realm refused exactly these bytes over this very head. The conflict was settled
+    /// before they were queued, so they go out again and no second copy is written.
+    fn refused_answer(
+        &self,
+        index: usize,
+        local: Option<&Observed>,
+        remote: Option<&RemoteHead>,
+    ) -> bool {
+        let version = local.and_then(|local| local.version_id);
+        let head = remote.map(|head| head.version_id);
+        (self.queued.get(index).and_then(Option::as_ref)).is_some_and(|queued| {
+            matches!(queued.state, UploadState::Failed { .. })
+                && !queued.deleted
+                && version.is_some()
+                && (version, head) == (queued.local_version, queued.remote_version)
+        })
     }
 
     /// Whether `action` replaces a file, or brings back a deleted one, while an earlier edit of it
@@ -1358,6 +1383,24 @@ pub(super) mod pure_tests {
             assert_eq!(refused, uploads == 0);
             let (pass, base) = operation(Some(local.clone()), None, None);
             assert_eq!(run_queued(pass, base, Some(queued)).uploads, uploads);
+        }
+    }
+
+    // The owner kept a file over this very head and the realm refused it. That answer holds until
+    // another version arrives, so the file waits for its next try and no second copy is written.
+    #[test]
+    fn refused_answer_holds() {
+        let (seen, newer) = (Ulid::from_bytes([3; 16]), Ulid::from_bytes([4; 16]));
+        let local = observed("5-1-1-1");
+        let mut queued = failed_upload(&local, "Forbidden", false);
+        queued.remote_version = Some(seen);
+        for (version, copies) in [(seen, 0), (newer, 1)] {
+            let base = base("5-1-1-1", None);
+            let head = head(version, false);
+            let (pass, base) = operation(Some(local.clone()), Some(base), Some(head));
+            let plan = run_queued(pass, base, Some(queued.clone()));
+            assert_eq!(plan.downloads.len(), copies);
+            assert_eq!(plan.postponed, copies == 0);
         }
     }
 
