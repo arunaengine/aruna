@@ -308,6 +308,16 @@ pub(super) mod tests {
         ctx.storage_handle.send_storage_effect(hold).await;
         register_default(&config, &ctx).await;
         assert_eq!(stored(&config, &ctx).await, None);
+        // Once it caught up and the realm still has none, the same start writes them.
+        let (key_space, key) = hold_row();
+        let release = StorageEffect::Delete {
+            key_space,
+            key,
+            txn_id: None,
+        };
+        ctx.storage_handle.send_storage_effect(release).await;
+        register_default(&config, &ctx).await;
+        assert!(stored(&config, &ctx).await.is_some());
     }
 
     #[tokio::test]
