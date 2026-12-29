@@ -10,14 +10,20 @@ use aruna_core::git::{
 };
 use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
-use aruna_core::repo_layout::{Layout, StoredFile, name_planned, name_stored, unstored_paths};
+use aruna_core::repo_layout::{
+    Layout, StoredFile, data_path, entity_path, git_copy, is_file, name_planned, name_stored,
+    unstored_paths,
+};
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::checksum::Hasher;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
-use aruna_core::structs::storage::data::identity::ObjectLocation;
+use aruna_core::structs::storage::data::identity::{
+    CONTENT_URL, DataIdentity, LOCAL_PATH, ObjectLocation, text_values,
+};
 use aruna_core::structs::storage::dataset_location::DatasetLocation;
+use aruna_core::structs::storage::global_id::GlobalId;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::GroupId;
 use bytes::Bytes;
@@ -28,6 +34,7 @@ use super::calls::{git_call, git_event};
 use super::objects::{self, Blob};
 use super::project::author;
 use super::{GitError, download, lfs, location, publish};
+use crate::metadata::global_entries::split_version;
 use crate::transfer::copy::{
     CopyObjectError, CopyObjectInput, CopyObjectOperation, CopyReferences, CopyResultData,
     CopySourceConditions,
@@ -64,6 +71,11 @@ impl PushTarget {
     /// The location of this push, for matching pushed paths to stored entities.
     pub(super) fn location(&self) -> &DatasetLocation {
         &self.location
+    }
+
+    /// Whether the files of this push can be stored here.
+    pub(super) fn stores(&self) -> bool {
+        self.bucket.is_some()
     }
 
     /// The graph `jsonld` with its files named as after storing them, which stores nothing.
@@ -275,17 +287,67 @@ impl StoreFilesOperation {
     }
 }
 
+/// Writes the `localPath` of changed files whose path only their storage place names, as that of
+/// files that were added in the bucket. A named version and a path of another entity stay as is.
+fn add_paths(document: &mut Value, target: &PushTarget) {
+    let Some(graph) = document["@graph"].as_array_mut() else {
+        return;
+    };
+    let mut taken: BTreeSet<String> = graph.iter().filter_map(entity_path).collect();
+    for entity in graph.iter_mut() {
+        if !is_file(entity) || entity_path(entity).is_some() {
+            continue;
+        }
+        let urls = text_values(entity.get(CONTENT_URL));
+        let id = entity["@id"].as_str().unwrap_or_default();
+        let named = DataIdentity::read(id, &urls);
+        if named.exact.is_some() || matches!(named.global, Some(GlobalId::Version { .. })) {
+            continue;
+        }
+        let path = named.location.and_then(|place| {
+            let (key, version) = split_version(&place.key)?;
+            let path = target.location.path(&place.bucket, key)?;
+            version.is_none().then(|| path.to_string())
+        });
+        if let Some(path) = path.filter(|path| target.changed.contains(path))
+            && taken.insert(path.clone())
+        {
+            entity[LOCAL_PATH] = path.into();
+        }
+    }
+}
+
+/// The ids of the stored files among `changed`, with their paths in the repository.
+fn stale_ids(document: &Value, changed: &BTreeSet<String>) -> BTreeMap<String, String> {
+    let entities = document["@graph"].as_array().into_iter().flatten();
+    (entities.filter(|entity| is_file(entity)))
+        .filter_map(|entity| {
+            let id = entity["@id"]
+                .as_str()
+                .filter(|id| data_path(id).is_none())?;
+            let path = entity_path(entity).filter(|path| changed.contains(path))?;
+            Some((id.to_string(), path))
+        })
+        .collect()
+}
+
 impl Operation for StoreFilesOperation {
     type Output = StoredFiles;
     type Error = GitError;
 
     fn first(&mut self) -> FilesTurn {
+        let mut value: Value = serde_json::from_str(&self.jsonld).map_err(|_| GitError::Invalid)?;
         let target = self.target()?;
+        add_paths(&mut value, target);
         if target.bucket.is_none() {
             let target = self.target.take().ok_or(IoError::Unfinished)?;
-            return Ok(Next::Done((target, None)));
+            // A stored file that changed is named as a new one again. Its old bytes are then not
+            // shown for the pushed ones, and a later push stores it.
+            let stale = stale_ids(&value, &target.changed);
+            git_copy(&mut value, &stale);
+            let graph = (!stale.is_empty()).then(|| value.to_string());
+            return Ok(Next::Done((target, graph)));
         }
-        let value: Value = serde_json::from_str(&self.jsonld).map_err(|_| GitError::Invalid)?;
         self.paths = unstored_paths(&value, &target.changed)
             .into_iter()
             .collect();

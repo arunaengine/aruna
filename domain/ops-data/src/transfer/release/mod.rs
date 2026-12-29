@@ -424,17 +424,19 @@ impl ReleaseMembersOperation {
             label: pointer.label.clone(),
             upstream: upstream_of(&crate_json),
         };
-        let pinned = pinned_ids(&crate_json);
+        let files = || graph(&crate_json).filter(|entity| entity["@type"] == "File");
+        let ids: BTreeSet<&str> = files()
+            .filter_map(|entity| entity["@id"].as_str())
+            .collect();
+        // The ids are of another kind when the bucket joined or left a distributed bucket since.
+        let pinned: BTreeSet<(Option<String>, Ulid)> = files().filter_map(view::pin_of).collect();
         for (index, query) in config.queries.iter().enumerate() {
-            let id = exact_id(
-                config.realm_id,
-                config.node_id,
-                scope,
-                &query.key,
-                query.version_id,
-            );
-            let member = query.key.starts_with(&pointer.prefix)
-                && id.is_some_and(|id| pinned.contains(&id.to_id()));
+            let (key, version) = (&query.key, query.version_id);
+            let id = exact_id(config.realm_id, config.node_id, scope, key, version);
+            let member = key.starts_with(&pointer.prefix)
+                && (id.is_some_and(|id| ids.contains(id.to_id().as_str()))
+                    || pinned.contains(&(Some(key.clone()), version))
+                    || pinned.contains(&(None, version)));
             if member {
                 self.output.answers[index].releases.push(release.clone());
             }
@@ -537,14 +539,6 @@ pub struct MembershipCaller<'a> {
 
 fn graph(crate_json: &Value) -> impl Iterator<Item = &Value> {
     crate_json["@graph"].as_array().into_iter().flatten()
-}
-
-/// The exact version ids the release crate names as its files.
-pub fn pinned_ids(crate_json: &Value) -> BTreeSet<String> {
-    graph(crate_json)
-        .filter(|entity| entity["@type"] == "File")
-        .filter_map(|entity| entity["@id"].as_str().map(str::to_string))
-        .collect()
 }
 
 /// The exact version the release crate pins for `key`, `None` when it pins none of it. A crate

@@ -344,7 +344,8 @@ pub async fn merge(
             Err(error) => return Ok(MergeOutcome::Failed(error)),
         };
         let converted = (document_id, merged.as_str(), &[][..]);
-        let (files, pointers) = match snapshot_files(directory, converted, Some(target)).await? {
+        // The merged tree holds the data files of both sides.
+        let (files, pointers) = match snapshot_files(directory, converted, Some(&tree)).await? {
             Ok(converted) => converted,
             Err(error) => return Ok(MergeOutcome::Failed(error)),
         };
