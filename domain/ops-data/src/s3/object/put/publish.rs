@@ -440,6 +440,8 @@ impl PutObjectOperation {
                 CurrentVersionPointer::next_live_inherit(existing, version_id, life_id)?
             }
         };
+        // A rename mints its life before the bytes are copied, so the commit gives its own time.
+        let pointer = pointer.at(self.now_ms);
         let pointer = stamp_head(pointer, self.binding.as_ref(), self.version_epoch);
         let head = (
             BLOB_HEAD_KEYSPACE,
@@ -952,6 +954,7 @@ impl PutObjectOperation {
         let config = &self.config;
         let (bucket, marker) = (config.request.bucket.clone(), source.marker_version);
         let pointer = CurrentVersionPointer::next_deleted(self.source_head.as_ref(), marker)?;
+        let pointer = pointer.at(self.now_ms);
         let head = BlobHeadKey::new(bucket.clone(), source.key.clone()).to_bytes()?;
         let created_at = UNIX_EPOCH + Duration::from_millis(marker.timestamp_ms());
         let version =
@@ -1142,6 +1145,7 @@ impl PutObjectOperation {
         let hash = hash.ok_or(PutObjectError::MissingHash("blake3".to_string()))?;
         let hash = <[u8; 32]>::try_from(hash).map_err(ConversionError::from)?;
         let pointer = CurrentVersionPointer::next_live_fresh(existing, version_id, marker.life_id)?;
+        let pointer = pointer.at(self.now_ms);
         let context = HeadAliasContext::new(
             config.realm_id,
             config.group_id,

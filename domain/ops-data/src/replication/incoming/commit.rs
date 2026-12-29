@@ -30,8 +30,8 @@ use aruna_core::structs::execution::job::input::is_run_area;
 use aruna_core::structs::execution::table::searchable;
 use aruna_core::structs::storage::blob::{
     ArchiveKey, BackendLocation, BackendRef, BlobCleanupWork, BlobHeadKey, BlobLocationKey,
-    BlobVersion, BlobVersionState, CopyOrigin, CopyOwner, CurrentVersionPointer, VersionKey,
-    WriteOwner,
+    BlobVersion, BlobVersionState, CopyOrigin, CopyOwner, CurrentVersionPointer, TIME_COUNT,
+    VersionKey, WriteOwner,
 };
 use aruna_core::structs::storage::distribution::OriginalEpoch;
 use aruna_core::structs::storage::distribution::inventory::{VersionEntry, logical_identity};
@@ -427,15 +427,19 @@ impl IncomingVersionOperation {
     }
 
     /// The generation the version was written as, kept whether or not it is the current version.
-    /// An ordinary bucket records only that of a head installed here, now or before a repair:
-    /// another node's count would sort a version above the local head.
+    /// An ordinary bucket records that of a head installed here, now or before a repair, else the
+    /// sent one if it is a time: another node's old count would sort a version above the head.
     pub(super) fn version_generation(&self) -> u64 {
         let current = self.manifest.current_version_generation;
         match (self.destination_bound, self.manifest.version_generation) {
             (false, _) => {
                 let replaced = self.replaced_version.as_ref();
+                let sent = current.unwrap_or(self.manifest.version_generation);
                 (self.installed_head.as_ref().map(|head| head.generation))
-                    .or(replaced.map(|version| version.generation))
+                    .or(replaced
+                        .map(|version| version.generation)
+                        .filter(|count| *count > 0))
+                    .or(Some(sent).filter(|count| *count >= TIME_COUNT))
                     .unwrap_or_default()
             }
             (true, 0) => current.unwrap_or_default(),

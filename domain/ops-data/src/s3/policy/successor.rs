@@ -825,13 +825,8 @@ impl SuccessorMint {
         .with_policies(self.effective_refs.clone())?;
         // The successor continues the stored head's life, or stays a marker after one.
         let head = self.plan.expected_head.clone().with_life(self.head_life);
-        let next = match predecessor.is_deleted() {
-            true => CurrentVersionPointer::next_deleted(Some(&head), version_id)?,
-            false => {
-                let life_id = self.ids.mint(self.now_ms);
-                CurrentVersionPointer::next_live_inherit(Some(&head), version_id, life_id)?
-            }
-        };
+        let life_id = (!predecessor.is_deleted()).then(|| self.ids.mint(self.now_ms));
+        let next = CurrentVersionPointer::next_step(Some(&head), version_id, life_id)?;
         let next = stamp_head(next, self.binding.as_ref(), self.epoch);
         let successor = stamp_version(
             successor,

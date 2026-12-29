@@ -1047,7 +1047,7 @@ impl RenameKeysOperation {
                 // A moved object starts a new local life at its new name; a marker has none.
                 let pointer = CurrentVersionPointer::from_bytes(head)?;
                 let life_id = pointer.life_id.map(|_| self.ids.mint(self.now_ms));
-                let value = pointer.with_life(life_id).to_bytes()?;
+                let value = pointer.with_life(life_id).at(self.now_ms).to_bytes()?;
                 writes.push((BLOB_HEAD_KEYSPACE, new.into(), value.into()));
             }
             let moved =

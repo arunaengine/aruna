@@ -199,7 +199,7 @@ impl ObserveFileOperation {
             scope.user_id,
             now,
         )
-        .with_generation(next_generation(pointer));
+        .with_generation(next_generation(pointer, self.now_ms));
         let key = VersionKey::new(&scope.bucket, &self.path, version_id);
         let write = journaled(write_version_effect(&key, &version)?, &uploaded)?;
         // Charge the current observation and release the observation it replaces.
@@ -321,8 +321,8 @@ impl TombstoneOperation {
         let version_id = self.mint.mint(self.now_ms);
         let now = SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms);
         let pointer = self.rows.pointer.as_ref();
-        let marker =
-            BlobVersion::deleted(now, scope.user_id).with_generation(next_generation(pointer));
+        let marker = BlobVersion::deleted(now, scope.user_id)
+            .with_generation(next_generation(pointer, self.now_ms));
         let key = VersionKey::new(&scope.bucket, &self.key, version_id);
         let write = write_version_effect(&key, &marker)?;
         let size = live.offered_size(&scope.bucket, &self.key).unwrap_or(0);
@@ -352,8 +352,9 @@ pub(in crate::staging) fn entry_fingerprint(entry: &SourceEntry) -> String {
 }
 
 /// The generation of the head that replaces `pointer`, which its version records too.
-fn next_generation(pointer: Option<&CurrentVersionPointer>) -> u64 {
-    pointer.map_or(1, |head| head.generation.saturating_add(1))
+fn next_generation(pointer: Option<&CurrentVersionPointer>, now_ms: u64) -> u64 {
+    let next = pointer.map_or(1, |head| head.generation.saturating_add(1));
+    next.max(now_ms)
 }
 
 /// The row writes of one version change, then its usage update.
