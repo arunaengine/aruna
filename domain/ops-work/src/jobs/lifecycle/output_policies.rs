@@ -70,11 +70,11 @@ impl OutputPoliciesOperation {
     }
 
     fn ask(&mut self) -> OutputsNext {
-        let Some(bucket) = self.buckets.pop() else {
+        let Some(bucket) = self.buckets.last() else {
             return Ok(Next::Done(std::mem::take(&mut self.policies)));
         };
         let scope = (self.group_id, self.local);
-        let check = OutputAccessOperation::new(self.writer.clone(), scope, &bucket);
+        let check = OutputAccessOperation::new(self.writer.clone(), scope, bucket);
         Ok(Next::Call(IoCall::child(check)))
     }
 }
@@ -99,6 +99,14 @@ impl Operation for OutputPoliciesOperation {
 
     fn next(&mut self, result: IoResult) -> OutputsNext {
         let info = result.child::<BucketInfo, OutputAccessError>()??;
+        let bucket = self.buckets.pop().unwrap_or_default();
+        // The receiver of a plugin task cannot write names that another node coordinates.
+        if self.writer.is_none() && info.distribution.is_some() {
+            return Err(SubmitJobError::InvalidWorkspace(format!(
+                "s3://{bucket} is a distributed bucket, which takes no result of a plugin task; \
+                 choose an ordinary bucket"
+            )));
+        }
         self.policies = union_refs(&self.policies, &info.placement_policies)
             .map_err(|error| SubmitJobError::InvalidWorkspace(error.to_string()))?;
         self.ask()
@@ -185,6 +193,27 @@ mod tests {
             elsewhere.first(),
             Err(SubmitJobError::InvalidWorkspace(_))
         ));
+    }
+
+    // The receiver of a plugin task cannot write names that another node coordinates, so its result
+    // would be lost at the end.
+    #[test]
+    fn plugin_output_refused() {
+        use aruna_ops_data::distribution::test_record::{binding, record};
+
+        let spec = spec(&["lake"], node(1));
+        for (writer, refused) in [(None, true), (writer(), false)] {
+            let mut operation = OutputPoliciesOperation::new(&spec, node(1), writer);
+            operation.first().expect("bucket check");
+            let mut info = bucket(spec.group_id).unwrap();
+            info.distribution = Some(binding(&record(true).0, 1, 5));
+            let answer = operation.next(answer(Ok(info)));
+            assert_eq!(
+                matches!(&answer, Err(SubmitJobError::InvalidWorkspace(why)) if why.contains("s3://lake")),
+                refused,
+                "{answer:?}"
+            );
+        }
     }
 
     // The rules of the workflow run count beside those of each bucket, so no node is planned that
