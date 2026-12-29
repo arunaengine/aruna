@@ -312,7 +312,7 @@ async fn pins_nameless_version() {
 // An id of one node holds the key itself, so it counts under any name for readers, and also from
 // before the bucket got another kind of id.
 #[tokio::test]
-async fn pins_key_in_id() {
+async fn pins_id_key() {
     let fixture = fixture().await;
     let info = info(fixture.group_id);
     let version = Ulid::from_bytes([10; 16]);
