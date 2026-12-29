@@ -126,6 +126,9 @@ fn mounted_store_stays() {
         let old = OldFolder::new(DatabaseKind::Fjall, 1);
         let mut request = request(&old);
         let mut graphs = old.from.join("craqle");
+        // The same folder, written in another way than the node folder.
+        let node = old.from.file_name().unwrap();
+        request.craqle_path = Some(old.from.join("..").join(node).join("craqle"));
         if is_apart {
             let apart = old.from.with_file_name("graphs");
             std::fs::rename(&graphs, &apart).unwrap();
@@ -150,6 +153,7 @@ fn mounted_store_stays() {
         if !is_apart {
             stays.push((&old.from, "`before-migration`, `craqle`, and"));
         }
+        assert_eq!(back.matches("delete everything but").count(), 3);
         for (folder, stays) in stays {
             let folder = folder.display();
             let text = format!("In {folder}, delete everything but {stays}");

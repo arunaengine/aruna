@@ -38,7 +38,12 @@ pub(super) struct Swap<'a> {
 
 impl<'a> Swap<'a> {
     pub(super) fn new(main: &'a Path, craqle: &'a Path) -> Self {
-        let craqle = Some(craqle).filter(|craqle| **craqle != main.join("craqle"));
+        // The settings may write one folder in two ways.
+        let real = |folder: &Path| {
+            let found = folder.canonicalize();
+            found.or_else(|_| std::path::absolute(folder)).ok()
+        };
+        let craqle = Some(craqle).filter(|craqle| real(craqle) != real(&main.join("craqle")));
         Self { main, craqle }
     }
 
