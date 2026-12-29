@@ -225,6 +225,10 @@ fn deleted_draft_forgotten() {
     link.accept(&deleted, SystemTime::now());
     assert_eq!(link.remote, LinkRemote::default());
     assert_eq!(link.status, LinkStatus::Enabled);
+    // A record chosen for the first push stays chosen until that push made a draft.
+    link.remote.parent_id = Some("parent-2".to_string());
+    link.accept(&deleted, SystemTime::now());
+    assert_eq!(link.remote.parent_id.as_deref(), Some("parent-2"));
 }
 
 #[test]

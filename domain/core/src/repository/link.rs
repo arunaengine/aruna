@@ -252,6 +252,7 @@ impl RepositoryLink {
 
     /// Makes the repository's current state the new base and ends a remote change failure.
     pub fn accept(&mut self, state: &RemoteState, now: SystemTime) {
+        let drafted = self.remote.draft_id.is_some();
         if let Some(latest) = &state.latest {
             self.adopt(latest);
         }
@@ -260,7 +261,8 @@ impl RepositoryLink {
             None => self.remote.draft_id = None,
         }
         // The only draft was deleted there, so the next push starts a new record.
-        if state.draft.is_none() && state.latest.is_none() && self.remote.record_id.is_none() {
+        let gone = state.draft.is_none() && state.latest.is_none();
+        if drafted && gone && self.remote.record_id.is_none() {
             self.remote = LinkRemote::default();
         }
         self.remote.review = state.review;

@@ -13,6 +13,7 @@ use aruna_core::repository::{RepositoryDestination, RepositoryRecord};
 use aruna_core::structs::execution::harvest::RepositoryConnectorKind;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use serde_json::Value;
+use url::Url;
 
 use super::export::{file_list, record_from};
 use super::{Session, json, json_reply, optional_json};
@@ -78,6 +79,15 @@ impl Operation for RemoteStateOperation {
             StateStep::Versions(session, draft) => {
                 let page = optional_json(result)?.unwrap_or(Value::Null);
                 let hit = &page["hits"]["hits"][0];
+                // A deleted draft answers nothing, but the record it was a version of still does.
+                if !hit.is_object()
+                    && draft.is_none()
+                    && let Some(parent) = self.link.remote.parent_id.take()
+                {
+                    let call = session.get(parent_url(&session, &parent)?);
+                    self.step = StateStep::Versions(session, None);
+                    return Ok(Next::Call(call));
+                }
                 let latest = hit
                     .is_object()
                     .then(|| record_from(&session, hit))
@@ -246,6 +256,16 @@ impl Operation for CheckLineageOperation {
     }
 }
 
+/// The search for the published versions of the record `parent`.
+fn parent_url(session: &Session, parent: &str) -> Result<Url, TransferError> {
+    validate_id(parent)?;
+    let mut url = session.url(&["records"])?;
+    url.query_pairs_mut()
+        .append_pair("q", &format!("parent.id:{parent}"))
+        .append_pair("size", "1");
+    Ok(url)
+}
+
 impl CheckLineageOperation {
     pub(crate) fn new(
         kind: RepositoryConnectorKind,
@@ -282,11 +302,7 @@ impl CheckLineageOperation {
         let Some(parent) = parent else {
             return Ok(Next::Done(None));
         };
-        validate_id(parent)?;
-        let mut url = session.url(&["records"])?;
-        url.query_pairs_mut()
-            .append_pair("q", &format!("parent.id:{parent}"))
-            .append_pair("size", "1");
+        let url = parent_url(session, parent)?;
         self.step = LineageStep::Parent(parent.clone());
         Ok(Next::Call(session.get(url)))
     }

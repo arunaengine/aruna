@@ -215,6 +215,27 @@ fn state_reads_files() {
     assert_eq!(state.latest, None);
 }
 
+#[test]
+fn deleted_draft_parent() {
+    // The draft of a new version is gone, but the published record it belonged to is found.
+    let mut stored = reviewed();
+    stored.remote.parent_id = Some("6".into());
+    let mut operation = RemoteStateOperation::new(scope(), stored);
+    operation.first().unwrap();
+    operation.next(connected()).unwrap();
+    operation.next(refused(404)).unwrap();
+    let Ok(Next::Call(search)) = operation.next(refused(404)) else {
+        panic!("the parent is asked");
+    };
+    assert_eq!(search, session().get(parent_url(&session(), "6").unwrap()));
+    let page = json!({"hits": {"hits": [record(true)]}});
+    operation.next(body(page)).unwrap();
+    let Ok(Next::Done(state)) = operation.next(body(json!({"entries": []}))) else {
+        panic!("the state is complete");
+    };
+    assert_eq!(state.latest.map(|latest| latest.id).as_deref(), Some("7"));
+}
+
 fn held() -> RepositoryLink {
     let mut stored = link();
     stored.remote.record_id = Some("7".into());
