@@ -1958,6 +1958,54 @@ fn behind_member_refuses() {
     assert!(refuse_behind(false, false, Some(&info)).is_ok());
 }
 
+// A copy weighs the date a HEAD of the link shows, also when its target recorded none.
+#[tokio::test]
+async fn copy_dates_link() {
+    use aruna_ops_data::s3::object::get::LinkedVersion;
+    use aruna_ops_data::transfer::copy::CopySourceConditions;
+    let (_storage_dir, service, user_access, group_id) = subpath_node().await;
+    grant_group_owner(&service, &user_access, group_id).await;
+    let target = aruna_core::structs::storage::link::LinkTarget {
+        arn: aruna_core::structs::storage::replication::VersionedObjectArn {
+            realm_id: service.realm_id,
+            node_id: service.node_id,
+            bucket: "study".to_string(),
+            key: "imaging/scan-a".to_string(),
+            version: Ulid::from_parts(3, 3),
+        },
+        group_id,
+    };
+    let after = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+    let linked = LinkedVersion {
+        version_id: Ulid::from_parts(4, 4),
+        source: target.binding(),
+        recorded: SourceMetadata {
+            last_modified: None,
+            ..source_metadata(4, "v1")
+        },
+        last_refresh: after(60),
+        metadata: HashMap::new(),
+        source_policies: Vec::new(),
+    };
+    let head = service.link_fields(&linked).last_modified;
+    assert_eq!(head, Some(after(60).into()));
+    let auth = AuthContext {
+        user_id: user_access.user_identity,
+        realm_id: service.realm_id,
+        path_restrictions: None,
+        session: None,
+    };
+    for (since, copied) in [(30, true), (90, false)] {
+        let conditions = CopySourceConditions {
+            if_modified_since: Some(after(since)),
+            ..Default::default()
+        };
+        let reader = (&user_access, &auth);
+        let answer = service.copy_target(reader, "study", &linked, &conditions);
+        assert_eq!(answer.await.is_ok(), copied, "since {since}");
+    }
+}
+
 // A link into a locked bucket answers as a read of the file itself does.
 #[test]
 fn locked_link_named() {

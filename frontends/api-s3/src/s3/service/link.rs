@@ -207,10 +207,8 @@ impl ArunaS3Service {
         let extras = caller.extras(READ_OPERATION);
         let check = AuthorizeTargetOperation::new(&caller.auth, &target, extras);
         drive(check, &self.state).await.map_err(link_error)?;
-        let (etag, modified) = (
-            linked.recorded.etag.as_deref(),
-            linked.recorded.last_modified,
-        );
+        let etag = linked.recorded.etag.as_deref();
+        let modified = (linked.recorded.last_modified).or(Some(linked.last_refresh));
         evaluate_source_conditions(conditions, etag, modified, true)
             .map_err(IntoS3Error::into_s3_error)?;
         Ok((target, caller.auth))
