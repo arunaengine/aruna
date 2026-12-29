@@ -251,13 +251,11 @@ impl SearchBucketsOperation {
 
     fn handle_permission(&mut self, allowed: Result<bool, AuthorizationError>) -> SearchTurn {
         if !matches!(allowed, Ok(true)) {
-            // Who may read the files of a whole bucket finds it. A visitor without an account and a
-            // search for databases still need READ on the bucket itself.
+            // Whoever may read the files of a bucket finds it, when the caller asks for that. A visitor
+            // without an account and a search for databases still need READ on the bucket itself.
             let input = &self.input;
-            let below = match input.key.as_deref() {
-                Some(key) => key.is_empty(),
-                None => !input.database && !input.auth.user_id.is_nil(),
-            };
+            let below =
+                input.key.as_deref() == Some("") && !input.database && !input.auth.user_id.is_nil();
             if below && self.state == SearchBucketsState::CheckPermission {
                 self.state = SearchBucketsState::CheckBelow;
                 return self.emit_permission_check();

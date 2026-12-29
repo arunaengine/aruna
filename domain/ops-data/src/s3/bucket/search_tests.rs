@@ -167,7 +167,8 @@ fn cursor_after_hit() {
 }
 
 // A role on the files of a whole bucket finds it by name, without a word of its metadata. A folder
-// inside it, a search for databases and a visitor without an account do not.
+// inside it, a search for databases, a visitor without an account and a call that needs the bucket
+// itself do not.
 #[test]
 fn files_role_finds() {
     let refused = || IoResult::Child(ChildOutcome::new(Ok::<bool, AuthorizationError>(false)));
@@ -175,11 +176,11 @@ fn files_role_finds() {
     let realm = RealmId::from_bytes([9u8; 32]);
     let user = UserId::local(Ulid::from_bytes([12u8; 16]), realm);
     let cases = [
-        (None, user, false, 1),
         (Some(""), user, false, 1),
+        (None, user, false, 0),
         (Some("a/"), user, false, 0),
-        (None, user, true, 0),
-        (None, UserId::nil(realm), false, 0),
+        (Some(""), user, true, 0),
+        (Some(""), UserId::nil(realm), false, 0),
     ];
     for (key, user_id, database, found) in cases {
         let mut input = scan_input("alpha", 10);

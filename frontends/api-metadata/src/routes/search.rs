@@ -457,8 +457,8 @@ pub async fn unified_search(
     description = r#"Searches or lists bucket names across the realm's serving nodes and merges the authorized matches.
 
 **Authentication**: realm bearer token. Every node applies its own authorization and deny policies
-to its own buckets, so a bucket the caller may not read never appears. A role on all files of a
-bucket is enough to find it. Without a token, only buckets that public roles grant READ on appear,
+to its own buckets, so a bucket the caller may not read never appears. A role on the files of a
+bucket (`bucket/**`) is enough to find it. Without a token, only buckets that public roles grant READ on appear,
 and a role on the files alone does not count.
 
 **Behavior**
@@ -552,7 +552,8 @@ pub async fn bucket_search(
                 auth: auth.clone(),
                 bearer_token: bearer.clone(),
                 query: query.to_string(),
-                key: None,
+                // The empty prefix also finds a bucket by READ on its files.
+                key: Some(String::new()),
                 extras: None,
                 limit: params
                     .limit
@@ -881,7 +882,7 @@ async fn run_buckets(
                 auth: auth.clone(),
                 bearer_token: bearer_token.clone(),
                 query: query.to_string(),
-                key: None,
+                key: Some(String::new()),
                 extras: None,
                 limit: limit.min(MAX_BUCKET_LIMIT),
                 group_id: None,

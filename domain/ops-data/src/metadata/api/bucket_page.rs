@@ -159,6 +159,16 @@ pub(super) fn merge_pages(
         if !repeat {
             sets.extend(hit.set_id);
             page.push(hit.clone());
+        } else if hit.metadata.is_some() {
+            // A member on which the caller reads the bucket itself tells more than its files do.
+            let same = |shown: &&mut BucketSearchHit| shown.set_id == hit.set_id;
+            if let Some(shown) = page
+                .iter_mut()
+                .find(same)
+                .filter(|shown| shown.metadata.is_none())
+            {
+                *shown = hit.clone();
+            }
         }
         given_hits.push(hit);
     }
@@ -217,6 +227,7 @@ pub(super) fn merge_pages(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aruna_core::structs::storage::bucket_metadata::BucketMetadata;
     use aruna_core::types::GroupId;
     use std::time::SystemTime;
 
@@ -322,6 +333,33 @@ mod tests {
         assert_eq!(names.iter().filter(|name| **name == "refseq").count(), 1);
         assert_eq!(hits.len(), 3);
         assert!(positions.positions.iter().all(|entry| entry.done));
+    }
+
+    // One node lets the caller read only the files, the other one the bucket: the second is shown.
+    #[test]
+    fn keeps_richer_member() {
+        let member = |node_id, metadata: Option<BucketMetadata>| BucketSearchHit {
+            set_id: Some(ulid::Ulid::from_bytes([7; 16])),
+            metadata,
+            ..hit("refseq", node_id)
+        };
+        let mut nodes = [node(1), node(2)];
+        nodes.sort_by_key(|node_id| *node_id.as_bytes());
+        let known = Some(BucketMetadata::default());
+        let parts = [(nodes[0], None), (nodes[1], known)].map(|(node_id, metadata)| {
+            let page = BucketPage {
+                hits: vec![member(node_id, metadata)],
+                ..BucketPage::default()
+            };
+            (node_id, page)
+        });
+
+        let (hits, cursor) = merge_pages(parts.to_vec(), (&[], &[]), Default::default(), 10);
+
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].node_id, nodes[1]);
+        assert!(hits[0].metadata.is_some());
+        assert!(cursor.positions.iter().all(|entry| entry.done));
     }
 
     // A remembered member hit after a left-out hit of the same node is not given, so the
