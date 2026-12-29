@@ -26,6 +26,7 @@ use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::transition::{EncryptionTransition, TransitionState};
 use aruna_core::structs::storage::vfs::{CLOSE_TAG, PendingCloseRecord, VfsRecord};
+use aruna_core::structs::sync_relationship::SyncRelationship;
 use aruna_core::types::GroupId;
 use aruna_core::user::validation::MERGED_INTO_ATTRIBUTE;
 use aruna_ops_work::plugins::replay::{REPLAY_ROW, ReplayRow};
@@ -64,6 +65,8 @@ pub(super) const AGAIN_RUNS: &str = "workflow runs are taken over. A resumed one
      storage rules of the files it had read";
 pub(super) const OLD_RESULTS: &str = "saved results of workflow steps are left out, since nobody noted the storage rules of the files \
      they come from. Such steps run once more";
+pub(super) const NAMED_SYNCS: &str = "syncs name their source without a slash at its end. They take only the file or folder of exactly \
+     that name now, and no other names that begin with it";
 pub(super) const LEFT_ROWS: &str = "rows about the old history or a stopped download are left out";
 
 /// The keyspaces whose rows the first steps delete or change after they told something.
@@ -93,7 +96,8 @@ pub(super) fn tell_row(
     value: &[u8],
 ) -> Result<Vec<Told>, RowError> {
     let is_told = old.told_first.is_some() && FIRST_TOLD.contains(&name);
-    if old.release != Release::Alpha232 || is_told {
+    let is_sync = name == names::RELATIONSHIP_OUT_KEYSPACE;
+    if !is_sync && (old.release != Release::Alpha232 || is_told) {
         return Ok(Vec::new());
     }
     let stops = |what, id: &dyn ToString| Told {
@@ -106,6 +110,12 @@ pub(super) fn tell_row(
         ..stops(what, id)
     };
     let told = match (name, key.first()) {
+        (names::RELATIONSHIP_OUT_KEYSPACE, _) => {
+            let sync: SyncRelationship = decode(value)?;
+            let source = sync.source.key_prefix().unwrap_or_default();
+            let is_open = !source.is_empty() && !source.ends_with('/');
+            is_open.then(|| tells(NAMED_SYNCS, &sync.id))
+        }
         (names::WORKFLOW_RUN_KEYSPACE, _) => {
             type Head = (
                 (Ulid, RealmId, GroupId, Ulid, String, u32, Ulid),

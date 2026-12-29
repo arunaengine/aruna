@@ -29,9 +29,10 @@ use aruna_core::structs::execution::workflow_run::{
 };
 use aruna_core::structs::identity::realm::TokenRevocation;
 use aruna_core::structs::storage::format::Compression;
-use aruna_core::structs::storage::replication::VersionedObjectArn;
+use aruna_core::structs::storage::replication::{ArunaArn, VersionedObjectArn};
 use aruna_core::structs::storage::transition::{TransitionKind, TransitionTarget};
 use aruna_core::structs::storage::vfs::{CLOSE_TAG, STAGE_TAG};
+use aruna_core::structs::sync_relationship::{SyncMode, SyncState};
 use aruna_core::user::id::UserId;
 use aruna_ops_work::plugins::replay::CoverageRow;
 use commonstorage::Database;
@@ -463,6 +464,41 @@ fn datasets_stay_private() {
         let old = open_later(&folder);
         assert_eq!(told(&old, name, &key, &value), [(HIDDEN_DATASETS, false)]);
         assert_eq!(told(&old, name, &key, &private), []);
+    }
+}
+
+// A sync of all names with one beginning takes less now, which nobody would see.
+#[test]
+fn named_syncs_told() {
+    let (realm_id, node) = (
+        RealmId::from_bytes([1; 32]),
+        iroh::SecretKey::from_bytes(&[2; 32]).public(),
+    );
+    let arn = |prefix: &str| ArunaArn::s3_object_prefix(realm_id, node, "bucket", prefix).unwrap();
+    let mut sync = SyncRelationship {
+        id: Ulid::from_bytes([1; 16]),
+        source: arn("reads/"),
+        target: arn("copy/"),
+        mode: SyncMode::Continuous,
+        reference_handling: Default::default(),
+        reference_serving: false,
+        replicate_deletes: true,
+        created_by: UserId::local(Ulid::from_bytes([4; 16]), realm_id),
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        state: SyncState::Enabled,
+        status: Default::default(),
+    };
+    for number in [1, 7] {
+        let old = OldFolder::new(named_kind(), number);
+        let old = old.open();
+        for (prefix, expected) in [("reads/", vec![]), ("sample_", vec![(NAMED_SYNCS, false)])] {
+            sync.source = arn(prefix);
+            let value = sync.to_bytes().unwrap();
+            assert_eq!(
+                told(&old, names::RELATIONSHIP_OUT_KEYSPACE, b"key", &value),
+                expected
+            );
+        }
     }
 }
 
