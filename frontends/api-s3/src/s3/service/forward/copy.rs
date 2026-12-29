@@ -13,7 +13,7 @@ use aruna_core::id::NodeId;
 use aruna_core::jobs::ByteStream;
 use aruna_core::member_read::{MemberBody, MemberMethod};
 use aruna_core::structs::identity::auth::AuthContext;
-use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
+use aruna_core::structs::storage::blob::{BucketInfo, CONTENT_TYPE_KEY, UserAccess};
 use aruna_core::structs::storage::distribution::delegation::{COPY_CONTEXT_HEADER, CopyContext};
 use aruna_core::structs::storage::global_id::GlobalId;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
@@ -249,7 +249,12 @@ impl ArunaS3Service {
         }
         read.holder_encrypted |= encrypted;
         read.resolved_version_id = Some(linked.version_id);
-        read.metadata.extend(linked.metadata);
+        // A copy keeps what a GET of the link shows, no other field of the target.
+        read.metadata = linked.metadata;
+        if let Some(content_type) = linked.recorded.content_type {
+            let kept = read.metadata.entry(CONTENT_TYPE_KEY.to_string());
+            kept.or_insert(content_type);
+        }
         Ok(read)
     }
 

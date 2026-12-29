@@ -2625,3 +2625,37 @@ async fn unproven_parts_refused() {
         assert_eq!(*refused.code(), s3s::S3ErrorCode::PreconditionFailed);
     }
 }
+
+// A link copied to another member's key keeps what a GET of the link shows: its own fields and
+// the recorded content type, never a field of the target that the link left out.
+#[tokio::test]
+async fn copy_shows_link() {
+    let members = members(2, &["h"], 0).await;
+    plain_bucket(&members, 0, "work").await;
+    plain_bucket(&members, 0, "plain").await;
+    let node = &members.nodes[0];
+    let input = PutObjectInput {
+        bucket: "plain".to_string(),
+        key: "src".to_string(),
+        content_length: Some(4),
+        content_type: Some("text/csv".to_string()),
+        metadata: Some([("internal".to_string(), "yes".to_string())].into()),
+        body: Some(StreamingBlob::from(bytes::Bytes::from_static(b"1,2\n"))),
+        ..Default::default()
+    };
+    let put = plain_request(&members, (0, "plain"), Method::PUT, input).await;
+    node.service.put_object(put).await.unwrap();
+    link(&members, 0, "table", ("plain", "src", None)).await;
+    let copy = s3s::dto::CopyObjectInput::builder()
+        .bucket(BUCKET.to_string())
+        .key("k/table".to_string())
+        .copy_source(copy_source(("work", "table", None)))
+        .build()
+        .unwrap();
+    let copy = request(copy, Method::PUT, members.user_on(0), node.bucket().await);
+    node.service.copy_object(copy).await.unwrap();
+    let (body, copied) = read(&members, 0, "k/table").await;
+    assert_eq!(body, b"1,2\n");
+    assert_eq!(copied.content_type.as_deref(), Some("text/csv"));
+    assert_eq!(copied.metadata.unwrap_or_default(), Default::default());
+}
