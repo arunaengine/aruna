@@ -10,8 +10,12 @@ pub const RDF_TYPE_IRI: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
 pub const SCHEMA_MEDIA_IRI: &str = "http://schema.org/MediaObject";
 pub const MEDIA_HTTPS_IRI: &str = "https://schema.org/MediaObject";
 
+/// Whether `value` is the full type of a file. Earlier releases stored the name `File` as it is.
 pub fn is_file_type(value: &str) -> bool {
-    matches!(value, SCHEMA_MEDIA_IRI | MEDIA_HTTPS_IRI)
+    matches!(
+        value,
+        SCHEMA_MEDIA_IRI | MEDIA_HTTPS_IRI | "http://schema.org/File" | "https://schema.org/File"
+    )
 }
 
 /// A plain value as text: a string, a number, a `@value` or the first of a list.
@@ -134,6 +138,7 @@ mod pure_tests {
     fn recognizes_file_iris() {
         assert!(is_file_type(SCHEMA_MEDIA_IRI));
         assert!(is_file_type(MEDIA_HTTPS_IRI));
+        assert!(is_file_type("http://schema.org/File"));
         assert!(!is_file_type("https://schema.org/Dataset"));
     }
 }

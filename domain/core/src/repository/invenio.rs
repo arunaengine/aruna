@@ -426,8 +426,8 @@ fn convert(
         // A publisher entity or reference maps to its name.
         Convert::Publisher => values(value)
             .first()
-            .and_then(|publisher| schema_value(entity(graph, publisher), "name").as_str())
-            .or_else(|| value.as_str())
+            .and_then(|publisher| plain_text(schema_value(entity(graph, publisher), "name")))
+            .or_else(|| plain_text(value))
             .map(|name| json!(name)),
         Convert::Date => {
             let date = value.as_str()?;
