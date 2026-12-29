@@ -1134,10 +1134,11 @@ Aruna node storage moves new uploads back to the node while leaving existing fil
 moved explicitly via `/data/buckets/{bucket}/storage/move` (not yet supported for encrypted buckets).
 
 Linked buckets (`/data/groups/{group_id}/storage/imports`) map an Aruna bucket or folder to an
-external S3 bucket or folder in both directions: import runs index pre-existing objects, new uploads
-land under their own names, and Aruna never deletes files from the external bucket. Two linked rules
-cannot overlap inside the same bucket or reuse the default rule's bucket, and external storage paths
-are capped at 1024 bytes. Running `/data/buckets/{bucket}/storage/check` flags entries whose backing
+external S3 bucket or folder in both directions: import runs index pre-existing objects, and new uploads
+land under their own names. An ordinary delete in Aruna leaves the file in the external bucket. A rename
+moves it there too, and a deletion for good removes it there, once nothing else in Aruna uses it.
+Two linked rules cannot overlap inside the same bucket or reuse the default rule's bucket, and external
+storage paths are capped at 1024 bytes. Running `/data/buckets/{bucket}/storage/check` flags entries whose backing
 file disappeared, and cleanup removes those dangling entries. Cleanup checks each file again first
 with an existence request that reads no bytes, except for a version without a location record or
 whose storage record is gone: such a version stays broken from the records alone. It keeps files
