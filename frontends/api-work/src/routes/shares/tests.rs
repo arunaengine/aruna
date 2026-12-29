@@ -575,6 +575,12 @@ async fn disabled_sharing_closed() {
         let error = open(&node, &link.token, password).await.unwrap_err();
         assert_eq!(code(error), "sharing_disabled");
     }
+    // A mistyped link answers as it does while sharing is on.
+    let (id, secret) = link.token.split_once('.').unwrap();
+    let first = if secret.starts_with('A') { 'B' } else { 'A' };
+    let mistyped = format!("{id}.{first}{}", &secret[1..]);
+    let error = open(&node, &mistyped, None).await.unwrap_err();
+    assert_eq!(code(error), "share_unavailable");
 }
 
 #[tokio::test]

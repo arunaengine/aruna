@@ -225,12 +225,12 @@ pub async fn open_share(
     let link = drive(GetShareOperation::new(token.share_id()), &state.get_ctx())
         .await
         .map_err(|error| ServerError::InternalError(error.into()))?;
-    if let Some(link) = link.filter(|link| link.active(now)) {
-        require_sharing(&state, link.group_id).await?;
+    if let Some(link) = link.filter(|link| link.admits(&token, now)) {
         // A link whose bucket is gone has ended, also when a later bucket got the name.
         if link.target.bucket().is_some() {
             visit_scope(&state, &link).await?;
         }
+        active_link(&state, link.id, now).await?;
     }
     let config = OpenShareConfig {
         realm_id: state.get_realm_id(),
@@ -924,7 +924,6 @@ async fn active_link(state: &ServerState, id: Ulid, now: u64) -> ServerResult<Sh
         .map_err(|error| ServerError::InternalError(error.into()))?
         .filter(|link| link.active(now))
         .ok_or_else(unavailable)?;
-    require_sharing(state, link.group_id).await?;
     // A deactivated creator ends every link at once, and a cutoff every link made before it.
     crate::routes::access::users::ensure_active(state, link.created_by)
         .await
@@ -933,7 +932,11 @@ async fn active_link(state: &ServerState, id: Ulid, now: u64) -> ServerResult<Sh
     let cutoff = drive(cutoff, &state.get_ctx()).await;
     match link.cut_off(cutoff.map_err(|_| unavailable())?) {
         true => Err(unavailable()),
-        false => Ok(link),
+        false => {
+            // Only a link that works otherwise tells that sharing is off.
+            require_sharing(state, link.group_id).await?;
+            Ok(link)
+        }
     }
 }
 
