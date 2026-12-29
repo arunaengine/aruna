@@ -54,6 +54,7 @@ pub fn parse_list_page(xml: &str) -> Result<OaiPage, OaiParseError> {
     let mut resumption_token: Option<String> = None;
     let mut error_code: Option<String> = None;
     let mut error_message = String::new();
+    let mut complete = false;
 
     let mut stack: Vec<Vec<u8>> = Vec::new();
     let mut record: Option<OaiRecord> = None;
@@ -108,7 +109,12 @@ pub fn parse_list_page(xml: &str) -> Result<OaiPage, OaiParseError> {
                 {
                     records.push(done);
                 }
+                complete |= stack.len() == 1 && stack[0] == b"OAI-PMH";
                 stack.pop();
+            }
+            Ok(Event::Eof) if !complete => {
+                let error = "the answer is no complete OAI-PMH document";
+                return Err(OaiParseError::Xml(error.to_string()));
             }
             Ok(Event::Eof) => break,
             Err(error) => return Err(OaiParseError::Xml(error.to_string())),
@@ -383,6 +389,21 @@ mod pure_tests {
         let page = parse_list_page(xml).unwrap();
         assert!(page.records.is_empty());
         assert!(page.resumption_token.is_none());
+    }
+
+    // A page that is cut off, or is no answer of the protocol, must not end the harvest as complete.
+    #[test]
+    fn partial_page_refused() {
+        let end = LIST.find("<resumptionToken").unwrap();
+        for body in [
+            "",
+            "Down for maintenance",
+            "<html><body/></html>",
+            &LIST[..end],
+        ] {
+            let page = parse_list_page(body);
+            assert!(matches!(page, Err(OaiParseError::Xml(_))), "{page:?}");
+        }
     }
 
     #[test]
