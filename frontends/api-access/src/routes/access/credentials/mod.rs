@@ -13,11 +13,13 @@ use aruna_core::errors::{AuthorizationError, StorageError};
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission, SessionRef};
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::storage::blob::{UserAccess, group_permission_path, never_expiry};
+use aruna_core::user::id::UserId;
 use aruna_ops_data::s3::access::create::{CreateUserConfig, CreateUserError, CreateUserOperation};
 use aruna_ops_data::s3::access::get::{GetAccessError, GetAccessOperation};
 use aruna_ops_data::s3::access::list::{ListUserInput, ListUserOperation};
 use aruna_ops_data::s3::access::revoke::{RevokeUserError, RevokeUserOperation};
 use aruna_ops_identity::abe::{KeyAction, KeyResult};
+use aruna_ops_identity::auth::bearer_token::UserCutoffOperation;
 use aruna_runner::driver::{drive, drive_retry};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -490,7 +492,7 @@ pub async fn create_s3_credentials(
             }
         }
     };
-    let mut operation = CreateUserOperation::new(
+    let mut operation = CreateUserOperation::new_with_key(
         CreateUserConfig {
             user_identity,
             group_id,
@@ -499,6 +501,7 @@ pub async fn create_s3_credentials(
             issued_by: *node_id.as_bytes(),
             session: auth.session.as_ref().map(SessionRef::id_and_kind),
         },
+        mint_key(&state, &user_identity).await?,
         state.credential_encryption_key().clone(),
     );
     if !buckets.is_empty() {
@@ -640,6 +643,15 @@ pub async fn revoke_s3_credentials(
         Err(RevokeUserError::NotFound) => Err(ServerError::NotFound),
         Err(err) => Err(ServerError::InternalError(err.into())),
     }
+}
+
+/// A new key id, dated at the owner's cutoff while a lifted ban leaves that ahead, as sign-ins are.
+pub(crate) async fn mint_key(state: &ServerState, owner: &UserId) -> ServerResult<String> {
+    let read = UserCutoffOperation::new(state.get_realm_id(), owner);
+    let cutoff = drive(read, &state.get_ctx()).await;
+    let cutoff = cutoff.map_err(|error| ServerError::InternalError(error.into()))?;
+    let issued_ms = unix_timestamp_millis().max(cutoff.unwrap_or(0).saturating_mul(1000));
+    Ok(Ulid::from_parts(issued_ms, Ulid::generate().random()).to_string())
 }
 
 /// Spreads the attempts of writes that lost to each other.

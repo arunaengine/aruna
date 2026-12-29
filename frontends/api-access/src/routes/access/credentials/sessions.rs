@@ -4,7 +4,7 @@
 
 use super::{
     authorize_credential_issuance, build_credential_restrictions, format_node_id,
-    format_system_time, retry_seed, serialize_restrictions,
+    format_system_time, mint_key, retry_seed, serialize_restrictions,
 };
 use crate::auth::ValidatedBearer;
 use crate::auth::{RealmAuth, UnrestrictedAuth};
@@ -111,7 +111,7 @@ pub async fn create_s3_session(
     let restrictions = session_scope(&state, &auth, group_id).await?;
     let now = SystemTime::now();
     let expiry = session_expiry(now, bearer.expires_at_secs())?;
-    let create = CreateS3Operation::new(
+    let create = CreateS3Operation::with_key(
         CreateS3Config {
             user_identity: auth.user_id,
             group_id,
@@ -121,6 +121,7 @@ pub async fn create_s3_session(
             issued_by: *state.get_node_id().as_bytes(),
             session: auth.session.as_ref().map(SessionRef::id_and_kind),
         },
+        mint_key(&state, &auth.user_id).await?,
         state.credential_encryption_key().clone(),
     );
     let credentials = drive_retry(|| create.clone(), &state.get_ctx(), &retry_seed())
