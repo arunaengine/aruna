@@ -61,8 +61,13 @@ pub(super) fn rewrite_events(run: &mut Run<'_>, name: &str) -> Result<(), Backup
             }
         }
         let document_id = Some(event.record.document_id);
-        if renewed != document_id && renews_text(old, &event)? {
-            let job = MetadataMaterializationRecord::new(&event, event.occurred_at_ms);
+        if renewed != document_id
+            && let Some(attempts) = renewed_attempts(old, &event)?
+        {
+            let job = MetadataMaterializationRecord {
+                attempts,
+                ..MetadataMaterializationRecord::new(&event, event.occurred_at_ms)
+            };
             new.write_entry(materialization_job_entry(&job)?)?;
             new.write_entry(document_job_entry(&job)?)?;
             renewed = document_id;
@@ -87,12 +92,12 @@ pub(super) fn rewrite_events(run: &mut Run<'_>, name: &str) -> Result<(), Backup
     Ok(())
 }
 
-/// Whether a job of this merged edit makes the text of its document anew from the graph. The old
-/// release left late edits out of such a text, and entities that nothing names. The job sets the
-/// readers of its event, so these have to be those of the document.
-fn renews_text(old: &OldNode, event: &MetadataEventRecord) -> Result<bool, RowError> {
+/// The attempts of a job that makes the text of a document with this merged edit anew from its
+/// graph, or none. The old release left late edits and entities that nothing names out of it. The
+/// job needs the readers of the document and as many attempts as the status, else it is dropped.
+fn renewed_attempts(old: &OldNode, event: &MetadataEventRecord) -> Result<Option<u32>, RowError> {
     if !matches!(event.payload, MetadataEventPayload::ApplyBatch { .. }) {
-        return Ok(false);
+        return Ok(None);
     }
     let (edit, id) = (&event.record, event.record.document_id);
     let record = old.get(DOCUMENT_INDEX_KEYSPACE, &metadata_document_key(id))?;
@@ -102,13 +107,14 @@ fn renews_text(old: &OldNode, event: &MetadataEventRecord) -> Result<bool, RowEr
     )?;
     let job = old.get(DOCUMENT_JOB_KEYSPACE, &document_job_key(id, event.event_id))?;
     let (Some(record), Some(status), None) = (record, status, job) else {
-        return Ok(false);
+        return Ok(None);
     };
     let record: MetadataRegistryRecord = decode(&record)?;
     let status: MaterializationStatusRecord = decode(&status)?;
-    Ok(status.event_id >= event.event_id
+    let renews = status.event_id >= event.event_id
         && record.public == edit.public
-        && record.permission_path == edit.permission_path)
+        && record.permission_path == edit.permission_path;
+    Ok(renews.then_some(status.attempts))
 }
 
 /// Drops the old size rows, since [`rewrite_events`] writes them.

@@ -807,9 +807,9 @@ fn plan_rows(
                         plan.writes.extend(job.raw_state_write);
                     } else if job.merge
                         && let Some(current) = current
-                        && current.event_id > status.event_id
+                        && current.event_id >= status.event_id
                     {
-                        // A late merge keeps the newer event but stores the graph it published.
+                        // A late or repeated merge keeps the status but stores the graph it made.
                         let status = Status {
                             context_digest: status.context_digest,
                             dataset_digest: status.dataset_digest,

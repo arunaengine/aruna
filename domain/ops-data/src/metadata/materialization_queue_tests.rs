@@ -2001,15 +2001,26 @@ async fn finish_not_regress() {
 // A late merge published its merged graph; the raw view must show it without lowering the status.
 #[tokio::test]
 async fn finish_stores_merge() {
+    merge_finishes(Ulid::from_parts(6, 1), 0).await;
+}
+
+// After a migration a merge runs once more, although its status is final.
+#[tokio::test]
+async fn finish_repeats_merge() {
+    merge_finishes(Ulid::from_parts(5, 1), 1).await;
+}
+
+/// Finishes a merge of the event (5, 1) whose job had `attempts`, while the status names `newest`.
+async fn merge_finishes(newest: Ulid, attempts: u32) {
     let storage = MemoryStorage::open();
     let document_id = Ulid::from_bytes([5u8; 16]);
     let late_event = create_event(document_id, Ulid::from_parts(5, 1), "late");
-    let newer_event = create_event(document_id, Ulid::from_parts(6, 1), "newer");
+    let newer_event = create_event(document_id, newest, "newer");
     let late_job = MetadataMaterializationRecord {
         document_id,
         event_id: late_event.event_id,
         due_at_ms: 1,
-        attempts: 0,
+        attempts,
         failures: 0,
         parks: 0,
     };

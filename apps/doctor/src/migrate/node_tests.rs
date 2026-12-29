@@ -382,8 +382,22 @@ fn differing_texts(folders: [&Path; 2]) -> Vec<String> {
     found
 }
 
+/// Empties the texts that a stopped node shows of the documents with merged edits.
+fn empty_texts(folder: &Path) {
+    let rows = node_rows(folder);
+    let database = open_database(folder);
+    for (key, value) in rows_of(&rows, RAW_REVISION_KEYSPACE) {
+        let mut state: RawRevisionState = decode(value).unwrap();
+        if state.merged {
+            state.revision.as_mut().unwrap().jsonld = "{}".to_string();
+            let value = postcard::to_allocvec(&state).unwrap();
+            insert(&database, RAW_REVISION_KEYSPACE, key, &value);
+        }
+    }
+}
+
 // The old release left a late edit out of a text of the second node, and a person that nothing names
-// out of the same text on both. Once migrated and started, each node makes it from its own graph.
+// out of the same text on both. Once started, each node makes all such texts from its own graph.
 #[test]
 fn started_nodes_renew() {
     let kind = named_kind();
@@ -396,6 +410,7 @@ fn started_nodes_renew() {
     assert_ne!(merged_texts(&rows), texts);
     assert_eq!(differing_texts([&first.to, &second.to]).len(), 1);
     let shown = [&first, &second].map(|folder| {
+        empty_texts(&folder.to);
         let rows = node_rows(&folder.to);
         let state = &rows[&(NODE_STATE_KEYSPACE.to_string(), NODE_STATE_KEY.to_vec())];
         let state: PersistedNodeState = decode(state).unwrap();
@@ -410,6 +425,7 @@ fn started_nodes_renew() {
         shown
     });
     assert_eq!(shown[0], shown[1]);
+    assert!(shown[0].len() == 2 && shown[0].values().all(|text| text != "{}"));
     let names_person =
         |texts: &BTreeMap<_, String>| (texts.values()).any(|text| text.contains("Josiah Carberry"));
     assert!(!names_person(&texts) && names_person(&shown[0]));
