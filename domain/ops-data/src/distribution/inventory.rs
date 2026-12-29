@@ -603,14 +603,19 @@ pub fn stamp_version(
     }
 }
 
-/// The head a coordinator installs in a distributed bucket carries the range's epoch.
+/// The head a coordinator installs in a distributed bucket carries the range's epoch. It counts on
+/// from the time of the version at least, since a coordinator restored from a backup no longer
+/// knows the later heads that the other members hold.
 pub fn stamp_head(
     pointer: CurrentVersionPointer,
     binding: Option<&DistributionBinding>,
     epoch: OriginalEpoch,
 ) -> CurrentVersionPointer {
     match binding {
-        Some(_) => pointer.with_epoch(epoch),
+        Some(_) => CurrentVersionPointer {
+            generation: (pointer.generation).max(pointer.version_id.timestamp_ms()),
+            ..pointer.with_epoch(epoch)
+        },
         None => pointer,
     }
 }

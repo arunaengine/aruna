@@ -7,6 +7,7 @@ use super::*;
 use crate::distribution::test_store::{
     apply, begin, commit, counters, get, has_row, install, open, range, stage, stage_usage,
 };
+use aruna_core::structs::storage::distribution::DistributionRevision;
 use aruna_core::structs::storage::distribution::accounting::{Cursor, Rebuild};
 use aruna_core::types::TxnId;
 use aruna_storage::storage::handle::StorageHandle;
@@ -55,6 +56,33 @@ fn put(key: &str, seed: u8, generation: u64, size: u64) -> InventoryUpdate {
         version: stored(size),
     });
     InventoryUpdate::new(change)
+}
+
+// The backup of a coordinator lacks the last heads of a key, or the whole key.
+#[test]
+fn restored_writes_win() {
+    let binding = DistributionBinding {
+        set_id: set(),
+        member_id: id(1),
+        incarnation: 1,
+        revision: DistributionRevision {
+            number: 1,
+            digest: [0; 32],
+        },
+    };
+    let write = |existing: Option<&CurrentVersionPointer>, at_ms: u64| {
+        let version_id = Ulid::from_parts(at_ms, 1);
+        let head = CurrentVersionPointer::next_live_inherit(existing, version_id, id(2)).unwrap();
+        stamp_head(head, Some(&binding), OriginalEpoch(1))
+    };
+    let backup = write(None, 1_000);
+    let later = write(Some(&write(Some(&backup), 2_000)), 2_001);
+    for known in [None, Some(&backup)] {
+        assert!(write(known, 3_000).supersedes(Some(&later)));
+    }
+    // Two writes at one time, or a clock that went back, still count on.
+    assert!(write(Some(&later), 2_001).supersedes(Some(&later)));
+    assert!(write(Some(&later), 500).supersedes(Some(&later)));
 }
 
 fn active(range_seed: u8) -> Vec<u8> {

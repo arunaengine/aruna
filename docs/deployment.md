@@ -888,7 +888,9 @@ the file. Add `--database sqlite` for a node with `ARUNA_DATABASE=sqlite`.
    write a bundle of it with `aruna-doctor bundle` and restore that.
 4. Repeat what only this node knew. Files that were deleted, and S3 keys and share links that were
    revoked on this node after the backup are back, so delete and revoke them again. New files, and
-   all changes that had not reached another node, are lost.
+   all changes that had not reached another node, are lost. In a distributed bucket this node shows
+   files that changed after the backup in their old state or not at all, also when another node has
+   the newer version. Upload those again.
 5. On boot, Aruna runs a backing-file check across every bucket. Call
    `GET /api/v1/data/buckets/{bucket}/storage/check` once it has finished. Page by page (`next`, then
    `after`), it lists the current versions that you may read and whose object is missing. It does not
