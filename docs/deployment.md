@@ -960,7 +960,8 @@ run it.
 The nodes serve nobody until all of them have met once and agreed on their rights, users and
 settings. Meanwhile `/readyz` fails with the reason, and the log names the missing nodes. What was
 revoked or deleted on one node is then gone on all, and the log lists every such decision. Let Aruna
-Desktop send its edits before you stop the nodes.
+Desktop send its edits, and let imports from another realm end, before you stop the nodes. An import
+that still runs then has to be started again.
 
 If a node is gone for good, the others would wait for it forever. Stop each node whose log names it
 and run the command from that line, `aruna-doctor migrate --without <node id>`. It is no node of the
@@ -973,8 +974,10 @@ Then go back to the old release on all others, and migrate them again without it
 
 The old node stays in the folder `before-migration` below `DATABASE_DIR`, with a report. Delete it
 when you are satisfied. The file `way-back.txt` in it says how to go back to the old release, which
-all nodes have to do together and which loses what was written since. Setting back only the image is
-not enough: the old release then stops with an error.
+all nodes have to do together and which loses what was written since. Go back within
+`reclaim_after_secs` (24 hours by default): later the new release has deleted contents of files that
+were deleted or stored in another form since, and the old release would miss them. Setting back only
+the image is not enough: the old release then stops with an error.
 
 #### Storage layout number
 
