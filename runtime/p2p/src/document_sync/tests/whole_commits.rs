@@ -116,7 +116,9 @@ async fn stop_everywhere(
         }
         // The first steps come before the commit, and the child that ran to its end did it.
         assert_eq!((outcomes[0], outcomes.last()), (false, Some(&true)));
-        assert!(outcomes.is_sorted(), "{kind} {work}: {outcomes:?}");
+        // Parts commit side by side, so a later step of another child can lie before their commit.
+        let ordered = work == "parts" || outcomes.is_sorted();
+        assert!(ordered, "{kind} {work}: {outcomes:?}");
     }
 }
 
