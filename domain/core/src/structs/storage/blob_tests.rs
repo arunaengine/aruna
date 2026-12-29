@@ -175,10 +175,12 @@ fn equal_times_agree() {
     let (low, high) = (pointer(TIME_COUNT, 1), pointer(TIME_COUNT, 2));
     assert!(high.supersedes(Some(&low)));
     assert!(!low.supersedes(Some(&high)));
-    // An old count says nothing about another node, and a set has one writer.
+    // So do the heads of a bucket that left a distributed one, which keep their epoch.
+    let left = |head: &CurrentVersionPointer| head.clone().with_epoch(OriginalEpoch(1));
+    assert!(left(&high).supersedes(Some(&left(&low))));
+    assert!(!left(&low).supersedes(Some(&left(&high))));
+    // An old count says nothing about another node.
     assert!(!pointer(TIME_COUNT - 1, 2).supersedes(Some(&pointer(TIME_COUNT - 1, 1))));
-    let set = |head: CurrentVersionPointer| head.with_epoch(OriginalEpoch(1));
-    assert!(!set(high).supersedes(Some(&set(low))));
 }
 
 #[test]

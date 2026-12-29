@@ -1262,7 +1262,7 @@ impl CurrentVersionPointer {
     /// True for an identical replay or a strictly greater (original epoch, generation). A different
     /// version of equal order keeps the existing head, but of one time the higher id wins anywhere.
     pub fn supersedes(&self, current: Option<&Self>) -> bool {
-        let timed = self.epoch == OriginalEpoch::default() && self.generation >= TIME_COUNT;
+        let timed = self.generation >= TIME_COUNT;
         current.is_none_or(|current| match self.order().cmp(&current.order()) {
             Ordering::Equal => self == current || (timed && self.version_id > current.version_id),
             order => order.is_gt(),
