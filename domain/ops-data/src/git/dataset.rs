@@ -19,7 +19,9 @@ use aruna_core::structs::checksum::Hasher;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
-use aruna_core::structs::storage::data::identity::ObjectLocation;
+use aruna_core::structs::storage::data::identity::{
+    CONTENT_URL, LOCAL_PATH, ObjectLocation, text_values,
+};
 use aruna_core::structs::storage::dataset_location::DatasetLocation;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::types::GroupId;
@@ -31,6 +33,7 @@ use super::calls::{git_call, git_event};
 use super::objects::{self, Blob};
 use super::project::author;
 use super::{GitError, download, lfs, location, publish};
+use crate::metadata::global_entries::split_version;
 use crate::transfer::copy::{
     CopyObjectError, CopyObjectInput, CopyObjectOperation, CopyReferences, CopyResultData,
     CopySourceConditions,
@@ -67,6 +70,11 @@ impl PushTarget {
     /// The location of this push, for matching pushed paths to stored entities.
     pub(super) fn location(&self) -> &DatasetLocation {
         &self.location
+    }
+
+    /// Whether the files of this push can be stored here.
+    pub(super) fn stores(&self) -> bool {
+        self.bucket.is_some()
     }
 
     /// The graph `jsonld` with its files named as after storing them, which stores nothing.
@@ -278,6 +286,22 @@ impl StoreFilesOperation {
     }
 }
 
+/// Writes the `localPath` of changed files whose path only their storage place names, as that of
+/// files that were added in the bucket.
+fn add_paths(document: &mut Value, target: &PushTarget) {
+    let entities = document["@graph"].as_array_mut().into_iter().flatten();
+    for entity in entities.filter(|entity| is_file(entity) && entity_path(entity).is_none()) {
+        let path = text_values(entity.get(CONTENT_URL)).iter().find_map(|url| {
+            let place = ObjectLocation::parse(url)?;
+            let (key, _) = split_version(&place.key)?;
+            target.location.path(&place.bucket, key).map(str::to_owned)
+        });
+        if let Some(path) = path.filter(|path| target.changed.contains(path)) {
+            entity[LOCAL_PATH] = path.into();
+        }
+    }
+}
+
 /// The ids of the stored files among `changed`, with their paths in the repository.
 fn stale_ids(document: &Value, changed: &BTreeSet<String>) -> BTreeMap<String, String> {
     let entities = document["@graph"].as_array().into_iter().flatten();
@@ -299,6 +323,7 @@ impl Operation for StoreFilesOperation {
     fn first(&mut self) -> FilesTurn {
         let mut value: Value = serde_json::from_str(&self.jsonld).map_err(|_| GitError::Invalid)?;
         let target = self.target()?;
+        add_paths(&mut value, target);
         if target.bucket.is_none() {
             let target = self.target.take().ok_or(IoError::Unfinished)?;
             // A stored file that changed is named as a new one again. Its old bytes are then not

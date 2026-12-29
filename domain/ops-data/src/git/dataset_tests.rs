@@ -176,6 +176,39 @@ fn bucketless_renames_changed() {
     assert_eq!(graph["@graph"][2], before, "an unchanged file stays stored");
 }
 
+// A file that was added in the bucket names its path only by its storage place there.
+#[test]
+fn bucket_files_change() {
+    let place = location();
+    let entity = |path: &str| {
+        let url = format!("s3://{}/{}", place.bucket, place.key(path));
+        serde_json::json!({"@id": url, "@type": "File", "contentUrl": url})
+    };
+    let graph = serde_json::json!({"@graph": [entity("data/a.csv"), entity("data/b.csv")]});
+    let mut store = store_files(
+        &git_node(),
+        &dataset(),
+        &merge(),
+        push_target(None),
+        &graph.to_string(),
+    );
+    let Ok(Next::Done((_, Some(named)))) = store.first() else {
+        panic!("the changed file is named again");
+    };
+    let named: Value = serde_json::from_str(&named).unwrap();
+    assert_eq!(named["@graph"][0]["@id"], "data/a.csv");
+    assert_eq!(named["@graph"][1], graph["@graph"][1]);
+    let target = push_target(Some(bucket()));
+    let mut store = store_files(
+        &git_node(),
+        &dataset(),
+        &merge(),
+        target,
+        &graph.to_string(),
+    );
+    assert!(asks_child(&store.first()), "the changed file is stored");
+}
+
 #[test]
 fn invalid_graph_refused() {
     let target = push_target(Some(bucket()));

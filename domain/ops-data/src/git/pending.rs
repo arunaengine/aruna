@@ -287,6 +287,7 @@ fn apply_merge(node: &GitNode, document: &Document, merge: PendingMerge) -> Appl
         graph: String::new(),
         version: String::new(),
         merged: None,
+        unstored: false,
     }
 }
 
@@ -303,6 +304,8 @@ pub(super) struct ApplyMergeOperation {
     graph: String,
     version: String,
     merged: Option<String>,
+    /// The update names changed files as new, since they cannot be stored here.
+    unstored: bool,
 }
 
 type MergeTurn = Result<Next<()>, GitError>;
@@ -377,6 +380,7 @@ impl Operation for ApplyMergeOperation {
             }
             MergeStep::Store => {
                 let (target, stored) = result.child::<dataset::StoredFiles, GitError>()??;
+                self.unstored = stored.is_some() && !target.stores();
                 self.target = Some(target);
                 self.update(stored)
             }
@@ -384,6 +388,12 @@ impl Operation for ApplyMergeOperation {
                 Ok(_) => Ok(Next::Done(())),
                 Err(UpdateDocumentError::GraphChanged) => self.export(),
                 Err(UpdateDocumentError::MetadataError(error)) if is_final(&error) => {
+                    // A Profile can ask for the address of each file; the pushed metadata still counts.
+                    if std::mem::take(&mut self.unstored) {
+                        let document_id = self.document.document_id;
+                        warn!(%document_id, %error, "Pushed files stay unnamed");
+                        return self.update(None);
+                    }
                     Err(GitError::Refused(error.to_string()))
                 }
                 Err(error) => {
@@ -451,7 +461,7 @@ impl ApplyMergeOperation {
             mutation: UpdateDocumentMutation::ReplaceRoCrate { jsonld },
             expected_revision: None,
         })
-        .with_expected_graph(std::mem::take(&mut self.version));
+        .with_expected_graph(self.version.clone());
         self.step = MergeStep::Update;
         let update = UpdateEntryOperation::new(operation, Some(node_id));
         Ok(Next::Call(IoCall::child(update)))
@@ -647,6 +657,25 @@ mod tests {
         run.attempts = MERGE_ATTEMPTS;
         run.step = MergeStep::Update;
         assert_eq!(run.next(moved()), Err(GitError::Stale));
+    }
+
+    // A Profile that asks for the address of every file refuses changed files named as new, but
+    // not the rest of the push.
+    #[test]
+    fn refused_names_dropped() {
+        let mut run = merging();
+        run.step = MergeStep::Update;
+        run.merged = Some("{}".to_string());
+        run.unstored = true;
+        let refused = || {
+            let error = MetadataError::InvalidInput("contentUrl is missing".to_string());
+            child(Err::<Document, _>(UpdateDocumentError::MetadataError(
+                error,
+            )))
+        };
+        assert!(asks_child(&run.next(refused())));
+        assert_eq!(run.merged, None);
+        assert!(matches!(run.next(refused()), Err(GitError::Refused(_))));
     }
 
     // A node without a Git store has nothing to drain.
