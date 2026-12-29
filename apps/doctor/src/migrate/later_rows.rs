@@ -257,7 +257,7 @@ pub(super) fn tell_row(
 }
 
 /// The rules in `state` that this release answers with an error, which refuses the request, and
-/// whether that hits the request that changes them. Each text is also tried without its guard.
+/// whether that keeps people from correcting them. Each text is also tried without its guard.
 fn strict_rules(state: &AdminDocumentState, realm: RealmId) -> Vec<(bool, String)> {
     let rules =
         (state.materialized_realm_policies()).or_else(|| state.materialized_group_policies());
@@ -268,7 +268,7 @@ fn strict_rules(state: &AdminDocumentState, realm: RealmId) -> Vec<(bool, String
         ),
         _ => ("the realm".to_string(), format!("/{realm}/admin/config")),
     };
-    // Whoever changes the rules is signed in.
+    // Whoever corrects a rule is signed in and reads the whole set first, which a change replaces.
     let signed_in = UserId::nil(realm).to_string();
     let fails = |rule: &RequestPolicy, user: &str| {
         // A rule that cannot be read refuses every request, even if it is switched off.

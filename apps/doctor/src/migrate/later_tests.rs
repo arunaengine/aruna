@@ -534,6 +534,12 @@ fn strict_rules_stop() {
         ),
         (Some("!anonymous"), public, Some((STRICT_RULES, true))),
         (Some("anonymous"), public, Some((DOUBTED_RULES, false))),
+        // Nobody could look at the rules any more to correct them.
+        (
+            Some("permission == 'read'"),
+            "!user",
+            Some((STRICT_RULES, true)),
+        ),
         (
             Some(upload),
             "!params['versionId']",

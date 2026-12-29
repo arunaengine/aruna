@@ -953,8 +953,8 @@ release. All nodes of a realm migrate together, and the settings stay as they ar
 If something cannot be brought along, the command names it and changes nothing, and the old release
 can start again. That is so while a workflow run, a job on an outside executor or a change of the
 data placement has not ended, and while an access rule takes a text, a list or an empty value for
-yes or no and would refuse the change of the rules too. The new release refuses every request that
-such a rule applies to, so compare the value: write `user == ''` and not `!user`, and
+yes or no and would refuse to show or to change the rules. The new release refuses every request
+that such a rule applies to, so compare the value: write `user == ''` and not `!user`, and
 `body != null && body.public == true` and not `body && body.public == true`. If such a rule only
 applies to other requests, the report names it. The command does not find a rule whose wrong part
 needs a certain value. `aruna-doctor migrate --dry-run` tells it beforehand on a stopped node. The
