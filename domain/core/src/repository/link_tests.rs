@@ -210,6 +210,23 @@ fn accepts_remote_base() {
     assert_eq!(link.remote.files, ["remote.txt"]);
 }
 
+// A draft that was deleted before it was published leaves nothing that a push could go on with.
+#[test]
+fn deleted_draft_forgotten() {
+    let mut link = link();
+    link.adopt(&record("draft-1", false, Some("10.1/r")));
+    assert!(link.remote.parent_id.is_some() && link.remote.identifier_reserved);
+    let deleted = RemoteState {
+        draft: None,
+        latest: None,
+        review: LinkReview::None,
+        files: Vec::new(),
+    };
+    link.accept(&deleted, SystemTime::now());
+    assert_eq!(link.remote, LinkRemote::default());
+    assert_eq!(link.status, LinkStatus::Enabled);
+}
+
 #[test]
 fn debounces_queued_changes() {
     let document = Ulid::from_bytes([2; 16]);

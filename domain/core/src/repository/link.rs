@@ -259,6 +259,10 @@ impl RepositoryLink {
             Some(draft) => self.adopt(draft),
             None => self.remote.draft_id = None,
         }
+        // The only draft was deleted there, so the next push starts a new record.
+        if state.draft.is_none() && state.latest.is_none() && self.remote.record_id.is_none() {
+            self.remote = LinkRemote::default();
+        }
         self.remote.review = state.review;
         self.remote.files = state.files.clone();
         if matches!(self.status, LinkStatus::Failed { .. }) {
