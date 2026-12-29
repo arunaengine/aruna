@@ -20,7 +20,7 @@ use aruna_core::structs::identity::realm::OidcProviderConfig;
 use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmId};
 use aruna_core::user::id::UserId;
 use aruna_ops_identity::auth::create_token::{CreateTokenConfig, CreateTokenOperation};
-use aruna_ops_identity::auth::error::AuthorizeError;
+use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
 use aruna_ops_identity::auth::revoke_token::{
     RevokeTokenAdmission, RevokeTokenConfig, RevokeTokenOperation,
 };
@@ -69,6 +69,11 @@ fn capacity_is_retryable() {
     assert!(matches!(
         ServerError::from(AuthorizeError::PermissionDenied),
         ServerError::Forbidden
+    ));
+    let unread = PolicyEnforcementError::Unavailable("slow disk".into());
+    assert!(matches!(
+        ServerError::from(AuthorizeError::Policy(unread)),
+        ServerError::ServiceUnavailableReason(_)
     ));
 }
 
