@@ -397,6 +397,22 @@ impl BucketAccess {
         if !self.rules.allows(path, permission) {
             return Err(AuthorizeError::PermissionDenied);
         }
+        self.judge(path, permission)
+    }
+
+    /// Enforces READ on the list of the whole bucket, which a grant on everything below it gives
+    /// too, as [`AuthorizeOperation::or_below`] does.
+    pub fn enforce_root(&self) -> Result<(), AuthorizeError> {
+        let read = &Permission::READ;
+        let below = format!("{}/", self.bucket_path);
+        if !self.rules.allows(&self.bucket_path, read) && !self.rules.allows(&below, read) {
+            return Err(AuthorizeError::PermissionDenied);
+        }
+        self.judge(&self.bucket_path, read)
+    }
+
+    /// Asks only the policies of the realm and the group.
+    fn judge(&self, path: &str, permission: &Permission) -> Result<(), AuthorizeError> {
         let extras = PolicyRequestExtras::rest();
         let request = policy_request_with(path, permission, Some(&self.auth), extras);
         self.policies.evaluate(&request)?;

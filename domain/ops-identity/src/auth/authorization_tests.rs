@@ -382,3 +382,45 @@ fn for_tool_enforced() {
 
     assert_eq!(decide_with(Vec::new(), tool), Ok(Next::Done(())));
 }
+
+// A role on everything below a bucket lists its root, and the policies still judge the bucket.
+#[test]
+fn root_policy_path() {
+    use crate::auth::enforcement::compiled_policies;
+    use crate::auth::permission_rules::{CollectedRole, PermissionRules};
+    use aruna_core::events::{Event, StorageEvent};
+    use aruna_core::request_policy::{CompiledPolicySet, CompiledSets, PolicyKind, RequestPolicy};
+    use aruna_core::structs::identity::auth::Role;
+    let access = |pattern: &str, expression: &str| {
+        let role = Role {
+            role_id: Ulid::from_bytes([6; 16]),
+            name: "reader".to_string(),
+            permissions: [(pattern.to_string(), Permission::READ)].into(),
+            assigned_users: Default::default(),
+        };
+        let role = CollectedRole {
+            role,
+            direct: true,
+            public: false,
+        };
+        let policy = RequestPolicy {
+            policy_id: Ulid::from_bytes([5; 16]),
+            name: "test".to_string(),
+            kind: PolicyKind::Deny,
+            when: None,
+            expression: expression.to_string(),
+            enabled: true,
+        };
+        let compiled = std::sync::Arc::new(CompiledPolicySet::compile(&[policy]).unwrap());
+        let compiled = StorageEvent::PoliciesCompiled(CompiledSets(vec![Ok(compiled)]));
+        let compiled = IoResult::Event(Box::new(Event::Storage(compiled)));
+        let rules = PermissionRules::from_roles(vec![role], None).unwrap();
+        let policies = compiled_policies(compiled).unwrap();
+        BucketAccess::from_parts(auth(), "/lab".to_string(), rules, policies).enforce_root()
+    };
+    assert_eq!(access("/lab/**", "path == '/lab/'"), Ok(()));
+    let denied = access("/lab/**", "path == '/lab'");
+    assert!(matches!(denied, Err(AuthorizeError::Policy(_))));
+    let folder = access("/lab/open/**", "false");
+    assert_eq!(folder, Err(AuthorizeError::PermissionDenied));
+}
