@@ -63,7 +63,8 @@ pub struct ReconcilePlan {
     /// Rows this pass newly queued for upload. A row that was already queued is
     /// not counted, so a waiting backoff never keeps the timer hot.
     pub uploads: usize,
-    /// A refused upload was queued for a later try, which the outbox must be woken for.
+    /// The outbox must be woken: a refused upload was queued for a later try, or a waiting one
+    /// became due, for example while its folder was paused.
     pub postponed: bool,
     pub pending: usize,
     /// The realm listing was cut short; the next pass resumes where it stopped.
@@ -384,6 +385,8 @@ impl ReconcileFolderOperation {
                     .and_then(|bytes| SyncUpload::from_bytes(bytes.as_ref()).ok())
             })
             .collect();
+        let now_ms = self.input.now_ms;
+        self.plan.postponed |= self.queued.iter().flatten().any(|row| row.is_due(now_ms));
         let eligible = self.hash_batch();
         // A page that cannot hash every moved file decides only what it read:
         // the rest waits for the next pass, which is asked for promptly.
@@ -1360,8 +1363,26 @@ pub(super) mod pure_tests {
 
     /// What a pass plans for a file whose upload the realm refused for good.
     pub(crate) fn refused_plan() -> ReconcilePlan {
+        let failed = UploadState::Failed {
+            reason: "Forbidden".to_string(),
+            retryable: false,
+        };
+        queued_plan(failed)
+    }
+
+    /// What a pass plans for a file whose upload waits until then.
+    pub(crate) fn waiting_plan(due_at_ms: u64) -> ReconcilePlan {
+        queued_plan(UploadState::Pending {
+            due_at_ms,
+            attempts: 1,
+            last_error: None,
+        })
+    }
+
+    fn queued_plan(state: UploadState) -> ReconcilePlan {
         let local = observed("5-1-1-1");
-        let queued = failed_upload(&local, "Forbidden", false);
+        let mut queued = failed_upload(&local, "", false);
+        queued.state = state;
         let (pass, base) = operation(Some(local), None, None);
         run_queued(pass, base, Some(queued))
     }

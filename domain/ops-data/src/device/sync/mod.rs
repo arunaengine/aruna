@@ -681,14 +681,18 @@ mod pure_tests {
         decided
     }
 
-    // A refused upload is tried again later, also when no other file wakes the queue.
+    // A refused upload is tried again later, also when no other file wakes the queue. The same goes
+    // for one that became due while its folder was paused.
     #[test]
     fn refused_upload_wakes() {
         use aruna_core::calls::ChildOutcome;
+        use reconcile::pure_tests::{refused_plan, waiting_plan};
 
         let folder = reconcile::pure_tests::folder();
         for (plan, step) in [
-            (reconcile::pure_tests::refused_plan(), PassStep::Arm),
+            (refused_plan(), PassStep::Arm),
+            (waiting_plan(1), PassStep::Arm),
+            (waiting_plan(u64::MAX), PassStep::Store),
             (ReconcilePlan::default(), PassStep::Store),
         ] {
             let mut pass = folder_pass(None, folder.clone());
