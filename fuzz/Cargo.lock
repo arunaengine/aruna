@@ -576,7 +576,6 @@ dependencies = [
  "chrono",
  "craqle",
  "croner",
- "globset",
  "hex",
  "http",
  "iroh",
