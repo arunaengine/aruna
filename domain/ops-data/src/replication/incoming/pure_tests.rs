@@ -2581,14 +2581,14 @@ fn higher_ulid_skips() {
     ));
 }
 
-// The epoch in the head of a bucket that left a distributed one holds back no newer upload; inside
-// a distributed bucket it decides.
+// The epoch in the head of a bucket that left a distributed one holds back no newer upload, and an
+// older one is kept below the versions of the set. Inside a distributed bucket the epoch decides.
 #[test]
 fn left_head_yields() {
     for (bound, count, shown) in [(false, 8, true), (false, 6, false), (true, 8, false)] {
         let mut manifest = make_manifest(ReplicationItemKind::DeleteMarker);
         manifest.version_id = Ulid::from_bytes([9u8; 16]);
-        manifest.current_version_generation = Some(count);
+        manifest.current_version_generation = Some(TIME_COUNT + count);
         let mut op = IncomingVersionOperation::new(
             Ulid::from_parts(50, 50),
             iroh::SecretKey::from_bytes(&[91; 32]).public(),
@@ -2597,10 +2597,17 @@ fn left_head_yields() {
         );
         start_apply_transaction(&mut op);
         op.destination_bound = bound;
-        let head = CurrentVersionPointer::new_with_generation(Ulid::from_bytes([1u8; 16]), 7);
+        let stored = Ulid::from_bytes([1u8; 16]);
+        let head = CurrentVersionPointer::new_with_generation(stored, TIME_COUNT + 7);
         let head = head.with_epoch(OriginalEpoch(3)).to_bytes().unwrap();
-        op.next(head_row(Some(head.into()))).unwrap();
-        assert_eq!(op.pending_head.is_some(), shown, "{bound} {count}");
+        let turn = op.next(head_row(Some(head.into())));
+        let head = op.pending_head.as_ref().map(|head| head.pointer.epoch.0);
+        assert_eq!(head, shown.then_some(3), "{bound} {count}");
+        if !shown && !bound {
+            let (_, _, value) = &written(&turn)[0];
+            let kept = BlobVersion::from_bytes(value.as_ref()).unwrap();
+            assert_eq!(kept.generation, 0);
+        }
     }
 }
 

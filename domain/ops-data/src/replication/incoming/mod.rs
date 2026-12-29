@@ -221,6 +221,9 @@ pub struct IncomingVersionOperation {
     advance_version_exists: bool,
     received_blob: Option<ReceivedBlob>,
     existing_current_pointer: Option<CurrentVersionPointer>,
+    /// The ordinary destination has a head of a distributed bucket that it left. Beside its
+    /// versions a time would sort a kept version above all of them.
+    left_set: bool,
     object_delta: i128,
     replaced_logical_bytes: u64,
     /// The missing archive of a replaced pending version, released unless another version owns it.
@@ -479,6 +482,7 @@ impl IncomingVersionOperation {
             advance_version_exists: false,
             received_blob: None,
             existing_current_pointer: None,
+            left_set: false,
             object_delta: 0,
             replaced_logical_bytes: 0,
             missing_archive: None,
