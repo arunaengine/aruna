@@ -151,6 +151,9 @@ pub struct PutMetadataRequest {
     /// Required; `null` clears the metadata.
     #[serde(deserialize_with = "Option::deserialize")]
     pub metadata: Option<BucketMetadataBody>,
+    /// The metadata this change began from; a bucket without any has `{"database": false}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<BucketMetadataBody>,
 }
 
 #[utoipa::path(
@@ -235,7 +238,9 @@ pub async fn get_bucket_metadata(
 the linked dataset. For a distributed bucket the set's publisher checks the forwarded token again.
 
 **Behavior**
-- `metadata` is required and is the only field, so a body without it never clears anything.
+- `metadata` is required, so a body without it never clears anything.
+- With `expected`, the change is made only while the bucket still has that metadata, so it never
+  undoes a newer one. A repeated change that is already stored succeeds.
 - `database: true` lets clients show the bucket as a database and needs `dataset`.
 - `dataset` must name an existing dataset the caller may read whose root entity is a Dataset
   with a name. `POST /data/buckets/{bucket}/dataset` creates one and links it in one step.
@@ -259,7 +264,7 @@ the linked dataset. For a distributed bucket the set's publisher checks the forw
         (status = 400, description = "Missing `metadata`, an unknown field such as a former `title`, `database` without `dataset`, invalid identifier rules, or a dataset that does not exist, cannot be read by the caller or is not a Dataset", body = ErrorResponse),
         (status = 403, description = "No WRITE on the owning group's admin path", body = ErrorResponse),
         (status = 404, description = "Bucket not found on this node, or no longer owned by the group", body = ErrorResponse),
-        (status = 409, description = "The set's publisher refused the change", body = ErrorResponse),
+        (status = 409, description = "The metadata is no longer `expected`, or the set's publisher refused the change", body = ErrorResponse),
         (status = 503, description = "The linked dataset could not be read now", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -274,11 +279,12 @@ pub async fn put_bucket_metadata(
     let Json(request) =
         request.map_err(|error| ServerError::BadRequestReason(error.body_text()))?;
     let metadata = request.metadata.map(BucketMetadata::try_from).transpose()?;
+    let expected = request.expected.map(BucketMetadata::try_from).transpose()?;
     let info = bucket_info(&state, &bucket).await?;
     ensure_group_admin(&state, &auth, info.group_id).await?;
     let token = forwarded_auth_token(bearer.clone())?;
     let description = check_link(&state, metadata.as_ref(), (&auth, token)).await?;
-    let change = (metadata.clone(), None);
+    let change = (metadata.clone(), expected);
     write_metadata(&state, (&auth, bearer), (&bucket, &info), change).await?;
     Ok(Json(BucketMetadataResponse {
         bucket,
