@@ -1032,6 +1032,7 @@ impl RenameKeysOperation {
         let bucket = &self.input.bucket;
         let (mut deletes, mut writes) = (Vec::new(), Vec::new());
         for (item, found) in self.items.iter().zip(&self.found) {
+            let mut current = None;
             if let Some(head) = &found.head {
                 let old = BlobHeadKey::new(bucket.clone(), item.from.clone()).to_bytes()?;
                 let new = BlobHeadKey::new(bucket.clone(), item.to.clone()).to_bytes()?;
@@ -1047,15 +1048,24 @@ impl RenameKeysOperation {
                 // A moved object starts a new local life at its new name; a marker has none.
                 let pointer = CurrentVersionPointer::from_bytes(head)?;
                 let life_id = pointer.life_id.map(|_| self.ids.mint(self.now_ms));
-                let value = pointer.with_life(life_id).at(self.now_ms).to_bytes()?;
-                writes.push((BLOB_HEAD_KEYSPACE, new.into(), value.into()));
+                let pointer = pointer.with_life(life_id).at(self.now_ms);
+                current = Some((pointer.version_id, pointer.generation));
+                writes.push((BLOB_HEAD_KEYSPACE, new.into(), pointer.to_bytes()?.into()));
             }
             let moved =
                 |key: &VersionKey| VersionKey::new(bucket.clone(), &item.to, key.version_id);
             for (key, value) in &found.versions {
                 deletes.push((BLOB_VERSIONS_KEYSPACE, key.to_bytes()?.into()));
                 let new = moved(key).to_bytes()?;
-                writes.push((BLOB_VERSIONS_KEYSPACE, new.into(), value.clone()));
+                // The shown version takes the place of its head in the history of the new name.
+                let value = match current.filter(|(id, _)| *id == key.version_id) {
+                    Some((_, count)) => {
+                        let version = BlobVersion::from_bytes(value)?.with_generation(count);
+                        version.to_bytes()?.into()
+                    }
+                    None => value.clone(),
+                };
+                writes.push((BLOB_VERSIONS_KEYSPACE, new.into(), value));
                 if let Some((row, intent)) = self.expiring.get(&key.version_id) {
                     let mut intent = intent.clone();
                     intent.key.clone_from(&item.to);

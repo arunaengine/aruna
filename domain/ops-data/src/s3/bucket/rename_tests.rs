@@ -9,7 +9,7 @@ use aruna_core::keyspaces::BUCKET_RELEASE_KEYSPACE;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::backend_import::{ExternalObject, object_key};
 use aruna_core::structs::storage::blob::{
-    BackendLocation, BackendRef, ManagedCopyKey, ManagedCopyState,
+    BackendLocation, BackendRef, ManagedCopyKey, ManagedCopyState, TIME_COUNT,
 };
 use aruna_core::structs::storage::format::Compression;
 use aruna_runner::driver::{DriverContext, drive};
@@ -341,10 +341,21 @@ async fn renames_into_folder() {
     let head = get(&context, BLOB_HEAD_KEYSPACE, head_key("archive/x"))
         .await
         .unwrap();
-    assert_eq!(
-        CurrentVersionPointer::from_bytes(&head).unwrap().version_id,
-        v2
-    );
+    let head = CurrentVersionPointer::from_bytes(&head).unwrap();
+    assert_eq!(head.version_id, v2);
+    // The rename is the newest step, for the shown version in the history too.
+    let count = async |id| {
+        let row = get(
+            &context,
+            BLOB_VERSIONS_KEYSPACE,
+            version_key("archive/x", id),
+        )
+        .await;
+        BlobVersion::from_bytes(&row.unwrap()).unwrap().generation
+    };
+    assert!(head.generation >= TIME_COUNT);
+    assert_eq!(count(v2).await, head.generation);
+    assert!(count(v1).await < head.generation);
     for (key, id) in [("archive/x", v1), ("archive/x", v2), ("archive/sub/y", v3)] {
         assert!(
             get(&context, BLOB_VERSIONS_KEYSPACE, version_key(key, id))
