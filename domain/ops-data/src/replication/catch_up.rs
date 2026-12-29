@@ -484,7 +484,8 @@ impl Operation for FillRangeOperation {
             }
             FillStep::Page => match page_answer(result)? {
                 PageProgress::Done { watermark } => self.hand(watermark),
-                PageProgress::Waiting | PageProgress::Queued(_) => {
+                progress => {
+                    self.budget += usize::from(progress == PageProgress::Waiting);
                     Ok(Next::Done((Outcome::Waiting, self.budget, Vec::new())))
                 }
             },
@@ -598,7 +599,9 @@ impl Operation for WalkMemberOperation {
                     self.watermark = self.watermark.min(watermark);
                     self.next_range()
                 }
-                PageProgress::Waiting | PageProgress::Queued(_) => {
+                progress => {
+                    // A page that waits for its server costs nothing, or no range behind it starts.
+                    self.budget += usize::from(progress == PageProgress::Waiting);
                     self.blocked = true;
                     self.next_range()
                 }
@@ -1041,6 +1044,45 @@ mod tests {
             get(&handle, BOOTSTRAP_KEYSPACE, key).await.is_some(),
             "the second range had its turn"
         );
+    }
+
+    // The jobs of one range wait for a server that is off, and the next range still starts.
+    #[tokio::test]
+    async fn waiting_costs_nothing() {
+        use crate::distribution::test_record::member;
+        use aruna_core::keyspaces::REPLICATION_JOB_KEYSPACE;
+        let (_dir, handle) = open();
+        let context = context(&handle);
+        let snapshot = catching_up();
+        let scope = scope(&snapshot, member(1));
+        let target = snapshot.member(member(2)).unwrap();
+        let keys = [0, 1].map(|index: usize| {
+            let range_id = snapshot.config.ranges[index].range_id;
+            bootstrap_key(scope.walk.set_id, target.member_id, range_id)
+        });
+        let mut waits = BootstrapCursor::start(target.intent, 3);
+        waits.pending = vec![b"job".to_vec()];
+        for (key_space, key, value) in [
+            (REPLICATION_JOB_KEYSPACE, b"job".to_vec(), Vec::new()),
+            (
+                BOOTSTRAP_KEYSPACE,
+                keys[0].clone(),
+                waits.to_bytes().unwrap(),
+            ),
+        ] {
+            let write = StorageEffect::Write {
+                key_space,
+                key: key.into(),
+                value: value.into(),
+                txn_id: None,
+            };
+            handle.send_storage_effect(write).await;
+        }
+        let run = WalkMemberOperation::new(scope.clone(), target.clone(), 1, 0);
+        let (outcome, _, _) = drive(run, &context).await.unwrap();
+        assert_eq!(outcome, Outcome::Waiting);
+        let second = get(&handle, BOOTSTRAP_KEYSPACE, keys[1].clone()).await;
+        assert!(second.is_some(), "the second range had its turn");
     }
 
     #[tokio::test]
