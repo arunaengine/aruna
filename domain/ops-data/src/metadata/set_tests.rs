@@ -1308,8 +1308,8 @@ fn crossed_saves() -> [Change; 3] {
     })
 }
 
-// Each of two saves fits the Profile, both together give the dataset two licenses. Whichever comes
-// first, every server shows the joined text and says how much of it does not fit.
+// Each of two saves fits the Profile, both together give the dataset two names and two licenses.
+// Whichever comes first, every server shows the joined text and says how much of it does not fit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn crossed_saves_agree() {
     let [create, first, second] = crossed_saves();
@@ -1332,7 +1332,7 @@ async fn crossed_saves_agree() {
     assert_eq!(shows, [false, true, true]);
     assert_eq!(revision.winning_event_id, Ulid::from_parts(1_003, 1));
     let note = revision.merged.as_ref().expect("the note is there");
-    assert_eq!((&note.jsonld, note.findings), (&revision.jsonld, 1));
+    assert_eq!((&note.jsonld, note.findings), (&revision.jsonld, 2));
     assert_eq!(revision, &shown[1]);
 }
 
