@@ -359,7 +359,8 @@ impl JoinWrite {
                     JoinDecisionKind::Denied
                 };
                 if let Some(decision) = &existing.decision {
-                    if decision.kind != kind {
+                    let others = !role_ids.is_empty() && decision.role_ids != *role_ids;
+                    if decision.kind != kind || (*approve && others) {
                         return Err(GroupJoinError::Conflict);
                     }
                     return Ok(Next::Done(existing.clone()));
@@ -761,7 +762,7 @@ mod pure_tests {
             Ok(Next::Done(_))
         ));
         operation.first().unwrap();
-        let turn = operation.next(IoResult::Values(values));
+        let turn = operation.next(IoResult::Values(values.clone()));
         let Ok(Next::Call(IoCall::Write(writes))) = turn else {
             panic!("expected one atomic batch: {turn:?}");
         };
@@ -789,6 +790,28 @@ mod pure_tests {
             matches!(outbox.event, DocumentOutboxEvent::AdminOperation { event, .. }
         if matches!(event.op, AdminDocumentOperation::GroupJoinDecided { .. }))
         );
+        // The same decision again is fine, one for another role is told that it did not count.
+        let admin_role = auth_doc.roles.values().find(|role| role.name == "admin");
+        let admin_role = admin_role.unwrap().role_id;
+        let mut decided = values;
+        decided[1] = Some(value(AUTH_KEYSPACE).clone());
+        decided[2] = Some(value(DOCUMENT_STATE_KEYSPACE).clone());
+        for (role, fits) in [(user_role, true), (admin_role, false)] {
+            let mut input = checked.input.clone();
+            input.action = JoinAction::Decide {
+                request_id,
+                approve: true,
+                role_ids: BTreeSet::from([role]),
+                reason: None,
+            };
+            let mut again = JoinWrite::new(input);
+            again.first().unwrap();
+            match again.next(IoResult::Values(decided.clone())) {
+                Ok(Next::Done(_)) => assert!(fits, "another role must not look approved"),
+                Err(GroupJoinError::Conflict) => assert!(!fits, "the same decision is fine"),
+                other => panic!("unexpected answer: {other:?}"),
+            }
+        }
     }
 
     #[test]
