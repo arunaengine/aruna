@@ -2120,7 +2120,8 @@ fn history_keeps_head() {
         user_id,
         None,
     )
-    .with_epoch(OriginalEpoch(3));
+    .with_epoch(OriginalEpoch(2))
+    .with_generation(3);
     // The head is not written; the version itself is read inside the transaction.
     let turn = child.liveness_read(Some(live.to_bytes().unwrap().into()));
     assert_eq!(read_spaces(&turn), [BLOB_VERSIONS_KEYSPACE]);
@@ -2128,10 +2129,10 @@ fn history_keeps_head() {
     let turn = child.history_read(None);
     let spaces: Vec<_> = written(&turn).iter().map(|(space, ..)| *space).collect();
     assert_eq!(spaces, [BLOB_LOCATIONS_KEYSPACE, PATHS_INDEX_KEYSPACE]);
-    // It joins the history of the head it lies below, where its older id sorts it, also below a
-    // version of a distributed bucket that this bucket has left.
+    // It joins the history at the place of the head version it lies below, not of the pointer,
+    // which can be ahead; its older id sorts it.
     let version = written_version(&child.write_version());
-    assert_eq!((version.original_epoch.0, version.generation), (3, 4));
+    assert_eq!((version.original_epoch.0, version.generation), (2, 3));
 
     // No replication obligation, no new live object and the head keeps its charge.
     child.config.quota_ceiling = None;
