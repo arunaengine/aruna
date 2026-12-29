@@ -467,7 +467,10 @@ pub async fn pull_link(
     .await
     .map_err(link_error)?
     .ok_or(ServerError::NotFound)?;
-    if let LinkStatus::Failed { reason } = &checked.status {
+    // A link that had failed before may start again; its next pull finds out whether it can.
+    if let LinkStatus::Failed { reason } = &checked.status
+        && !matches!(link.status, LinkStatus::Failed { .. })
+    {
         return Err(ServerError::Conflict(format!(
             "the repository refused the check ({})",
             reason.reason()
