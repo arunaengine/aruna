@@ -20,6 +20,8 @@ use aruna_core::automation::record::{Lifecycle, PendingChange, Stage};
 use aruna_core::install_work::{Binding, Identity, row_key};
 use aruna_core::plugin_installs::{InstallState, PluginInstall};
 use aruna_core::plugin_runs::{JOURNAL_ROW, SourceEvent, journal_entries, journal_key};
+use aruna_core::reducer::paths::{CONFIG_POLICIES_PATH, GROUP_POLICIES_PATH};
+use aruna_core::request_policy::PolicyKind;
 use aruna_core::structs::execution::job::input::{
     CapturedInput, ExecutionSpec, InputContent, InputMode, InputSelection, InputSource,
 };
@@ -29,9 +31,10 @@ use aruna_core::structs::execution::workflow_run::{
 };
 use aruna_core::structs::identity::realm::TokenRevocation;
 use aruna_core::structs::storage::format::Compression;
-use aruna_core::structs::storage::replication::VersionedObjectArn;
+use aruna_core::structs::storage::replication::{ArunaArn, VersionedObjectArn};
 use aruna_core::structs::storage::transition::{TransitionKind, TransitionTarget};
 use aruna_core::structs::storage::vfs::{CLOSE_TAG, STAGE_TAG};
+use aruna_core::structs::sync_relationship::{SyncMode, SyncState};
 use aruna_core::user::id::UserId;
 use aruna_ops_work::plugins::replay::CoverageRow;
 use commonstorage::Database;
@@ -463,6 +466,203 @@ fn datasets_stay_private() {
         let old = open_later(&folder);
         assert_eq!(told(&old, name, &key, &value), [(HIDDEN_DATASETS, false)]);
         assert_eq!(told(&old, name, &key, &private), []);
+    }
+}
+
+// A sync of all names with one beginning takes less now, which nobody would see.
+#[test]
+fn named_syncs_told() {
+    let (realm_id, node) = (
+        RealmId::from_bytes([1; 32]),
+        iroh::SecretKey::from_bytes(&[2; 32]).public(),
+    );
+    let arn = |prefix: &str| ArunaArn::s3_object_prefix(realm_id, node, "bucket", prefix).unwrap();
+    let mut sync = SyncRelationship {
+        id: Ulid::from_bytes([1; 16]),
+        source: arn("reads/"),
+        target: arn("copy/"),
+        mode: SyncMode::Continuous,
+        reference_handling: Default::default(),
+        reference_serving: false,
+        replicate_deletes: true,
+        created_by: UserId::local(Ulid::from_bytes([4; 16]), realm_id),
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        state: SyncState::Enabled,
+        status: Default::default(),
+    };
+    for number in [1, 7] {
+        let old = OldFolder::new(named_kind(), number);
+        let old = old.open();
+        for (prefix, expected) in [("reads/", vec![]), ("sample_", vec![(NAMED_SYNCS, false)])] {
+            sync.source = arn(prefix);
+            let value = sync.to_bytes().unwrap();
+            assert_eq!(
+                told(&old, names::RELATIONSHIP_OUT_KEYSPACE, b"key", &value),
+                expected
+            );
+        }
+    }
+}
+
+/// The old release takes any value for yes or no. This one refuses each request instead, and nobody
+/// could change such a rule any more.
+#[test]
+fn strict_rules_stop() {
+    let write = "permission == 'write'";
+    let upload = "operation == 's3.PutObject'";
+    let public = "body && body.public == true";
+    let rules = [
+        (None, "user == '' || anonymous", None),
+        (Some("operation == 'rest'"), write, None),
+        (None, "params['versionId'] == 'x' && !(user == '')", None),
+        (None, "user ==", Some((STRICT_RULES, true))),
+        (None, "!user", Some((STRICT_RULES, true))),
+        (
+            None,
+            "body && body.public == true",
+            Some((STRICT_RULES, true)),
+        ),
+        (
+            None,
+            "path.endsWith('/admin/config') && !user",
+            Some((STRICT_RULES, true)),
+        ),
+        (
+            Some("headers['x-test'] || anonymous"),
+            write,
+            Some((STRICT_RULES, true)),
+        ),
+        (Some("!anonymous"), public, Some((STRICT_RULES, true))),
+        (Some("anonymous"), public, Some((DOUBTED_RULES, false))),
+        // Nobody could look at the rules any more to correct them.
+        (
+            Some("permission == 'read'"),
+            "!user",
+            Some((STRICT_RULES, true)),
+        ),
+        (
+            Some(upload),
+            "!params['versionId']",
+            Some((DOUBTED_RULES, false)),
+        ),
+        (
+            Some(upload),
+            "!{'s3.PutObject': true}[operation]",
+            Some((DOUBTED_RULES, false)),
+        ),
+    ];
+    let name = names::DOCUMENT_STATE_KEYSPACE;
+    for number in [1, 7] {
+        let folder = OldFolder::new(named_kind(), number);
+        let states = node_rows(&folder.from).into_iter();
+        let states = states.filter(|((space, _), _)| space == name);
+        let states: Vec<_> = states
+            .map(|((_, key), value)| (key, decode::<AdminDocumentState>(&value).unwrap()))
+            .collect();
+        for path in [GROUP_POLICIES_PATH, CONFIG_POLICIES_PATH] {
+            let is_group = path == GROUP_POLICIES_PATH;
+            let (key, mut state) = states
+                .iter()
+                .find(|(_, state)| match state.target {
+                    AdminDocumentTarget::Group { .. } => is_group,
+                    AdminDocumentTarget::RealmConfig { .. } => !is_group,
+                    _ => false,
+                })
+                .unwrap()
+                .clone();
+            let mut version = state.user_subject_ids.values().next().unwrap().clone();
+            let mut with_rule = |when: Option<&str>, expression: &str, enabled| {
+                let rule = RequestPolicy {
+                    policy_id: Ulid::from_parts(6, 6),
+                    name: "no guests".to_string(),
+                    kind: PolicyKind::Deny,
+                    when: when.map(str::to_string),
+                    expression: expression.to_string(),
+                    enabled,
+                };
+                version.value = Some(serde_json::to_string(&[rule]).unwrap());
+                (state.user_subject_ids).insert(path.to_string(), version.clone());
+                postcard::to_allocvec(&state).unwrap()
+            };
+            let old = folder.open();
+            for (when, expression, expected) in rules {
+                for enabled in [true, false] {
+                    let told = told(&old, name, &key, &with_rule(when, expression, enabled));
+                    let mut told = told.into_iter();
+                    let told = told.find(|(what, _)| [STRICT_RULES, DOUBTED_RULES].contains(what));
+                    // Of a rule that is switched off only the form counts.
+                    let expected = expected.filter(|_| enabled || expression == "user ==");
+                    assert_eq!(told, expected, "{expression}");
+                }
+            }
+            drop(old);
+            let main = open_database(&folder.from);
+            insert(&main, name, &key, &with_rule(None, "!user", true));
+            drop(main);
+            let problems = folder.run(true).unwrap().problems;
+            let place = if is_group {
+                "`no guests` of group "
+            } else {
+                "`no guests` of the realm"
+            };
+            assert!(
+                problems
+                    .iter()
+                    .any(|problem| problem.contains(STRICT_RULES) && problem.contains(place)),
+                "{problems:?}"
+            );
+            let main = open_database(&folder.from);
+            let doubted = with_rule(Some(upload), "!params['versionId']", true);
+            insert(&main, name, &key, &doubted);
+        }
+        // The report names both, the rule of the group and that of the realm.
+        let output = folder.run(true).unwrap();
+        assert_eq!(output.problems, Vec::<String>::new());
+        let mut notes = output
+            .notes
+            .iter()
+            .filter(|note| note.contains(DOUBTED_RULES));
+        let note = notes.next().unwrap();
+        assert!(
+            note.contains("` of group ") && note.contains("` of the realm"),
+            "{note}"
+        );
+    }
+}
+
+/// The old release skipped an empty entry of a schedule. This one never starts such an import.
+#[test]
+fn odd_schedules_told() {
+    let mut import = BackendImport {
+        import_id: Ulid::from_parts(5, 5),
+        group_id: GROUP,
+        backend_id: Ulid::from_parts(6, 6),
+        backend_prefix: "runs/".to_string(),
+        bucket: "reads".to_string(),
+        key_prefix: String::new(),
+        schedule: None,
+        created_by: user(),
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        updated_at: std::time::SystemTime::UNIX_EPOCH,
+        last_job: None,
+        last_started_ms: None,
+        write_backend_id: None,
+        write_prefix: None,
+        write_pattern: String::new(),
+    };
+    for number in [1, 7] {
+        let folder = OldFolder::new(named_kind(), number);
+        let old = folder.open();
+        for (schedule, expected) in [
+            (None, vec![]),
+            (Some("0 3,15 * * MON-FRI"), vec![]),
+            (Some("0 3,15, * * *"), vec![(ODD_SCHEDULES, false)]),
+        ] {
+            import.schedule = schedule.map(str::to_string);
+            let value = postcard::to_allocvec(&import).unwrap();
+            let name = names::BACKEND_IMPORT_KEYSPACE;
+            assert_eq!(told(&old, name, &import.key(), &value), expected);
+        }
     }
 }
 

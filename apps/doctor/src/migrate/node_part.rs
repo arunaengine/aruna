@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::first::federation::renewed_text;
 use super::rows::{RowError, decode};
 use crate::bundle::node_id;
 use crate::migrate::refused;
@@ -15,7 +16,8 @@ use aruna_core::keyspaces::{
     REALM_CONFIG_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE, USER_KEYSPACE,
     VAULT_RETIRED_KEYSPACE, VAULT_REVISION_KEYSPACE,
 };
-use aruna_core::reducer::decode_reducer_state;
+use aruna_core::reducer::paths::{CONFIG_COMPUTE_PATH, CONFIG_FEDERATION_PATH};
+use aruna_core::reducer::{AdminDocumentState, decode_reducer_state};
 use aruna_core::structs::execution::notification_watch::parse_watch_key;
 use aruna_core::structs::identity::auth::Role;
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
@@ -23,6 +25,7 @@ use aruna_core::structs::identity::node_layout::{MIGRATION_ROW, MigratedValue};
 use aruna_core::structs::identity::realm::{
     RealmAuthorizationDocument, RealmConfigDocument, RealmId,
 };
+use aruna_core::structs::placement::compute_config::RealmComputeConfig;
 use aruna_core::sync_checks::check_vault_record;
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
@@ -70,15 +73,13 @@ pub(super) fn store_part(
     }
 }
 
-/// Adds `gone` to the nodes that the migrated node in `main` leaves out, unless its realm has decided
-/// already.
-pub(super) fn leave_out(main: &Path, gone: &BTreeSet<NodeId>) -> Result<(), BackupError> {
+/// Adds `gone` to the nodes that the migrated node in `main` leaves out. `false` if its realm has
+/// decided already, which is no error: an init container may name them before each start.
+pub(super) fn leave_out(main: &Path, gone: &BTreeSet<NodeId>) -> Result<bool, BackupError> {
     let node = open_stopped(main, OpenOptions::new())?;
     let rows = node.keyspace(NODE_STATE_KEYSPACE, KeyspaceOptions::default())?;
     let Some(row) = rows.get(MIGRATION_ROW)? else {
-        return Err(refused(
-            "this node does not wait for others any more, so it leaves nobody out".to_string(),
-        ));
+        return Ok(false);
     };
     let node_id = NodeId::from_bytes(&node_id(&node)?).map_err(std::io::Error::other)?;
     check_gone(node_id, gone)?;
@@ -86,7 +87,7 @@ pub(super) fn leave_out(main: &Path, gone: &BTreeSet<NodeId>) -> Result<(), Back
     all.extend(gone);
     rows.insert(MIGRATION_ROW, gone_row(&all))?;
     node.sync(Durability::SyncAll)?;
-    Ok(())
+    Ok(true)
 }
 
 /// Refuses to leave out the node itself. Any other name can be right, since the settings of this node
@@ -115,7 +116,10 @@ fn read_part(
     let node_id = NodeId::from_bytes(&node_id(node)?).map_err(std::io::Error::other)?;
     let mut states = Vec::new();
     for (_, value) in rows(DOCUMENT_STATE_KEYSPACE)? {
-        states.push(decode_reducer_state(&value).map_err(unreadable)?);
+        let mut state = decode_reducer_state(&value).map_err(unreadable)?;
+        renew_settings(&mut state, CONFIG_FEDERATION_PATH, renewed_text);
+        renew_settings(&mut state, CONFIG_COMPUTE_PATH, compute_text);
+        states.push(state);
     }
     let mut roles = Vec::new();
     for (key, value) in rows(AUTH_KEYSPACE)? {
@@ -150,6 +154,34 @@ fn read_part(
     part.check_whole(&documents)
         .map_err(std::io::Error::other)?;
     Ok(part)
+}
+
+/// The realm settings are built from the shared state alone, which drops a text it cannot read. So
+/// `renew` gives the texts at `path` the present form.
+fn renew_settings(state: &mut AdminDocumentState, path: &str, renew: fn(&str) -> Option<String>) {
+    let set = state.user_subject_ids.get_mut(path);
+    let open = state.conflicts.get_mut(path);
+    let open = open.into_iter().flat_map(|conflict| &mut conflict.values);
+    let texts = (set.into_iter().map(|version| &mut version.value))
+        .chain(open.map(|version| &mut version.value));
+    for text in texts.flatten() {
+        if let Some(renewed) = renew(text) {
+            *text = renewed;
+        }
+    }
+}
+
+/// Compute settings from before 8 September 2026 lack one or two waiting times, which get their
+/// defaults. `None` for a text that needs no change.
+fn compute_text(text: &str) -> Option<String> {
+    if serde_json::from_str::<RealmComputeConfig>(text).is_ok() {
+        return None;
+    }
+    let mut whole = serde_json::to_value(RealmComputeConfig::default()).ok()?;
+    let stored = serde_json::from_str::<serde_json::Map<_, _>>(text).ok()?;
+    whole.as_object_mut()?.extend(stored);
+    let settings: RealmComputeConfig = serde_json::from_value(whole).ok()?;
+    serde_json::to_string(&settings).ok()
 }
 
 fn read_writes(node: &Database, realm_id: RealmId) -> Result<Vec<RegisterWrite>, BackupError> {

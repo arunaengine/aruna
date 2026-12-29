@@ -32,6 +32,16 @@ pub(super) fn upgraded(value: &[u8]) -> Option<Vec<u8>> {
     postcard::to_allocvec(&RealmConfigDocument::from(legacy)).ok()
 }
 
+/// The current text of federation settings that the shared state of a realm keeps in the older
+/// layout, or `None` for a text that needs no change.
+pub(in crate::migrate) fn renewed_text(text: &str) -> Option<String> {
+    if serde_json::from_str::<FederationSettings>(text).is_ok() {
+        return None;
+    }
+    let legacy = serde_json::from_str::<LegacyFederation>(text).ok()?;
+    serde_json::to_string(&FederationSettings::from(legacy)).ok()
+}
+
 /// Previous shape of `RealmDescriptor`, before the contact and the login providers.
 #[derive(Serialize, Deserialize)]
 struct LegacyDescriptor {
@@ -93,7 +103,8 @@ struct LegacyConfig {
     portal_features: BTreeMap<String, bool>,
 }
 
-/// Without a contact or login providers, the signature over the older layout still verifies.
+/// The signature over the older layout does not verify any more, so it goes, and the realm signs the
+/// descriptor again when its nodes meet.
 impl From<LegacySigned> for Signed<RealmDescriptor> {
     fn from(old: LegacySigned) -> Self {
         Self {
@@ -108,7 +119,7 @@ impl From<LegacySigned> for Signed<RealmDescriptor> {
                 issued_at: old.payload.issued_at,
             },
             signer: old.signer,
-            signature: old.signature,
+            signature: String::new(),
         }
     }
 }
@@ -171,7 +182,7 @@ impl From<LegacyConfig> for RealmConfigDocument {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::migrate) mod tests {
     use crate::migrate::first::migrate_output;
     use crate::migrate::first::tests::{read, write};
     use aruna_core::federation::{AcceptedRealms, DESCRIPTOR_DOMAIN, RegistrationMode, Signer};
@@ -206,7 +217,7 @@ mod tests {
 
     /// `FederationSettings` as alpha.134 stored it.
     #[derive(Serialize)]
-    struct OldFederation {
+    pub(in crate::migrate) struct OldFederation {
         name: String,
         api_url: Url,
         portal_url: Url,
@@ -217,7 +228,7 @@ mod tests {
     }
 
     /// Settings of a registered realm, signed by its realm key in the older layout.
-    fn old_federation(key: &SigningKey, realm_id: RealmId) -> OldFederation {
+    pub(in crate::migrate) fn old_federation(key: &SigningKey, realm_id: RealmId) -> OldFederation {
         let api_url = Url::parse("https://api.example.org/api/v1").unwrap();
         let portal_url = Url::parse("https://portal.example.org/").unwrap();
         let payload = OldDescriptor {

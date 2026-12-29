@@ -17,6 +17,7 @@ use aruna_core::install_work::{SendBoundary, WORK_ROW, WorkKind, WorkRow, WorkSt
 use aruna_core::keyspaces as names;
 use aruna_core::plugin_runs::{AUTO_PENDING_ROW, SourceKind, finished_run_key};
 use aruna_core::reducer::AdminDocumentState;
+use aruna_core::request_policy::{CompiledPolicySet, PolicyRequest, RequestPolicy};
 use aruna_core::storage_entries::reducer_state_key;
 use aruna_core::structs::execution::job::family::SubmissionId;
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
@@ -24,10 +25,14 @@ use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::workflow_run::{CacheScope, RunState, WorkflowRunRecord};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::identity::user::User;
+use aruna_core::structs::storage::backend_import::BackendImport;
 use aruna_core::structs::storage::transition::{EncryptionTransition, TransitionState};
 use aruna_core::structs::storage::vfs::{CLOSE_TAG, PendingCloseRecord, VfsRecord};
+use aruna_core::structs::sync_relationship::SyncRelationship;
 use aruna_core::types::GroupId;
+use aruna_core::user::id::UserId;
 use aruna_core::user::validation::MERGED_INTO_ATTRIBUTE;
+use aruna_ops_data::s3::imports::cron::parse_schedule;
 use aruna_ops_work::plugins::replay::{REPLAY_ROW, ReplayRow};
 use commonstorage::backup::BackupError;
 use ulid::Ulid;
@@ -41,6 +46,9 @@ pub(super) const OPEN_WRITES: &str =
     "files are half written through a file server, and the new release would publish them";
 pub(super) const LONE_ENDS: &str =
     "revoked tokens stand in the settings of the realm but not in their recorded state";
+pub(super) const STRICT_RULES: &str = "access rules fail in the new release, mostly since they take a text, a list or an empty value for \
+     yes or no. It would refuse every request they apply to, also the one that changes them. Compare \
+     the value, as in `user == ''`";
 
 /// What gets lost or gets another meaning.
 pub(super) const OLD_JOBS: &str = "compute jobs lose their history, and their ids answer `pruned`";
@@ -64,7 +72,16 @@ pub(super) const AGAIN_RUNS: &str = "workflow runs are taken over. A resumed one
      storage rules of the files it had read";
 pub(super) const OLD_RESULTS: &str = "saved results of workflow steps are left out, since nobody noted the storage rules of the files \
      they come from. Such steps run once more";
+pub(super) const NAMED_SYNCS: &str = "syncs name their source without a slash at its end. They take only the file or folder of exactly \
+     that name now, and no other names that begin with it";
+pub(super) const ODD_SCHEDULES: &str = "imports of linked storage have a schedule that the new release cannot read. They do not start by \
+     themselves until somebody corrects it";
+pub(super) const DOUBTED_RULES: &str = "access rules seem to take a text, a list or an empty value for yes or no. The new release refuses the \
+     requests for which that is so. Compare the value, as in `user == ''`";
 pub(super) const LEFT_ROWS: &str = "rows about the old history or a stopped download are left out";
+
+/// What somebody has to correct, so the report names all of them.
+const TO_CORRECT: [&str; 3] = [NAMED_SYNCS, ODD_SCHEDULES, DOUBTED_RULES];
 
 /// The keyspaces whose rows the first steps delete or change after they told something.
 const FIRST_TOLD: [&str; 4] = [
@@ -93,7 +110,13 @@ pub(super) fn tell_row(
     value: &[u8],
 ) -> Result<Vec<Told>, RowError> {
     let is_told = old.told_first.is_some() && FIRST_TOLD.contains(&name);
-    if old.release != Release::Alpha232 || is_told {
+    let is_any_release = matches!(
+        name,
+        names::RELATIONSHIP_OUT_KEYSPACE
+            | names::DOCUMENT_STATE_KEYSPACE
+            | names::BACKEND_IMPORT_KEYSPACE
+    );
+    if !is_any_release && (old.release != Release::Alpha232 || is_told) {
         return Ok(Vec::new());
     }
     let stops = |what, id: &dyn ToString| Told {
@@ -106,6 +129,18 @@ pub(super) fn tell_row(
         ..stops(what, id)
     };
     let told = match (name, key.first()) {
+        (names::RELATIONSHIP_OUT_KEYSPACE, _) => {
+            let sync: SyncRelationship = decode(value)?;
+            let source = sync.source.key_prefix().unwrap_or_default();
+            let is_open = !source.is_empty() && !source.ends_with('/');
+            is_open.then(|| tells(NAMED_SYNCS, &sync.id))
+        }
+        (names::BACKEND_IMPORT_KEYSPACE, _) => {
+            let import: BackendImport = decode(value)?;
+            let is_odd = |schedule: String| parse_schedule(&schedule).is_err();
+            let is_odd = import.schedule.is_some_and(is_odd);
+            is_odd.then(|| tells(ODD_SCHEDULES, &import.import_id))
+        }
         (names::WORKFLOW_RUN_KEYSPACE, _) => {
             type Head = (
                 (Ulid, RealmId, GroupId, Ulid, String, u32, Ulid),
@@ -142,9 +177,18 @@ pub(super) fn tell_row(
         }
         (names::DOCUMENT_STATE_KEYSPACE, _) => {
             let state: AdminDocumentState = decode(value)?;
-            let ends = revoked_ends(&state);
-            let early = ends.filter(|end| end.is_early && end.hash == user_cutoff_hash(&end.owner));
-            return Ok(early.map(|end| tells(EARLY_CUTS, &end.owner)).collect());
+            let rules = strict_rules(&state, old.realm).into_iter();
+            let rules = rules.map(|(locks_out, rule)| match locks_out {
+                true => stops(STRICT_RULES, &rule),
+                false => tells(DOUBTED_RULES, &rule),
+            });
+            let mut told: Vec<_> = rules.collect();
+            if old.release == Release::Alpha232 {
+                let early = revoked_ends(&state)
+                    .filter(|end| end.is_early && end.hash == user_cutoff_hash(&end.owner));
+                told.extend(early.map(|end| tells(EARLY_CUTS, &end.owner)));
+            }
+            return Ok(told);
         }
         (names::FAMILY_RECORD_KEYSPACE, _) => {
             // The first of the records is the description of the job.
@@ -212,6 +256,49 @@ pub(super) fn tell_row(
     Ok(told.into_iter().collect())
 }
 
+/// The rules in `state` that this release answers with an error, which refuses the request, and
+/// whether that keeps people from correcting them. Each text is also tried without its guard.
+fn strict_rules(state: &AdminDocumentState, realm: RealmId) -> Vec<(bool, String)> {
+    let rules =
+        (state.materialized_realm_policies()).or_else(|| state.materialized_group_policies());
+    let (place, path) = match &state.target {
+        AdminDocumentTarget::Group { group_id } => (
+            format!("group {group_id}"),
+            format!("/{realm}/g/{group_id}/admin/config"),
+        ),
+        _ => ("the realm".to_string(), format!("/{realm}/admin/config")),
+    };
+    // Whoever corrects a rule is signed in and reads the whole set first, which a change replaces.
+    let signed_in = UserId::nil(realm).to_string();
+    let fails = |rule: &RequestPolicy, user: &str| {
+        // A rule that cannot be read refuses every request, even if it is switched off.
+        let Ok(set) = CompiledPolicySet::compile(std::slice::from_ref(rule)) else {
+            return true;
+        };
+        ["read", "write"].iter().any(|permission| {
+            let request =
+                PolicyRequest::basic(path.clone(), permission.to_string(), user.to_string());
+            let trace = set.evaluate_traced(&request).trace;
+            let mut details = trace.iter().filter_map(|entry| entry.detail.as_ref());
+            details.any(|detail| detail.ends_with("No such overload"))
+        })
+    };
+    let tried = rules.into_iter().flatten().filter_map(|rule| {
+        let mut texts = rule.when.iter().chain([&rule.expression]);
+        let is_strict = texts.any(|text| {
+            let alone = RequestPolicy {
+                when: None,
+                expression: text.clone(),
+                ..rule.clone()
+            };
+            fails(&alone, "") || fails(&alone, &signed_in)
+        });
+        let name = format!("`{}` of {place}", rule.name);
+        is_strict.then(|| (fails(&rule, &signed_in), name))
+    });
+    tried.collect()
+}
+
 /// What the rows tell that the first steps delete or change. Of a row that cannot be read these
 /// steps decide themselves.
 pub(super) fn tell_first(old: &OldNode) -> Result<Vec<Told>, BackupError> {
@@ -243,6 +330,8 @@ pub(super) fn report_told(run: &mut Run<'_>) {
                 "{number} {what}: {}. Only the old release can solve this",
                 ids.join(", ")
             ));
+        } else if TO_CORRECT.contains(&what) {
+            (run.notes).push(format!("{number} {what}: {}", ids.join(", ")));
         } else if let Some(first) = ids.first() {
             run.notes
                 .push(format!("{number} {what}. The first one is {first}"));

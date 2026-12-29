@@ -15,7 +15,7 @@ use aruna_core::federation::{Signable, Signed, Signer};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::NewEvent;
 use aruna_core::reducer::AdminDocumentState;
-use aruna_core::reducer::paths::{group_user_path, parse_group_role};
+use aruna_core::reducer::paths::{CONFIG_FEDERATION_PATH, group_user_path, parse_group_role};
 use aruna_core::state_event::{StateEvent, StatedDocument};
 use aruna_core::storage_entries::reducer_state_key;
 use aruna_core::structs::identity::auth::{Actor, NodeCapabilities, Permission, Role};
@@ -154,7 +154,8 @@ impl RealmDecision {
             .iter()
             .map(sum)
             .collect::<Result<_, DecisionError>>()?;
-        let decision = Decision::of(&parts, gone, decider, &mut new_id)?;
+        let mut decision = Decision::of(&parts, gone, decider, &mut new_id)?;
+        decision.renew_descriptor(key)?;
         let events = decision.sign(key, realm_id, &mut new_id)?;
         let config = decision
             .states
@@ -381,6 +382,27 @@ impl Decision {
             states,
             differences,
         })
+    }
+
+    /// Signs the public description of the realm if the migration took its signature away, which
+    /// covered an earlier form of it.
+    fn renew_descriptor(&mut self, key: &NodeCapabilities) -> Result<(), DecisionError> {
+        for state in &mut self.states {
+            let Some(mut settings) = state.materialized_realm_federation() else {
+                continue;
+            };
+            if !settings.descriptor.signature.is_empty() {
+                continue;
+            }
+            let signed = Signed::sign(settings.descriptor.payload, key);
+            settings.descriptor = signed.map_err(|error| refused(error.to_string()))?;
+            let text =
+                serde_json::to_string(&settings).map_err(|error| refused(error.to_string()))?;
+            if let Some(version) = state.user_subject_ids.get_mut(CONFIG_FEDERATION_PATH) {
+                version.value = Some(text);
+            }
+        }
+        Ok(())
     }
 
     fn sign(

@@ -888,7 +888,9 @@ the file. Add `--database sqlite` for a node with `ARUNA_DATABASE=sqlite`.
    write a bundle of it with `aruna-doctor bundle` and restore that.
 4. Repeat what only this node knew. Files that were deleted, and S3 keys and share links that were
    revoked on this node after the backup are back, so delete and revoke them again. New files, and
-   all changes that had not reached another node, are lost.
+   all changes that had not reached another node, are lost. In a distributed bucket this node shows
+   files that changed after the backup in their old state or not at all, also when another node has
+   the newer version. Upload those again.
 5. On boot, Aruna runs a backing-file check across every bucket. Call
    `GET /api/v1/data/buckets/{bucket}/storage/check` once it has finished. Page by page (`next`, then
    `after`), it lists the current versions that you may read and whose object is missing. It does not
@@ -955,19 +957,30 @@ release. All nodes of a realm migrate together, and the settings stay as they ar
    docker compose run --rm --no-deps aruna /run/aruna-doctor migrate
    ```
 
-3. Start all nodes. Then update `aruna-cli` and Aruna Desktop.
+3. Start all nodes. Then update `aruna-cli` and Aruna Desktop to exactly the version of the nodes.
 
 If something cannot be brought along, the command names it and changes nothing, and the old release
 can start again. That is so while a workflow run, a job on an outside executor or a change of the
-data placement has not ended. `aruna-doctor migrate --dry-run` tells it beforehand on a stopped
-node. The command also stops if the disk has too little free space, up to three times the size of
-the old databases. After a kill, run it again. For SQLite, set `ARUNA_DATABASE=sqlite` before you
-run it.
+data placement has not ended, and while an access rule takes a text, a list or an empty value for
+yes or no and would refuse to show or to change the rules. The new release refuses every request
+that such a rule applies to, so compare the value: write `user == ''` and not `!user`, and
+`body != null && body.public == true` and not `body && body.public == true`. If such a rule only
+applies to other requests, the report names it. The command does not find a rule whose wrong part
+needs a certain value. `aruna-doctor migrate --dry-run` tells it beforehand on a stopped node. The
+command also stops if the disk has too little free space, up to three times the size of the old
+databases. After a kill, run it again. For SQLite, set `ARUNA_DATABASE=sqlite` before you run it.
 
 The nodes serve nobody until all of them have met once and agreed on their rights, users and
 settings. Meanwhile `/readyz` fails with the reason, and the log names the missing nodes. What was
-revoked or deleted on one node is then gone on all, and the log lists every such decision. Let Aruna
-Desktop send its edits before you stop the nodes.
+revoked or deleted on one node is then gone on all, and the log lists every such decision. Let
+imports from another realm end before you stop the nodes. An import that still runs then has to be
+started again.
+
+What Aruna Desktop keeps on a computer is not migrated, and its new version cannot start on it.
+Before you stop the nodes, let it send its drafts and edits, and publish the results of local runs.
+Whatever is only on the computer later is lost. After the start, Aruna Desktop says that it needs an
+update. Choose **Remove local data and set up again** there first, and then install the new version.
+The files in linked folders stay, but the folders have to be linked again.
 
 If a node is gone for good, the others would wait for it forever. Stop each node whose log names it
 and run the command from that line, `aruna-doctor migrate --without <node id>`. It is no node of the
@@ -980,8 +993,12 @@ Then go back to the old release on all others, and migrate them again without it
 
 The old node stays in the folder `before-migration` below `DATABASE_DIR`, with a report. Delete it
 when you are satisfied. The file `way-back.txt` in it says how to go back to the old release, which
-all nodes have to do together and which loses what was written since. Setting back only the image is
-not enough: the old release then stops with an error.
+all nodes have to do together and which loses what was written since. Go back within
+`reclaim_after_secs` (24 hours by default): later the new release has deleted contents of files that
+were deleted or stored in another form since, and the old release would miss them. In a linked
+bucket a changed write pattern, a merge of equal files or a deletion for good removes files at the
+provider sooner. Setting back only the image is not enough: the old release then stops with an
+error.
 
 #### Storage layout number
 
@@ -1141,8 +1158,11 @@ Aruna node storage moves new uploads back to the node while leaving existing fil
 moved explicitly via `/data/buckets/{bucket}/storage/move` (not yet supported for encrypted buckets).
 
 Linked buckets (`/data/groups/{group_id}/storage/imports`) map an Aruna bucket or folder to an
-external S3 bucket or folder in both directions: import runs index pre-existing objects, new uploads
-land under their own names, and Aruna never deletes files from the external bucket. Two linked rules
+external S3 bucket or folder in both directions: import runs index pre-existing objects, and new uploads
+land under their own names. Aruna deletes files in the external bucket only on request, such as when
+it gives them the names of a changed write pattern, merges equal files, or when a deletion for good
+includes the files in the storage. An ordinary delete and a renamed folder in Aruna leave them as
+they are. Two linked rules
 cannot overlap inside the same bucket or reuse the default rule's bucket, and external storage paths
 are capped at 1024 bytes. Running `/data/buckets/{bucket}/storage/check` flags entries whose backing
 file disappeared, and cleanup removes those dangling entries. Cleanup checks each file again first

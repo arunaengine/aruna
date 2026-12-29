@@ -38,7 +38,15 @@ pub(super) struct Swap<'a> {
 
 impl<'a> Swap<'a> {
     pub(super) fn new(main: &'a Path, craqle: &'a Path) -> Self {
-        let craqle = Some(craqle).filter(|craqle| **craqle != main.join("craqle"));
+        // The settings may write one folder in two ways. Of a link only the link goes aside.
+        let nested = main.join("craqle");
+        let real = |folder: &Path| {
+            let found = folder.canonicalize();
+            found.or_else(|_| std::path::absolute(folder)).ok()
+        };
+        let craqle = Some(craqle).filter(|craqle| {
+            **craqle != nested && (nested.is_symlink() || real(craqle) != real(&nested))
+        });
         Self { main, craqle }
     }
 
@@ -179,8 +187,17 @@ impl<'a> Swap<'a> {
         };
         step(self.main, &|name| is_node_entry(name) && !is_nested(name))?;
         let nested_graphs = self.main.join("craqle");
-        for folder in [Some(&*nested_graphs), self.craqle].into_iter().flatten() {
-            step(folder, &|name| is_old(graph_entry(name)))?;
+        // Both can lead to one folder, whose entries must not go twice.
+        let apart = self
+            .craqle
+            .filter(|craqle| craqle.canonicalize().ok() != nested_graphs.canonicalize().ok());
+        for folder in [Some(&*nested_graphs), apart].into_iter().flatten() {
+            let store = folder.join("store");
+            let is_nested = |name: &str| name == "store" && store.join(OLD_NODE).exists();
+            step(folder, &|name| {
+                is_old(graph_entry(name)) && !is_nested(name)
+            })?;
+            step(&store, &|name| name == OLD_STOP)?;
         }
         step(&self.main.join("document-sync"), &|name| name == OLD_STOP)?;
         Ok(format!(
@@ -248,11 +265,17 @@ fn set_aside(folder: &Path, is_old: &dyn Fn(&str) -> bool) -> Result<(), BackupE
             continue;
         }
         let from = folder.join(&name);
-        match move_entry(&from, &aside.join(&name)) {
+        let moved = match name == "craqle" && is_mounted(&from.join("store")) {
+            true => Err(ErrorKind::ResourceBusy.into()),
+            false => move_entry(&from, &aside.join(&name)),
+        };
+        match moved {
             // A folder of its own disk cannot move, but its entries can.
             Err(error) if error.kind() == ErrorKind::ResourceBusy => match name.as_str() {
                 "craqle" => set_aside(&from, &|name| self::is_old(graph_entry(name)))?,
-                "document-sync" => set_aside(&from, &|name| DatabaseKind::Fjall.owns_file(name))?,
+                "document-sync" | "store" => {
+                    set_aside(&from, &|name| DatabaseKind::Fjall.owns_file(name))?
+                }
                 _ => {}
             },
             moved => moved?,
@@ -263,6 +286,19 @@ fn set_aside(folder: &Path, is_old: &dyn Fn(&str) -> bool) -> Result<(), BackupE
     Ok(())
 }
 
+/// Whether `folder` is a disk of its own. A folder above it can move, but the next start mounts the
+/// disk at the old place again.
+fn is_mounted(folder: &Path) -> bool {
+    #[cfg(test)]
+    if tests::is_disk(folder) {
+        return true;
+    }
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let places = mounts.lines().filter_map(|line| line.split(' ').nth(4));
+    let mut places = places.map(|place| place.replace("\\040", " "));
+    (folder.canonicalize()).is_ok_and(|folder| places.any(|place| folder == Path::new(&place)))
+}
+
 /// Never replaces an entry.
 fn move_entry(from: &Path, to: &Path) -> std::io::Result<()> {
     if to.symlink_metadata().is_ok() {
@@ -270,7 +306,7 @@ fn move_entry(from: &Path, to: &Path) -> std::io::Result<()> {
         return Err(std::io::Error::new(ErrorKind::AlreadyExists, message));
     }
     #[cfg(test)]
-    tests::count_move()?;
+    tests::count_move(from)?;
     std::fs::rename(from, to)
 }
 

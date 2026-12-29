@@ -9,22 +9,34 @@ use crate::migrate::tests::OldFolder;
 use crate::migrate::{MigrateRequest, Migration, migrate_from};
 use crate::tests::fixtures::named_kind;
 use commonstorage::{Database, OpenOptions};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 
 thread_local! {
     /// How many moves still work.
     static MOVES: Cell<usize> = const { Cell::new(usize::MAX) };
+    /// A folder that is a disk of its own, which no move takes away.
+    static DISK: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
-/// Fails as a killed run ends, once no move is left.
-pub(super) fn count_move() -> std::io::Result<()> {
+/// Fails as a killed run ends, once no move is left, or as the move of a mounted folder does.
+pub(super) fn count_move(from: &Path) -> std::io::Result<()> {
+    if is_disk(from) {
+        return Err(ErrorKind::ResourceBusy.into());
+    }
     let left = MOVES.get();
     MOVES.set(left.saturating_sub(1));
     match left {
         0 => Err(std::io::Error::other("killed")),
         _ => Ok(()),
     }
+}
+
+pub(super) fn is_disk(folder: &Path) -> bool {
+    DISK.with_borrow(|disk| {
+        let real = |folder: &Path| folder.canonicalize().ok();
+        disk.as_ref().is_some_and(|disk| real(disk) == real(folder))
+    })
 }
 
 fn names(folder: &Path) -> BTreeSet<String> {
@@ -107,6 +119,71 @@ fn migrates_in_place() {
     let (rows, entries) = (node_rows(&old.from), names(&old.from));
     assert!(matches!(run(&request).unwrap(), Migration::Current));
     assert_eq!((node_rows(&old.from), names(&old.from)), (rows, entries));
+}
+
+// The graphs of the old node may lie on a disk of their own. They stay there, the new node counts as
+// migrated, and the way back deletes none of them.
+#[test]
+fn mounted_store_stays() {
+    for (is_apart, is_linked) in [(false, false), (true, false), (true, cfg!(unix))] {
+        let old = OldFolder::new(DatabaseKind::Fjall, 1);
+        let mut request = request(&old);
+        let mut graphs = old.from.join("craqle");
+        // The same folder, written in another way than the node folder.
+        let node = old.from.file_name().unwrap();
+        request.craqle_path = Some(old.from.join("..").join(node).join("craqle"));
+        if is_apart {
+            let apart = old.from.with_file_name("graphs");
+            std::fs::rename(&graphs, &apart).unwrap();
+            graphs = apart.clone();
+            request.craqle_path = Some(apart);
+        }
+        if is_linked {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&graphs, old.from.join("craqle")).unwrap();
+            graphs = old.from.join("craqle");
+        }
+        let store = graphs.join("store");
+        let before = names(&store);
+
+        DISK.set(Some(store.clone()));
+        let done = run(&request);
+        DISK.set(None);
+
+        assert!(matches!(done.unwrap(), Migration::Done(output) if output.problems.is_empty()));
+        assert_eq!(names(&store.join(OLD_NODE)), before);
+        assert!(matches!(run(&request).unwrap(), Migration::Current));
+        let back = std::fs::read_to_string(old.from.join(OLD_NODE).join(BACK_FILE)).unwrap();
+        let mut stays = vec![
+            (&graphs, "`before-migration`, `store`, and"),
+            (&store, "`before-migration`, and"),
+        ];
+        if !is_apart || is_linked {
+            stays.push((&old.from, "`before-migration`, `craqle`, and"));
+        }
+        assert_eq!(back.matches("delete everything but").count(), 3);
+        for (folder, stays) in stays {
+            let folder = folder.display();
+            let text = format!("In {folder}, delete everything but {stays}");
+            assert!(back.contains(&text), "{back}");
+        }
+    }
+}
+
+// The graph folder can be a link to the folder that the settings name.
+#[cfg(unix)]
+#[test]
+fn linked_graphs_move() {
+    let old = OldFolder::new(DatabaseKind::Fjall, 1);
+    let graphs = old.from.with_file_name("graphs");
+    std::fs::rename(old.from.join("craqle"), &graphs).unwrap();
+    std::os::unix::fs::symlink(&graphs, old.from.join("craqle")).unwrap();
+    let mut request = request(&old);
+    request.craqle_path = Some(graphs.clone());
+    let done = run(&request).unwrap();
+    assert!(matches!(done, Migration::Done(output) if output.problems.is_empty()));
+    assert!(names(&graphs.join(OLD_NODE)).contains("store"));
+    assert!(matches!(run(&request).unwrap(), Migration::Current));
 }
 
 #[test]

@@ -84,7 +84,7 @@ mod attempts;
 mod buckets;
 mod compute;
 mod families;
-mod federation;
+pub(super) mod federation;
 mod git;
 mod history;
 mod info_topics;
