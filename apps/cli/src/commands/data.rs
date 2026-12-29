@@ -289,12 +289,6 @@ pub async fn share(context: &mut Context<'_>, args: ShareArgs) -> Result<(), Cli
     let target = RemotePath::parse(&args.path)?;
     let (placement, node_api) =
         remote::locate(&api, &target.bucket, context.node.as_deref()).await?;
-    if placement.set_id.is_some() && args.mode != ShareMode::Read {
-        return Err(CliError::routing(format!(
-            "bucket {} is distributed; upload links are not supported for it yet",
-            target.bucket
-        )));
-    }
     let share_target = if target.key.is_empty() {
         serde_json::json!({ "kind": "bucket", "bucket": target.bucket })
     } else if args.folder || target.key.ends_with('/') {
