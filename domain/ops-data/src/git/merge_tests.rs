@@ -341,6 +341,27 @@ fn added_parts_merge() {
     assert!(asks_store(&run.next(side("hasPart", "theirs"))));
 }
 
+// The graph of a side can lack a study that only its ISA files name, so a person decides.
+#[test]
+fn added_studies_refused() {
+    let study = |value: &str| {
+        let graph = json!({"@graph": [{"@id": "./", "hasPart": value},
+            {"@id": value, "additionalType": "Study"}]});
+        child(Ok::<_, GitError>(Some(graph)))
+    };
+    let mut run = into(&[("refs/heads/main", "target")], "main", None);
+    run.first().unwrap();
+    run.next(ran(GitEvent::Resolved(Some("base".to_string()))))
+        .unwrap();
+    for value in ["base", "ours", "theirs", "base", "ours"] {
+        assert!(asks_child(&run.next(study(value))));
+    }
+    assert!(matches!(
+        run.next(study("theirs")),
+        Err(GitError::MergeConflict(_))
+    ));
+}
+
 #[test]
 fn file_conflict_reported() {
     let conflicts = MergeOutcome::Conflicts(vec!["a.txt".to_string()]);

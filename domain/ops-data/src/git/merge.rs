@@ -9,6 +9,7 @@ use aruna_core::git::{
 };
 use aruna_core::git_state::Projection;
 use aruna_core::operation::{HoldScope, Operation};
+use aruna_core::repo_layout::{Layout, metadata_layout};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use bytes::Bytes;
@@ -585,12 +586,15 @@ impl MergeIntoOperation {
             .try_into()
             .map_err(|_| IoError::Unfinished)?;
         let [base, ours, theirs] = crates;
+        // The parts of a full graph or of a plain RO-Crate only list what the merge joins. Those
+        // from the ISA files of an ARC can name a study that the graph of its side lacks.
+        let joined = self.full
+            || [&ours, &theirs].map(metadata_layout) == [Layout::RoCrate, Layout::RoCrate];
         for found in property_conflicts(&base, &theirs, &ours) {
             let known = |known: &PropertyConflict| {
                 known.entity == found.entity && known.property == found.property
             };
-            // The parts only list files, which the merge joins.
-            let listing = found.property == "hasPart";
+            let listing = joined && found.property == "hasPart";
             if !listing && !self.properties.iter().any(known) {
                 self.properties.push(found);
             }
