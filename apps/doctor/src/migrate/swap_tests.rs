@@ -162,6 +162,22 @@ fn mounted_store_stays() {
     }
 }
 
+// The graph folder can be a link to the folder that the settings name.
+#[cfg(unix)]
+#[test]
+fn linked_graphs_move() {
+    let old = OldFolder::new(DatabaseKind::Fjall, 1);
+    let graphs = old.from.with_file_name("graphs");
+    std::fs::rename(old.from.join("craqle"), &graphs).unwrap();
+    std::os::unix::fs::symlink(&graphs, old.from.join("craqle")).unwrap();
+    let mut request = request(&old);
+    request.craqle_path = Some(graphs.clone());
+    let done = run(&request).unwrap();
+    assert!(matches!(done, Migration::Done(output) if output.problems.is_empty()));
+    assert!(names(&graphs.join(OLD_NODE)).contains("store"));
+    assert!(matches!(run(&request).unwrap(), Migration::Current));
+}
+
 #[test]
 fn continues_after_kill() {
     let mut kills = 0;

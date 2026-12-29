@@ -38,12 +38,15 @@ pub(super) struct Swap<'a> {
 
 impl<'a> Swap<'a> {
     pub(super) fn new(main: &'a Path, craqle: &'a Path) -> Self {
-        // The settings may write one folder in two ways.
+        // The settings may write one folder in two ways. Of a link only the link goes aside.
+        let nested = main.join("craqle");
         let real = |folder: &Path| {
             let found = folder.canonicalize();
             found.or_else(|_| std::path::absolute(folder)).ok()
         };
-        let craqle = Some(craqle).filter(|craqle| real(craqle) != real(&main.join("craqle")));
+        let craqle = Some(craqle).filter(|craqle| {
+            **craqle != nested && (nested.is_symlink() || real(craqle) != real(&nested))
+        });
         Self { main, craqle }
     }
 
