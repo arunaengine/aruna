@@ -13,7 +13,7 @@ use aruna_core::admin_documents::{AdminDocumentOperation, AdminDocumentTarget};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
-use aruna_core::id_mint::IdMint;
+use aruna_core::id_mint::{IdMint, named_id};
 use aruna_core::join_request::{
     JoinDecision, JoinDecisionKind, JoinRequest, JoinRequestState, valid_message,
 };
@@ -360,11 +360,15 @@ impl JoinWrite {
                 };
                 let role_ids = if *approve {
                     if role_ids.is_empty() {
-                        let roles: BTreeSet<_> = auth
+                        let mut roles: BTreeSet<_> = auth
                             .roles
                             .iter()
                             .filter_map(|(id, role)| (role.name == "user").then_some(*id))
                             .collect();
+                        // A stored decision can still name the built-in role once it was deleted.
+                        if roles.is_empty() {
+                            roles.insert(named_id(&self.input.group_id.to_bytes(), "user"));
+                        }
                         if roles.len() != 1 {
                             return Err(GroupJoinError::InvalidRoles);
                         }
@@ -828,8 +832,18 @@ mod pure_tests {
             let mut later = GroupAuthorizationDocument::from_bytes(row).unwrap();
             later.roles.remove(&saved);
             decided[1] = Some(later.to_bytes(&actor).unwrap().into());
-            let again = approve(Some(saved), decided);
-            assert!(matches!(again, Ok(Next::Done(_))));
+            let asked = [Some(saved), None];
+            for role in asked.into_iter().take(1 + usize::from(saved == user_role)) {
+                let again = approve(role, decided.clone());
+                assert!(matches!(again, Ok(Next::Done(_))), "{role:?}");
+            }
+            // Without a stored decision a deleted role is refused.
+            let mut fresh = values.clone();
+            fresh[1] = decided[1].clone();
+            assert_eq!(
+                approve(Some(saved), fresh),
+                Err(GroupJoinError::InvalidRoles)
+            );
         }
     }
 
