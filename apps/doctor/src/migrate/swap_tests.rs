@@ -33,7 +33,10 @@ pub(super) fn count_move(from: &Path) -> std::io::Result<()> {
 }
 
 pub(super) fn is_disk(folder: &Path) -> bool {
-    DISK.with_borrow(|disk| disk.as_deref() == Some(folder))
+    DISK.with_borrow(|disk| {
+        let real = |folder: &Path| folder.canonicalize().ok();
+        disk.as_ref().is_some_and(|disk| real(disk) == real(folder))
+    })
 }
 
 fn names(folder: &Path) -> BTreeSet<String> {
@@ -122,7 +125,7 @@ fn migrates_in_place() {
 // migrated, and the way back deletes none of them.
 #[test]
 fn mounted_store_stays() {
-    for is_apart in [false, true] {
+    for (is_apart, is_linked) in [(false, false), (true, false), (true, cfg!(unix))] {
         let old = OldFolder::new(DatabaseKind::Fjall, 1);
         let mut request = request(&old);
         let mut graphs = old.from.join("craqle");
@@ -134,6 +137,11 @@ fn mounted_store_stays() {
             std::fs::rename(&graphs, &apart).unwrap();
             graphs = apart.clone();
             request.craqle_path = Some(apart);
+        }
+        if is_linked {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&graphs, old.from.join("craqle")).unwrap();
+            graphs = old.from.join("craqle");
         }
         let store = graphs.join("store");
         let before = names(&store);
@@ -150,7 +158,7 @@ fn mounted_store_stays() {
             (&graphs, "`before-migration`, `store`, and"),
             (&store, "`before-migration`, and"),
         ];
-        if !is_apart {
+        if !is_apart || is_linked {
             stays.push((&old.from, "`before-migration`, `craqle`, and"));
         }
         assert_eq!(back.matches("delete everything but").count(), 3);

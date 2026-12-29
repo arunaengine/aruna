@@ -187,7 +187,11 @@ impl<'a> Swap<'a> {
         };
         step(self.main, &|name| is_node_entry(name) && !is_nested(name))?;
         let nested_graphs = self.main.join("craqle");
-        for folder in [Some(&*nested_graphs), self.craqle].into_iter().flatten() {
+        // Both can lead to one folder, whose entries must not go twice.
+        let apart = self
+            .craqle
+            .filter(|craqle| craqle.canonicalize().ok() != nested_graphs.canonicalize().ok());
+        for folder in [Some(&*nested_graphs), apart].into_iter().flatten() {
             let store = folder.join("store");
             let is_nested = |name: &str| name == "store" && store.join(OLD_NODE).exists();
             step(folder, &|name| {
