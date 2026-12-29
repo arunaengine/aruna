@@ -28,6 +28,7 @@ use crate::s3::object::put::{
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::keyspaces::BLOB_HEAD_KEYSPACE;
 use aruna_core::operation::Operation;
+use aruna_core::stream::BackendStream;
 use aruna_core::structs::storage::vfs::{
     BucketScope, DetachReason, DirectoryWitness, FileIdentity, HandleIdentity, HandleKind,
     NfsStageRecord, VfsKey,
@@ -618,14 +619,20 @@ impl VfsRenameOperation {
         })
     }
 
-    /// The write of the left parent's missing marker in a linked folder. It goes first and like
-    /// any other linked file, as the joint put would store it in Aruna's own layout.
-    fn linked_marker(&mut self) -> Result<Option<PutObjectOperation>, VfsError> {
+    /// The write of the left parent's missing marker in a linked folder. It goes first, as the
+    /// joint put would store it in Aruna's own layout; `again` keeps it for a second look at
+    /// the parent after the copy.
+    fn linked_marker(&mut self, again: bool) -> Result<Option<PutObjectOperation>, VfsError> {
         let (left, id) = (self.left_parent(), self.input.attempt_id);
         let linked = self.marker.take_if(|put| {
             let (bucket, key) = (&put.request.bucket, &put.request.key);
             left.as_ref() == Some(key) && put.routing.plain_target(bucket, key, id).is_some()
         });
+        if let Some(put) = linked.as_ref().filter(|_| again) {
+            let mut kept = put.without_body();
+            kept.request.body = Some(BackendStream::empty());
+            self.marker = Some(kept);
+        }
         let row = self
             .rows
             .get(8 + usize::from(self.input.handle_id.is_some()));
@@ -786,14 +793,16 @@ impl VfsRenameOperation {
     /// The source token, handle, reverse rows and stage move to a fresh destination token.
     fn change(&mut self) -> RenameTurn {
         if self.committed {
+            let unwritten = self.destination.as_ref();
+            let unwritten = unwritten.is_some_and(PutObjectOperation::unwritten);
+            if let Some(marker) = self.linked_marker(unwritten)? {
+                return self.call(RenameStep::Linked, IoCall::child(marker));
+            }
             // Every open of the bucket waits for the permit, so it goes before the copy.
-            if (self.destination.as_ref()).is_some_and(PutObjectOperation::unwritten) {
+            if unwritten {
                 let permit_id = self.held.permit.take().ok_or(VfsError::Conflict)?;
                 let release = vfs_call(VfsEffect::ReleasePermit { permit_id });
                 return self.call(RenameStep::Released, release);
-            }
-            if let Some(marker) = self.linked_marker()? {
-                return self.call(RenameStep::Linked, IoCall::child(marker));
             }
             return self.joint_change();
         }

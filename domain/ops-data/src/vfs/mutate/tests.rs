@@ -704,6 +704,28 @@ fn linked_marker_first() {
 }
 
 #[test]
+fn marker_precedes_copy() {
+    // The marker of a linked folder is written before any byte of the file is copied, and the
+    // folder is looked at again after the copy.
+    let mut operation = admitted(HandleKind::File).with_destination_put(sized("q/b"));
+    operation.marker = Some(linked("p/"));
+    let turn = reread(&mut operation, None);
+    assert_eq!(plain_path(first_blob(turn)), "raw/p/");
+    operation.next(put_done(Ok(stored()))).unwrap();
+    let turn = reread(&mut operation, Some(head(6, Some(7))));
+    assert_eq!(asked(&turn), VfsEffect::ReleasePermit { permit_id: id(9) });
+    let turn = operation.next(vfs(VfsEvent::Done));
+    let turn = store_bytes(turn, |result| operation.next(result));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))), "{turn:?}");
+    operation.next(granted()).unwrap();
+    let turn = permit_taken(&mut operation);
+    shared(&mut operation, turn);
+    // Somebody deleted the marker during the copy, so the folder gets it again.
+    let turn = reread(&mut operation, None);
+    assert_eq!(plain_path(first_blob(turn)), "raw/p/");
+}
+
+#[test]
 fn failed_marker_stays() {
     // Without its marker the folder keeps the file: no move was asked for.
     let (mut operation, _) = left_folder(None);

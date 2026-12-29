@@ -332,7 +332,7 @@ pub struct PutObjectConfig {
 
 impl PutObjectConfig {
     /// The settings without the body, which only the write that streams it needs.
-    fn without_body(&self) -> Self {
+    pub(crate) fn without_body(&self) -> Self {
         let request = &self.request;
         Self {
             user_id: self.user_id,
