@@ -137,3 +137,59 @@ fn conflict_maps_refusal() {
         ServerError::InternalError(_)
     ));
 }
+
+// Who may read all files of a bucket finds its name, but no setting, rule or size of it.
+#[tokio::test]
+async fn files_role_limits() {
+    use crate::routes::storage::bucket::{keys, usage};
+    use crate::routes::storage::{compression, distributed, encryption, objects, routing};
+    use crate::tests::routes::{open_paths, send_json};
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::storage::blob::bucket_permission_path;
+    use axum::http::StatusCode;
+    let node = node_state().await;
+    let actor = Actor {
+        node_id: node.state.get_node_id(),
+        user_id: node.owner.user_id,
+        realm_id: node.owner.realm_id,
+    };
+    let bucket = bucket_permission_path(actor.realm_id, node.group_id, actor.node_id, BUCKET);
+    let open = [format!("{bucket}/**")];
+    open_paths(&node.state.get_ctx(), &actor, node.group_id, &open).await;
+    let ask = async |auth: &AuthContext, what: &str| {
+        let router = super::router()
+            .merge(usage::router())
+            .merge(keys::router())
+            .merge(crate::routes::placement::router())
+            .merge(compression::router())
+            .merge(distributed::router())
+            .merge(encryption::router())
+            .merge(objects::router())
+            .merge(routing::router());
+        let uri = format!("/data/buckets/{BUCKET}/{what}");
+        send_json(
+            router,
+            node.state.clone(),
+            Some(auth.clone()),
+            ("GET", &uri, ""),
+        )
+        .await
+    };
+    assert_eq!(ask(&node.stranger, "objects").await, StatusCode::OK);
+    for closed in [
+        "metadata",
+        "usage",
+        "distribution",
+        "storage/routing",
+        "storage/compression",
+        "storage/encryption",
+        "storage/encryption/tokens",
+        "storage/encryption/holders",
+        "placement",
+    ] {
+        let status = ask(&node.stranger, closed).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{closed}");
+        let own = ask(&node.owner, closed).await;
+        assert_ne!(own, StatusCode::FORBIDDEN, "{closed} exists for the owner");
+    }
+}

@@ -684,6 +684,28 @@ async fn nonmember_members_denied() {
     );
 }
 
+// Files that everybody may read make nobody a member who sees the list of members.
+#[tokio::test]
+async fn public_reader_refused() {
+    let (state, _tempdir) = setup_state().await;
+    let (realm_id, node_id) = (state.get_realm_id(), state.get_node_id());
+    let owner = UserId::local(Ulid::generate(), realm_id);
+    let group_id = seed_group(&state, owner).await;
+    let actor = Actor {
+        node_id,
+        user_id: owner,
+        realm_id,
+    };
+    let bucket = bucket_permission_path(realm_id, group_id, node_id, "open-bucket");
+    let open = [format!("{bucket}/**")];
+    crate::tests::routes::open_paths(&state.get_ctx(), &actor, group_id, &open).await;
+    let reader = member_auth(UserId::local(Ulid::generate(), realm_id));
+    let members = run_group_members(&state, Some(reader.clone()), &group_id.to_string()).await;
+    assert!(matches!(members, Err(ServerError::Forbidden)));
+    let usage = run_group_usage(&state, Some(reader), &group_id.to_string()).await;
+    assert!(matches!(usage, Err(ServerError::Forbidden)));
+}
+
 /// Membership ignores a token's path confinement, so even a member's delegated
 /// token must not read group-wide usage or the member list.
 #[tokio::test]
