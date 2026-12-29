@@ -28,6 +28,7 @@ fn download(relative: &str) -> Download {
         guard: WriteGuard::MustNotExist,
         conflicted: false,
         local: None,
+        remote: None,
         synced: None,
         upload: Some(("outbox", vec![1u8].into(), vec![2u8].into())),
     }

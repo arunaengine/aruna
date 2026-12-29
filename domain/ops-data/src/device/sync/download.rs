@@ -134,7 +134,7 @@ impl ApplyDownloadsOperation {
             conflicted: download.conflicted,
             local_fingerprint: (download.local.as_ref()).and_then(|side| side.fingerprint.clone()),
             local: download.local,
-            remote: None,
+            remote: download.remote,
             synced: download.synced,
             audit: None,
             upload: download.upload,

@@ -494,10 +494,13 @@ impl EntryActionOperation {
         if base.entry == EntryState::LocalChanged && !waits {
             return self.refuse();
         }
-        // The owner saw another version than the one that waits for a decision now.
+        // The owner decides about the version that the entry shows. In a two-way folder theirs
+        // replaces it, so they have to name it.
         let shown = (self.input.expected.as_ref()).and_then(|expected| expected.remote_version);
         let waiting = pending_version(&base.entry);
-        if shown.is_some() && waiting.is_some() && shown != waiting {
+        let replaces = self.folder.mode == FolderMode::TwoWay
+            && !matches!(base.entry, EntryState::RemoteDeleted { .. });
+        if waiting.is_some() && shown != waiting && (shown.is_some() || replaces) {
             return self.refuse();
         }
         // A download-only folder keeps the owner's bytes without publishing them.

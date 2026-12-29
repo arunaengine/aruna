@@ -166,6 +166,10 @@ fn keep_names_version() {
         })
     };
     let mut keep = entry(None, input(ActionKind::KeepLocal));
+    keep.input.expected = Some(ExpectedEntry {
+        remote_version: Some(seen),
+        ..expected()
+    });
     keep.first().unwrap();
     let written = keep.next(row(&conflict));
     let mut upload = queued_upload(folder().folder_id, "a.txt", &conflict, 0).unwrap();
@@ -173,15 +177,21 @@ fn keep_names_version() {
     let published = upload_entry(&upload).unwrap();
     assert!(format!("{written:?}").contains(&format!("{:?}", published.2)));
 
-    // The owner saw the version before that one, so the decision is a newer one.
-    let mut keep = entry(None, input(ActionKind::KeepLocal));
-    keep.input.expected = Some(expected());
-    keep.first().unwrap();
-    keep.next(row(&conflict)).unwrap();
-    let Ok(Next::Done(record)) = keep.next(IoResult::Done) else {
-        panic!("the action ends with its audit row");
+    // The owner saw the version before that one, or their page shows none, so nothing goes out.
+    let unnamed = ExpectedEntry {
+        remote_version: None,
+        ..expected()
     };
-    assert_eq!(record.outcome, ActionOutcome::Stale);
+    for shown in [Some(expected()), Some(unnamed), None] {
+        let mut keep = entry(None, input(ActionKind::KeepLocal));
+        keep.input.expected = shown;
+        keep.first().unwrap();
+        keep.next(row(&conflict)).unwrap();
+        let Ok(Next::Done(record)) = keep.next(IoResult::Done) else {
+            panic!("the action ends with its audit row");
+        };
+        assert_eq!(record.outcome, ActionOutcome::Stale);
+    }
 
     // A repeated request finds no decision that waits and names the version synced last.
     let kept = SyncBase {

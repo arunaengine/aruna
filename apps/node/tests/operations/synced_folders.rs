@@ -35,7 +35,9 @@ use aruna_core::structs::synced_folder::{
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
 use aruna_ops_data::device::sync::ReconcileFolderError;
-use aruna_ops_data::device::sync::actions::{ApplyActionInput, ExpectedEntry, apply_action};
+use aruna_ops_data::device::sync::actions::{
+    ApplyActionInput, ExpectedEntry, apply_action, pending_version,
+};
 use aruna_ops_data::device::sync::folders::bind::{
     bind_folder as reserve_folder, create_realm_bucket, finish_binding,
 };
@@ -438,6 +440,11 @@ async fn keep_spares_newer() -> TestResult<()> {
     assert_eq!(std::fs::read(&file)?, b"from the device");
     let entry = entry_of(&device.context, folder.folder_id, "note.txt").await?;
     assert!(matches!(entry.entry, EntryState::PendingReplace { .. }));
+    // The entry shows the version that waits, so the owner can name it to keep theirs over it.
+    let waiting = pending_version(&entry.entry).map(|version| version.to_string());
+    let shown = entry_view("note.txt".to_string(), entry).remote;
+    assert!(waiting.is_some());
+    assert_eq!(shown.and_then(|side| side.version_id), waiting);
     Ok(())
 }
 

@@ -48,6 +48,8 @@ pub struct Download {
     /// The local side as this pass observed it, strong hash included, so the
     /// written row keeps the bytes an explicit action has to echo back.
     pub local: Option<EntrySide>,
+    /// The listed realm side, so that an entry that waits shows the version it waits on.
+    pub remote: Option<EntrySide>,
     /// The synced bytes the entry already had, carried so a refused write
     /// cannot lose them.
     pub synced: Option<SyncedBytes>,
@@ -572,6 +574,7 @@ impl ReconcileFolderOperation {
             guard: planned.guard,
             conflicted: planned.conflicted,
             local: local.map(EntrySide::from_local),
+            remote: remote.map(EntrySide::from_remote),
             synced: base.synced.clone(),
             upload: None,
         });
