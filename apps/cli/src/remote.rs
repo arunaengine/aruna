@@ -111,9 +111,17 @@ pub fn choose_node(
             "bucket {bucket} was not found or is not readable{partial}"
         )));
     }
+    let first = hits[0];
+    let one_set = first.set_id.is_some() && hits.iter().all(|hit| hit.set_id == first.set_id);
     if let Some(wanted) = wanted {
         return match hits.iter().find(|hit| hit.node_id == wanted) {
             Some(hit) => Ok(pick(hit)),
+            // The search shows one member of a distributed bucket; the named node tells itself
+            // when it is none.
+            None if one_set => Ok(Placement {
+                node_id: wanted.to_string(),
+                ..pick(first)
+            }),
             None => Err(CliError::routing(format!(
                 "bucket {bucket} is not on node {wanted}; it is on {}",
                 node_list(&hits)
@@ -123,8 +131,6 @@ pub fn choose_node(
     if let Some(hit) = hits.iter().find(|hit| Some(hit.node_id.as_str()) == local) {
         return Ok(pick(hit));
     }
-    let first = hits[0];
-    let one_set = first.set_id.is_some() && hits.iter().all(|hit| hit.set_id == first.set_id);
     if hits.len() == 1 || one_set {
         return Ok(pick(first));
     }
@@ -311,6 +317,15 @@ mod tests {
         let page = page(vec![hit("a", Some("set")), hit("b", Some("set"))]);
         let placement = choose_node("data", &page, Some("c"), None).unwrap();
         assert_eq!(placement.node_id, "a");
+        assert_eq!(placement.set_id.as_deref(), Some("set"));
+    }
+
+    // The search shows a distributed bucket once, so a member that is named is asked itself.
+    #[test]
+    fn named_member_asked() {
+        let shown = page(vec![hit("a", Some("set"))]);
+        let placement = choose_node("data", &shown, None, Some("b")).unwrap();
+        assert_eq!(placement.node_id, "b");
         assert_eq!(placement.set_id.as_deref(), Some("set"));
     }
 
