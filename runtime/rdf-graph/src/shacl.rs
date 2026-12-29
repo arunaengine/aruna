@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use commonstorage::DatabaseKind;
@@ -46,6 +47,7 @@ const MAX_CACHED_PROFILES: usize = 64;
 type ShapeTriple = (EncodedTerm, EncodedTerm, EncodedTerm);
 
 struct CachedProfile {
+    profile: String,
     graph: GraphId,
     policies: Vec<(RoCrateVersion, CompiledRoCratePolicy)>,
 }
@@ -57,6 +59,8 @@ pub struct ProfileShaclEngine {
     /// which takes seconds on a slow disk and would hold up every start.
     node: Mutex<Option<Arc<CraqleNode>>>,
     cached: Mutex<VecDeque<CachedProfile>>,
+    /// Names each installed graph, since a dropped one never takes a write again.
+    installs: AtomicU64,
 }
 
 impl ProfileShaclEngine {
@@ -71,6 +75,7 @@ impl ProfileShaclEngine {
             database,
             node: Mutex::new(None),
             cached: Mutex::new(VecDeque::new()),
+            installs: AtomicU64::new(0),
         })
     }
 
@@ -141,9 +146,9 @@ impl ProfileShaclEngine {
         cached: &mut VecDeque<CachedProfile>,
         profile: &ProfileShapes,
     ) -> Result<usize, ProfileShaclError> {
-        let graph = GraphId::new(&profile.graph_iri);
         let node = self.node()?;
-        if let Some(index) = cached.iter().position(|entry| entry.graph == graph) {
+        let kept = |entry: &CachedProfile| entry.profile == profile.graph_iri;
+        if let Some(index) = cached.iter().position(kept) {
             return Ok(index);
         }
         while cached.len() >= MAX_CACHED_PROFILES {
@@ -154,15 +159,13 @@ impl ProfileShaclEngine {
                 warn!(error = %error, graph = %evicted.graph, "Evicting a cached Profile shapes graph failed");
             }
         }
-        let present = node
-            .contains_graph(&graph)
+        let install = self.installs.fetch_add(1, Ordering::Relaxed);
+        let graph = GraphId::new(&format!("{}/{install}", profile.graph_iri));
+        let changes = shapes_changes(&graph, &profile.sources)?;
+        node.apply_changes(&AllowAllAuthorizer, &graph, changes)
             .map_err(|error| classify(&error))?;
-        if !present {
-            let changes = shapes_changes(&graph, &profile.sources)?;
-            node.apply_changes(&AllowAllAuthorizer, &graph, changes)
-                .map_err(|error| classify(&error))?;
-        }
         cached.push_back(CachedProfile {
+            profile: profile.graph_iri.clone(),
             graph,
             policies: Vec::new(),
         });
@@ -499,5 +502,34 @@ mod pure_tests {
             classify(&cancelled),
             ProfileShaclError::Unavailable { .. }
         ));
+    }
+
+    /// A Profile that left the cache is checked again like the first time.
+    #[test]
+    fn evicted_profile_returns() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shapes");
+        let engine = ProfileShaclEngine::open(&path, DatabaseKind::default()).unwrap();
+        let shapes = r#"
+            @prefix sh: <http://www.w3.org/ns/shacl#> .
+            <urn:root> a sh:NodeShape ;
+              sh:property [ sh:path <http://schema.org/license> ; sh:minCount 1 ] .
+        "#;
+        let document = r#"{"@context": "https://w3id.org/ro/crate/1.2/context", "@graph": [
+            {"@id": "ro-crate-metadata.json", "@type": "CreativeWork", "about": {"@id": "./"},
+             "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"}},
+            {"@id": "./", "@type": "Dataset", "name": "Reads", "description": "Reads",
+             "datePublished": "2026-12-29"}]}"#;
+        let check = |revision: usize| {
+            let profile = ProfileShapes {
+                graph_iri: format!("https://w3id.org/aruna/profile#shapes/{revision}"),
+                sources: vec![shapes.to_string()],
+            };
+            engine.evaluate(&profile, document).unwrap().results.len()
+        };
+        for revision in 0..=MAX_CACHED_PROFILES {
+            assert_eq!(check(revision), 1);
+        }
+        assert_eq!(check(0), 1);
     }
 }

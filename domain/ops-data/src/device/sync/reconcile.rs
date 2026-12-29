@@ -48,6 +48,8 @@ pub struct Download {
     /// The local side as this pass observed it, strong hash included, so the
     /// written row keeps the bytes an explicit action has to echo back.
     pub local: Option<EntrySide>,
+    /// The listed realm side, so that an entry that waits shows the version it waits on.
+    pub remote: Option<EntrySide>,
     /// The synced bytes the entry already had, carried so a refused write
     /// cannot lose them.
     pub synced: Option<SyncedBytes>,
@@ -327,6 +329,17 @@ impl ReconcileFolderOperation {
                     .is_some_and(|base| base.holds_pending(local.as_ref(), remote.as_ref()))
             {
                 self.plan.pending += 1;
+                // A row of an earlier release may not show the version that waits.
+                let head = remote.as_ref().filter(|head| !head.deleted);
+                let shown = head.map(EntrySide::from_remote);
+                if let Some(waiting) = base.filter(|base| shown.is_some() && base.remote != shown) {
+                    let row = SyncBase {
+                        remote: shown,
+                        ..waiting
+                    };
+                    let folder_id = self.input.folder.folder_id;
+                    self.writes.push(base_entry(folder_id, relative, &row)?);
+                }
                 continue;
             }
             if self.awaits_upload(index, local.as_ref(), base.as_ref())
@@ -572,6 +585,7 @@ impl ReconcileFolderOperation {
             guard: planned.guard,
             conflicted: planned.conflicted,
             local: local.map(EntrySide::from_local),
+            remote: remote.map(EntrySide::from_remote),
             synced: base.synced.clone(),
             upload: None,
         });
@@ -1426,6 +1440,48 @@ pub(super) mod pure_tests {
                 let plan = run(ReconcileFolderOperation::new(input), known);
                 assert_eq!(plan.uploads, uploads, "{relative}");
                 assert_eq!(plan.downloads.len(), downloads, "{relative}");
+            }
+        }
+    }
+
+    // A conflict that an earlier release stored shows no version. The next pass adds it once and
+    // leaves the rest of the row as it is.
+    #[test]
+    fn waiting_row_completed() {
+        let version = Ulid::from_bytes([4u8; 16]);
+        let waiting = SyncBase {
+            entry: EntryState::Conflict {
+                remote_version: version,
+                conflicted_copy: "paper (conflicted copy).txt".to_string(),
+            },
+            pending_at: Some(PendingMark {
+                fingerprint: Some("5-1-1-1".to_string()),
+                remote_version: Some(version),
+            }),
+            local: Some(EntrySide {
+                blake3: Some([7u8; 32]),
+                ..EntrySide::from_local(&observed("5-1-1-1"))
+            }),
+            ..base("5-0-0-0", Some(Ulid::from_bytes([3u8; 16])))
+        };
+        let shown = SyncBase {
+            remote: Some(EntrySide::from_remote(&head(version, false))),
+            ..waiting.clone()
+        };
+        let row = base_entry(folder().folder_id, "paper.txt", &shown).unwrap();
+        for (stored, written) in [(waiting, vec![row]), (shown, Vec::new())] {
+            let head = Some(head(version, false));
+            let (mut pass, _) = operation(Some(observed("5-1-1-1")), None, head);
+            pass.first().unwrap();
+            (pass.bases, pass.queued) = (vec![Some(stored)], vec![None]);
+            let settled = pass.settle().unwrap();
+            let commit = CommitRowsOperation {
+                writes: written.clone(),
+                deletes: Some(Vec::new()),
+            };
+            match written.is_empty() {
+                true => assert!(matches!(settled, Next::Done(plan) if plan.pending == 1)),
+                false => assert_eq!(settled, Next::Call(IoCall::child(commit))),
             }
         }
     }

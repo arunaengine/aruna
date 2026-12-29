@@ -422,6 +422,13 @@ impl EntryActionOperation {
             ActionKind::Replace => self.replace(base),
             ActionKind::KeepLocal => self.keep_local(base),
             ActionKind::RemoveLocal => self.remove_local(&base),
+            // Without the hashes only a failure is accepted, never a newer decision.
+            ActionKind::Resolve
+                if self.input.expected.is_none()
+                    && !matches!(base.entry, EntryState::Error { .. }) =>
+            {
+                self.refuse()
+            }
             ActionKind::Resolve => self.settle(&base),
         }
     }
@@ -487,6 +494,15 @@ impl EntryActionOperation {
         if base.entry == EntryState::LocalChanged && !waits {
             return self.refuse();
         }
+        // The owner decides about the version that the entry shows. In a two-way folder theirs
+        // replaces it, so they have to name it.
+        let shown = (self.input.expected.as_ref()).and_then(|expected| expected.remote_version);
+        let waiting = pending_version(&base.entry);
+        let replaces = self.folder.mode == FolderMode::TwoWay
+            && !matches!(base.entry, EntryState::RemoteDeleted { .. });
+        if waiting.is_some() && shown != waiting && (shown.is_some() || replaces) {
+            return self.refuse();
+        }
         // A download-only folder keeps the owner's bytes without publishing them.
         let publishes = self.folder.mode != FolderMode::DownloadOnly && base.local.is_some();
         let Some(node) = self.node.filter(|_| publishes) else {
@@ -502,12 +518,15 @@ impl EntryActionOperation {
     }
 
     fn publish(&mut self, base: &SyncBase) -> EntryTurn {
-        // A file that the realm deleted goes out only while nothing newer is there. The base goes
-        // too, so that a file another person put there meanwhile never replaces the kept one.
+        // The file goes out only while nothing newer is there than the owner saw. After a deletion
+        // the base goes too, so that another person's new file never replaces the kept one.
         let deleted = matches!(base.entry, EntryState::RemoteDeleted { .. });
         let head = (base.pending_at.as_ref()).and_then(|mark| mark.remote_version);
-        let guard = (deleted && self.folder.mode == FolderMode::TwoWay)
-            .then(|| head.unwrap_or(Ulid::nil()));
+        let synced = (base.synced.as_ref()).map(|synced| synced.remote_version_id);
+        let guard = head
+            .or(deleted.then(Ulid::nil))
+            .or(synced)
+            .filter(|_| self.folder.mode == FolderMode::TwoWay);
         let cleared = SyncBase {
             entry: EntryState::LocalChanged,
             pending_at: None,

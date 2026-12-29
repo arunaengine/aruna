@@ -117,6 +117,28 @@ fn verdict_marks_replica() {
     assert_eq!(refresh.next(stored), Ok(Next::Done(outcome)));
 }
 
+// A document that no holder knows is gone; one holder without an answer leaves that open.
+#[test]
+fn missing_marks_replica() {
+    let missing = || refused(SyncRefusal::NotFound);
+    let mut open = refresh(&[2, 3]);
+    open.first().unwrap();
+    assert!(asks_peer(&open.next(missing())));
+    let failed = answer(Err(PeerRequestError::TimedOut), Duration::ZERO);
+    let next = open.next(failed);
+    assert_eq!(next, Ok(Next::Done(RefreshOutcome::Unreachable)));
+
+    let mut refresh = refresh(&[2, 3]);
+    refresh.first().unwrap();
+    assert!(asks_peer(&refresh.next(missing())));
+    let next = refresh.next(missing()).unwrap();
+    assert!(matches!(next, Next::Call(IoCall::Child(_))));
+    assert_eq!(refresh.replica.state, ReplicaState::Failed);
+    let stored = IoResult::Child(ChildOutcome::new(Ok::<(), IoError>(())));
+    let outcome = RefreshOutcome::Refused(SyncRefusal::NotFound);
+    assert_eq!(refresh.next(stored), Ok(Next::Done(outcome)));
+}
+
 // A pass needs this node's identity before it can ask anybody.
 #[test]
 fn needs_transport() {

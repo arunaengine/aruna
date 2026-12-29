@@ -104,6 +104,27 @@ fn replace_needs_expected() {
     assert_eq!(answer, Err(ActionError::RemoteUnavailable));
 }
 
+// Without the hashes a failure is accepted, but not a decision that came after it.
+#[test]
+fn resolve_needs_failure() {
+    let reason = "the download failed".to_string();
+    let deleted = EntryState::RemoteDeleted {
+        remote_version: Ulid::from_bytes([4; 16]),
+    };
+    for (state, outcome) in [
+        (EntryState::Error { reason }, ActionOutcome::Applied),
+        (deleted, ActionOutcome::Stale),
+    ] {
+        let mut resolve = entry(None, input(ActionKind::Resolve));
+        resolve.first().unwrap();
+        resolve.next(row(&base(state))).unwrap();
+        let Ok(Next::Done(record)) = resolve.next(IoResult::Done) else {
+            panic!("the action ends with its audit row");
+        };
+        assert_eq!(record.outcome, outcome);
+    }
+}
+
 // Keeping the local bytes writes the rows, then wakes the upload drain.
 #[test]
 fn keep_arms_uploads() {
@@ -121,6 +142,76 @@ fn keep_arms_uploads() {
     assert_eq!(keep.step, EntryStep::Armed);
     let failed = child(Err::<(), _>(IoError::Unfinished));
     assert!(matches!(keep.next(failed), Ok(Next::Done(_))));
+}
+
+// The kept bytes replace the version that the owner saw, never a newer one of another person.
+#[test]
+fn keep_names_version() {
+    let seen = Ulid::from_bytes([4; 16]);
+    let conflict = SyncBase {
+        local: Some(EntrySide {
+            size: 4,
+            modified_at_ms: None,
+            fingerprint: Some("4-1".to_string()),
+            blake3: Some([7; 32]),
+            version_id: Some(Ulid::from_bytes([3; 16])),
+        }),
+        pending_at: Some(PendingMark {
+            fingerprint: Some("4-1".to_string()),
+            remote_version: Some(seen),
+        }),
+        ..base(EntryState::Conflict {
+            remote_version: seen,
+            conflicted_copy: "a (conflict).txt".to_string(),
+        })
+    };
+    let mut keep = entry(None, input(ActionKind::KeepLocal));
+    keep.input.expected = Some(ExpectedEntry {
+        remote_version: Some(seen),
+        ..expected()
+    });
+    keep.first().unwrap();
+    let written = keep.next(row(&conflict));
+    let mut upload = queued_upload(folder().folder_id, "a.txt", &conflict, 0).unwrap();
+    upload.remote_version = Some(seen);
+    let published = upload_entry(&upload).unwrap();
+    assert!(format!("{written:?}").contains(&format!("{:?}", published.2)));
+
+    // The owner saw the version before that one, or their page shows none, so nothing goes out.
+    let unnamed = ExpectedEntry {
+        remote_version: None,
+        ..expected()
+    };
+    for shown in [Some(expected()), Some(unnamed), None] {
+        let mut keep = entry(None, input(ActionKind::KeepLocal));
+        keep.input.expected = shown;
+        keep.first().unwrap();
+        keep.next(row(&conflict)).unwrap();
+        let Ok(Next::Done(record)) = keep.next(IoResult::Done) else {
+            panic!("the action ends with its audit row");
+        };
+        assert_eq!(record.outcome, ActionOutcome::Stale);
+    }
+
+    // A repeated request finds no decision that waits and names the version synced last.
+    let kept = SyncBase {
+        entry: EntryState::LocalChanged,
+        pending_at: None,
+        synced: Some(SyncedBytes {
+            fingerprint: "3-1".to_string(),
+            blake3: [6; 32],
+            size: 3,
+            remote_version_id: Ulid::from_bytes([2; 16]),
+        }),
+        ..conflict
+    };
+    let mut keep = entry(None, input(ActionKind::KeepLocal));
+    keep.first().unwrap();
+    let written = keep.next(row(&kept));
+    let mut upload = queued_upload(folder().folder_id, "a.txt", &kept, 0).unwrap();
+    upload.remote_version = Some(Ulid::from_bytes([2; 16]));
+    let published = upload_entry(&upload).unwrap();
+    assert!(format!("{written:?}").contains(&format!("{:?}", published.2)));
 }
 
 // The kept bytes go out as a new version: the realm answers one it took before with the receipt
