@@ -834,6 +834,27 @@ async fn pull_link_routes() {
     ));
 }
 
+// A pull that failed once is not refused for that when it is started again.
+#[tokio::test]
+async fn failed_pull_restarts() {
+    use aruna_core::repository::link::LinkFailure;
+    let linked = setup().await;
+    let link = pull_link_for(&linked).await;
+    let context = linked.test.state.get_ctx();
+    let fail = LinkChange::Fail(LinkFailure::Other("gone for a moment".into()));
+    let fail = ApplyChangeOperation::new(context.node_scope(), link.clone(), fail);
+    let failed = drive(fail, context.as_ref()).await.unwrap().unwrap();
+    assert!(matches!(failed.status, LinkStatus::Failed { .. }));
+    let again = pull_link(
+        State(linked.test.state.clone()),
+        UnrestrictedAuth(linked.test.auth.clone()),
+        Path((linked.document_id.clone(), link.link_id.to_string())),
+    )
+    .await;
+    let refused = |error: &ServerError| matches!(error, ServerError::Conflict(text) if text.contains("refused the check"));
+    assert!(!again.is_err_and(|error| refused(&error)));
+}
+
 #[tokio::test]
 async fn link_requests_checked() {
     let linked = setup().await;

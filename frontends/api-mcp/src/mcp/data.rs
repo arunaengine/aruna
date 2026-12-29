@@ -838,7 +838,7 @@ impl McpServer {
     ) -> Result<Json<QuerySqlOutput>, CallToolResult> {
         let auth = request_auth(&parts)?;
         let call = (&parts, &auth);
-        let node = self.bucket_node(call, &input.bucket, input.node_id.as_deref(), "");
+        let node = self.listing_node(call, &input.bucket, input.node_id.as_deref(), "");
         if let Some(node_id) = node.await? {
             return Ok(Json(
                 self.forward(&parts, node_id, "query_sql", &input).await?,

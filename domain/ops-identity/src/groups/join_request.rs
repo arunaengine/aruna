@@ -13,7 +13,7 @@ use aruna_core::admin_documents::{AdminDocumentOperation, AdminDocumentTarget};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
-use aruna_core::id_mint::IdMint;
+use aruna_core::id_mint::{IdMint, named_id};
 use aruna_core::join_request::{
     JoinDecision, JoinDecisionKind, JoinRequest, JoinRequestState, valid_message,
 };
@@ -358,33 +358,36 @@ impl JoinWrite {
                 } else {
                     JoinDecisionKind::Denied
                 };
-                if let Some(decision) = &existing.decision {
-                    if decision.kind != kind {
-                        return Err(GroupJoinError::Conflict);
-                    }
-                    return Ok(Next::Done(existing.clone()));
-                }
                 let role_ids = if *approve {
-                    let roles = if role_ids.is_empty() {
-                        let roles: BTreeSet<_> = auth
+                    if role_ids.is_empty() {
+                        let mut roles: BTreeSet<_> = auth
                             .roles
                             .iter()
                             .filter_map(|(id, role)| (role.name == "user").then_some(*id))
                             .collect();
+                        // A stored decision can still name the built-in role once it was deleted.
+                        if roles.is_empty() {
+                            roles.insert(named_id(&self.input.group_id.to_bytes(), "user"));
+                        }
                         if roles.len() != 1 {
                             return Err(GroupJoinError::InvalidRoles);
                         }
                         roles
                     } else {
                         role_ids.clone()
-                    };
-                    if roles.iter().any(|id| !auth.roles.contains_key(id)) {
-                        return Err(GroupJoinError::InvalidRoles);
                     }
-                    roles
                 } else {
                     BTreeSet::new()
                 };
+                if let Some(decision) = &existing.decision {
+                    if decision.kind != kind || decision.role_ids != role_ids {
+                        return Err(GroupJoinError::Conflict);
+                    }
+                    return Ok(Next::Done(existing.clone()));
+                }
+                if role_ids.iter().any(|id| !auth.roles.contains_key(id)) {
+                    return Err(GroupJoinError::InvalidRoles);
+                }
                 let reason = if *approve { None } else { normalized(reason) };
                 if !valid_message(&reason) {
                     return Err(GroupJoinError::InvalidMessage);
@@ -761,7 +764,7 @@ mod pure_tests {
             Ok(Next::Done(_))
         ));
         operation.first().unwrap();
-        let turn = operation.next(IoResult::Values(values));
+        let turn = operation.next(IoResult::Values(values.clone()));
         let Ok(Next::Call(IoCall::Write(writes))) = turn else {
             panic!("expected one atomic batch: {turn:?}");
         };
@@ -789,6 +792,59 @@ mod pure_tests {
             matches!(outbox.event, DocumentOutboxEvent::AdminOperation { event, .. }
         if matches!(event.op, AdminDocumentOperation::GroupJoinDecided { .. }))
         );
+        // The same decision again is fine, one for other roles is told that it did not count.
+        let admin_role = auth_doc.roles.values().find(|role| role.name == "admin");
+        let admin_role = admin_role.unwrap().role_id;
+        let approve = |role: Option<Ulid>, values: Vec<Option<Value>>| {
+            let mut input = checked.input.clone();
+            input.action = JoinAction::Decide {
+                request_id,
+                approve: true,
+                role_ids: role.into_iter().collect(),
+                reason: None,
+            };
+            let mut decide = JoinWrite::new(input);
+            decide.first().unwrap();
+            decide.next(IoResult::Values(values))
+        };
+        for saved in [user_role, admin_role] {
+            let Ok(Next::Call(IoCall::Write(rows))) = approve(Some(saved), values.clone()) else {
+                panic!("the first decision is stored");
+            };
+            let mut decided = values.clone();
+            for (space, _, row) in rows {
+                match space {
+                    AUTH_KEYSPACE => decided[1] = Some(row),
+                    DOCUMENT_STATE_KEYSPACE => decided[2] = Some(row),
+                    _ => {}
+                }
+            }
+            for asked in [None, Some(user_role), Some(admin_role)] {
+                // Without a role the group's `user` role is meant.
+                match approve(asked, decided.clone()) {
+                    Ok(Next::Done(_)) => assert_eq!(asked.unwrap_or(user_role), saved),
+                    Err(GroupJoinError::Conflict) => assert_ne!(asked.unwrap_or(user_role), saved),
+                    other => panic!("unexpected answer: {other:?}"),
+                }
+            }
+            // The same decision stays fine once its role was deleted.
+            let row = decided[1].as_ref().unwrap();
+            let mut later = GroupAuthorizationDocument::from_bytes(row).unwrap();
+            later.roles.remove(&saved);
+            decided[1] = Some(later.to_bytes(&actor).unwrap().into());
+            let asked = [Some(saved), None];
+            for role in asked.into_iter().take(1 + usize::from(saved == user_role)) {
+                let again = approve(role, decided.clone());
+                assert!(matches!(again, Ok(Next::Done(_))), "{role:?}");
+            }
+            // Without a stored decision a deleted role is refused.
+            let mut fresh = values.clone();
+            fresh[1] = decided[1].clone();
+            assert_eq!(
+                approve(Some(saved), fresh),
+                Err(GroupJoinError::InvalidRoles)
+            );
+        }
     }
 
     #[test]

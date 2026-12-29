@@ -453,7 +453,7 @@ pub(super) async fn upload_part_copy(
                     (adapter.read_through(&user_access, &holder, source, &req.headers)).await?;
                 let target = (req.input.bucket, req.input.key, query);
                 adapter
-                    .relay_part(&user_access, &forward, target, read)
+                    .relay_part(&user_access, &forward, target, (read, range))
                     .await
             }
             CopyPath::Delegate => {

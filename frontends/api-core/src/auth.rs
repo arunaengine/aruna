@@ -13,7 +13,7 @@ use aruna_core::structs::identity::realm::{OidcProviderConfig, RealmId};
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::blob::object_permission_path;
 use aruna_core::user::id::UserId;
-use aruna_ops_identity::auth::error::AuthorizeError;
+use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_runner::driver::drive;
@@ -931,14 +931,17 @@ pub async fn ensure_permission_with(
     .map_err(ServerError::from)
 }
 
-/// An infrastructure fault inside the permission check is not a verdict:
-/// exhausted transaction-cleanup capacity stays retryable, every other storage
+/// An infrastructure fault inside the permission check is not a verdict: exhausted
+/// transaction-cleanup capacity and unreadable policies stay retryable, every other storage
 /// fault stays internal, and only real denials become `Forbidden`.
 impl From<AuthorizeError> for ServerError {
     fn from(error: AuthorizeError) -> Self {
         match error {
             AuthorizeError::Storage(error) => error.into(),
             AuthorizeError::CheckFailed(message) => ServerError::InternalError(message.into()),
+            AuthorizeError::Policy(PolicyEnforcementError::Unavailable(_)) => {
+                ServerError::ServiceUnavailableReason("Policy state is unavailable".into())
+            }
             AuthorizeError::PermissionDenied | AuthorizeError::Policy(_) => ServerError::Forbidden,
         }
     }

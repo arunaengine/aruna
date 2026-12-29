@@ -758,6 +758,7 @@ Before a hardware move or a planned rebuild, stop the node and write one bundle 
 the whole node: the database (with the node identity and the keys derived from it), the Git
 repositories, every file below `CONTENT_DIR`, `.env`, and `backends.toml`
 when the node has one. The file ends with entry counts and a BLAKE3 checksum.
+An empty content folder is refused while the node stores files in it, as its volume is not mounted.
 Close SMB and NFS writes and publish retained stages before you stop the node, as described for
 live backups above. A stopped node cannot publish them, and the bundle command refuses them.
 

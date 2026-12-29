@@ -7,11 +7,15 @@ use crate::backup::restore_backup;
 use crate::tests::fixtures::{BUCKET, OBJECT_DATA, OBJECT_KEY};
 use crate::tests::fixtures::{env_lock, node_env, open_database, open_graphs, open_sync};
 use crate::tests::fixtures::{named_kind, seed_node, start_node};
-use aruna_core::keyspaces::{NODE_STATE_KEY, NODE_STATE_KEYSPACE, RETIRED_KEYSPACES};
+use aruna_core::keyspaces::{
+    BLOB_LOCATIONS_KEYSPACE, NODE_STATE_KEY, NODE_STATE_KEYSPACE, RETIRED_KEYSPACES,
+};
 use aruna_core::structs::identity::node_state::{
     BootOrigin, PersistedNodeIdentity, PersistedNodeState, PersistedNodeStatus,
 };
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
+use aruna_core::structs::storage::format::StoredFormat;
 use aruna_core::testing::EnvGuard;
 use aruna_ops_data::s3::access::get::GetAccessOperation;
 use aruna_ops_data::s3::object::get::{GetObjectInput, GetObjectOperation};
@@ -92,6 +96,71 @@ pub(crate) fn leftovers(dir: &Path) -> bool {
             .any(|prefix| name.starts_with(prefix));
         is_folder || name.ends_with(".partial")
     })
+}
+
+// An empty content folder is whole only while the node store names no file in it.
+#[test]
+fn rejects_unmounted_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = stopped_node(dir.path());
+    std::fs::rename(&sources.content_dir, dir.path().join("aside")).unwrap();
+    std::fs::create_dir(&sources.content_dir).unwrap();
+    let file = dir.path().join("node.bundle");
+    write_bundle(&sources, &file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+
+    let elsewhere = dir.path().join("bucket").display().to_string();
+    let fallback = "/data/blobstore".to_string();
+    // The folder as the `.env` of the node names it, by the present and the old names.
+    for (settings, root, refused) in [
+        ("DATABASE_DIR=/data", elsewhere, false),
+        ("DATABASE_DIR=/data", fallback.clone(), true),
+        ("STORAGE_PATH=/data", fallback.clone(), true),
+        ("DATABASE_DIR=/data\nCONTENT_DIR=/blobs", fallback, false),
+        (
+            "DATABASE_DIR=/data\nCONTENT_DIR=/blobs",
+            "/blobs".into(),
+            true,
+        ),
+        (
+            "DATABASE_DIR=/data\nBLOB_ROOT=/blobs",
+            "/blobs".into(),
+            true,
+        ),
+        (
+            "CONTENT_DIR=/blobs\nCONTENT_DIR=/new",
+            "/blobs".into(),
+            true,
+        ),
+    ] {
+        std::fs::write(&sources.env_file, settings).unwrap();
+        let location = BackendLocation {
+            backend: BackendRef::node_default(),
+            storage_class: None,
+            root,
+            storage_bucket: "aruna-1".to_string(),
+            backend_path: "objects/blob".to_string(),
+            ulid: ulid::Ulid::from_bytes([1; 16]),
+            format: StoredFormat::default(),
+            created_by: aruna_core::user::id::UserId::nil(RealmId([3; 32])),
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+            staging: false,
+            partial: false,
+            blob_size: 1,
+            hashes: Default::default(),
+        };
+        let main = open_database(&sources.database_dir);
+        let value = location.to_bytes().unwrap();
+        insert(&main, BLOB_LOCATIONS_KEYSPACE, b"file", &value);
+        drop(main);
+        assert_eq!(
+            write_bundle(&sources, &file).is_err(),
+            refused,
+            "{settings}"
+        );
+        assert_eq!(file.exists(), !refused);
+        let _ = std::fs::remove_file(&file);
+    }
 }
 
 #[test]
