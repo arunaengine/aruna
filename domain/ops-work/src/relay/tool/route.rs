@@ -39,6 +39,9 @@ pub struct ToolRoute {
     pub bucket: String,
     pub named: Option<NodeId>,
     pub key: String,
+    /// Whether the call lists what lies below `key`, so a role on the files of a whole bucket
+    /// finds it too; other calls on a bucket need READ on the bucket itself.
+    pub listing: bool,
 }
 
 impl std::fmt::Debug for ToolRoute {
@@ -112,7 +115,7 @@ impl HolderSearchOperation {
             auth: route.auth.clone(),
             bearer_token: route.bearer.clone(),
             query: route.bucket.clone(),
-            key: Some(route.key.clone()),
+            key: (route.listing || !route.key.is_empty()).then(|| route.key.clone()),
             extras: None,
             limit: SEARCH_PAGE,
             group_id: None,

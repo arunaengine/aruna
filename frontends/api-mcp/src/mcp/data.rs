@@ -427,7 +427,7 @@ impl McpServer {
         let auth = request_auth(&parts)?;
         let prefix = input.prefix.as_deref().unwrap_or_default();
         let call = (&parts, &auth);
-        let node = self.bucket_node(call, &input.bucket, input.node_id.as_deref(), prefix);
+        let node = self.listing_node(call, &input.bucket, input.node_id.as_deref(), prefix);
         if let Some(node_id) = node.await? {
             return Ok(Json(
                 self.forward(&parts, node_id, "list_objects", &input)
@@ -629,7 +629,7 @@ impl McpServer {
         let auth = request_auth(&parts)?;
         let prefix = input.prefix.as_deref().unwrap_or_default();
         let call = (&parts, &auth);
-        let node = self.bucket_node(call, &input.bucket, input.node_id.as_deref(), prefix);
+        let node = self.listing_node(call, &input.bucket, input.node_id.as_deref(), prefix);
         if let Some(node_id) = node.await? {
             let tool = "aggregate_objects";
             return Ok(Json(self.forward(&parts, node_id, tool, &input).await?));
