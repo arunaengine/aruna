@@ -17,6 +17,7 @@ use aruna_core::install_work::{SendBoundary, WORK_ROW, WorkKind, WorkRow, WorkSt
 use aruna_core::keyspaces as names;
 use aruna_core::plugin_runs::{AUTO_PENDING_ROW, SourceKind, finished_run_key};
 use aruna_core::reducer::AdminDocumentState;
+use aruna_core::request_policy::{CompiledPolicySet, PolicyRequest, RequestPolicy};
 use aruna_core::storage_entries::reducer_state_key;
 use aruna_core::structs::execution::job::family::SubmissionId;
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
@@ -42,6 +43,9 @@ pub(super) const OPEN_WRITES: &str =
     "files are half written through a file server, and the new release would publish them";
 pub(super) const LONE_ENDS: &str =
     "revoked tokens stand in the settings of the realm but not in their recorded state";
+pub(super) const STRICT_RULES: &str = "access rules fail in the new release, mostly since they take a text, a list or an empty value for \
+     yes or no. It would refuse every request they apply to, also the one that changes them. Compare \
+     the value, as in `user == ''`";
 
 /// What gets lost or gets another meaning.
 pub(super) const OLD_JOBS: &str = "compute jobs lose their history, and their ids answer `pruned`";
@@ -96,8 +100,11 @@ pub(super) fn tell_row(
     value: &[u8],
 ) -> Result<Vec<Told>, RowError> {
     let is_told = old.told_first.is_some() && FIRST_TOLD.contains(&name);
-    let is_sync = name == names::RELATIONSHIP_OUT_KEYSPACE;
-    if !is_sync && (old.release != Release::Alpha232 || is_told) {
+    let is_any_release = matches!(
+        name,
+        names::RELATIONSHIP_OUT_KEYSPACE | names::DOCUMENT_STATE_KEYSPACE
+    );
+    if !is_any_release && (old.release != Release::Alpha232 || is_told) {
         return Ok(Vec::new());
     }
     let stops = |what, id: &dyn ToString| Told {
@@ -152,9 +159,14 @@ pub(super) fn tell_row(
         }
         (names::DOCUMENT_STATE_KEYSPACE, _) => {
             let state: AdminDocumentState = decode(value)?;
-            let ends = revoked_ends(&state);
-            let early = ends.filter(|end| end.is_early && end.hash == user_cutoff_hash(&end.owner));
-            return Ok(early.map(|end| tells(EARLY_CUTS, &end.owner)).collect());
+            let rules = strict_rules(&state).into_iter();
+            let mut told: Vec<_> = rules.map(|rule| stops(STRICT_RULES, &rule)).collect();
+            if old.release == Release::Alpha232 {
+                let early = revoked_ends(&state)
+                    .filter(|end| end.is_early && end.hash == user_cutoff_hash(&end.owner));
+                told.extend(early.map(|end| tells(EARLY_CUTS, &end.owner)));
+            }
+            return Ok(told);
         }
         (names::FAMILY_RECORD_KEYSPACE, _) => {
             // The first of the records is the description of the job.
@@ -220,6 +232,39 @@ pub(super) fn tell_row(
         _ => None,
     };
     Ok(told.into_iter().collect())
+}
+
+/// The enabled rules of a realm or group that cannot be read in this release, or take another value
+/// for yes or no. Each text is tried alone, with a request that has no user, body or parameters.
+fn strict_rules(state: &AdminDocumentState) -> Vec<String> {
+    let rules =
+        (state.materialized_realm_policies()).or_else(|| state.materialized_group_policies());
+    let fails = |rule: &RequestPolicy, text: &String| {
+        let alone = RequestPolicy {
+            when: None,
+            expression: text.clone(),
+            ..rule.clone()
+        };
+        let Ok(set) = CompiledPolicySet::compile(&[alone]) else {
+            return true;
+        };
+        ["read", "write"].iter().any(|permission| {
+            let request =
+                PolicyRequest::basic(String::new(), permission.to_string(), String::new());
+            let trace = set.evaluate_traced(&request).trace;
+            let mut details = trace.iter().filter_map(|entry| entry.detail.as_ref());
+            details.any(|detail| detail.ends_with("No such overload"))
+        })
+    };
+    let place = match &state.target {
+        AdminDocumentTarget::Group { group_id } => format!("group {group_id}"),
+        _ => "the realm".to_string(),
+    };
+    (rules.into_iter().flatten())
+        .filter(|rule| rule.enabled)
+        .filter(|rule| (rule.when.iter().chain([&rule.expression])).any(|text| fails(rule, text)))
+        .map(|rule| format!("`{}` of {place}", rule.name))
+        .collect()
 }
 
 /// What the rows tell that the first steps delete or change. Of a row that cannot be read these

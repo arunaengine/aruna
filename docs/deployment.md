@@ -952,10 +952,13 @@ release. All nodes of a realm migrate together, and the settings stay as they ar
 
 If something cannot be brought along, the command names it and changes nothing, and the old release
 can start again. That is so while a workflow run, a job on an outside executor or a change of the
-data placement has not ended. `aruna-doctor migrate --dry-run` tells it beforehand on a stopped
-node. The command also stops if the disk has too little free space, up to three times the size of
-the old databases. After a kill, run it again. For SQLite, set `ARUNA_DATABASE=sqlite` before you
-run it.
+data placement has not ended, and while an access rule takes a text, a list or an empty value for
+yes or no. The new release refuses every request that such a rule applies to, so compare the value:
+write `user == ''` and not `!user`, and `body != null && body.public == true` and not
+`body && body.public == true`. The command finds most such rules, but not one whose wrong part needs
+a certain value. `aruna-doctor migrate --dry-run` tells it beforehand on a stopped node. The command
+also stops if the disk has too little free space, up to three times the size of the old databases.
+After a kill, run it again. For SQLite, set `ARUNA_DATABASE=sqlite` before you run it.
 
 The nodes serve nobody until all of them have met once and agreed on their rights, users and
 settings. Meanwhile `/readyz` fails with the reason, and the log names the missing nodes. What was

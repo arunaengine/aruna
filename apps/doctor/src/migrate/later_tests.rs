@@ -20,6 +20,8 @@ use aruna_core::automation::record::{Lifecycle, PendingChange, Stage};
 use aruna_core::install_work::{Binding, Identity, row_key};
 use aruna_core::plugin_installs::{InstallState, PluginInstall};
 use aruna_core::plugin_runs::{JOURNAL_ROW, SourceEvent, journal_entries, journal_key};
+use aruna_core::reducer::paths::{CONFIG_POLICIES_PATH, GROUP_POLICIES_PATH};
+use aruna_core::request_policy::PolicyKind;
 use aruna_core::structs::execution::job::input::{
     CapturedInput, ExecutionSpec, InputContent, InputMode, InputSelection, InputSource,
 };
@@ -497,6 +499,82 @@ fn named_syncs_told() {
             assert_eq!(
                 told(&old, names::RELATIONSHIP_OUT_KEYSPACE, b"key", &value),
                 expected
+            );
+        }
+    }
+}
+
+/// The old release takes any value for yes or no. This one refuses each request instead, and nobody
+/// could change such a rule any more.
+#[test]
+fn strict_rules_stop() {
+    let write = "permission == 'write'";
+    let rules = [
+        (None, "user == '' || anonymous", false),
+        (Some("operation == 'rest'"), write, false),
+        (None, "params['versionId'] == 'x' && !(user == '')", false),
+        (None, "user ==", true),
+        (None, "!user", true),
+        (None, "body && body.public == true", true),
+        (None, "permission == 'write' && !params['versionId']", true),
+        (Some("headers['x-test'] || anonymous"), write, true),
+    ];
+    let name = names::DOCUMENT_STATE_KEYSPACE;
+    for number in [1, 7] {
+        let folder = OldFolder::new(named_kind(), number);
+        let states = node_rows(&folder.from).into_iter();
+        let states = states.filter(|((space, _), _)| space == name);
+        let states: Vec<_> = states
+            .map(|((_, key), value)| (key, decode::<AdminDocumentState>(&value).unwrap()))
+            .collect();
+        for path in [GROUP_POLICIES_PATH, CONFIG_POLICIES_PATH] {
+            let is_group = path == GROUP_POLICIES_PATH;
+            let (key, mut state) = states
+                .iter()
+                .find(|(_, state)| match state.target {
+                    AdminDocumentTarget::Group { .. } => is_group,
+                    AdminDocumentTarget::RealmConfig { .. } => !is_group,
+                    _ => false,
+                })
+                .unwrap()
+                .clone();
+            let mut version = state.user_subject_ids.values().next().unwrap().clone();
+            let mut with_rule = |when: Option<&str>, expression: &str, enabled| {
+                let rule = RequestPolicy {
+                    policy_id: Ulid::from_parts(6, 6),
+                    name: "no guests".to_string(),
+                    kind: PolicyKind::Deny,
+                    when: when.map(str::to_string),
+                    expression: expression.to_string(),
+                    enabled,
+                };
+                version.value = Some(serde_json::to_string(&[rule]).unwrap());
+                (state.user_subject_ids).insert(path.to_string(), version.clone());
+                postcard::to_allocvec(&state).unwrap()
+            };
+            let old = folder.open();
+            for (when, expression, stops) in rules {
+                for enabled in [true, false] {
+                    let told = told(&old, name, &key, &with_rule(when, expression, enabled));
+                    let is_told = told.contains(&(STRICT_RULES, true));
+                    assert_eq!(is_told, stops && enabled, "{expression}");
+                }
+            }
+            drop(old);
+            let main = open_database(&folder.from);
+            insert(&main, name, &key, &with_rule(None, "!user", true));
+            drop(main);
+            let problems = folder.run(true).unwrap().problems;
+            let place = if is_group {
+                "`no guests` of group "
+            } else {
+                "`no guests` of the realm"
+            };
+            assert!(
+                problems
+                    .iter()
+                    .any(|problem| problem.contains(STRICT_RULES) && problem.contains(place)),
+                "{problems:?}"
             );
         }
     }
