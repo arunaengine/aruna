@@ -14,7 +14,7 @@ use aruna_core::structs::checksum::HASH_SHA256;
 use aruna_core::structs::execution::workflow_run::WorkflowRunRecord;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
 use aruna_core::structs::storage::distribution::delegation::{
-    COPY_CONTEXT_HEADER, CopyContext, DelegationError,
+    COPY_CONTEXT_HEADER, CopyContext, DelegationError, session_credential,
 };
 use aruna_core::types::GroupId;
 use aruna_ops_data::replication::bao_read::BaoReadOutput;
@@ -92,13 +92,10 @@ impl Operation for ForwardFileOperation {
         if self.create_only {
             headers.push(("if-none-match".to_owned(), "*".to_owned()));
         }
-        // Without a key of the person, that node judges the account; it learns the session here.
-        let session = self.run.session.as_ref();
-        let session = session.map(|session| format!(":{}:{}", session.kind, session.sid));
         let caller = DelegatedCaller {
             user_id: self.run.created_by,
             group_id: self.group_id,
-            credential_id: session.unwrap_or_default(),
+            credential_id: session_credential(self.run.session.as_ref()),
             restrictions: self.run.path_restrictions.clone(),
             credential_expiry: self.now_ms / 1000 + UPLOAD_SECS,
         };

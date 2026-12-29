@@ -39,7 +39,8 @@ use super::input_walk::InputCaller;
 use super::plan::missing_label;
 use super::resolve_inputs::{ResolveInputsOperation, ResolveScope, ResolvedInputs};
 use super::submission_rules::{
-    caller_of, family_view, is_device, pin_outputs, reference_shape, written_buckets,
+    caller_of, family_view, is_device, pin_outputs, reference_shape, refuse_distributed,
+    written_buckets,
 };
 use crate::jobs::output_access::{OutputAccessError, OutputAccessOperation, OutputWriter};
 use crate::jobs::records::RECORD_PAGE_SIZE;
@@ -225,7 +226,8 @@ impl Operation for SubmitExternalOperation {
             }
             SubmitStep::Owner(config, buckets, bucket) => {
                 match result.child::<BucketInfo, OutputAccessError>()? {
-                    Ok(_) => {
+                    Ok(info) => {
+                        refuse_distributed(&self.submission.spec, &bucket, &info)?;
                         self.step = SubmitStep::Guard(config, buckets);
                         Ok(Next::Call(IoCall::child(BucketGuardOperation::new(bucket))))
                     }
@@ -867,6 +869,46 @@ mod tests {
             held.next(child(Err::<(), _>(refused))),
             Err(SubmitJobError::TableBucket("lake".to_string()))
         );
+    }
+
+    // A single job whose output names a distributed bucket is refused before any input is
+    // resolved. A workflow task and a job inside its workspace bucket go on to the guard.
+    #[test]
+    fn distributed_output_refused() {
+        use crate::jobs::lifecycle::screen::tests::with_output;
+        use aruna_core::structs::execution::job::input::WORKFLOW_RUN_TAG;
+        use aruna_ops_data::distribution::test_record::{binding, record};
+
+        let mut config = Family::new([4; 32]).config;
+        config.seed_job_control(node(1), 0);
+        let mut distributed = owned();
+        distributed.distribution = Some(binding(&record(true).0, 1, 5));
+        let answered = |workspace: Option<&str>, tag: Option<&str>| {
+            let mut single = submission(None);
+            single.spec = with_output();
+            let tag = tag.map(|tag| (tag.to_string(), "run".to_string()));
+            single.spec.tags.extend(tag);
+            if let Some(bucket) = workspace {
+                single.workspace_mode = WorkspaceMode::Existing;
+                single.workspace_bucket = Some(bucket.to_string());
+            }
+            let mut submit = SubmitExternalOperation::new(single, Some(local_ingress()));
+            calls_child(submit.first());
+            calls_child(submit.next(child(Ok::<_, GetConfigError>(config.clone()))));
+            submit.next(child(Ok::<_, OutputAccessError>(distributed.clone())))
+        };
+        let refused = answered(None, None);
+        let Err(SubmitJobError::InvalidWorkspace(reason)) = refused else {
+            panic!("the job is refused: {refused:?}");
+        };
+        assert!(reason.contains("s3://results is a distributed bucket"));
+        for allowed in [
+            answered(None, Some(WORKFLOW_RUN_TAG)),
+            answered(Some("results"), None),
+        ] {
+            let guard = IoCall::child(BucketGuardOperation::new("results"));
+            assert_eq!(allowed, Ok(Next::Call(guard)));
+        }
     }
 
     // A realm node resolves the inputs, stores what does not fit, then accepts or forwards.

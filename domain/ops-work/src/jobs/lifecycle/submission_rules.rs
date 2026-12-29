@@ -8,11 +8,13 @@ use aruna_core::id::NodeId;
 use aruna_core::jobs::SubmissionRefusal;
 use aruna_core::structs::execution::job::family::SubmissionId;
 use aruna_core::structs::execution::job::input::{
-    CapturedInput, ExecutionSpec, InputContent, InputSelection, OutputDestination, object_count,
+    CapturedInput, ExecutionSpec, InputContent, InputSelection, OutputDestination,
+    WORKFLOW_RUN_TAG, object_count,
 };
 use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::dataset_description::{DatasetDescription, DescriptionError};
 use aruna_core::structs::storage::origin::SourcePin;
 use aruna_core::user::id::UserId;
@@ -396,4 +398,24 @@ pub(crate) fn written_buckets(
         }
     }
     buckets
+}
+
+/// Refuses a single job with a result in a distributed bucket, which only the node of each name
+/// takes. A workflow delivers such results itself; a job in its workspace writes there over S3.
+pub(super) fn refuse_distributed(
+    spec: &ExecutionSpec,
+    bucket: &str,
+    info: &BucketInfo,
+) -> Result<(), SubmitJobError> {
+    let workspace = job_request::workspace_of(spec).1;
+    if info.distribution.is_none()
+        || spec.tags.contains_key(WORKFLOW_RUN_TAG)
+        || workspace.as_deref() == Some(bucket)
+    {
+        return Ok(());
+    }
+    Err(SubmitJobError::InvalidWorkspace(format!(
+        "s3://{bucket} is a distributed bucket, which takes no result of a single job; name an \
+         ordinary bucket or use a workflow run"
+    )))
 }

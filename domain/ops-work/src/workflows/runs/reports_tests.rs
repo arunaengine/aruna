@@ -3,10 +3,13 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::calls::{IoCall, Next};
 use aruna_core::keyspaces::WORKFLOW_RUN_KEYSPACE;
+use aruna_core::operation::Operation;
 use aruna_core::structs::execution::workflow_run::{
     RunFile, RunOutput, RunState, StepRecord, WorkflowRunRecord, WorkflowTaskRecord, run_key,
 };
+use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::data::identity::content_id;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_runner::driver::drive;
@@ -14,23 +17,25 @@ use aruna_workflow_contract::message::{
     CoordinatorMode, CoordinatorToHost, HostToCoordinator, LiveWorkflowEvent,
 };
 use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage};
-use aruna_workflow_contract::{PreflightKind, PreflightResult};
+use aruna_workflow_contract::{ContractError, PreflightKind, PreflightResult};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
 use super::super::admit::PinnedInput;
+use super::super::data::Target;
 use super::super::events::{ReadEventsOperation, time_text};
 use super::super::log::AppendLogOperation;
 use super::super::provenance::{
     PROCESS_PROFILE, PROVENANCE_PROFILE, RunCrateOperation, WORKFLOW_PROFILE,
     WriteProvenanceOperation, action_id, crate_json, status,
 };
+use super::super::remote::{FindPartOperation, PartAnswer};
 use super::super::run::{ApplyEventOperation, FinishRunOperation};
-use super::super::tests::{Runs, encrypt, runs, seed_object, task};
+use super::super::tests::{Runs, child, encrypt, runs, sample_run, seed_object, task};
 use super::super::{ChangeRunOperation, RunChange, RunTasksOperation};
 use super::{
-    CompareRunsOperation, RunChangesOperation, RunReportOperation, RunTimeOperation,
-    TaskWhyOperation, logged_end, time_json,
+    ChangesStep, CompareRunsOperation, Found, RunChangesOperation, RunReportOperation,
+    RunTimeOperation, TaskWhyOperation, logged_end, time_json,
 };
 use crate::workflows::CatalogError;
 use crate::workflows::tests::write;
@@ -540,6 +545,102 @@ async fn checks_here_pin() {
         denied["changes"][0]["summary"], "the input is no longer readable",
         "{denied}"
     );
+}
+
+/// The bucket `results` of `group`, split at "m"; this node keeps the part of the lower names.
+fn split_bucket(group: Ulid) -> BucketInfo {
+    use aruna_ops_data::distribution::test_record::{binding, record};
+
+    let mut bucket = aruna_test_harness::s3::bucket_info(group, crate::tests::records::user());
+    bucket.distribution = Some(binding(&record(true).0, 1, 5));
+    bucket
+}
+
+// An input in the part of a node that does not answer is not called deleted, while one in the part
+// of this node is still compared.
+#[tokio::test]
+async fn silent_part_untold() {
+    use aruna_core::keyspaces::{DISTRIBUTION_KEYSPACE, S3_BUCKET_KEYSPACE};
+    use aruna_ops_data::distribution::test_record::record;
+
+    let runs = runs().await;
+    let context = &runs.fixture.context;
+    let (old, new) = (Ulid::from_bytes([11; 16]), Ulid::from_bytes([12; 16]));
+    let mut run = ended(&runs, json!({"message": "Hola"}), false).await;
+    run.values_json = json!({
+        "far": format!("s3://results/z.txt?version={old}"),
+        "near": format!("s3://results/a.txt?version={old}"),
+    })
+    .to_string();
+    let row = run.to_bytes().unwrap();
+    let key = run_key(run.run_id).to_vec();
+    write(context, WORKFLOW_RUN_KEYSPACE, key, row).await;
+    seed_object(&runs, "results", "a.txt", new).await;
+    let row = split_bucket(runs.fixture.group_a).to_bytes().unwrap();
+    write(context, S3_BUCKET_KEYSPACE, b"results".to_vec(), row).await;
+    let (snapshot, row) = record(true);
+    let key = snapshot.set_id().to_bytes().to_vec();
+    write(context, DISTRIBUTION_KEYSPACE, key, row).await;
+
+    let changes = RunChangesOperation::new(&runs.fixture.alice, runs.fixture.node, run.run_id);
+    let changes = drive(changes, context).await.unwrap();
+    let list = changes["changes"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{changes}");
+    assert_eq!(list[0]["field"], "values.near");
+    assert_eq!(list[0]["summary"], "the input has a newer version");
+}
+
+// An input in another node's part is compared with the version there, is deleted only when that
+// node says so, and is left out when it does not tell.
+#[test]
+fn compares_other_part() {
+    let run = sample_run();
+    let auth = super::super::creator_auth(&run);
+    let (old, new) = (Ulid::from_bytes([11; 16]), Ulid::from_bytes([12; 16]));
+    let target = Target {
+        bucket: "results".into(),
+        key: "z.txt".into(),
+        version: None,
+        owned: false,
+        node: None,
+    };
+    let there = |version| {
+        let version = Some(version);
+        let target = target.clone();
+        Ok(PartAnswer::There(run.node_id, Target { version, ..target }))
+    };
+    let silent = ContractError::internal("the node does not answer");
+    for (answer, summary) in [
+        (there(new), Some("the input has a newer version")),
+        (there(old), None),
+        (Ok(PartAnswer::Missing), Some("the input was deleted")),
+        (Ok(PartAnswer::Refused(silent)), None),
+        (Err(CatalogError::Unavailable("moving".into())), None),
+    ] {
+        let mut changes = RunChangesOperation::new(&auth, run.node_id, run.run_id);
+        let found = Found {
+            record: run.clone(),
+            recorded: None,
+            changes: Vec::new(),
+            pending: Vec::new(),
+        };
+        let pin = PinnedInput {
+            name: "values.far".into(),
+            bucket: "results".into(),
+            key: "z.txt".into(),
+            version_id: old,
+            source_node_id: None,
+        };
+        changes.step = ChangesStep::Input(Box::new(found), pin);
+        let bucket = split_bucket(run.group_id);
+        let asked = changes.next(child(Ok::<_, CatalogError>(bucket)));
+        let find = FindPartOperation::new(auth.clone(), run.node_id, target.clone());
+        assert_eq!(asked, Ok(Next::Call(IoCall::child(find.owner_only()))));
+        let Ok(Next::Done(told)) = changes.next(child(answer)) else {
+            panic!("the last input ends the report");
+        };
+        assert_eq!(told["changes"][0]["summary"].as_str(), summary, "{told}");
+    }
 }
 
 // Versioned file addresses in values are checked once, after inputs_json, leaving other nodes out.

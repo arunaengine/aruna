@@ -473,3 +473,31 @@ fn denied_key_unread() {
     let answer = resolve.next(IoResult::Child(ChildOutcome::new(denied)));
     assert_eq!(answer, Err(EntryStatus::Denied));
 }
+
+// Another member of a distributed bucket learns the session of the person, as its rules may ask
+// for one.
+#[test]
+fn member_learns_session() {
+    use crate::distribution::test_record::{binding, record};
+    use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
+
+    let mut resolve = step_resolve();
+    let binding = binding(&record(true).0, 1, 5);
+    resolve.info.distribution = Some(binding.clone());
+    resolve.auth.session = Some(SessionRef {
+        sid: "one".into(),
+        kind: SessionKind::Assistant,
+        name: None,
+        via: None,
+    });
+    let caller = DelegatedCaller {
+        user_id: resolve.auth.user_id,
+        group_id: resolve.info.group_id,
+        credential_id: ":assistant:one".into(),
+        restrictions: None,
+        credential_expiry: 0,
+    };
+    let object = MemberKey::get(BUCKET, "a", None);
+    let read = MemberReadOperation::new(None, caller, binding, object);
+    assert!(resolve.member_read() == Ok(Next::Call(IoCall::child(read))));
+}

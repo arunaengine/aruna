@@ -2144,6 +2144,55 @@ async fn refuses_unknown_bucket() {
     assert_eq!(payload["msg"], "s3://missing: output bucket not found");
 }
 
+// A result of a single job in a distributed bucket is refused before the job runs, over TES and by
+// the admission that REST and MCP share, with a text that names the bucket and the way out.
+#[tokio::test]
+async fn refuses_distributed_output() {
+    use aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
+    use aruna_core::structs::storage::blob::BucketInfo;
+    use aruna_core::structs::storage::format::Compression;
+    use aruna_ops_data::distribution::test_record::{binding, record};
+
+    let group = Ulid::from_bytes([5u8; 16]);
+    let (_dir, state, owner) = realm_server(group, ("none/**", Vec::new())).await;
+    let info = BucketInfo {
+        group_id: group,
+        created_at: SystemTime::UNIX_EPOCH,
+        created_by: owner.user_id,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Compression::Off,
+        distribution: Some(binding(&record(true).0, 1, 5)),
+    };
+    let storage = &state.get_ctx().storage_handle;
+    let row = info.to_bytes().unwrap();
+    aruna_runner::testing::write_value(storage, S3_BUCKET_KEYSPACE, b"spire".to_vec(), row).await;
+
+    let task = output_task(group, "s3://spire/out/report.txt");
+    let (status, payload) = created(state.clone(), owner.clone(), task).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}");
+    let text = payload["msg"].as_str().unwrap();
+    assert!(
+        text.contains("s3://spire is a distributed bucket"),
+        "{text}"
+    );
+    let command = serde_json::from_value(serde_json::json!({
+        "group_id": group.to_string(),
+        "image": "alpine:3",
+        "outputs": [{
+            "container_path": "/out/report.txt", "dest_key": "report.txt", "bucket": "spire",
+        }],
+    }))
+    .unwrap();
+    let extras = aruna_core::request_policy::PolicyRequestExtras::rest();
+    let refused = crate::jobs::admit_execution(&state, Some(owner), None, command, extras).await;
+    let refused = ServerError::from(refused.expect_err("the job is refused"));
+    assert_eq!(refused.status_code(), StatusCode::BAD_REQUEST);
+    assert_eq!(refused.public_message(), text);
+}
+
 // A bucket of another group, a table bucket among them, answers exactly as one this node does not
 // record, so the caller learns neither that it exists nor what it is, also beside a missing bucket.
 #[tokio::test]

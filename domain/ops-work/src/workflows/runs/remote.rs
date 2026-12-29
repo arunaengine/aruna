@@ -26,6 +26,7 @@ use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::distribution::DistributionBinding;
+use aruna_core::structs::storage::distribution::delegation::session_credential;
 use aruna_core::structs::storage::distribution::route::ReadRoute;
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::replication::VersionedObjectArn;
@@ -704,6 +705,8 @@ pub(super) struct FindPartOperation {
     refused: bool,
     /// Ends with what the node tells about the exact version.
     describe: bool,
+    /// A copy here does not stand in for a silent node, as it may lag behind.
+    owner_only: bool,
     step: PartStep,
 }
 
@@ -769,8 +772,15 @@ impl FindPartOperation {
             group_id: GroupId::nil(),
             refused: false,
             describe: false,
+            owner_only: false,
             step: PartStep::Bucket,
         }
+    }
+
+    /// Takes the current version only from the node that coordinates the name.
+    pub(super) fn owner_only(mut self) -> Self {
+        self.owner_only = true;
+        self
     }
 
     /// Asks the node for the exact version too, which checks the person's rights and account.
@@ -835,6 +845,7 @@ impl FindPartOperation {
             Err(LocationSummaryError::Denied) => {
                 PartAnswer::Refused(refusal_error(BaoReadRefusal::ReadDenied))
             }
+            Err(error) if self.owner_only => PartAnswer::Refused(no_answer(&error)),
             Err(error) => {
                 let split = self.binding.as_ref().ok_or(IoError::Unfinished)?;
                 self.step = PartStep::Silent(no_answer(&error));
@@ -928,7 +939,7 @@ impl Operation for ListFolderOperation {
         let access = MemberAccess::Delegated(DelegatedCaller {
             user_id: self.auth.user_id,
             group_id: self.info.group_id,
-            credential_id: String::new(),
+            credential_id: session_credential(self.auth.session.as_ref()),
             restrictions: self.auth.path_restrictions.clone(),
             credential_expiry: expiry,
         });

@@ -186,6 +186,8 @@ pub async fn run_time(
 **Behavior**
 - A newer workflow version, a newer head version of a pinned input on this node, a deleted or
   unreadable input, and an image now pinned to another digest each give one change.
+- An input in another node's part of a distributed bucket is compared with the version there. While
+  that node does not tell it, the input is left out, like the inputs of other nodes.
 - `recorded` holds the sources, remote files and images the run log recorded.
 
 **Errors**

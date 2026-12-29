@@ -2,13 +2,22 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::sync::Arc;
+
+use super::super::fixtures::{record, spec};
+use super::super::prepare::PrepareAttemptOperation;
 use super::*;
 use aruna_core::keyspaces::USER_KEYSPACE;
 use aruna_core::node::vault::NodeVaultKey;
 use aruna_core::realm_vault::RealmKeys;
+use aruna_core::request_policy::PolicyKind;
 use aruna_core::secrets::{ResponseExposure, SecretName, UseRule};
 use aruna_core::structs::execution::job::identity::JobId;
+use aruna_core::structs::execution::job::input::{
+    WORKFLOW_RUN_TAG, WORKFLOW_SECRETS_TAG, encode_workflow_secrets,
+};
 use aruna_core::structs::execution::job::local::JobErrorKind;
+use aruna_core::structs::identity::auth::{SessionKind, SessionRef};
 use aruna_core::structs::identity::user::User;
 use aruna_core::user::id::UserId;
 use aruna_core::user::validation::{
@@ -18,7 +27,7 @@ use aruna_ops_identity::secrets::SecretChange;
 use aruna_ops_identity::secrets::node::{NodeChange, NodeSecretOperation};
 use aruna_ops_identity::secrets::owner::{OwnerChange, OwnerSecretOperation};
 use aruna_runner::driver::drive;
-use aruna_test_harness::plugins::{Fixture, REALM_KEY};
+use aruna_test_harness::plugins::{Fixture, REALM_KEY, edit_config};
 
 fn secret_name(name: &str) -> SecretName {
     SecretName::try_from(name.to_string()).unwrap()
@@ -314,6 +323,47 @@ async fn releases_workflow_secrets() {
     fixture
         .write_row(USER_KEYSPACE, user_id.to_bytes().to_vec(), row)
         .await;
+
+    // The rules see the session that started the run, which its job keeps: one that forbids the
+    // assistant refuses its run, one that demands the portal lets a run of the portal through.
+    let secrets = encode_workflow_secrets(&bound).unwrap();
+    let mut spec = spec();
+    spec.group_id = group_id;
+    spec.tags = BTreeMap::from([
+        (WORKFLOW_RUN_TAG.to_string(), run_id.to_string()),
+        (WORKFLOW_SECRETS_TAG.to_string(), secrets),
+    ]);
+    let forbidden = "operation == 'secret.use' && request.session.kind == 'assistant'";
+    let demanded = "operation != 'secret.use' || request.session.kind == 'portal'";
+    for (rule, expression, kind, allowed) in [
+        (PolicyKind::Deny, forbidden, SessionKind::Assistant, false),
+        (PolicyKind::Deny, forbidden, SessionKind::Portal, true),
+        (PolicyKind::Require, demanded, SessionKind::Assistant, false),
+        (PolicyKind::Require, demanded, SessionKind::Portal, true),
+    ] {
+        fixture.deny(&[expression]).await;
+        edit_config(&fixture, |config| config.request_policies[0].kind = rule).await;
+        let mut job = record();
+        job.session = Some(SessionRef {
+            sid: "one".into(),
+            kind,
+            name: None,
+            via: None,
+        });
+        let held = (Arc::new(spec.clone()), Arc::new(job));
+        let prepare = PrepareAttemptOperation::new(run, held, "", None, false);
+        match drive(prepare, ctx).await {
+            Ok(task) => {
+                assert!(allowed, "{kind} gets the secret under {expression}");
+                assert_eq!(task.vault_env["NODE_TOKEN"].expose(), "node-secret-val");
+            }
+            Err(error) => {
+                assert!(!allowed, "{kind} under {expression}: {error:?}");
+                assert!(error.message.contains("denied by request policy"));
+            }
+        }
+    }
+    fixture.deny(&[]).await;
 
     let denied = BTreeMap::from([(
         "LOCKED".to_string(),

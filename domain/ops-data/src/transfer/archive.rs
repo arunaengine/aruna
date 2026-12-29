@@ -16,6 +16,7 @@ use aruna_core::outbound::RangeEntry;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
+use aruna_core::structs::storage::distribution::delegation::session_credential;
 use aruna_core::structs::storage::distribution::route::ReadRoute;
 use aruna_core::structs::storage::encryption::BucketKeyError;
 use aruna_core::structs::storage::group_backend::valid_bucket;
@@ -824,7 +825,7 @@ impl ResolveKeyOperation {
         let caller = DelegatedCaller {
             user_id: self.auth.user_id,
             group_id: self.info.group_id,
-            credential_id: String::new(),
+            credential_id: session_credential(self.auth.session.as_ref()),
             restrictions: self.auth.path_restrictions.clone(),
             credential_expiry: self.expiry,
         };

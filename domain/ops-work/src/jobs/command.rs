@@ -271,7 +271,7 @@ pub struct ExecutionOutput {
     pub dest_key: String,
     /// Destination bucket of this output, for example `project-data`. Required
     /// when `workspace.mode` is `none`, and defaults to the workspace bucket
-    /// under `existing`.
+    /// under `existing`. A distributed bucket other than the workspace is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket: Option<String>,
 }
