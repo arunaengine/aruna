@@ -47,8 +47,8 @@ pub(super) const OPEN_WRITES: &str =
 pub(super) const LONE_ENDS: &str =
     "revoked tokens stand in the settings of the realm but not in their recorded state";
 pub(super) const STRICT_RULES: &str = "access rules fail in the new release, mostly since they take a text, a list or an empty value for \
-     yes or no. It would refuse every request they apply to, also the one that changes them. Compare \
-     the value, as in `user == ''`";
+     yes or no. It would refuse every request they apply to, also those that show or change the \
+     rules. Compare the value, as in `user == ''`";
 
 /// What gets lost or gets another meaning.
 pub(super) const OLD_JOBS: &str = "compute jobs lose their history, and their ids answer `pruned`";
