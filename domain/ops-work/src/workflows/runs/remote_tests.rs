@@ -1586,6 +1586,11 @@ fn copy_stands_in() {
     let later = matches!(&error, ContractError::Internal { message }
         if message.contains("is moving to another node; try again later"));
     assert!(later, "{error:?}");
+    // A report of changes takes no copy here, which may lag behind.
+    let (find, _) = finding(None, false);
+    let silent = child(Err::<LocationSummary, _>(LocationSummaryError::PeerDenied));
+    let told = find.from_owner().next(silent);
+    assert!(matches!(told, Ok(Next::Done(PartAnswer::Refused(_)))));
 }
 
 // A copy here may still have a file that the coordinating node has no more. The file is missing.

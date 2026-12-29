@@ -635,7 +635,7 @@ fn compares_other_part() {
         let bucket = split_bucket(run.group_id);
         let asked = changes.next(child(Ok::<_, CatalogError>(bucket)));
         let find = FindPartOperation::new(auth.clone(), run.node_id, target.clone());
-        assert_eq!(asked, Ok(Next::Call(IoCall::child(find))));
+        assert_eq!(asked, Ok(Next::Call(IoCall::child(find.from_owner()))));
         let Ok(Next::Done(told)) = changes.next(child(answer)) else {
             panic!("the last input ends the report");
         };

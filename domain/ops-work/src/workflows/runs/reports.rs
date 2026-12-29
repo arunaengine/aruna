@@ -818,7 +818,7 @@ impl Operation for RunChangesOperation {
                     };
                     self.step = ChangesStep::Part(found, pin);
                     let find = FindPartOperation::new(self.auth.clone(), self.node_id, target);
-                    Ok(Next::Call(IoCall::child(find)))
+                    Ok(Next::Call(IoCall::child(find.from_owner())))
                 }
                 Err(CatalogError::NotFound | CatalogError::Forbidden) => {
                     let mut found = found;
