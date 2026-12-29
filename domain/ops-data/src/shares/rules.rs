@@ -5,6 +5,7 @@
 
 use aruna_core::compute::runtimes::SCRIPTS_FOLDER;
 use aruna_core::id::NodeId;
+use aruna_core::permission_path::escape_permission_path;
 use aruna_core::structs::identity::auth::{
     AuthContext, PathRestriction, Permission, SessionKind, SessionRef,
 };
@@ -93,12 +94,12 @@ pub fn bucket_pattern(
 ) -> String {
     match nodes {
         NodeScope::Node(node_id) => {
-            globset::escape(&bucket_permission_path(realm_id, group_id, node_id, bucket))
+            escape_permission_path(&bucket_permission_path(realm_id, group_id, node_id, bucket))
         }
         NodeScope::Members => format!(
             "{}/*/{}",
-            globset::escape(&format!("/{realm_id}/g/{group_id}/data")),
-            globset::escape(bucket)
+            escape_permission_path(&format!("/{realm_id}/g/{group_id}/data")),
+            escape_permission_path(bucket)
         ),
     }
 }
@@ -112,11 +113,13 @@ pub fn scope_pattern(link: &ShareLink, realm_id: RealmId, nodes: NodeScope) -> O
         ShareTarget::Folder { bucket, prefix } => Some(format!(
             "{}/{}**",
             bucket_path(bucket),
-            globset::escape(prefix)
+            escape_permission_path(prefix)
         )),
-        ShareTarget::Object { bucket, key } => {
-            Some(format!("{}/{}", bucket_path(bucket), globset::escape(key)))
-        }
+        ShareTarget::Object { bucket, key } => Some(format!(
+            "{}/{}",
+            bucket_path(bucket),
+            escape_permission_path(key)
+        )),
         ShareTarget::Dataset { .. } => None,
     }
 }
@@ -160,7 +163,7 @@ pub fn opens_place(
 
 /// A pattern that matches exactly `path`, whatever characters its key holds.
 pub fn exact_pattern(path: &str) -> String {
-    globset::escape(path)
+    escape_permission_path(path)
 }
 
 /// The creator's context for one visit request, narrowed to `pattern` and the link's mode.

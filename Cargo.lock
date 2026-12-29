@@ -1536,7 +1536,6 @@ dependencies = [
  "craqle",
  "croner",
  "futures-util",
- "globset",
  "hex",
  "http",
  "iroh",
