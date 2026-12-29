@@ -7,7 +7,7 @@ use byteview::ByteView;
 
 use super::super::reconcile::pure_tests::folder;
 use super::*;
-use aruna_core::structs::synced_folder::{EntrySide, PendingMark, SyncedBytes};
+use aruna_core::structs::synced_folder::{EntrySide, PendingMark};
 
 fn input(kind: ActionKind) -> ApplyActionInput {
     ApplyActionInput {
@@ -268,6 +268,90 @@ fn keep_renews_version() {
         panic!("the action ends with its audit row");
     };
     assert_eq!(record.outcome, ActionOutcome::Stale);
+}
+
+// A folder that only downloads publishes nothing, so the answer itself settles the conflict: the
+// next pass neither asks again nor writes one more copy, until another version arrives.
+#[test]
+fn answer_settles_download() {
+    use aruna_core::effects::{Effect, StorageEffect};
+    use aruna_core::structs::synced_folder::{
+        Observed, RemoteHead, ReplaceReason, SyncAction, decide,
+    };
+    let (seen, newer) = (Ulid::from_bytes([3; 16]), Ulid::from_bytes([5; 16]));
+    let conflict = EntryState::Conflict {
+        remote_version: seen,
+        conflicted_copy: "a (conflicted copy).txt".to_string(),
+    };
+    let waiting = EntryState::PendingReplace {
+        reason: ReplaceReason::BaseUnknown,
+        remote_version: seen,
+        conflicted_copy: None,
+    };
+    let older = SyncedBytes {
+        fingerprint: "3-1".to_string(),
+        blake3: [6; 32],
+        size: 3,
+        remote_version_id: Ulid::from_bytes([2; 16]),
+    };
+    let local = Observed {
+        fingerprint: "4-1".to_string(),
+        size: 4,
+        blake3: Some([7; 32]),
+        modified_at_ms: None,
+        version_id: Some(Ulid::from_bytes([8; 16])),
+        stat: None,
+    };
+    let mut folder = folder();
+    folder.mode = FolderMode::DownloadOnly;
+    for kind in [ActionKind::KeepLocal, ActionKind::Resolve] {
+        for (state, synced) in [(&conflict, Some(older.clone())), (&waiting, None)] {
+            let stored = SyncBase {
+                synced,
+                local: Some(EntrySide::from_local(&local)),
+                ..base(state.clone())
+            };
+            let given = ApplyActionInput {
+                expected: Some(expected()),
+                ..input(kind)
+            };
+            let mut answer =
+                EntryActionOperation::new(node(), folder.clone(), given, "a.txt".to_string());
+            answer.first().unwrap();
+            let Next::Call(IoCall::Child(mut write)) = answer.next(row(&stored)).unwrap() else {
+                panic!("the answer is stored");
+            };
+            let written = write.start();
+            let Some(Effect::Storage(StorageEffect::BatchWrite { writes, .. })) = written.first()
+            else {
+                panic!("the answer is one write: {written:?}");
+            };
+            let answered = SyncBase::from_bytes(&writes[0].2).unwrap();
+            let head = |version_id| RemoteHead {
+                relative: "a.txt".to_string(),
+                version_id,
+                size: 9,
+                blake3: Some([9; 32]),
+                modified_at_ms: None,
+                deleted: false,
+            };
+            let next = |version| {
+                let head = head(version);
+                decide(folder.policy(), Some(&local), Some(&answered), Some(&head))
+            };
+            assert_eq!(next(seen), SyncAction::Nothing);
+            assert!(matches!(next(newer), SyncAction::ConflictCopy { .. }));
+            assert_eq!(answered.entry, EntryState::LocalChanged);
+            // The same answer again, as after a lost connection, changes nothing.
+            let mut again = entry(node(), input(ActionKind::Resolve));
+            again.input.expected = Some(expected());
+            again.folder = folder.clone();
+            again.first().unwrap();
+            let written = format!("{:?}", again.next(row(&answered)));
+            let kept = answered.to_bytes().unwrap();
+            assert!(written.contains(&format!("{:?}", ByteView::from(kept))));
+        }
+    }
 }
 
 // A conflict the owner saw may be settled since. Without a named version there is nothing to

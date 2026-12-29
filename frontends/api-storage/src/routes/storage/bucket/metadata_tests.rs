@@ -64,6 +64,34 @@ async fn requires_metadata_field() {
     assert!(stored(&node).await.is_none());
 }
 
+// A change that names the state it began from never writes over a newer one.
+#[tokio::test]
+async fn expected_state_compared() {
+    let node = node_state().await;
+    let rules = json!({"parser": {"rules": []}});
+    let nothing = json!({"database": false});
+    put(&node, json!({"metadata": rules, "expected": nothing}))
+        .await
+        .unwrap();
+    let stale = put(
+        &node,
+        json!({"metadata": {"parser": null}, "expected": nothing}),
+    )
+    .await;
+    assert!(matches!(stale, Err(ServerError::Conflict(_))), "{stale:?}");
+    // What a read of an empty bucket answers can be sent back as it is.
+    let stale = put(&node, json!({"metadata": null, "expected": null})).await;
+    assert!(matches!(stale, Err(ServerError::Conflict(_))), "{stale:?}");
+    assert!(stored(&node).await.unwrap().parser.is_some());
+    put(
+        &node,
+        json!({"metadata": {"parser": null}, "expected": rules}),
+    )
+    .await
+    .unwrap();
+    assert!(stored(&node).await.unwrap().parser.is_none());
+}
+
 // The description lives only in the dataset: former description fields are refused, a database
 // needs a dataset, and a dataset the caller cannot read is never linked.
 #[tokio::test]

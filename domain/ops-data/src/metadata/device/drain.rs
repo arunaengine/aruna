@@ -30,7 +30,7 @@ use crate::device::publish_queue::{
     PublishEntry, PublishKind, PublishState, entry_with_state, publish_entry, publish_key,
 };
 use crate::device::replica::{ReplicaRecord, SelectionError, replica_entry, replica_key};
-use crate::device::retry::{exhausted, retry_due_at};
+use crate::device::retry::{RetryView, exhausted, retry_due_at};
 use crate::metadata::create_document::{
     CreateDocumentConfig, CreateDocumentError, CreateDocumentOperation, CreateDocumentResult,
     mint_forward_document,
@@ -62,6 +62,7 @@ pub fn drain_publish_queue(ids: NodeRealm) -> DrainPublishOperation {
         due: VecDeque::new(),
         after: None,
         rechecked: false,
+        waiting: false,
     }
 }
 
@@ -74,6 +75,7 @@ pub struct DrainPublishOperation {
     due: VecDeque<PublishEntry>,
     after: Option<Key>,
     rechecked: bool,
+    waiting: bool,
 }
 
 /// What the pending call of a drain pass answers.
@@ -137,10 +139,11 @@ impl DrainPublishOperation {
 
     fn paged(&mut self, (rows, next): QueueRows) -> DrainTurn {
         let now_ms = self.now_ms;
-        self.due = (rows.iter())
+        let (due, later): (Vec<_>, Vec<_>) = (rows.iter())
             .filter_map(|(_, bytes)| PublishEntry::from_bytes(bytes).ok())
-            .filter(|entry| entry.is_due(now_ms))
-            .collect();
+            .partition(|entry| entry.is_due(now_ms));
+        self.waiting |= later.iter().any(|entry| entry.due_at_ms().is_some());
+        self.due = due.into();
         self.after = next;
         self.advance()
     }
@@ -159,9 +162,10 @@ impl DrainPublishOperation {
         if self.after.is_some() {
             return self.page();
         }
-        Ok(Next::Done(match self.rechecked {
-            true => DrainOutcome::Recheck,
-            false => DrainOutcome::Idle,
+        Ok(Next::Done(match (self.rechecked, self.waiting) {
+            (true, _) => DrainOutcome::Recheck,
+            (false, true) => DrainOutcome::Deferred,
+            (false, false) => DrainOutcome::Idle,
         }))
     }
 }
@@ -1040,7 +1044,7 @@ mod tests {
         assert_eq!(drain.next(failed), Ok(Next::Done(DrainOutcome::Deferred)));
     }
 
-    // Only due entries are forwarded; a page without any leaves the queue idle.
+    // Only due entries are forwarded; one that waits for its next try keeps the queue awake.
     #[test]
     fn future_entries_wait() {
         let mut drain = drain_publish_queue(Some((node(), realm())));
@@ -1058,7 +1062,7 @@ mod tests {
             rows: vec![(key, value)],
             next: None,
         };
-        assert_eq!(drain.next(page), Ok(Next::Done(DrainOutcome::Idle)));
+        assert_eq!(drain.next(page), Ok(Next::Done(DrainOutcome::Deferred)));
     }
 
     // A claim the store refused ends the forward before anything is sent.

@@ -65,6 +65,9 @@ pub struct ReconcilePlan {
     /// Rows this pass newly queued for upload. A row that was already queued is
     /// not counted, so a waiting backoff never keeps the timer hot.
     pub uploads: usize,
+    /// The outbox must be woken: a refused upload was queued for a later try, or a waiting one
+    /// became due, for example while its folder was paused.
+    pub postponed: bool,
     pub pending: usize,
     /// The realm listing was cut short; the next pass resumes where it stopped.
     pub truncated: bool,
@@ -74,6 +77,7 @@ impl ReconcilePlan {
     pub fn absorb(&mut self, other: ReconcilePlan) {
         self.downloads.extend(other.downloads);
         self.uploads += other.uploads;
+        self.postponed |= other.postponed;
         self.pending += other.pending;
         self.truncated |= other.truncated;
     }
@@ -353,7 +357,14 @@ impl ReconcileFolderOperation {
                     let reason = "a folder cannot hold a file of this name".to_string();
                     SyncAction::Report(EntryState::Error { reason })
                 }
-                remote => decide(policy, local.as_ref(), base.as_ref(), remote),
+                remote => match decide(policy, local.as_ref(), base.as_ref(), remote) {
+                    SyncAction::ConflictCopy { .. }
+                        if self.refused_answer(index, local.as_ref(), remote) =>
+                    {
+                        SyncAction::Upload { deleted: false }
+                    }
+                    action => action,
+                },
             };
             if self.awaits_answer(index, &action) {
                 continue;
@@ -394,6 +405,8 @@ impl ReconcileFolderOperation {
                     .and_then(|bytes| SyncUpload::from_bytes(bytes.as_ref()).ok())
             })
             .collect();
+        let now_ms = self.input.now_ms;
+        self.plan.postponed |= self.queued.iter().flatten().any(|row| row.is_due(now_ms));
         let eligible = self.hash_batch();
         // A page that cannot hash every moved file decides only what it read:
         // the rest waits for the next pass, which is asked for promptly.
@@ -446,6 +459,7 @@ impl ReconcileFolderOperation {
                 }
                 let current = base.unwrap_or_else(|| unsynced(local, self.input.now_ms));
                 let next = SyncBase {
+                    entry: self.kept_state(local, &current),
                     local: local.map(EntrySide::from_local),
                     remote: remote.map(EntrySide::from_remote),
                     ..settled(current.clone())
@@ -548,6 +562,17 @@ impl ReconcileFolderOperation {
                 .push((SYNC_BASE_KEYSPACE, base_key(folder_id, relative))),
         }
         Ok(())
+    }
+
+    /// What an entry reads as that nothing is done for. A folder that only downloads keeps an edited
+    /// or a new file to itself, so that one is not in sync with the realm.
+    fn kept_state(&self, local: Option<&Observed>, base: &SyncBase) -> EntryState {
+        let downloads = self.input.folder.mode == FolderMode::DownloadOnly;
+        match (local.filter(|_| downloads), &base.synced) {
+            (Some(_), None) => EntryState::LocalNew,
+            (Some(local), Some(synced)) if !synced.matches(local) => EntryState::LocalChanged,
+            _ => EntryState::InSync,
+        }
     }
 
     fn push_base(
@@ -673,24 +698,31 @@ impl ReconcileFolderOperation {
         }
         // The realm refused this upload for good, for example without the right to write there. That
         // can end, but not at once.
-        let refused = self.queued.get(index).and_then(Option::as_ref);
-        let refused = refused.is_some_and(|queued| {
-            matches!(
-                queued.state,
+        let refused = (self.queued.get(index).and_then(Option::as_ref))
+            .filter(|queued| {
+                queued.deleted == upload.deleted
+                    && queued.local_version == upload.local_version
+                    && queued.remote_version == upload.remote_version
+            })
+            .and_then(|queued| match &queued.state {
                 UploadState::Failed {
                     retryable: false,
-                    ..
-                }
-            ) && queued.deleted == upload.deleted
-                && queued.local_version == upload.local_version
-                && queued.remote_version == upload.remote_version
-        });
+                    reason,
+                } => Some(reason.clone()),
+                _ => None,
+            });
         let mut upload = upload;
-        if refused && let UploadState::Pending { due_at_ms, .. } = &mut upload.state {
-            *due_at_ms = due_at_ms.saturating_add(RECONCILE_IDLE_AFTER.as_millis() as u64);
+        if refused.is_some() {
+            let later = RECONCILE_IDLE_AFTER.as_millis() as u64;
+            upload.state = UploadState::Pending {
+                due_at_ms: self.input.now_ms.saturating_add(later),
+                attempts: 1,
+                last_error: refused.clone(),
+            };
+            self.plan.postponed = true;
         }
         self.writes.push(upload_entry(&upload)?);
-        Ok(Some(!refused))
+        Ok(Some(refused.is_none()))
     }
 }
 
@@ -725,6 +757,24 @@ impl ReconcileFolderOperation {
                 ) && !queued.deleted
                     && queued.local_version == Some(version)
             })
+    }
+
+    /// Whether the realm refused exactly these bytes over this very head. The conflict was settled
+    /// before they were queued, so they go out again and no second copy is written.
+    fn refused_answer(
+        &self,
+        index: usize,
+        local: Option<&Observed>,
+        remote: Option<&RemoteHead>,
+    ) -> bool {
+        let version = local.and_then(|local| local.version_id);
+        let head = remote.map(|head| head.version_id);
+        (self.queued.get(index).and_then(Option::as_ref)).is_some_and(|queued| {
+            matches!(queued.state, UploadState::Failed { .. })
+                && !queued.deleted
+                && version.is_some()
+                && (version, head) == (queued.local_version, queued.remote_version)
+        })
     }
 
     /// Whether `action` replaces a file, or brings back a deleted one, while an earlier edit of it
@@ -1342,8 +1392,94 @@ pub(super) mod pure_tests {
             let waits = pass.input.now_ms + RECONCILE_IDLE_AFTER.as_millis() as u64;
             assert_eq!(row.is_due(waits - 1), uploads == 1);
             assert!(row.is_due(waits));
+            // Only the refused one still says why it waits.
+            let refused = format!("{:?}", row.state).contains("NotFound");
+            assert_eq!(refused, uploads == 0);
             let (pass, base) = operation(Some(local.clone()), None, None);
             assert_eq!(run_queued(pass, base, Some(queued)).uploads, uploads);
+        }
+    }
+
+    // The owner kept a file over this very head and the realm refused it. That answer holds until
+    // another version arrives, so the file waits for its next try and no second copy is written.
+    #[test]
+    fn refused_answer_holds() {
+        let (seen, newer) = (Ulid::from_bytes([3; 16]), Ulid::from_bytes([4; 16]));
+        let local = observed("5-1-1-1");
+        let mut queued = failed_upload(&local, "Forbidden", false);
+        queued.remote_version = Some(seen);
+        for (version, copies) in [(seen, 0), (newer, 1)] {
+            let base = base("5-1-1-1", None);
+            let head = head(version, false);
+            let (pass, base) = operation(Some(local.clone()), Some(base), Some(head));
+            let plan = run_queued(pass, base, Some(queued.clone()));
+            assert_eq!(plan.downloads.len(), copies);
+            assert_eq!(plan.postponed, copies == 0);
+        }
+    }
+
+    /// What a pass plans for a file whose upload the realm refused for good.
+    pub(crate) fn refused_plan() -> ReconcilePlan {
+        let failed = UploadState::Failed {
+            reason: "Forbidden".to_string(),
+            retryable: false,
+        };
+        queued_plan(failed)
+    }
+
+    /// What a pass plans for a file whose upload waits until then.
+    pub(crate) fn waiting_plan(due_at_ms: u64) -> ReconcilePlan {
+        queued_plan(UploadState::Pending {
+            due_at_ms,
+            attempts: 1,
+            last_error: None,
+        })
+    }
+
+    fn queued_plan(state: UploadState) -> ReconcilePlan {
+        let local = observed("5-1-1-1");
+        let mut queued = failed_upload(&local, "", false);
+        queued.state = state;
+        let (pass, base) = operation(Some(local), None, None);
+        run_queued(pass, base, Some(queued))
+    }
+
+    #[test]
+    fn local_change_named() {
+        // Nothing leaves a folder that only downloads, so an edited or a new file there never reads
+        // as in sync with the realm.
+        let synced = Ulid::from_bytes([3u8; 16]);
+        let remote = || Some(head(synced, false));
+        for (local, base, remote, entry) in [
+            (
+                "5-2-2-2",
+                Some(base("5-1-1-1", Some(synced))),
+                remote(),
+                EntryState::LocalChanged,
+            ),
+            ("5-2-2-2", None, None, EntryState::LocalNew),
+            (
+                "5-1-1-1",
+                Some(base("5-1-1-1", Some(synced))),
+                remote(),
+                EntryState::InSync,
+            ),
+        ] {
+            let (mut pass, _) = operation(None, None, None);
+            pass.input.folder.mode = FolderMode::DownloadOnly;
+            let mut local = observed(local);
+            local.blake3 = (entry == EntryState::InSync).then_some([9u8; 32]);
+            pass.record(
+                0,
+                "paper.txt",
+                SyncAction::Nothing,
+                Some(&local),
+                base,
+                remote.as_ref(),
+            )
+            .unwrap();
+            let row = SyncBase::from_bytes(&pass.writes[0].2).unwrap();
+            assert_eq!(row.entry, entry);
         }
     }
 

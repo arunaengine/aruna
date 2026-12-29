@@ -15,7 +15,7 @@ use aruna_core::rows::{outside_answer, outside_call, read_row};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::synced_folder::{
     ActionKind, ActionOutcome, ActionScope, EntryState, FolderMode, FolderState, SyncActionRecord,
-    SyncBase, SyncedFolder, WriteGuard,
+    SyncBase, SyncedBytes, SyncedFolder, WriteGuard,
 };
 use aruna_core::task::TaskKey;
 use aruna_core::types::Key;
@@ -530,7 +530,7 @@ impl EntryActionOperation {
         let cleared = SyncBase {
             entry: EntryState::LocalChanged,
             pending_at: None,
-            synced: base.synced.clone().filter(|_| !deleted),
+            synced: self.seen(base).filter(|_| !deleted),
             ..base.clone()
         };
         let mut rows = self.cleared_rows(&cleared)?;
@@ -548,14 +548,40 @@ impl EntryActionOperation {
     /// Accepts the current state: the entry stops being reported and the automatic sync
     /// decides it again on the next pass.
     fn settle(&mut self, base: &SyncBase) -> EntryTurn {
+        let synced = self.seen(base);
+        let entry = match (&base.entry, &synced) {
+            // Answered before: the same request came again.
+            (EntryState::LocalChanged | EntryState::LocalNew, _) => base.entry.clone(),
+            _ if synced == base.synced => EntryState::InSync,
+            (_, Some(_)) => EntryState::LocalChanged,
+            (_, None) => EntryState::LocalNew,
+        };
         let cleared = SyncBase {
-            entry: EntryState::InSync,
+            entry,
             pending_at: None,
+            synced,
             ..base.clone()
         };
         let rows = self.cleared_rows(&cleared)?;
         self.step = EntryStep::Settled;
         Ok(Next::Call(write_call(rows)))
+    }
+
+    /// The base after an answer. A folder that only downloads publishes nothing, so the answered
+    /// version counts as seen there, with bytes that no file has: only another one asks again.
+    fn seen(&self, base: &SyncBase) -> Option<SyncedBytes> {
+        match base.entry {
+            _ if self.folder.mode != FolderMode::DownloadOnly => base.synced.clone(),
+            EntryState::Conflict { remote_version, .. }
+            | EntryState::PendingReplace { remote_version, .. } => Some(SyncedBytes {
+                fingerprint: String::new(),
+                blake3: [0; 32],
+                size: 0,
+                remote_version_id: remote_version,
+            }),
+            EntryState::RemoteDeleted { .. } => None,
+            _ => base.synced.clone(),
+        }
     }
 
     fn cleared_rows(
