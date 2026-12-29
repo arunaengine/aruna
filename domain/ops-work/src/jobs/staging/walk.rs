@@ -611,6 +611,7 @@ impl Operation for ListPageOperation {
                     // Without its start folder, or the rest of a folder, no walk may end as done.
                     ListStagingError::Staging(
                         StagingSourceError::NoIndex(_)
+                        | StagingSourceError::NotFound
                         | StagingSourceError::AccessDenied
                         | StagingSourceError::EgressDenied(_),
                     ) if retry => ItemFailure::System(error.to_string()),

@@ -240,6 +240,9 @@ fn missing_index_skipped() {
         (Some(3), None, StagingSourceError::AccessDenied, true),
         (Some(3), listed(), StagingSourceError::AccessDenied, false),
         (None, None, StagingSourceError::AccessDenied, false),
+        (Some(3), None, StagingSourceError::NotFound, true),
+        (Some(3), listed(), StagingSourceError::NotFound, false),
+        (None, None, StagingSourceError::NotFound, false),
     ] {
         let folder = StagingWalk {
             queue_row,
