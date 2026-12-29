@@ -147,6 +147,39 @@ fn unencoded_ids_found() {
     );
 }
 
+// Two spellings of one address are never taken for one file, and a version stays the named one.
+#[test]
+fn address_spellings_kept() {
+    let realm = RealmId::from_bytes([96; 32]);
+    let node = iroh::SecretKey::from_bytes(&[4; 32]).public();
+    let document = |context: JsonValue, first: &str, second: &str| {
+        json!({
+            "@context": ["https://w3id.org/ro/crate/1.2/context", context],
+            "@graph": [
+                {"@id": "ro-crate-metadata.json", "@type": "CreativeWork", "about": {"@id": "./"},
+                 "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"}},
+                {"@id": "./", "@type": "Dataset", "name": "Spellings",
+                 "hasPart": [{"@id": first}, {"@id": second}]},
+                {"@id": first, "@type": "File", "contentUrl": "s3://fixture/a.csv"},
+                {"@id": second, "@type": "File", "contentUrl": "s3://fixture/b.csv"},
+            ]
+        })
+    };
+    let lab = json!({"lab": "https://lab.example/"});
+    let twice = document(lab, "lab:ü.csv", "https://lab.example/%C3%BC.csv");
+    assert!(recognized_entities(&twice, realm).is_err());
+
+    let version = Ulid::from_bytes([7; 16]);
+    let exact = VersionedObjectArn::new(realm, node, "fixture", "a.csv", version).unwrap();
+    let upper = exact
+        .to_w3id()
+        .replace("https://w3id.org", "https://W3ID.org");
+    let one = document(json!({}), &upper, "https://lab.example/b.csv");
+    let found = recognized_entities(&one, realm).unwrap();
+    assert_eq!(found[0].entity_id, upper);
+    assert_eq!(found[0].exact.as_ref(), Some(&exact));
+}
+
 #[test]
 fn versions_roundtrip() {
     let realm_id = RealmId::from_bytes([96; 32]);
