@@ -222,12 +222,15 @@ pub async fn open_share(
         retry_after,
     })?;
     let now = unix_timestamp_secs();
-    // A link whose bucket is gone has ended, also when a later bucket got the name.
     let link = drive(GetShareOperation::new(token.share_id()), &state.get_ctx())
         .await
         .map_err(|error| ServerError::InternalError(error.into()))?;
-    if let Some(link) = link.filter(|link| link.target.bucket().is_some()) {
-        visit_scope(&state, &link).await?;
+    if let Some(link) = link.filter(|link| link.active(now)) {
+        require_sharing(&state, link.group_id).await?;
+        // A link whose bucket is gone has ended, also when a later bucket got the name.
+        if link.target.bucket().is_some() {
+            visit_scope(&state, &link).await?;
+        }
     }
     let config = OpenShareConfig {
         realm_id: state.get_realm_id(),
@@ -902,14 +905,9 @@ fn ticket_share(ticket: &str) -> Option<Ulid> {
         .map(|body| body.share_id)
 }
 
-async fn active_link(state: &ServerState, id: Ulid, now: u64) -> ServerResult<ShareLink> {
-    let link = drive(GetShareOperation::new(id), &state.get_ctx())
-        .await
-        .map_err(|error| ServerError::InternalError(error.into()))?
-        .filter(|link| link.active(now))
-        .ok_or_else(unavailable)?;
-    // Visitors get a plain explanation; the link itself stays stored for when sharing returns.
-    let sharing = crate::features::require(state, Feature::Shares, Some(link.group_id)).await;
+/// Visitors get a plain explanation; the link itself stays stored for when sharing returns.
+async fn require_sharing(state: &ServerState, group_id: Ulid) -> ServerResult<()> {
+    let sharing = crate::features::require(state, Feature::Shares, Some(group_id)).await;
     if let Err(ServerError::FeatureOff(..)) = sharing {
         return Err(ServerError::Refused(
             StatusCode::FORBIDDEN,
@@ -917,7 +915,16 @@ async fn active_link(state: &ServerState, id: Ulid, now: u64) -> ServerResult<Sh
             "Sharing is turned off for this group. Ask the person who sent the link.".to_string(),
         ));
     }
-    sharing?;
+    sharing
+}
+
+async fn active_link(state: &ServerState, id: Ulid, now: u64) -> ServerResult<ShareLink> {
+    let link = drive(GetShareOperation::new(id), &state.get_ctx())
+        .await
+        .map_err(|error| ServerError::InternalError(error.into()))?
+        .filter(|link| link.active(now))
+        .ok_or_else(unavailable)?;
+    require_sharing(state, link.group_id).await?;
     // A deactivated creator ends every link at once, and a cutoff every link made before it.
     crate::routes::access::users::ensure_active(state, link.created_by)
         .await
