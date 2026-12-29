@@ -55,6 +55,8 @@ pub struct AuthorizeOperation {
     permission: Permission,
     /// Whether a role must grant `permission`; otherwise only a role DENY refuses by role.
     grant: bool,
+    /// Whether a grant on everything below `path` counts too.
+    below: bool,
     request: PolicyRequest,
     tool: Option<String>,
     enforcing: bool,
@@ -74,6 +76,7 @@ impl AuthorizeOperation {
             path: path.to_string(),
             permission: permission.clone(),
             grant: true,
+            below: false,
             request: policy_request_with(path, permission, Some(auth), extras),
             tool: None,
             enforcing: false,
@@ -84,6 +87,13 @@ impl AuthorizeOperation {
     /// addition to the usual check.
     pub fn for_tool(mut self, tool: Option<String>) -> Self {
         self.tool = tool.filter(|tool| !tool.is_empty());
+        self
+    }
+
+    /// With `below`, a grant on everything below `path` counts too: a role on `bucket/**` does not
+    /// name the bucket itself, but its holder may list it.
+    pub fn or_below(mut self, below: bool) -> Self {
+        self.below = below;
         self
     }
 
@@ -144,7 +154,11 @@ impl Operation for AuthorizeOperation {
             }
         };
         if !allowed {
-            return Err(AuthorizeError::PermissionDenied);
+            if !std::mem::take(&mut self.below) {
+                return Err(AuthorizeError::PermissionDenied);
+            }
+            let below = format!("{}/", self.path);
+            return Ok(Next::Call(check_call(&self.auth, &below, &self.permission)));
         }
         self.enforcing = true;
         let call = if self.tool.is_some() {
@@ -383,6 +397,22 @@ impl BucketAccess {
         if !self.rules.allows(path, permission) {
             return Err(AuthorizeError::PermissionDenied);
         }
+        self.judge(path, permission)
+    }
+
+    /// Enforces READ on the list of the whole bucket, which a grant on everything below it gives
+    /// too, as [`AuthorizeOperation::or_below`] does.
+    pub fn enforce_root(&self) -> Result<(), AuthorizeError> {
+        let read = &Permission::READ;
+        let below = format!("{}/", self.bucket_path);
+        if !self.rules.allows(&self.bucket_path, read) && !self.rules.allows(&below, read) {
+            return Err(AuthorizeError::PermissionDenied);
+        }
+        self.judge(&self.bucket_path, read)
+    }
+
+    /// Asks only the policies of the realm and the group.
+    fn judge(&self, path: &str, permission: &Permission) -> Result<(), AuthorizeError> {
         let extras = PolicyRequestExtras::rest();
         let request = policy_request_with(path, permission, Some(&self.auth), extras);
         self.policies.evaluate(&request)?;

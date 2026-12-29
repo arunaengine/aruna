@@ -106,6 +106,32 @@ async fn pages_local_bucket() {
 }
 
 #[tokio::test]
+async fn bucket_grant_lists() {
+    use aruna_core::structs::identity::auth::PathRestriction;
+    // A right on everything below the bucket lists its root; one on a folder does not.
+    let node = node_state().await;
+    store(&node, &["a.md", "dir/c.md"]).await;
+    let info = bucket_info(&node.state, BUCKET).await.unwrap();
+    let ids = (
+        node.state.get_realm_id(),
+        info.group_id,
+        node.state.get_node_id(),
+    );
+    let limited = |below: &str| AuthContext {
+        path_restrictions: Some(vec![PathRestriction {
+            pattern: object_permission_path(ids.0, ids.1, ids.2, BUCKET, below),
+            permission: Permission::READ,
+        }]),
+        ..node.owner.clone()
+    };
+    let root = || query(None, None, 10);
+    let listed = list(&node, &limited("**"), HeaderMap::new(), root()).await;
+    assert_eq!(keys(&listed.unwrap()), vec!["a.md"]);
+    let refused = list(&node, &limited("dir/**"), HeaderMap::new(), root()).await;
+    assert!(matches!(refused, Err(ServerError::Forbidden)));
+}
+
+#[tokio::test]
 async fn refuses_bad_listings() {
     let node = node_state().await;
     let stranger = list(

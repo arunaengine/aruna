@@ -119,6 +119,70 @@ fn byte_stream(bytes: &'static [u8]) -> BackendStream<Result<Bytes, StreamError>
     )]))
 }
 
+// A file whose address has other letters or an upper-case host is exported like any other.
+#[test]
+fn unencoded_ids_found() {
+    let ids = [
+        "s3://fixture/daten/übung.csv",
+        "https://Example.org/Größe.pdf",
+    ];
+    let document = json!({
+        "@context": "https://w3id.org/ro/crate/1.2/context",
+        "@graph": [
+            {"@id": "ro-crate-metadata.json", "@type": "CreativeWork", "about": {"@id": "./"},
+             "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"}},
+            {"@id": "./", "@type": "Dataset", "name": "Übungen",
+             "hasPart": [{"@id": ids[0]}, {"@id": ids[1]}]},
+            {"@id": ids[0], "@type": "File", "localPath": "daten/übung.csv"},
+            {"@id": ids[1], "@type": "File", "name": "Größe"},
+        ]
+    });
+    let found = recognized_entities(&document, RealmId::from_bytes([96; 32])).unwrap();
+    let named: Vec<_> = (found.iter())
+        .map(|entity| (entity.entity_id.as_str(), entity.omission))
+        .collect();
+    assert_eq!(
+        named,
+        [(ids[0], None), (ids[1], Some(ReasonCode::External))]
+    );
+}
+
+// Two spellings of one address are never taken for one file, and a version stays the named one.
+#[test]
+fn address_spellings_kept() {
+    let realm = RealmId::from_bytes([96; 32]);
+    let node = iroh::SecretKey::from_bytes(&[4; 32]).public();
+    let document = |context: JsonValue, first: &str, second: &str| {
+        json!({
+            "@context": ["https://w3id.org/ro/crate/1.2/context", context],
+            "@graph": [
+                {"@id": "ro-crate-metadata.json", "@type": "CreativeWork", "about": {"@id": "./"},
+                 "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"}},
+                {"@id": "./", "@type": "Dataset", "name": "Spellings",
+                 "hasPart": [{"@id": first}, {"@id": second}]},
+                {"@id": first, "@type": "File", "contentUrl": "s3://fixture/a.csv"},
+                {"@id": second, "@type": "File", "contentUrl": "s3://fixture/b.csv"},
+            ]
+        })
+    };
+    let lab = json!({"lab": "https://lab.example/"});
+    let twice = document(lab, "lab:ü.csv", "https://lab.example/%C3%BC.csv");
+    assert!(recognized_entities(&twice, realm).is_err());
+
+    let version = Ulid::from_bytes([7; 16]);
+    let exact = VersionedObjectArn::new(realm, node, "fixture", "ü.csv", version).unwrap();
+    let id = exact.to_w3id();
+    let upper = id.replace("https://w3id.org", "https://W3ID.org");
+    let letter = id.replace("%C3%BC", "ü");
+    assert!(letter != id && upper != id);
+    for written in [id, upper, letter] {
+        let one = document(json!({}), &written, "https://lab.example/b.csv");
+        let found = recognized_entities(&one, realm).unwrap();
+        assert_eq!(found[0].entity_id, written);
+        assert_eq!(found[0].exact.as_ref(), Some(&exact), "{written}");
+    }
+}
+
 #[test]
 fn versions_roundtrip() {
     let realm_id = RealmId::from_bytes([96; 32]);

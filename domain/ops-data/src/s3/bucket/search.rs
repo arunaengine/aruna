@@ -38,7 +38,8 @@ pub struct SearchBucketsInput {
     pub realm_id: RealmId,
     pub node_id: NodeId,
     pub query: String,
-    /// Admits a bucket by READ on this key or key prefix inside it instead of on its root.
+    /// Admits a bucket by READ on this key or key prefix inside it instead of on its root. The
+    /// empty prefix takes both: a role on `bucket/**` does not name the bucket itself.
     pub key: Option<String>,
     /// An MCP tool's policy context, operation and parameters, whose policies must also allow
     /// each hit on each node before members merge; it only adds to the mandatory read check.
@@ -104,6 +105,7 @@ pub struct SearchBucketsOperation {
 enum SearchBucketsState {
     ScanBuckets,
     CheckPermission,
+    CheckBelow,
     ReadGroup,
     ReadMetadata,
 }
@@ -127,7 +129,7 @@ impl Operation for SearchBucketsOperation {
     fn next(&mut self, result: IoResult) -> SearchTurn {
         match self.state {
             SearchBucketsState::ScanBuckets => self.handle_bucket_scan(result.page()?),
-            SearchBucketsState::CheckPermission => {
+            SearchBucketsState::CheckPermission | SearchBucketsState::CheckBelow => {
                 self.handle_permission(result.child::<bool, AuthorizationError>()?)
             }
             SearchBucketsState::ReadGroup => self.handle_group_read(result.value()?),
@@ -217,6 +219,7 @@ impl SearchBucketsOperation {
         if let Some(candidate) = self.candidates.pop_front() {
             self.last_decided = Some(candidate.bucket.as_bytes().into());
             self.current = Some(candidate);
+            self.state = SearchBucketsState::CheckPermission;
             return self.emit_permission_check();
         }
         if self.next_start_after.is_some() {
@@ -228,18 +231,25 @@ impl SearchBucketsOperation {
     fn emit_permission_check(&mut self) -> SearchTurn {
         let candidate = self.current.as_ref().ok_or(IoError::Unfinished)?;
         let (group_id, node_id) = (candidate.info.group_id, self.input.node_id);
-        let path = candidate_path(&self.input, group_id, node_id, &candidate.bucket);
+        let mut path = candidate_path(&self.input, group_id, node_id, &candidate.bucket);
+        if self.state == SearchBucketsState::CheckBelow {
+            path.push('/');
+        }
         let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
             auth_context: self.input.auth.clone(),
             path,
             required_permission: Permission::READ,
         });
-        self.state = SearchBucketsState::CheckPermission;
         Ok(Next::Call(IoCall::child(check)))
     }
 
     fn handle_permission(&mut self, allowed: Result<bool, AuthorizationError>) -> SearchTurn {
         if !matches!(allowed, Ok(true)) {
+            let root = self.input.key.as_deref() == Some("");
+            if root && self.state == SearchBucketsState::CheckPermission {
+                self.state = SearchBucketsState::CheckBelow;
+                return self.emit_permission_check();
+            }
             self.current = None;
             return self.continue_search();
         }
@@ -334,7 +344,7 @@ pub(super) fn candidate_path(
     node_id: NodeId,
     bucket: &str,
 ) -> String {
-    match input.key.as_deref() {
+    match input.key.as_deref().filter(|key| !key.is_empty()) {
         Some(key) => object_permission_path(input.realm_id, group_id, node_id, bucket, key),
         None => bucket_permission_path(input.realm_id, group_id, node_id, bucket),
     }

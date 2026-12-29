@@ -404,7 +404,8 @@ release publish.
 
 **Behavior**
 - The crate key is chosen by the server; a table bucket takes no release at any other key.
-- Publishing an unchanged release again answers the existing version with `replayed`."#,
+- Publishing an unchanged release again answers the existing version with `replayed`. A label that
+  names another state of the table is refused with 409."#,
     params(
         ("bucket" = String, Path, description = "Table bucket name"),
         ("namespace" = String, Path, description = "Namespace name"),
@@ -426,7 +427,7 @@ release publish.
         (status = 400, description = "Malformed body, the label or bucket is not valid", body = ErrorResponse),
         (status = 403, description = "No permission to release", body = ErrorResponse),
         (status = 404, description = "No such table", body = ErrorResponse),
-        (status = 409, description = "The release key changed during the publish", body = ErrorResponse)
+        (status = 409, description = "The label names another state of the table, or the release key changed during the publish", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

@@ -459,9 +459,12 @@ impl WriteSelectionOperation {
         };
         let ids = (node.realm_id, work.info.group_id, node.node_id);
         let path = listing_path(ids, &work.name, Some(&prefix));
-        let check = read_check(node.realm_id, &self.caller.0, &path);
+        let extras = PolicyRequestExtras::rest();
+        let auth = &self.caller.0;
+        let check = AuthorizeOperation::new(node.realm_id, auth, &path, &Permission::READ, extras)
+            .or_below(prefix.is_empty());
         self.step = ArchiveStep::Folder(prefix);
-        Ok(Next::Call(check))
+        Ok(Next::Call(IoCall::child(check)))
     }
 
     /// A denied folder is never enumerated; one inside a listed folder adds nothing.

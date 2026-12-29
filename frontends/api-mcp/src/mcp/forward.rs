@@ -38,6 +38,7 @@ impl McpServer {
             bucket: bucket.to_string(),
             named,
             key: key.to_string(),
+            listing: false,
         }
     }
 
@@ -49,12 +50,34 @@ impl McpServer {
         named: Option<&str>,
         key: &str,
     ) -> Result<Option<NodeId>, CallToolResult> {
+        self.find_node(call, bucket, named, (key, false)).await
+    }
+
+    /// As [`Self::bucket_node`] for a call that lists the objects below `prefix`.
+    pub(crate) async fn listing_node(
+        &self,
+        call: (&http::request::Parts, &AuthContext),
+        bucket: &str,
+        named: Option<&str>,
+        prefix: &str,
+    ) -> Result<Option<NodeId>, CallToolResult> {
+        self.find_node(call, bucket, named, (prefix, true)).await
+    }
+
+    async fn find_node(
+        &self,
+        call: (&http::request::Parts, &AuthContext),
+        bucket: &str,
+        named: Option<&str>,
+        (key, listing): (&str, bool),
+    ) -> Result<Option<NodeId>, CallToolResult> {
         // A call another node forwarded runs here; one meant for another node is refused.
         if node_directed(&self.state, &call.0.headers).map_err(server_error)? {
             return Ok(None);
         }
         let named = named.map(parse_node).transpose()?;
-        let route = ToolNodeOperation::new(self.tool_route(call, bucket, named, key));
+        let route = self.tool_route(call, bucket, named, key);
+        let route = ToolNodeOperation::new(ToolRoute { listing, ..route });
         (drive(route, &self.state.get_ctx()).await).map_err(|error| route_failure(error, bucket))
     }
 

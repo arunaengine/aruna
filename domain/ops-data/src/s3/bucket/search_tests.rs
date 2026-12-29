@@ -166,6 +166,30 @@ fn cursor_after_hit() {
     assert_eq!(output.scanned_rows, 2);
 }
 
+// A lookup by the empty prefix also finds a bucket whose files alone are granted.
+#[test]
+fn empty_prefix_below() {
+    let refused = || IoResult::Child(ChildOutcome::new(Ok::<bool, AuthorizationError>(false)));
+    let group = Ulid::from_bytes([11u8; 16]);
+    for (key, found) in [(Some(""), 1), (Some("a/"), 0), (None, 0)] {
+        let mut input = scan_input("alpha", 10);
+        input.key = key.map(str::to_string);
+        let mut operation = searching(input);
+        operation.first().unwrap();
+        let mut output = None;
+        let rows = page(vec![bucket_entry("alpha", group)], None);
+        feed(&mut operation, rows, &mut output);
+        feed(&mut operation, refused(), &mut output);
+        if found == 1 {
+            feed(&mut operation, allowed(), &mut output);
+            feed(&mut operation, row(None), &mut output);
+            feed(&mut operation, no_metadata(), &mut output);
+        }
+        let output = output.expect("the search finished");
+        assert_eq!(output.hits.len(), found, "{key:?}");
+    }
+}
+
 #[test]
 fn lists_group_buckets() {
     // An empty query lists every bucket; the group filter keeps one group's buckets.

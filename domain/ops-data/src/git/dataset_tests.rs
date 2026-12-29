@@ -6,6 +6,7 @@ use std::time::SystemTime;
 
 use aruna_core::git::FileChange;
 use aruna_core::structs::storage::format::Compression;
+use aruna_core::structs::storage::replication::VersionedObjectArn;
 
 use super::super::testing::{
     asks_child, asks_store, auth, child, dataset, git_node, node, object, ran,
@@ -139,6 +140,111 @@ fn bucketless_skips_files() {
     let target = push_target(None);
     let mut store = store_files(&git_node(), &dataset(), &merge(), target, "{}");
     assert_eq!(store.first(), Ok(Next::Done((push_target(None), None))));
+}
+
+// A stored file that the push changed must not go on showing its old bytes, so it is named as a
+// new file, which a later push stores.
+#[test]
+fn bucketless_renames_changed() {
+    let mut graph = serde_json::json!({"@graph": [
+        {"@id": "./", "@type": "Dataset", "hasPart": [{"@id": "data/a.csv"}, {"@id": "data/b.csv"}]},
+        {"@id": "data/a.csv", "@type": "File"},
+        {"@id": "data/b.csv", "@type": "File"},
+    ]});
+    let stored = ["data/a.csv", "data/b.csv"].map(|path| {
+        let file = StoredFile {
+            hash: *blake3::hash(path.as_bytes()).as_bytes(),
+            location: ObjectLocation {
+                bucket: "lab".to_string(),
+                key: path.to_string(),
+            },
+            size: 1,
+        };
+        (path.to_string(), file)
+    });
+    name_stored(&mut graph, &BTreeMap::from(stored));
+    let before = graph["@graph"][2].clone();
+    let graph = graph.to_string();
+    let target = push_target(None);
+    let mut store = store_files(&git_node(), &dataset(), &merge(), target, &graph);
+    let Ok(Next::Done((_, Some(graph)))) = store.first() else {
+        panic!("the changed file is named again");
+    };
+    let graph: Value = serde_json::from_str(&graph).unwrap();
+    assert_eq!(graph["@graph"][1]["@id"], "data/a.csv");
+    assert!(graph["@graph"][1]["contentUrl"].is_null());
+    assert_eq!(graph["@graph"][0]["hasPart"][0]["@id"], "data/a.csv");
+    assert_eq!(graph["@graph"][2], before, "an unchanged file stays stored");
+}
+
+fn place_url(place: &DatasetLocation) -> String {
+    format!("s3://{}/{}", place.bucket, place.key("data/a.csv"))
+}
+
+// A file that was added in the bucket names its path only by its storage place there.
+#[test]
+fn bucket_files_change() {
+    let place = location();
+    let entity = |path: &str| {
+        let url = format!("s3://{}/{}", place.bucket, place.key(path));
+        serde_json::json!({"@id": url, "@type": "File", "contentUrl": url})
+    };
+    // A pinned version keeps its entry, and an id alone names the place too.
+    let mut pinned = entity("data/a.csv");
+    let version = format!("{}?versionId={}", place_url(&place), ulid::Ulid::from(7));
+    pinned["@id"] = version.clone().into();
+    pinned["contentUrl"] = version.into();
+    let graph = serde_json::json!({"@graph": [
+        pinned, {"@id": place_url(&place), "@type": "File"}, entity("data/b.csv")]});
+    let mut store = store_files(
+        &git_node(),
+        &dataset(),
+        &merge(),
+        push_target(None),
+        &graph.to_string(),
+    );
+    let Ok(Next::Done((_, Some(named)))) = store.first() else {
+        panic!("the changed file is named again");
+    };
+    let named: Value = serde_json::from_str(&named).unwrap();
+    assert_eq!(named["@graph"][1]["@id"], "data/a.csv");
+    for kept in [0, 2] {
+        assert_eq!(named["@graph"][kept], graph["@graph"][kept]);
+    }
+    let target = push_target(Some(bucket()));
+    let mut store = store_files(
+        &git_node(),
+        &dataset(),
+        &merge(),
+        target,
+        &graph.to_string(),
+    );
+    assert!(asks_child(&store.first()), "the changed file is stored");
+    // The files of a run have their address and the exact version side by side.
+    let mut graph = graph;
+    let realm = aruna_core::structs::identity::realm::RealmId([1; 32]);
+    let (key, version) = (place.key("data/a.csv"), ulid::Ulid::from(7));
+    let exact = VersionedObjectArn::new(realm, node(1), &place.bucket, &key, version).unwrap();
+    graph["@graph"][1]["contentUrl"] = serde_json::json!([place_url(&place), exact.to_w3id()]);
+    let mut store = store_files(
+        &git_node(),
+        &dataset(),
+        &merge(),
+        push_target(None),
+        &graph.to_string(),
+    );
+    assert!(matches!(store.first(), Ok(Next::Done((_, None)))));
+    graph["@graph"][1]["contentUrl"] = Value::Null;
+    // Another entry that has the path already keeps it for itself.
+    graph["@graph"][2] = serde_json::json!({"@id": "data/a.csv", "@type": "File"});
+    let mut store = store_files(
+        &git_node(),
+        &dataset(),
+        &merge(),
+        push_target(None),
+        &graph.to_string(),
+    );
+    assert!(matches!(store.first(), Ok(Next::Done((_, None)))));
 }
 
 #[test]

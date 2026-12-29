@@ -568,7 +568,7 @@ like cancel, and each source additionally needs the caller's read permission on 
             "failed": []
         })),
         (status = 400, description = "Malformed body, an invalid destination key, too many items, or a source on another node", body = ErrorResponse),
-        (status = 403, description = "The token is path-restricted, the caller may not read a source, or a source's placement policy does not allow the session's execution site", body = ErrorResponse),
+        (status = 403, description = "The token is path-restricted, the caller may not read a source or write its destination key, or a source's placement policy does not allow the session's execution site", body = ErrorResponse),
         (status = 404, description = "No such session job, or it was submitted by somebody else", body = ErrorResponse),
         (status = 409, description = "The session has ended", body = ErrorResponse),
         (status = 503, description = "A source's placement policy cannot be resolved on this node right now", body = ErrorResponse)
@@ -1138,6 +1138,14 @@ async fn stage_one(
         auth,
         blob_permission_path(state, source_info.group_id, &item.bucket, &item.key),
         Permission::READ,
+    )
+    .await?;
+    // The start checked the bucket and the mounted folder only, and may be long ago.
+    ensure_permission(
+        state,
+        auth,
+        blob_permission_path(state, dest_info.group_id, bucket, dest_key),
+        Permission::WRITE,
     )
     .await?;
     let version_id = item

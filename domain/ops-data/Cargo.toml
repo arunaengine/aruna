@@ -27,7 +27,6 @@ byteview = { workspace = true }
 chrono = { workspace = true }
 craqle = { workspace = true }
 croner = { workspace = true }
-globset = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
 iroh = { workspace = true }

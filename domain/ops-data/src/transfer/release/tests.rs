@@ -181,7 +181,7 @@ fn rows(pointers: &[(Ulid, &str)]) -> IoResult {
 
 fn crate_read(label: &str, pinned: &[String]) -> IoResult {
     let files: Vec<_> = (pinned.iter())
-        .map(|id| json!({"@id": id, "@type": "File"}))
+        .map(|id| json!({"@id": id, "@type": "File", "name": "db/a.fasta"}))
         .collect();
     let mut graph = vec![json!({"@id": "./", "@type": "Dataset"})];
     graph.extend(files);
@@ -255,6 +255,78 @@ async fn pins_exact_versions() {
     assert_eq!(output.releases.len(), 1);
     assert_eq!(output.releases[0].version_id, crate_id);
     assert!(output.complete);
+}
+
+// A bucket that left its distributed bucket keeps the releases from before, whose ids name the
+// version in the whole realm.
+#[tokio::test]
+async fn pins_after_leaving() {
+    let fixture = fixture().await;
+    let info = info(fixture.group_id);
+    let version_id = Ulid::from_bytes([10; 16]);
+    let pinned = OriginVersion::Global(GlobalId::Version {
+        realm_id: fixture.realm_id,
+        version_id,
+    });
+    let queries = vec![
+        query("db/a.fasta", 10),
+        query("db/a.fasta", 11),
+        query("db/copy.fasta", 10),
+    ];
+    let mut op = operation(&fixture, (&fixture.owner, info), queries, None).await;
+    op.first().unwrap();
+    op.next(rows(&[(Ulid::from_bytes([20; 16]), "db/release.json")]))
+        .unwrap();
+    let output = output(op.next(crate_read("6.0", &[pinned.to_id()])));
+    assert_eq!(output.answers[0].releases.len(), 1);
+    assert!(output.answers[1].releases.is_empty());
+    assert!(output.answers[2].releases.is_empty(), "a copy of it");
+}
+
+// A crate written by hand can leave out the name of a file whose id is of the whole realm. The key is
+// not known then, so the version stays protected.
+#[tokio::test]
+async fn pins_nameless_version() {
+    let fixture = fixture().await;
+    let id = GlobalId::Version {
+        realm_id: fixture.realm_id,
+        version_id: Ulid::from_bytes([10; 16]),
+    };
+    let entity = json!({"@id": OriginVersion::Global(id).to_id(), "@type": "File"});
+    let version = Ulid::from_bytes([10; 16]);
+    assert_eq!(view::pin_of(&entity), Some((None, version)));
+    let queries = vec![query("db/a.fasta", 10), query("db/a.fasta", 11)];
+    let info = info(fixture.group_id);
+    let mut op = operation(&fixture, (&fixture.owner, info), queries, None).await;
+    op.first().unwrap();
+    op.next(rows(&[(Ulid::from_bytes([20; 16]), "db/release.json")]))
+        .unwrap();
+    let bytes = serde_json::to_vec(&json!({"@graph": [entity]})).unwrap();
+    let metadata = HashMap::from([(RELEASE_TAG.to_string(), "6.0".to_string())]);
+    let read = crate_answer(Ok(CrateBytes { metadata, bytes }));
+    let output = output(op.next(read));
+    assert_eq!(output.answers[0].releases.len(), 1);
+    assert!(output.answers[1].releases.is_empty());
+}
+
+// An id of one node holds the key itself, so it counts under any name for readers, and also from
+// before the bucket got another kind of id.
+#[tokio::test]
+async fn pins_id_key() {
+    let fixture = fixture().await;
+    let info = info(fixture.group_id);
+    let version = Ulid::from_bytes([10; 16]);
+    let (realm, node) = (fixture.realm_id, fixture.node_id);
+    let pinned = VersionedObjectArn::new(realm, node, "older-db", "db/b.fasta", version);
+    let pinned = pinned.unwrap().to_w3id();
+    let queries = vec![query("db/b.fasta", 10), query("db/a.fasta", 10)];
+    let mut op = operation(&fixture, (&fixture.owner, info), queries, None).await;
+    op.first().unwrap();
+    op.next(rows(&[(Ulid::from_bytes([20; 16]), "db/release.json")]))
+        .unwrap();
+    let output = output(op.next(crate_read("6.0", &[pinned])));
+    assert_eq!(output.answers[0].releases.len(), 1);
+    assert!(output.answers[1].releases.is_empty());
 }
 
 // The listed version is read, also when the file was deleted or changed since the listing.

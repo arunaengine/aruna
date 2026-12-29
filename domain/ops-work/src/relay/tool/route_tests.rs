@@ -36,6 +36,7 @@ fn route(named: Option<NodeId>) -> ToolRoute {
         bucket: BUCKET.to_string(),
         named,
         key: "a".to_string(),
+        listing: false,
     }
 }
 

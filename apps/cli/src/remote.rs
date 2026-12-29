@@ -71,6 +71,13 @@ pub struct BucketPage {
     pub next_cursor: Option<String>,
 }
 
+/// The distributed bucket that a node's bucket is a member of.
+#[derive(Debug, Deserialize)]
+struct BucketSet {
+    set_id: String,
+    group_id: String,
+}
+
 /// The node and group that serve one bucket.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Placement {
@@ -156,6 +163,27 @@ pub async fn locate(
         match found.next_cursor.take() {
             Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
             _ => break,
+        }
+    }
+    // The search shows one member of a distributed bucket, so a named one tells itself.
+    let hidden = wanted.filter(|node| found.hits.iter().all(|hit| hit.node_id != *node));
+    if let Some(node) = hidden
+        && found.hits.iter().any(|hit| hit.set_id.is_some())
+    {
+        let node_api = api.for_node(node).await?;
+        let path = format!("data/buckets/{bucket}/distribution");
+        match node_api.get::<BucketSet>(&path, &[]).await {
+            Ok(set) => {
+                let placement = Placement {
+                    bucket: bucket.to_string(),
+                    node_id: node.to_string(),
+                    group_id: set.group_id,
+                    set_id: Some(set.set_id),
+                };
+                return Ok((placement, node_api));
+            }
+            Err(CliError::Api(error)) if error.status == 404 => {}
+            Err(error) => return Err(error),
         }
     }
     let placement = choose_node(bucket, &found, api.node_id.as_deref(), wanted)?;
@@ -312,6 +340,59 @@ mod tests {
         let placement = choose_node("data", &page, Some("c"), None).unwrap();
         assert_eq!(placement.node_id, "a");
         assert_eq!(placement.set_id.as_deref(), Some("set"));
+    }
+
+    /// Answers each request with the body of the first route that its path holds, else with 404.
+    async fn serve(routes: Vec<(&'static str, String)>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let own = base.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = vec![0; 8192];
+                let read = stream.read(&mut head).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&head[..read]).to_string();
+                let found = routes.iter().find(|(path, _)| head.contains(path));
+                let (status, body) = match found {
+                    Some((_, body)) => ("200 OK", body.replace("BASE", &own)),
+                    None => ("404 Not Found", "{\"error\": \"not found\"}".to_string()),
+                };
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        base
+    }
+
+    // The search shows one member of a distributed bucket. A named one is taken when it says that
+    // it is a member, also beside an ordinary bucket of the same name.
+    #[tokio::test]
+    async fn named_member_asked() {
+        let found = page(vec![hit("a", Some("set")), hit("c", None)]);
+        let realm =
+            "{\"nodes\": [{\"node_id\": \"b\", \"info\": {\"urls\": {\"api\": \"BASE\"}}}]}";
+        let mut routes = vec![
+            ("search/buckets", serde_json::to_string(&found).unwrap()),
+            ("system/realm", realm.to_string()),
+        ];
+        let api = Api::new(&serve(routes.clone()).await, None).unwrap();
+        let error = locate(&api, "data", Some("b")).await.err().unwrap();
+        assert!(error.to_string().contains("not on node b"), "{error}");
+
+        let set = "{\"set_id\": \"set\", \"group_id\": \"g\"}".to_string();
+        routes.push(("data/buckets/data/distribution", set));
+        let api = Api::new(&serve(routes).await, None).unwrap();
+        let (placement, _) = locate(&api, "data", Some("b")).await.unwrap();
+        assert_eq!(
+            (placement.node_id.as_str(), placement.group_id.as_str()),
+            ("b", "g")
+        );
     }
 
     #[test]
